@@ -242,6 +242,31 @@ async def test_helmod_workflow(mcp):
 
 
 @pytest.mark.anyio
+async def test_helmod_chain_ordering_and_bulk_config(mcp):
+    m = await mcp.call("helmod_create_model", recipes=["processing-unit"], objective_product="processing-unit", objective_amount=2)
+    mid = m["model_id"]
+    chain = await mcp.call("helmod_build_chain", model_id=mid, exclude=["iron-plate", "copper-plate"])
+    added = {a["item"] for a in chain["added"]}
+    assert {"electronic-circuit", "advanced-circuit", "copper-cable", "plastic-bar"} <= added
+    inputs = {i["name"] for i in chain["root"]["ingredients"]}
+    # intermediates must be produced inside the block, not left as inputs (needs consumer-first order)
+    assert not inputs & {"electronic-circuit", "advanced-circuit", "copper-cable", "plastic-bar", "sulfuric-acid"}
+    assert {"iron-plate", "copper-plate"} <= inputs
+    bulk = await mcp.call("helmod_configure_recipe", model_id=mid, recipe_id="all", factory="assembling-machine-3",
+                          modules=[{"name": "productivity-module-3", "count": 4}])
+    assert any("processing-unit" in c for c in bulk["changed"])
+    assert any("plastic-bar" in c for c in bulk["skipped_incompatible"])  # chemistry can't go into an assembler
+    detail = await mcp.call("helmod_get_model", model_id=mid, with_flows=False)
+    pu = next(c for c in detail["root"]["children"] if c["name"] == "processing-unit")
+    f = pu["factory"]
+    prod = f["effects"]["productivity"]
+    assert prod >= 0.4 - 1e-9  # 4x productivity-module-3 (+ research bonuses on Space Age)
+    # machines = crafts/s * recipe time / effective speed; base game: 2/1.4 * 10 / 0.5 = 28.57
+    assert abs(f["count"] - 2 / (1 + prod) * 10 / f["speed"]) < 0.01
+    await mcp.call("helmod_modify", model_id=mid, action="remove_model")
+
+
+@pytest.mark.anyio
 async def test_control_tools(mcp):
     assert (await mcp.call("game_print", message="[factorio-mcp] integration test"))["printed"]
     err = await mcp.call_error("research_queue", action="add", technology="automation")

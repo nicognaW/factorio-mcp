@@ -790,7 +790,7 @@ return { requested = args.path, player = p.name }"""
         @T(write=True, title="Helmod: configure recipe")
         async def helmod_configure_recipe(
             model_id: str,
-            recipe_id: Annotated[str, Field(description="recipe child id, e.g. 'R3'")],
+            recipe_id: Annotated[str, Field(description="recipe child id, e.g. 'R3', or 'all' = every recipe in the block (recursively) that the machine can craft; modules are only applied where allowed")],
             block_id: str | None = None,
             factory: Annotated[str | None, Field(description="machine prototype")] = None,
             factory_quality: str | None = None,
@@ -805,12 +805,14 @@ return { requested = args.path, player = p.name }"""
             clear_beacons: bool = False,
             player: Player = None,
         ) -> Any:
-            """Change a Helmod recipe's machine, modules, fuel, machine count/limit and beacons; recompute."""
+            """Change a Helmod recipe's machine, modules, fuel, machine count/limit and beacons; recompute. Use recipe_id='all' to e.g. switch every crafting recipe to assembling-machine-3 with productivity modules in one call."""
             res = None
             if any(v is not None for v in (factory, fuel, modules, machine_count, machine_limit)):
                 res = await self._snip("helmod_edit", dict(action="set_factory", model_id=model_id, recipe_id=recipe_id, block_id=block_id, factory=factory,
                                                             factory_quality=factory_quality, fuel=fuel, modules=modules, machine_count=machine_count,
                                                             machine_limit=machine_limit, player=player), mod=H)
+            if (beacon or clear_beacons) and recipe_id == "all":
+                raise ToolError("beacons can only be configured per recipe (not with recipe_id='all')")
             if beacon or clear_beacons:
                 res = await self._snip("helmod_edit", dict(action="set_beacon", model_id=model_id, recipe_id=recipe_id, block_id=block_id, beacon=beacon,
                                                             modules=beacon_modules, combo=beacon_combo, per_factory=beacon_per_factory, clear=clear_beacons,
@@ -827,25 +829,30 @@ return { requested = args.path, player = p.name }"""
             prefer: Annotated[dict[str, str] | None, Field(description="item -> recipe overrides, e.g. {'petroleum-gas': 'advanced-oil-processing'}")] = None,
             factories: Annotated[dict[str, str] | None, Field(description="recipe -> machine overrides")] = None,
             include_mining: Annotated[bool, Field(description="also add mining/pumping recipes for raw resources")] = False,
+            planet: Annotated[str | None, Field(description="planet whose natural resources count as raw (default nauvis; e.g. vulcanus makes sulfuric acid / tungsten raw)")] = None,
+            craft: Annotated[list[str] | None, Field(description="items to craft even if they are a raw resource on the planet")] = None,
             max_steps: int = 30,
+            solver: Annotated[bool | None, Field(description="switch the block to Helmod's matrix (simplex) solver - order independent, handles by-products/loops")] = None,
             player: Player = None,
         ) -> Any:
-            """Like clicking every missing ingredient in Helmod: repeatedly add producer recipes for the block's ingredients until only raw resources / excluded items remain. Returns what was added."""
+            """Like clicking every missing ingredient in Helmod: repeatedly add producer recipes for the block's ingredients until only raw resources / excluded items remain, then order the recipes consumers-first so Helmod's default solver links them. Returns what was added."""
             return await self._snip("helmod_edit", dict(action="build_chain", model_id=model_id, block_id=block_id, exclude=exclude, prefer=prefer,
-                                                         factories=factories, include_mining=include_mining, max_steps=max_steps, player=player), mod=H)
+                                                         factories=factories, include_mining=include_mining, max_steps=max_steps, solver=solver,
+                                                         planet=planet, craft=craft,
+                                                         player=player), mod=H)
 
         @T(write=True, title="Helmod: modify model")
         async def helmod_modify(
             model_id: str,
-            action: Annotated[Literal["set_time", "remove_child", "remove_model", "set_block_option", "recompute"], Field(description="operation")],
+            action: Annotated[Literal["set_time", "remove_child", "remove_model", "set_block_option", "reorder", "recompute"], Field(description="operation ('reorder' = sort block children consumers-first)")],
             time: Time = None,
             block_id: str | None = None,
             child_id: Annotated[str | None, Field(description="recipe/block id for remove_child")] = None,
-            option: Annotated[Literal["by_product", "by_factory", "by_limit", "unlinked"] | None, Field(description="block option for set_block_option")] = None,
+            option: Annotated[Literal["by_product", "by_factory", "by_limit", "unlinked", "solver"] | None, Field(description="block option for set_block_option ('solver' = matrix solver)")] = None,
             value: Annotated[bool | None, Field(description="value for set_block_option")] = None,
             player: Player = None,
         ) -> Any:
-            """Other Helmod edits: change time unit, remove a recipe/block, delete a model, toggle block options (compute by product/ingredient, by factory, unlink), recompute."""
+            """Other Helmod edits: change time unit, remove a recipe/block, delete a model, toggle block options (compute by product/ingredient, by factory, unlink, matrix solver), reorder recipes, recompute."""
             return await self._snip("helmod_edit", dict(action=action, model_id=model_id, time=time, block_id=block_id, child_id=child_id,
                                                          option=option, value=value, player=player), mod=H)
 

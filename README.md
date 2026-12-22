@@ -93,9 +93,10 @@ Generic `mcp.json` (Claude Desktop, Cursor, ...):
 | `FACTORIO_MCP_READ_ONLY=1` / `--read-only` | off | Leaves out every tool that can change the game: `run_lua`, building, Helmod edits, remote calls, giving blueprints. |
 | `FACTORIO_MCP_LIBRARY` / `--library` | `~/.factorio-mcp/blueprints` | local blueprint library folder |
 | `FACTORIO_RCON_TIMEOUT` / `--timeout` | `30` | seconds per command |
+| `FACTORIO_SCRIPT_OUTPUT` | OS default | the game client's `script-output` folder (only used by `take_screenshot`) |
 | `--transport` | `stdio` | or `streamable-http` (`--http-host`, `--http-port`) |
 
-## Tools (45)
+## Tools (49)
 
 Tools marked ✏️ can change the game. They are not registered in read-only mode.
 
@@ -146,6 +147,14 @@ Tools marked ✏️ can change the game. They are not registered in read-only mo
 | `read_mod_storage` | read any mod's `storage` (or the scenario's via `mod="level"`) by key path, with `keys_only` exploration |
 | ✏️ `run_lua` | run arbitrary Lua, optionally inside a mod's state (`mod="helmod"`). Prelude helpers are available as `MCP.*` |
 
+### Control and visuals
+| tool | what it does |
+|---|---|
+| ✏️ `game_print` | message in the in-game chat (everyone or one player) |
+| ✏️ `research_queue` | queue a technology, cancel the current research, clear the queue |
+| ✏️ `deconstruct_area` | order or cancel deconstruction in an area, optionally only some names/types (e.g. trees) |
+| `take_screenshot` | render a screenshot and return it as an image. Only works when a Factorio client on the same machine renders the game (you host from your client); headless servers can't render. Uses `FACTORIO_SCRIPT_OUTPUT` (default: the OS user-data `script-output` folder). |
+
 ### Helmod
 | tool | what it does |
 |---|---|
@@ -154,10 +163,12 @@ Tools marked ✏️ can change the game. They are not registered in read-only mo
 | ✏️ `helmod_create_model` | new model with recipes and a production target. It appears in the owner's Helmod GUI. |
 | ✏️ `helmod_add_recipe` | add a recipe (or a mining/pumping/energy "recipe") to a block, optionally as a new sub-block, with machine and modules |
 | ✏️ `helmod_set_objective` | set or clear a block's target amount |
-| ✏️ `helmod_configure_recipe` | machine, quality, fuel, modules, fixed or limited machine count, beacons |
-| ✏️ `helmod_build_chain` | automatically add producer recipes for every missing ingredient until only raw or excluded items are left (like clicking each ingredient in Helmod) |
-| ✏️ `helmod_modify` | change time unit, remove a recipe or block, delete a model, change block options, recompute |
+| ✏️ `helmod_configure_recipe` | machine, quality, fuel, modules, fixed or limited machine count, beacons. `recipe_id="all"` sets machine and modules for every compatible recipe at once |
+| ✏️ `helmod_build_chain` | automatically add producer recipes for every missing ingredient until only raw or excluded items are left (like clicking each ingredient in Helmod). Recipes are then ordered consumers-first so Helmod's default solver links them. Raw resources depend on the planet (`planet="vulcanus"`…); override with `exclude` / `craft` / `prefer`, or switch to the matrix solver |
+| ✏️ `helmod_modify` | change time unit, remove a recipe or block, delete a model, change block options (incl. matrix `solver`), reorder, recompute |
 | `helmod_export_model` / ✏️ `helmod_import_model` | Helmod's own share strings |
+
+Changes are written straight into Helmod's data. If the Helmod window is already open, close and reopen it (or press its refresh button) to see them.
 
 Helmod's internal API needs a "current player". The server uses the requested player, or the first connected one. On a dedicated server with nobody online it uses a stand-in admin, so models are created with owner `admin`; admins see them in the Helmod GUI. Helmod's own state is restored after every call.
 

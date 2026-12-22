@@ -57,13 +57,29 @@ local function summary(model, extra)
   return r
 end
 
--- raw resources: products of mineable resource entities + offshore pump fluids
-local function raw_items()
+-- raw resources of a planet: products of the resource entities it autoplaces + fluids of its tiles
+-- (falls back to every resource in the game). Tile fluids are marked "tile".
+local function raw_items(planet)
   local raw = {}
-  for _, e in pairs(prototypes.get_entity_filtered({ { filter = "type", type = "resource" } })) do
-    pcall(function() for _, p in pairs(e.mineable_properties.products or {}) do raw[p.name] = e.name end end)
+  pcall(function()
+    local mg = prototypes.space_location[planet or "nauvis"].map_gen_settings
+    for n, _ in pairs(mg.autoplace_settings.entity.settings or {}) do
+      local e = prototypes.entity[n]
+      if e and e.type == "resource" then
+        for _, p in pairs(e.mineable_properties.products or {}) do raw[p.name] = e.name end
+      end
+    end
+    for n, _ in pairs(mg.autoplace_settings.tile.settings or {}) do
+      local t = prototypes.tile[n]
+      if t and t.fluid then raw[t.fluid.name] = raw[t.fluid.name] or "tile" end
+    end
+  end)
+  if next(raw) == nil then
+    for _, e in pairs(prototypes.get_entity_filtered({ { filter = "type", type = "resource" } })) do
+      pcall(function() for _, p in pairs(e.mineable_properties.products or {}) do raw[p.name] = e.name end end)
+    end
+    pcall(function() for _, t in pairs(prototypes.tile) do if t.fluid then raw[t.fluid.name] = raw[t.fluid.name] or "tile" end end end)
   end
-  pcall(function() for _, t in pairs(prototypes.tile) do if t.fluid then raw[t.fluid.name] = raw[t.fluid.name] or "tile" end end end)
   return raw
 end
 
@@ -96,6 +112,55 @@ local function pick_recipe(item, force, prefer)
   local p = prototypes.recipe[item]
   if p and not p.hidden then return item end
   return nil
+end
+
+
+-- reorder a block's children so consumers come before producers (Helmod's default
+-- solver feeds each recipe only from recipes listed below it)
+local function reorder_block(block)
+  local nodes = HM.sorted_children(block)
+  local prods, ings = {}, {}
+  for i, c in ipairs(nodes) do
+    prods[i], ings[i] = {}, {}
+    pcall(function()
+      if c.class == "Recipe" then
+        local rp = RecipePrototype(c)
+        for _, p in pairs(rp:getProducts(c.factory)) do prods[i][p.name] = true end
+        for _, p in pairs(rp:getIngredients(c.factory)) do ings[i][p.name] = true end
+      else
+        for _, p in pairs(c.products or {}) do prods[i][p.name] = true end
+        for _, p in pairs(c.ingredients or {}) do ings[i][p.name] = true end
+      end
+    end)
+  end
+  -- edge consumer -> producer ; indegree counts consumers that must come first
+  local indeg, out = {}, {}
+  for i = 1, #nodes do indeg[i] = 0 out[i] = {} end
+  for c = 1, #nodes do
+    for p = 1, #nodes do
+      if c ~= p then
+        for name in pairs(ings[c]) do
+          if prods[p][name] then out[c][#out[c] + 1] = p indeg[p] = indeg[p] + 1 break end
+        end
+      end
+    end
+  end
+  local order, used = {}, {}
+  while #order < #nodes do
+    local pick
+    for i = 1, #nodes do if not used[i] and indeg[i] == 0 then pick = i break end end
+    if not pick then for i = 1, #nodes do if not used[i] then pick = i break end end end -- cycle: keep original order
+    used[pick] = true
+    order[#order + 1] = pick
+    for _, p in ipairs(out[pick]) do indeg[p] = indeg[p] - 1 end
+  end
+  local changed = false
+  for newi, oldi in ipairs(order) do
+    if nodes[oldi].index ~= newi - 1 then changed = true end
+    nodes[oldi].index = newi - 1
+  end
+  if changed then pcall(ModelBuilder.blockUpdateIcon, block) end
+  return changed
 end
 
 return HM.run(args, function(owner)
@@ -143,6 +208,35 @@ return HM.run(args, function(owner)
 
   elseif action == "set_factory" then
     local model = HM.model(args)
+    if args.recipe_id == "all" then
+      -- apply to every recipe of the block (recursively) whose category the machine supports
+      local changed, skipped = {}, {}
+      local machine = args.factory and prototypes.entity[args.factory]
+      if args.factory and not machine then MCP.err("unknown machine " .. args.factory) end
+      local function walk(b)
+        for _, c in pairs(b.children or {}) do
+          if c.class == "Block" then walk(c)
+          elseif c.class == "Recipe" then
+            local ok = true
+            if machine then
+              local cat
+              pcall(function() cat = RecipePrototype(c):getCategory() end)
+              ok = cat ~= nil and machine.crafting_categories ~= nil and machine.crafting_categories[cat] == true
+            end
+            if ok then
+              local a = { factory = args.factory, factory_quality = args.factory_quality, fuel = args.fuel, modules = args.modules, machine_limit = args.machine_limit }
+              local done = pcall(apply_factory, c, a)
+              if done then changed[#changed + 1] = c.id .. " " .. c.name else skipped[#skipped + 1] = c.id .. " " .. c.name end
+            else
+              skipped[#skipped + 1] = c.id .. " " .. c.name
+            end
+          end
+        end
+      end
+      walk(HM.block(model, args.block_id))
+      ModelCompute.update(model)
+      return summary(model, { changed = changed, skipped_incompatible = skipped })
+    end
     local _, rec = find_recipe(model, args.block_id, args.recipe_id)
     apply_factory(rec, args)
     ModelCompute.update(model)
@@ -174,8 +268,8 @@ return HM.run(args, function(owner)
   elseif action == "set_block_option" then
     local model = HM.model(args)
     local block = HM.block(model, args.block_id)
-    local allowed = { by_product = true, by_factory = true, by_limit = true, unlinked = true }
-    if not allowed[args.option] then MCP.err("option must be by_product|by_factory|by_limit|unlinked") end
+    local allowed = { by_product = true, by_factory = true, by_limit = true, unlinked = true, solver = true }
+    if not allowed[args.option] then MCP.err("option must be by_product|by_factory|by_limit|unlinked|solver") end
     ModelBuilder.updateProductionBlockOption(block, args.option, args.value)
     ModelCompute.update(model)
     return summary(model)
@@ -198,7 +292,8 @@ return HM.run(args, function(owner)
     local model = HM.model(args)
     local block = HM.block(model, args.block_id)
     local force = game.forces[args.force or "player"]
-    local raw = raw_items()
+    local raw = raw_items(args.planet)
+    for _, n in pairs(args.craft or {}) do raw[n] = nil end
     local exclude = {}
     for _, n in pairs(args.exclude or {}) do exclude[n] = true end
     local added, skipped = {}, {}
@@ -243,8 +338,11 @@ return HM.run(args, function(owner)
         end
       end
     end
+    local reordered = false
+    if args.reorder ~= false then reordered = reorder_block(block) end
+    if args.solver ~= nil then block.solver = args.solver end
     ModelCompute.update(model)
-    return summary(model, { added = added, left_as_inputs = skipped })
+    return summary(model, { added = added, left_as_inputs = skipped, reordered = reordered or nil })
 
   elseif action == "export" then
     local model = HM.model(args)
@@ -259,6 +357,12 @@ return HM.run(args, function(owner)
     ModelBuilder.copyModel(model, data)
     ModelCompute.update(model)
     return summary(model)
+
+  elseif action == "reorder" then
+    local model = HM.model(args)
+    local changed = reorder_block(HM.block(model, args.block_id))
+    ModelCompute.update(model)
+    return summary(model, { reordered = changed })
 
   elseif action == "recompute" then
     local model = HM.model(args)

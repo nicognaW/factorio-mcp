@@ -60,6 +60,11 @@ end
 function HM.factory(f)
   if not f then return nil end
   local r = { name = f.name, quality = f.quality, count = MCP.round(f.count, 3), speed = MCP.round(f.speed, 4), energy_total_w = MCP.round(f.energy_total, 0) }
+  if f.effects then
+    local eff = {}
+    for k, v in pairs(f.effects) do if type(v) == "number" and math.abs(v) > 1e-9 then eff[k] = MCP.round(v, 4) end end
+    if next(eff) then r.effects = eff end
+  end
   if f.limit and f.limit > 0 then r.limit = f.limit end
   if f.input then r.forced_count = f.input end
   if f.fuel then r.fuel = type(f.fuel) == "table" and f.fuel.name or f.fuel end

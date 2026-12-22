@@ -33,6 +33,19 @@ def _clean_float(s: str) -> float | int:
     return int(f) if f.is_integer() and abs(f) < 2**53 and "e" not in s.lower() and "." not in s else f
 
 
+_LINE_RE = re.compile(r'\[string "local MCP = \{\}\.\.\."\]:(\d+):')
+
+
+def _fix_lines(msg: str, offset: int) -> str:
+    """Map chunk line numbers to snippet/user-code line numbers."""
+
+    def sub(m: re.Match) -> str:
+        n = int(m.group(1)) - offset
+        return f"[lua line {n}]:" if n > 0 else f"[prelude line {m.group(1)}]:"
+
+    return _LINE_RE.sub(sub, msg)
+
+
 class FactorioError(RuntimeError):
     """Error raised by Lua code running inside the game."""
 
@@ -116,6 +129,8 @@ class Factorio:
         timeout: float | None = None,
     ) -> Any:
         cmd = self.build_command(body, args, mod)
+        # line number of the first body line inside the Lua chunk (for readable errors)
+        offset = cmd[: cmd.index("local function __main(args)\n")].count("\n") + 1
         if len(cmd.encode("utf-8")) > MAX_PACKET - 64:
             raise RconError(f"Lua command too large ({len(cmd)} bytes)")
         raw = await self.rcon.execute(cmd, timeout=timeout)
@@ -125,7 +140,10 @@ class Factorio:
             # repeat the command to proceed." guard.  Our wrapper always prints
             # JSON, so an empty reply means the command did not run -> repeat.
             raw = await self.rcon.execute(cmd, timeout=timeout)
-        return self._parse(raw)
+        try:
+            return self._parse(raw)
+        except FactorioError as e:
+            raise FactorioError(_fix_lines(str(e), offset)) from None
 
     async def snippet(self, name: str, args: dict[str, Any] | None = None, *, mod: str | None = None,
                       timeout: float | None = None) -> Any:
