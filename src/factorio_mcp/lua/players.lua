@@ -2,7 +2,7 @@
 local controllers = MCP.rev(defines.controllers)
 local out = {}
 for _, p in pairs(game.players) do
-  if args.player == nil or p.name == args.player or p.index == args.player then
+  if args.player == nil or p.name == args.player or tostring(p.index) == tostring(args.player) then
     local e = { index = p.index, name = p.name, connected = p.connected, admin = p.admin, force = p.force.name }
     pcall(function() e.surface = p.surface.name end)
     pcall(function() e.position = MCP.P(p.position) end)

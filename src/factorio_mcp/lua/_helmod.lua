@@ -9,14 +9,18 @@ HM.prev_player = Player.native()
 -- (e.g. a fresh dedicated server). Restored by HM.done().
 function HM.use_player(args)
   local pl = MCP.player(args, true)
-  if pl then
+  if args.player ~= nil and not pl then MCP.err("unknown player: " .. tostring(args.player)) end
+  -- a disconnected player (or one without character) cannot serve Helmod's player
+  -- queries (e.g. character crafting speed) -> use a stand-in that keeps the owner name
+  if pl and pl.connected and pl.character then
     Player.set(pl)
     return pl.name
   end
-  Player.set({ name = args.owner or "admin", index = 0, admin = true, valid = true, connected = false,
+  local owner = (pl and pl.name) or args.owner or "admin"
+  Player.set({ name = owner, index = 0, admin = true, valid = true, connected = false,
     force = game.forces[args.force or "player"], mod_settings = {}, character_crafting_speed_modifier = 0,
     print = function() end })
-  return args.owner or "admin"
+  return owner
 end
 -- run fn(owner_name) with the helmod "current player" set, always restoring it
 function HM.run(args, fn)

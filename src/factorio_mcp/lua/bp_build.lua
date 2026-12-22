@@ -24,29 +24,39 @@ local ok, res = pcall(function()
   end
   -- descend into books
   local depth = 0
-  while bp.type == "blueprint-book" or (bp.is_blueprint_book) do
+  local function is_book(x)
+    if x.object_name == "LuaRecord" then return x.type == "blueprint-book" end
+    return x.is_blueprint_book
+  end
+  if bp.object_name == "LuaRecord" and bp.is_preview then
+    MCP.err("this library record is only a preview (its owner is offline or it is not synced) - it cannot be built")
+  end
+  while is_book(bp) do
     depth = depth + 1
     if depth > 10 then MCP.err("book nesting too deep") end
     local idx = (args.book_index and args.book_index[depth])
     if bp.object_name == "LuaRecord" then
       if not idx then
-        local who = by_player or MCP.player({}, true)
+        local who = by_player or MCP.player(args, true)
         if who then pcall(function() idx = bp.get_active_index(who) end) end
+        if idx and not bp.contents[idx] then idx = nil end
       end
       if not idx then for k, _ in pairs(bp.contents) do if not idx or k < idx then idx = k end end end
       bp = idx and bp.contents[idx]
     else
       local binv = bp.get_inventory(defines.inventory.item_main)
       idx = idx or bp.active_index or 1
+      if idx < 1 or idx > #binv then MCP.err("book index " .. tostring(idx) .. " out of range 1.." .. #binv) end
       bp = binv[idx]
+      if not bp.valid_for_read then bp = nil end
     end
-    if not bp then MCP.err("no blueprint at book index " .. tostring(idx)) end
+    if not bp then MCP.err("no blueprint at book index " .. tostring(idx) .. " (book slots are 1-based)") end
   end
   local is_bp = (bp.object_name == "LuaRecord" and bp.type == "blueprint") or (bp.object_name ~= "LuaRecord" and bp.is_blueprint)
   if not is_bp then MCP.err("selected item is not a blueprint") end
   if not bp.is_blueprint_setup() then MCP.err("blueprint is empty") end
   local expected = bp.get_blueprint_entity_count()
-  local ghosts = bp.build_blueprint({ surface = surface, force = force, position = pos, direction = dir, build_mode = mode, skip_fog_of_war = args.skip_fog_of_war ~= false, by_player = by_player, raise_built = args.raise_built == true })
+  local ghosts = bp.build_blueprint({ surface = surface, force = force, position = pos, direction = dir, build_mode = mode, skip_fog_of_war = args.skip_fog_of_war == true, by_player = by_player, raise_built = args.raise_built == true })
   local counts, revived, failed, placed_entities = {}, 0, 0, 0
   local minx, miny, maxx, maxy
   for _, g in pairs(ghosts) do

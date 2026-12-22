@@ -131,22 +131,23 @@ class RconClient:
     async def execute(self, command: str, *, timeout: float | None = None) -> str:
         """Run a console command (e.g. ``/sc rcon.print(1)``) and return its output."""
         async with self._lock:
-            for attempt in (1, 2):
-                if not self.connected:
-                    await self.connect()
-                try:
-                    return await self._execute_locked(command, timeout or self.timeout)
-                except (ConnectionError, asyncio.IncompleteReadError, OSError) as e:
-                    await self.close()
-                    if attempt == 2:
-                        raise RconError(f"RCON connection lost: {e!r}") from e
-                except asyncio.TimeoutError as e:
-                    # the connection state is unknown after a timeout -> drop it
-                    await self.close()
-                    raise RconError(
-                        f"RCON command timed out after {timeout or self.timeout}s"
-                    ) from e
-        raise AssertionError("unreachable")
+            # a server restart leaves an EOF'd socket behind: reconnect *before* sending,
+            # never re-send after a failure (the command may already have run)
+            if self.connected and self._reader is not None and self._reader.at_eof():
+                await self.close()
+            if not self.connected:
+                await self.connect()
+            try:
+                return await self._execute_locked(command, timeout or self.timeout)
+            except (ConnectionError, asyncio.IncompleteReadError, OSError) as e:
+                await self.close()
+                raise RconError(
+                    f"RCON connection lost: {e!r}. The command may or may not have run; check before retrying."
+                ) from e
+            except asyncio.TimeoutError as e:
+                # the connection state is unknown after a timeout -> drop it
+                await self.close()
+                raise RconError(f"RCON command timed out after {timeout or self.timeout}s") from e
 
     async def _execute_locked(self, command: str, timeout: float) -> str:
         cid = next(self._ids)

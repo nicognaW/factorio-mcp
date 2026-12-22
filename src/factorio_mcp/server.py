@@ -344,7 +344,7 @@ class FactorioMCP:
         def blueprint_decode(
             blueprint_string: Annotated[str | None, Field(description="blueprint exchange string (starts with 0)")] = None,
             library_path: Annotated[str | None, Field(description="or: path in the local library")] = None,
-            book_path: Annotated[list[int] | None, Field(description="slot indices to descend into a blueprint book (JSON 'index' values)")] = None,
+            book_path: Annotated[list[int] | None, Field(description="0-based JSON 'index' values to descend into a blueprint book (as shown in the summary's contents[].index)")] = None,
             include_json: Annotated[bool, Field(description="include the full decoded JSON (can be large)")] = False,
             ascii: Annotated[bool, Field(description="include an ASCII preview of a single blueprint")] = True,
         ) -> Any:
@@ -479,7 +479,7 @@ class FactorioMCP:
             force: Force = None,
             direction: Annotated[Literal["north", "east", "south", "west"] | None, Field(description="blueprint rotation")] = None,
             build_mode: Annotated[Literal["normal", "forced", "superforced"], Field(description="forced: skip blocked spots; superforced: also mark obstacles for deconstruction")] = "forced",
-            book_index: Annotated[list[int] | None, Field(description="slot index per book level (default: active blueprint)")] = None,
+            book_index: Annotated[list[int] | None, Field(description="1-based book slot per book level (default: active blueprint). Note: blueprint_decode's book_path uses the 0-based JSON 'index'; game_blueprint_library paths are 1-based")] = None,
             revive: Annotated[bool, Field(description="instantly turn ghosts into real entities (cheat / sandbox use)")] = False,
             as_player: Annotated[bool, Field(description="attribute placement to the player (undo history, events)")] = False,
         ) -> Any:
@@ -671,7 +671,7 @@ return { printed = true }"""
             technology: Annotated[str | None, Field(description="technology to add (prerequisites are queued by the game when possible)")] = None,
             force: Force = None,
         ) -> Any:
-            """Add a technology to the research queue, cancel the current research or clear the queue."""
+            """Add a technology to the research queue, cancel the current research, or clear the queue (the current research is kept)."""
             code = """
 local f = MCP.force(args)
 if args.action == "add" then
@@ -683,7 +683,9 @@ if args.action == "add" then
 elseif args.action == "cancel_current" then
   f.cancel_current_research()
 elseif args.action == "clear_queue" then
-  f.research_queue = {}
+  -- assigning {} would also cancel the current research; keep it
+  local cur = f.current_research
+  f.research_queue = cur and { cur } or {}
 end
 local q = {}
 for _, t in pairs(f.research_queue or {}) do q[#q + 1] = t.name end
@@ -841,13 +843,13 @@ return { requested = args.path, player = p.name }"""
             player: Player = None,
         ) -> Any:
             """Change a Helmod recipe's machine, modules, fuel, machine count/limit and beacons; recompute. Use recipe_id='all' to e.g. switch every crafting recipe to assembling-machine-3 with productivity modules in one call."""
+            if (beacon or clear_beacons) and recipe_id == "all":
+                raise ToolError("beacons can only be configured per recipe (not with recipe_id='all')")
             res = None
             if any(v is not None for v in (factory, fuel, modules, machine_count, machine_limit)):
                 res = await self._snip("helmod_edit", dict(action="set_factory", model_id=model_id, recipe_id=recipe_id, block_id=block_id, factory=factory,
                                                             factory_quality=factory_quality, fuel=fuel, modules=modules, machine_count=machine_count,
                                                             machine_limit=machine_limit, player=player), mod=H)
-            if (beacon or clear_beacons) and recipe_id == "all":
-                raise ToolError("beacons can only be configured per recipe (not with recipe_id='all')")
             if beacon or clear_beacons:
                 res = await self._snip("helmod_edit", dict(action="set_beacon", model_id=model_id, recipe_id=recipe_id, block_id=block_id, beacon=beacon,
                                                             modules=beacon_modules, combo=beacon_combo, per_factory=beacon_per_factory, clear=clear_beacons,

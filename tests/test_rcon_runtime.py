@@ -156,3 +156,43 @@ def test_snippets_load_and_strip():
         src = _load(name)
         assert "--#include" not in src
         assert src.strip()
+
+
+@pytest.mark.anyio
+async def test_reconnects_after_server_side_close_without_resending():
+    fake = FakeFactorio(handler=lambda c: "ok")
+    port = await fake.start()
+    try:
+        rc = RconClient("127.0.0.1", port, "pw")
+        assert await rc.execute("/a") == "ok"
+        for w in fake.writers:  # server drops the connection (e.g. restart)
+            w.close()
+        await asyncio.sleep(0.1)
+        assert await rc.execute("/b") == "ok"
+        assert fake.commands == ["/a", "/b"]  # nothing sent twice
+        await rc.close()
+    finally:
+        await fake.stop()
+
+
+def test_all_snippets_compile_with_luajit(tmp_path):
+    import shutil
+    import subprocess
+    from importlib import resources
+
+    from factorio_mcp.runtime import Factorio, _load
+
+    if not shutil.which("luajit"):
+        pytest.skip("luajit not installed")
+    f = Factorio(RconClient("127.0.0.1", 1, "pw"))
+    names = [p.name[:-4] for p in resources.files("factorio_mcp").joinpath("lua").iterdir()
+             if p.name.endswith(".lua") and not p.name.startswith("_")]
+    assert len(names) > 20
+    for name in names:
+        src = f.build_command(_load(name), {"x": 1}, mod="helmod" if name.startswith("helmod") else None)
+        chunk = src.split(" ", 2)[2] if name.startswith("helmod") else src[4:]
+        path = tmp_path / f"{name}.lua"
+        path.write_text(chunk)
+        res = subprocess.run(["luajit", "-bl", str(path)], capture_output=True, text=True)
+        assert res.returncode == 0, f"{name}: {res.stderr}"
+        assert "GSET" not in res.stdout, f"{name} writes a global"

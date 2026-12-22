@@ -176,13 +176,13 @@ class Factorio:
     async def upload(self, text: str, *, mod: str | None = None) -> str:
         """Store a large string in ``storage`` in chunks; returns a key for ``MCP.take_upload``."""
         key = uuid.uuid4().hex[:12]
-        for i in range(0, max(len(text), 1), UPLOAD_CHUNK):
+        for n, i in enumerate(range(0, max(len(text), 1), UPLOAD_CHUNK), start=1):
             chunk = text[i : i + UPLOAD_CHUNK]
             body = (
                 "storage.__factorio_mcp_upload = storage.__factorio_mcp_upload or {}\n"
                 f"local t = storage.__factorio_mcp_upload['{key}'] or {{}}\n"
                 f"storage.__factorio_mcp_upload['{key}'] = t\n"
-                f"t[#t+1] = {lua_long_string(chunk)}\n"
+                f"t[{n}] = {lua_long_string(chunk)}\n"
                 "return #t"
             )
             await self.run(body, mod=mod)

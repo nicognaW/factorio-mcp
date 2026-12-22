@@ -4,8 +4,7 @@ if args.give then
   local text = args.text or (args.upload_key and MCP.take_upload(args.upload_key))
   if not text then MCP.err("blueprint text missing") end
   local target, where
-  if pl.connected and pl.cursor_stack and args.to_inventory ~= true then
-    pl.clear_cursor()
+  if pl.connected and pl.cursor_stack and args.to_inventory ~= true and pl.clear_cursor() and not pl.cursor_stack.valid_for_read then
     target, where = pl.cursor_stack, "cursor"
   else
     where = "inventory"
@@ -28,6 +27,7 @@ if holds then
 end
 local rec = pl.cursor_record
 if rec then
+  if rec.is_preview then MCP.err("the held library record is only a preview and cannot be exported") end
   return { player = pl.name, source = "cursor_record", type = rec.type, label = rec.label, blueprint_string = rec.export_record() }
 end
 MCP.err("player " .. pl.name .. " is not holding a blueprint")

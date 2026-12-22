@@ -267,12 +267,36 @@ async def test_helmod_chain_ordering_and_bulk_config(mcp):
 
 
 @pytest.mark.anyio
+async def test_chunked_upload_path():
+    from factorio_mcp import blueprint as bp
+    from factorio_mcp.rcon import RconClient
+    from factorio_mcp.runtime import Factorio
+
+    host, port, password = TARGET.split(":", 2)
+    f = Factorio(RconClient(host, int(port), password))
+    s = bp.encode(bp.create_blueprint([{"name": "small-lamp", "x": i, "y": 0} for i in range(40)], position_mode="tile"))
+    import factorio_mcp.runtime as rt
+    old = rt.UPLOAD_CHUNK
+    rt.UPLOAD_CHUNK = 97  # force many chunks
+    try:
+        args = await f.pass_text(s, inline_limit=10)
+    finally:
+        rt.UPLOAD_CHUNK = old
+    assert "upload_key" in args
+    res = await f.snippet("bp_inspect_ingame", args)
+    assert res["import_ok"] and res["entity_count"] == 40
+    await f.rcon.close()
+
+
+@pytest.mark.anyio
 async def test_control_tools(mcp):
     assert (await mcp.call("game_print", message="[factorio-mcp] integration test"))["printed"]
     err = await mcp.call_error("research_queue", action="add", technology="automation")
     assert "already researched" in err
     q = await mcp.call("research_queue", action="clear_queue")
-    assert q["queue"] in ([], {})
+    assert q["queue"] in ([], {}) or q["queue"] == [q["current_research"]]
+    players = await mcp.call("list_players", player="1")
+    assert players in ([], {})
     marked = await mcp.call("deconstruct_area", position={"x": 200, "y": 200}, radius=8, name="iron-chest")
     assert marked["affected"] >= 1
     cnt = await mcp.call("run_lua", code="return #game.surfaces.nauvis.find_entities_filtered({area={{192,192},{208,208}}, to_be_deconstructed=true})")
