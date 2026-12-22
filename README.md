@@ -8,10 +8,11 @@ An MCP (Model Context Protocol) server for **Factorio 2.x** (tested on 2.1.28, w
 
 > **Nothing has to be installed in the game.** The server connects over RCON and runs small, self-contained `/sc` Lua snippets. It reaches other mods with Factorio's `/sc __modname__ <lua>` feature, which runs code inside that mod's Lua state with full access to its data. No helper mod is needed, so your save's mod list stays unchanged.
 
-中文简介：Factorio 2.x 的 MCP 服务器，覆盖三块需求：
+中文简介：Factorio 2.x 的 **Rust MCP 服务器 + Rune 桌面 GUI**，覆盖三块核心需求与完整图形配置调试：
 - 地图数据读取：实体、矿区、ASCII 地图、产量/电力/科研/火车/物流统计。
 - 蓝图：游戏内蓝图库读取与导出、从地图截取蓝图、离线创建/编解码/旋转、放置为虚影，外加本地蓝图库。
 - 访问其它 mod：主要是 Helmod，可读取、创建、编辑规划模型，也能自动补全配方链。
+- **Rune 桌面 GUI (`factorio-mcp-gui`)**：内置 5 步交互式新手引导、Factorio `config.ini` 自动探测与一键写入、50 个 MCP 工具交互式调试器、Lua/Mod REPL、离线蓝图 ASCII 预览以及内置 Streamable HTTP 服务与实时日志。
 
 通过 RCON 连接，游戏里不需要装任何 mod。
 
@@ -19,7 +20,8 @@ An MCP (Model Context Protocol) server for **Factorio 2.x** (tested on 2.1.28, w
 
 ```mermaid
 flowchart LR
-  A["AI client (Claude, Cursor, ...)"] -- MCP stdio/http --> S["factorio-mcp (Python)"]
+  A["AI client (Claude, Cursor, ...)"] -- MCP stdio/http --> S["factorio-mcp (Rust)"]
+  G["factorio-mcp-gui (Rune GUI)"] -- "Config / Debugger / REPL / HTTP" --> S
   S -- "RCON: /sc lua" --> F["Factorio (headless server or client hosting MP)"]
   S -- "RCON: /sc __helmod__ lua" --> H["Helmod Lua state (storage.models, ModelBuilder, ModelCompute)"]
   S -- files --> L["local blueprint library (~/.factorio-mcp/blueprints)"]
@@ -52,19 +54,27 @@ factorio --start-server my-save.zip --rcon-port 27015 --rcon-password 'secret'
 
 Plain single-player games have no RCON.
 
-### 2. Install and register the MCP server
-
-Requires Python ≥ 3.12 and [uv](https://docs.astral.sh/uv/).
+### 2. Build & run (Rust + Rune GUI)
 
 ```sh
-git clone <this repo> factorio-mcp && cd factorio-mcp && uv sync
+# Build headless MCP server + Rune desktop GUI
+cargo build --release --workspace
+
+# Launch the Rune GUI (onboarding wizard, config.ini helper, tool debugger, Lua REPL)
+./target/release/factorio-mcp-gui
+
+# Test RCON from CLI
+./target/release/factorio-mcp --host 127.0.0.1 --port 27015 --password secret --test-rcon
+
+# Cross-compile standalone Windows 10 x64 portable package (.zip)
+bash packaging/windows/build-win10.sh
 ```
 
 Claude Code:
 
 ```sh
 claude mcp add factorio -e FACTORIO_RCON_HOST=127.0.0.1 -e FACTORIO_RCON_PORT=27015 \
-  -e FACTORIO_RCON_PASSWORD=secret -- uv --directory /path/to/factorio-mcp run factorio-mcp
+  -e FACTORIO_RCON_PASSWORD=secret -- /path/to/factorio-mcp
 ```
 
 Generic `mcp.json` (Claude Desktop, Cursor, ...):
@@ -73,8 +83,8 @@ Generic `mcp.json` (Claude Desktop, Cursor, ...):
 {
   "mcpServers": {
     "factorio": {
-      "command": "uv",
-      "args": ["--directory", "/path/to/factorio-mcp", "run", "factorio-mcp"],
+      "command": "/path/to/factorio-mcp",
+      "args": [],
       "env": {
         "FACTORIO_RCON_HOST": "127.0.0.1",
         "FACTORIO_RCON_PORT": "27015",
@@ -96,7 +106,21 @@ Generic `mcp.json` (Claude Desktop, Cursor, ...):
 | `FACTORIO_SCRIPT_OUTPUT` | OS default | the game client's `script-output` folder (only used by `take_screenshot`) |
 | `--transport` | `stdio` | or `streamable-http` (`--http-host`, `--http-port`) |
 
-## Tools (50)
+## Desktop GUI (Rune)
+
+Built with [Rune](https://github.com/anomalyco/rune) (`factorio-mcp-gui`):
+- **5-step beginner onboarding wizard** with automatic Factorio `config.ini` detection & one-click backup/write, live RCON + Helmod diagnostic check, one-click Claude Desktop / Cursor config installation, and interactive first-run trials.
+- **Interactive 55-tool debugger**, **Lua / Mod REPL**, **offline blueprint decoder & ASCII previewer** with live logistic BOM shortage check, and an embedded **Streamable HTTP MCP server** with live call logs.
+
+| Onboarding & Diagnostics | 55-Tool Interactive Debugger |
+|---|---|
+| ![Onboarding](docs/screenshots/onboarding-verify.png) | ![Debugger](docs/screenshots/debugger.png) |
+
+### Windows 10/11 Portable Build
+
+Download `factorio-mcp-0.2.0-win10-x64.zip` from [GitHub Releases](https://github.com/nicognaW/factorio-mcp/releases), extract anywhere, and double-click `factorio-mcp-gui.exe` (no Python, Node.js, or external DLLs required).
+
+## Tools (55)
 
 Tools marked ✏️ can change the game. They are not registered in read-only mode.
 
@@ -118,6 +142,9 @@ Tools marked ✏️ can change the game. They are not registered in read-only mo
 | `logistic_networks` | robots, roboports, stored items |
 | `search_prototypes` | internal names of items, recipes, entities, technologies… with details (works with any mod set) |
 | `recipe_info` | recipe details, machines that can craft it, unlocking technology, `produced_by` / `used_by` |
+| `factory_health_check` | one-shot bottleneck scan: stalled machines by reason, power brownouts, ghost/decon/upgrade backlog, damaged entities, stalled trains |
+| `alerts` | active game alerts (destroyed/damaged entities, missing construction materials, turrets out of ammo, trains, speakers) |
+| `circuit_signals` | live red/green circuit network signals on an entity or across an area |
 
 ### Blueprints
 | tool | what it does |
@@ -128,6 +155,7 @@ Tools marked ✏️ can change the game. They are not registered in read-only mo
 | `blueprint_transform` | rotate or mirror |
 | `blueprint_book_create` | bundle blueprints (or `lib:` paths) into a book |
 | `blueprint_validate` | import into the live game (nothing placed): unknown prototypes, real cost to build |
+| `blueprint_bom_compare` | compare a blueprint's BOM against live logistic network storage to list available vs. missing items |
 | `blueprint_capture` | blueprint an area of the live map |
 | ✏️ `blueprint_build` | place a blueprint string, library entry or in-game library record as ghosts. Normal, forced or superforced mode, rotation, book slot, optional instant build (`revive`). Reports entities that could not be placed |
 | `game_blueprint_library` | list the in-game library (game shelf or a player's "My blueprints") |
@@ -155,6 +183,7 @@ Tools marked ✏️ can change the game. They are not registered in read-only mo
 | ✏️ `deconstruct_area` | order or cancel deconstruction in an explicit area (or position+radius), optionally only some names/types (e.g. trees) |
 | ✏️ `upgrade_area` | order or cancel upgrades of entities in an explicit area (prototype and/or quality) |
 | `take_screenshot` | render a screenshot and return it as an image. Only works when a Factorio client on the same machine renders the game (you host from your client); headless servers can't render. Uses `FACTORIO_SCRIPT_OUTPUT` (default: the OS user-data `script-output` folder). |
+| `map_tags` | list, add, or delete Factorio map chart tags/pins on a surface (`add`/`delete` blocked in read-only mode) |
 
 ### Helmod
 | tool | what it does |
@@ -218,15 +247,15 @@ FACTORIO_TEST_RCON=127.0.0.1:27115:factorio-mcp-dev uv run pytest tests/test_int
 Layout:
 
 ```
-src/factorio_mcp/
-  server.py      MCP tool definitions (mcp>=2 MCPServer)
-  rcon.py        asyncio Source-RCON client
-  runtime.py     builds /sc commands, JSON envelope, retries, chunked uploads
-  blueprint.py   offline codec, summaries, builder, transforms, ASCII preview
-  library.py     local file library
-  lua/*.lua      the in-game snippets (_prelude, _helmod and _bp_records are shared includes)
-tests/           unit tests + end-to-end tests (fixtures/setup_base.lua builds a test base)
-dev/             Dockerfile / compose for a local headless test server
+crates/
+  factorio-mcp/       Rust core library & headless MCP server (stdio + Streamable HTTP)
+  factorio-mcp-gui/   Rune desktop GUI (5-step onboarding, config.ini helper, 55-tool debugger, REPL)
+lua/*.lua             Embedded Factorio 2.x Lua snippets (_prelude, _helmod, _bp_records)
+packaging/windows/    Cross-compile build script for standalone Win10 x64 zip
+tests/                Unit tests + live Factorio 2.1 + Helmod integration tests
+dev/                  Dockerfile / compose for a local headless test server
 ```
 
-To add a capability, write `lua/<name>.lua` (a function body that gets `args` and returns a table) and expose it in `server.py` with `await self._snip("<name>", {...}, mod=...)`.
+## License
+
+MIT — see [LICENSE](LICENSE).

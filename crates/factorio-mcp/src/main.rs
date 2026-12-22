@@ -1,0 +1,139 @@
+//! `factorio-mcp` headless CLI / MCP server entrypoint.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use clap::{Parser, ValueEnum};
+use factorio_mcp::config::AppConfig;
+use factorio_mcp::mcp;
+use factorio_mcp::tools::FactorioService;
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum Transport {
+    Stdio,
+    StreamableHttp,
+}
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "factorio-mcp",
+    version,
+    about = "Factorio 2.x MCP server (RCON + Lua, map data, blueprints, Helmod & mods)"
+)]
+struct Cli {
+    /// Factorio RCON host
+    #[arg(long, env = "FACTORIO_RCON_HOST")]
+    host: Option<String>,
+
+    /// Factorio RCON port
+    #[arg(long, env = "FACTORIO_RCON_PORT")]
+    port: Option<u16>,
+
+    /// Factorio RCON password (prefer FACTORIO_RCON_PASSWORD env var)
+    #[arg(long, env = "FACTORIO_RCON_PASSWORD")]
+    password: Option<String>,
+
+    /// Read-only mode: do not register tools that modify the game
+    #[arg(long)]
+    read_only: bool,
+
+    /// Local blueprint library folder
+    #[arg(long, env = "FACTORIO_MCP_LIBRARY")]
+    library: Option<PathBuf>,
+
+    /// Factorio script-output folder (used by take_screenshot)
+    #[arg(long, env = "FACTORIO_SCRIPT_OUTPUT")]
+    script_output: Option<PathBuf>,
+
+    /// RCON command timeout in seconds
+    #[arg(long, env = "FACTORIO_RCON_TIMEOUT")]
+    timeout: Option<f64>,
+
+    /// MCP transport
+    #[arg(long, value_enum, default_value = "stdio", env = "FACTORIO_MCP_TRANSPORT")]
+    transport: Transport,
+
+    /// Streamable HTTP bind host
+    #[arg(long, default_value = "127.0.0.1")]
+    http_host: String,
+
+    /// Streamable HTTP bind port
+    #[arg(long, default_value_t = 8765)]
+    http_port: u16,
+
+    /// Test RCON connection and print server status JSON, then exit
+    #[arg(long)]
+    test_rcon: bool,
+}
+
+#[tokio::main]
+async fn main() {
+    let cli = Cli::parse();
+    let saved = AppConfig::load();
+
+    let host = cli.host.unwrap_or(saved.rcon_host);
+    let port = cli.port.unwrap_or(saved.rcon_port);
+    let password = cli.password.or_else(|| {
+        if saved.rcon_password.is_empty() {
+            None
+        } else {
+            Some(saved.rcon_password)
+        }
+    });
+    let env_ro = std::env::var("FACTORIO_MCP_READ_ONLY")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(false);
+    let read_only = cli.read_only || env_ro || saved.read_only;
+    let library = cli.library.or_else(|| {
+        if saved.library_root.trim().is_empty() {
+            None
+        } else {
+            Some(factorio_mcp::library::expand_tilde(&saved.library_root))
+        }
+    });
+    let script_output = cli.script_output.or_else(|| {
+        if saved.script_output.trim().is_empty() {
+            None
+        } else {
+            Some(factorio_mcp::library::expand_tilde(&saved.script_output))
+        }
+    });
+    let timeout = cli.timeout.unwrap_or(saved.rcon_timeout_secs);
+
+    let svc = Arc::new(FactorioService::new(
+        host,
+        port,
+        password,
+        read_only,
+        library,
+        script_output,
+        timeout,
+    ));
+
+    if cli.test_rcon {
+        match svc.call_tool("cli", "factorio_status", serde_json::json!({})).await {
+            Ok(out) => {
+                println!("{}", out.to_pretty_string());
+                svc.close().await;
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("RCON check failed: {e}");
+                svc.close().await;
+                std::process::exit(1);
+            }
+        }
+    }
+
+    let res = match cli.transport {
+        Transport::Stdio => mcp::serve_stdio(svc).await,
+        Transport::StreamableHttp => {
+            mcp::serve_http_until_ctrl_c(svc, &cli.http_host, cli.http_port).await
+        }
+    };
+
+    if let Err(e) = res {
+        eprintln!("factorio-mcp error: {e}");
+        std::process::exit(1);
+    }
+}

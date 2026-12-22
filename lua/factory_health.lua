@@ -1,0 +1,160 @@
+-- One-shot factory health & bottleneck scan on a surface.
+local s = MCP.surface(args)
+local f = MCP.force(args)
+local area = MCP.area(args, nil)
+local max_samples = args.sample_limit or 8
+
+-- 1. Stalled / non-working production machines
+local prod_types = {
+  "assembling-machine", "furnace", "mining-drill", "lab", "rocket-silo",
+  "boiler", "generator", "reactor", "offshore-pump", "agricultural-tower", "fusion-reactor"
+}
+local status_names = {}
+for k, v in pairs(defines.entity_status) do status_names[v] = k end
+local ok_statuses = {
+  [defines.entity_status.working] = true,
+  [defines.entity_status.normal] = true,
+  [defines.entity_status.full_burnt_result_output] = false,
+}
+if defines.entity_status.waiting_for_space_in_destination then
+  ok_statuses[defines.entity_status.waiting_for_space_in_destination] = false
+end
+
+local flt = { force = f, type = prod_types }
+if area then flt.area = area end
+local ents = s.find_entities_filtered(flt)
+
+local total_machines = #ents
+local working = 0
+local issues_by_status = {}
+local samples_by_status = {}
+
+for _, e in pairs(ents) do
+  local st = e.status
+  if st == nil or ok_statuses[st] then
+    working = working + 1
+  else
+    local sname = status_names[st] or tostring(st)
+    issues_by_status[sname] = (issues_by_status[sname] or 0) + 1
+    local arr = samples_by_status[sname]
+    if not arr then arr = {}; samples_by_status[sname] = arr end
+    if #arr < max_samples then
+      local rec = nil
+      local rok, r = pcall(function() return e.get_recipe() end)
+      if rok and r then rec = r.name end
+      arr[#arr + 1] = {
+        name = e.name,
+        unit_number = e.unit_number,
+        position = MCP.P(e.position),
+        recipe = rec,
+      }
+    end
+  end
+end
+
+-- 2. Construction backlog (ghosts / deconstruction / upgrades)
+local g_flt = { force = f, type = { "entity-ghost", "tile-ghost" } }
+local d_flt = { force = f, to_be_deconstructed = true }
+local u_flt = { force = f, to_be_upgraded = true }
+if area then g_flt.area = area; d_flt.area = area; u_flt.area = area end
+local backlog = {
+  ghosts = s.count_entities_filtered(g_flt),
+  to_be_deconstructed = s.count_entities_filtered(d_flt),
+  to_be_upgraded = s.count_entities_filtered(u_flt),
+}
+
+-- 3. Damaged entities (< 85% HP)
+local damaged = {}
+local damaged_total = 0
+local dmg_flt = { force = f }
+if area then dmg_flt.area = area end
+for _, e in pairs(s.find_entities_filtered(dmg_flt)) do
+  local mh = e.max_health
+  if mh and mh > 0 and e.health and e.health < mh * 0.85 then
+    damaged_total = damaged_total + 1
+    if #damaged < max_samples then
+      damaged[#damaged + 1] = {
+        name = e.name,
+        position = MCP.P(e.position),
+        health = MCP.round(e.health, 1),
+        max_health = mh,
+      }
+    end
+  end
+end
+
+-- 4. Stalled trains
+local train_issues = {}
+local state_names = {}
+for k, v in pairs(defines.train_state) do state_names[v] = k end
+for _, tr in pairs(game.train_manager.get_trains({ force = f, surface = s })) do
+  if tr.state == defines.train_state.no_path
+    or tr.state == defines.train_state.destination_full
+    or tr.state == defines.train_state.no_schedule
+  then
+    if #train_issues < max_samples then
+      local front = tr.front_stock
+      train_issues[#train_issues + 1] = {
+        id = tr.id,
+        state = state_names[tr.state] or tostring(tr.state),
+        position = front and MCP.P(front.position) or nil,
+      }
+    end
+  end
+end
+
+-- 5. Power brownout check (sampling electric poles)
+local power_warnings = {}
+local seen_net = {}
+local poles = s.find_entities_filtered({ force = f, type = "electric-pole", limit = 200 })
+for _, pole in pairs(poles) do
+  local nid = pole.electric_network_id
+  if nid and not seen_net[nid] then
+    seen_net[nid] = true
+    local stats = pole.electric_network_statistics
+    if stats then
+      local prod, cons = 0, 0
+      for name in pairs(stats.output_counts) do
+        prod = prod + stats.get_flow_count({ name = name, category = "output", precision_index = defines.flow_precision_index.five_seconds })
+      end
+      for name in pairs(stats.input_counts) do
+        cons = cons + stats.get_flow_count({ name = name, category = "input", precision_index = defines.flow_precision_index.five_seconds })
+      end
+      if cons > 0 and prod < cons * 0.95 then
+        power_warnings[#power_warnings + 1] = {
+          network_id = nid,
+          satisfaction_pct = MCP.round((prod / cons) * 100, 1),
+          position = MCP.P(pole.position),
+        }
+      end
+    end
+  end
+end
+
+local status_summary = {}
+for k, count in pairs(issues_by_status) do
+  status_summary[#status_summary + 1] = {
+    status = k,
+    count = count,
+    samples = MCP.arr(samples_by_status[k] or {}),
+  }
+end
+table.sort(status_summary, function(a, b) return a.count > b.count end)
+
+return {
+  surface = s.name,
+  force = f.name,
+  machines = {
+    total = total_machines,
+    working = working,
+    stalled = total_machines - working,
+    by_issue = MCP.arr(status_summary),
+  },
+  construction_backlog = backlog,
+  damaged = {
+    total = damaged_total,
+    samples = MCP.arr(damaged),
+  },
+  stalled_trains = MCP.arr(train_issues),
+  power_warnings = MCP.arr(power_warnings),
+}

@@ -1,0 +1,106 @@
+-- resources: resource patches in an area, clustered into connected patches
+-- Uses zero-string numeric row-run clustering so 40k+ ore tiles finish in ~0.05-0.3s.
+local surface = MCP.surface(args)
+local area = MCP.area(args, args.radius or 64)
+local filter = { area = area, type = "resource" }
+if args.name then filter.name = args.name end
+local ents = surface.find_entities_filtered(filter)
+local gap = args.gap or 2
+local by_name = {}
+local totals = {}
+for i = 1, #ents do
+  local e = ents[i]
+  local n = e.name
+  local pos = e.position
+  local x, y = math.floor(pos.x), math.floor(pos.y)
+  local amt = e.amount
+  local t = totals[n]
+  if not t then t = { name = n, tiles = 0, amount = 0 } totals[n] = t end
+  t.tiles = t.tiles + 1
+  t.amount = t.amount + amt
+  local grp = by_name[n]
+  if not grp then grp = { grid = {}, xs = {}, ys = {}, amts = {}, count = 0 } by_name[n] = grp end
+  local col = grp.grid[x]
+  if not col then col = {} grp.grid[x] = col end
+  local idx = col[y]
+  if idx then
+    grp.amts[idx] = grp.amts[idx] + amt
+  else
+    local c = grp.count + 1
+    grp.count = c
+    col[y] = c
+    grp.xs[c] = x
+    grp.ys[c] = y
+    grp.amts[c] = amt
+  end
+end
+
+local list = {}
+for n, grp in pairs(by_name) do
+  local count = grp.count
+  local xs, ys, amts, grid = grp.xs, grp.ys, grp.amts, grp.grid
+  local parent = {}
+  for i = 1, count do parent[i] = i end
+  local function find(a)
+    local r = a
+    while parent[r] ~= r do r = parent[r] end
+    while parent[a] ~= r do local nxt = parent[a] parent[a] = r a = nxt end
+    return r
+  end
+  for i = 1, count do
+    local x, y = xs[i], ys[i]
+    for dx = 0, gap do
+      local col = grid[x + dx]
+      if col then
+        local dy0 = (dx == 0) and 1 or -gap
+        for dy = dy0, gap do
+          local j = col[y + dy]
+          if j then
+            local ri, rj = find(i), find(j)
+            if ri ~= rj then parent[rj] = ri end
+          end
+        end
+      end
+    end
+  end
+  local patches = {}
+  for i = 1, count do
+    local r = find(i)
+    local p = patches[r]
+    local x, y, a = xs[i], ys[i], amts[i]
+    if not p then
+      p = { name = n, tiles = 1, amount = a, left = x, top = y, right = x, bottom = y, sx = x, sy = y }
+      patches[r] = p
+    else
+      p.tiles = p.tiles + 1
+      p.amount = p.amount + a
+      p.sx = p.sx + x
+      p.sy = p.sy + y
+      if x < p.left then p.left = x end
+      if y < p.top then p.top = y end
+      if x > p.right then p.right = x end
+      if y > p.bottom then p.bottom = y end
+    end
+  end
+  for _, p in pairs(patches) do
+    list[#list + 1] = {
+      name = p.name, tiles = p.tiles, amount = p.amount,
+      center = { x = MCP.round(p.sx / p.tiles + 0.5, 1), y = MCP.round(p.sy / p.tiles + 0.5, 1) },
+      area = { left_top = { x = p.left, y = p.top }, right_bottom = { x = p.right + 1, y = p.bottom + 1 } },
+    }
+  end
+end
+table.sort(list, function(a, b) return a.amount > b.amount end)
+local max = args.limit or 50
+local trimmed = {}
+for i = 1, math.min(#list, max) do trimmed[i] = list[i] end
+local tl = {}
+for _, t in pairs(totals) do tl[#tl + 1] = t end
+table.sort(tl, function(a, b) return a.amount > b.amount end)
+return {
+  surface = surface.name,
+  area = { left_top = { x = area[1][1], y = area[1][2] }, right_bottom = { x = area[2][1], y = area[2][2] } },
+  totals = MCP.arr(tl),
+  patch_count = #list,
+  patches = MCP.arr(trimmed),
+}

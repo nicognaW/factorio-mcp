@@ -33,6 +33,9 @@ def _params(tmp_library: Path, read_only: bool = False):
                FACTORIO_MCP_LIBRARY=str(tmp_library), PYTHONPATH=str(ROOT / "src"))
     if read_only:
         env["FACTORIO_MCP_READ_ONLY"] = "1"
+    bin_override = os.environ.get("FACTORIO_MCP_BIN")
+    if bin_override:
+        return StdioServerParameters(command=bin_override, args=[], env=env)
     return StdioServerParameters(command=sys.executable, args=["-m", "factorio_mcp"], env=env)
 
 
@@ -383,3 +386,45 @@ async def test_read_only_mode(tmp_path):
         by_name = {t.name: t for t in listed}
         assert by_name["library_delete"].annotations.read_only_hint is False
         assert by_name["library_delete"].annotations.destructive_hint is True
+        if os.environ.get("FACTORIO_MCP_BIN"):
+            s = Session(client)
+            err = await s.call_error("map_tags", action="add", x=0, y=0, text="blocked")
+            assert "read-only" in err.lower()
+
+
+@pytest.mark.anyio
+async def test_power_user_tools(mcp):
+    if not os.environ.get("FACTORIO_MCP_BIN"):
+        pytest.skip("Rust power-user tools test")
+
+    # 1. factory_health_check
+    hc = await mcp.call("factory_health_check")
+    assert hc["surface"] == "nauvis"
+    assert hc["machines"]["total"] > 0
+    assert "construction_backlog" in hc and "power_warnings" in hc
+
+    # 2. map_tags add -> list -> delete
+    added = await mcp.call("map_tags", action="add", x=12, y=14, text="MCP Copper Hub", icon="copper-plate")
+    tnum = added["added"]["tag_number"]
+    listed = await mcp.call("map_tags", action="list", query="Copper Hub")
+    assert any(t["tag_number"] == tnum for t in listed["tags"])
+    deleted = await mcp.call("map_tags", action="delete", tag_number=tnum)
+    assert deleted["removed"] == 1
+
+    # 3. alerts
+    al = await mcp.call("alerts")
+    assert "total" in al and "alerts" in al
+
+    # 4. circuit_signals (scans the test base's combinators/wired entities)
+    sig = await mcp.call("circuit_signals", position={"x": 0, "y": 0}, radius=30)
+    assert sig["surface"] == "nauvis"
+    assert isinstance(sig["entities"], list)
+
+    # 5. blueprint_bom_compare
+    bp = await mcp.call("blueprint_create", entities=[
+        {"name": "assembling-machine-2", "x": 0, "y": 0, "recipe": "iron-gear-wheel"},
+        {"name": "transport-belt", "x": 3, "y": 0},
+    ])
+    cmp = await mcp.call("blueprint_bom_compare", blueprint_string=bp["blueprint_string"])
+    assert cmp["surface"] == "nauvis"
+    assert "missing" in cmp and "sufficient" in cmp and "ready" in cmp

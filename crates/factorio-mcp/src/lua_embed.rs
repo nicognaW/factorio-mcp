@@ -1,0 +1,155 @@
+//! Embedded Lua snippets with `--#include` resolution and comment stripping.
+
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+use crate::error::{Error, Result};
+
+fn raw_snippet(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "_prelude" => include_str!("../../../lua/_prelude.lua"),
+        "_bp_records" => include_str!("../../../lua/_bp_records.lua"),
+        "_helmod" => include_str!("../../../lua/_helmod.lua"),
+        "server_info" => include_str!("../../../lua/server_info.lua"),
+        "surfaces" => include_str!("../../../lua/surfaces.lua"),
+        "players" => include_str!("../../../lua/players.lua"),
+        "find_entities" => include_str!("../../../lua/find_entities.lua"),
+        "entity_counts" => include_str!("../../../lua/entity_counts.lua"),
+        "entity_detail" => include_str!("../../../lua/entity_detail.lua"),
+        "resources" => include_str!("../../../lua/resources.lua"),
+        "map_ascii" => include_str!("../../../lua/map_ascii.lua"),
+        "production_stats" => include_str!("../../../lua/production_stats.lua"),
+        "power" => include_str!("../../../lua/power.lua"),
+        "research" => include_str!("../../../lua/research.lua"),
+        "trains" => include_str!("../../../lua/trains.lua"),
+        "logistics" => include_str!("../../../lua/logistics.lua"),
+        "prototypes" => include_str!("../../../lua/prototypes.lua"),
+        "recipe_info" => include_str!("../../../lua/recipe_info.lua"),
+        "entity_sizes" => include_str!("../../../lua/entity_sizes.lua"),
+        "bp_capture" => include_str!("../../../lua/bp_capture.lua"),
+        "bp_build" => include_str!("../../../lua/bp_build.lua"),
+        "bp_inspect_ingame" => include_str!("../../../lua/bp_inspect_ingame.lua"),
+        "bp_library_list" => include_str!("../../../lua/bp_library_list.lua"),
+        "bp_library_export" => include_str!("../../../lua/bp_library_export.lua"),
+        "bp_player" => include_str!("../../../lua/bp_player.lua"),
+        "helmod_models" => include_str!("../../../lua/helmod_models.lua"),
+        "helmod_model" => include_str!("../../../lua/helmod_model.lua"),
+        "helmod_edit" => include_str!("../../../lua/helmod_edit.lua"),
+        "list_mods" => include_str!("../../../lua/list_mods.lua"),
+        "call_remote_interface" => include_str!("../../../lua/call_remote_interface.lua"),
+        "read_mod_storage" => include_str!("../../../lua/read_mod_storage.lua"),
+        "game_print" => include_str!("../../../lua/game_print.lua"),
+        "research_queue" => include_str!("../../../lua/research_queue.lua"),
+        "deconstruct_area" => include_str!("../../../lua/deconstruct_area.lua"),
+        "upgrade_area" => include_str!("../../../lua/upgrade_area.lua"),
+        "take_screenshot" => include_str!("../../../lua/take_screenshot.lua"),
+        "factory_health" => include_str!("../../../lua/factory_health.lua"),
+        "map_tags" => include_str!("../../../lua/map_tags.lua"),
+        "alerts" => include_str!("../../../lua/alerts.lua"),
+        "circuit_signals" => include_str!("../../../lua/circuit_signals.lua"),
+        _ => return None,
+    })
+}
+
+pub fn strip_lua(src: &str) -> String {
+    let mut out = Vec::new();
+    for line in src.lines() {
+        let s = line.trim();
+        if s.is_empty() || (s.starts_with("--") && !s.starts_with("--[[")) {
+            continue;
+        }
+        out.push(s);
+    }
+    out.join("\n")
+}
+
+fn resolve(name: &str, depth: usize) -> Result<String> {
+    if depth > 8 {
+        return Err(Error::Factorio(format!(
+            "circular Lua --#include while loading {name}"
+        )));
+    }
+    let text = raw_snippet(name)
+        .ok_or_else(|| Error::Factorio(format!("unknown embedded Lua snippet '{name}'")))?;
+    let mut lines = Vec::new();
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("--#include ") {
+            let inc = rest.trim();
+            lines.push(resolve(inc, depth + 1)?);
+        } else {
+            lines.push(line.to_owned());
+        }
+    }
+    Ok(strip_lua(&lines.join("\n")))
+}
+
+/// Load a resolved, comment-stripped Lua snippet (cached for process lifetime).
+pub fn load_snippet(name: &str) -> Result<&'static str> {
+    static CACHE: OnceLock<std::sync::Mutex<HashMap<String, &'static str>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    if let Some(&cached) = cache.lock().expect("snippet cache poisoned").get(name) {
+        return Ok(cached);
+    }
+    let resolved = resolve(name, 0)?;
+    let leaked: &'static str = Box::leak(resolved.into_boxed_str());
+    cache
+        .lock()
+        .expect("snippet cache poisoned")
+        .insert(name.to_owned(), leaked);
+    Ok(leaked)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_snippets_resolve() {
+        for name in [
+            "_prelude",
+            "_bp_records",
+            "_helmod",
+            "server_info",
+            "surfaces",
+            "players",
+            "find_entities",
+            "entity_counts",
+            "entity_detail",
+            "resources",
+            "map_ascii",
+            "production_stats",
+            "power",
+            "research",
+            "trains",
+            "logistics",
+            "prototypes",
+            "recipe_info",
+            "entity_sizes",
+            "bp_capture",
+            "bp_build",
+            "bp_inspect_ingame",
+            "bp_library_list",
+            "bp_library_export",
+            "bp_player",
+            "helmod_models",
+            "helmod_model",
+            "helmod_edit",
+            "list_mods",
+            "call_remote_interface",
+            "read_mod_storage",
+            "game_print",
+            "research_queue",
+            "deconstruct_area",
+            "upgrade_area",
+            "take_screenshot",
+            "factory_health",
+            "map_tags",
+            "alerts",
+            "circuit_signals",
+        ] {
+            let s = load_snippet(name).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(!s.is_empty(), "{name} should not be empty");
+            assert!(!s.contains("--#include"), "{name} had unresolved include");
+        }
+    }
+}

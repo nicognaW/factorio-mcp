@@ -1,0 +1,81 @@
+-- find_entities: filtered entity search in an area (or whole surface)
+local surface = MCP.surface(args)
+local filter = {}
+local area = MCP.area(args, nil)
+if area then filter.area = area end
+if args.name then filter.name = args.name end
+if args.type then filter.type = args.type end
+if args.force then filter.force = MCP.force(args) end
+if args.ghost_name then filter.ghost_name = args.ghost_name end
+if args.exclude_resources ~= false and not args.type and not args.name and not args.ghost_name then
+  -- build a positive type list instead of filter.invert = true (invert negates
+  -- force AND type together, which would return neutral trees/ores/enemies!)
+  local exclude = {
+    resource = true, tree = true, ["simple-entity"] = true, fish = true, cliff = true,
+    ["character-corpse"] = true, corpse = true, ["item-entity"] = true, ["highlight-box"] = true,
+    ["smoke-with-trigger"] = true, fire = true, ["particle-source"] = true,
+    ["deconstructible-tile-proxy"] = true, ["entity-ghost"] = true, ["tile-ghost"] = true,
+    ["item-request-proxy"] = true, sticker = true, projectile = true, stream = true, beam = true,
+    ["flying-text"] = true, ["speech-bubble"] = true, explosion = true, arrow = true,
+    ["artillery-flare"] = true, ["rail-remnants"] = true, lightning = true,
+    asteroid = true, ["asteroid-chunk"] = true, plant = true, segment = true,
+    ["temporary-container"] = true,
+  }
+  if not args.include_enemies then
+    exclude.unit = true
+    exclude["unit-spawner"] = true
+    exclude.turret = true
+    exclude["spider-unit"] = true
+    exclude["segmented-unit"] = true
+  end
+  local seen_t, types = {}, {}
+  for _, p in pairs(prototypes.entity) do
+    local t = p.type
+    if not seen_t[t] and not exclude[t] then
+      seen_t[t] = true
+      types[#types + 1] = t
+    end
+  end
+  filter.type = types
+end
+local limit = args.limit or 200
+-- fetch limit+1 so we know if truncated without always doing a full-surface count
+filter.limit = limit + 1
+local ents = surface.find_entities_filtered(filter)
+local truncated = #ents > limit
+local total
+if not truncated then
+  total = #ents
+elseif area ~= nil or args.count_total == true then
+  filter.limit = nil
+  total = surface.count_entities_filtered(filter)
+end
+local out = {}
+local summary = {}
+local n = math.min(#ents, limit)
+for i = 1, n do
+  local e = ents[i]
+  local r = { name = e.name, type = e.type, position = MCP.P(e.position) }
+  if e.unit_number then r.unit_number = e.unit_number end
+  if e.supports_direction and e.direction ~= 0 then r.direction = MCP.dir(e.direction) end
+  if e.force and e.force.name ~= "player" then r.force = e.force.name end
+  if e.quality and e.quality.name ~= "normal" then r.quality = e.quality.name end
+  if e.type == "entity-ghost" then r.ghost_name = e.ghost_name end
+  if args.details then
+    pcall(function()
+      local rec, rq = e.get_recipe()
+      if rec then
+        r.recipe = rec.name
+        if rq and rq.name ~= "normal" then r.recipe_quality = rq.name end
+      end
+    end)
+    r.status = MCP.status_name(e)
+    if e.type == "resource" then pcall(function() r.amount = e.amount end) end
+    pcall(function() if e.backer_name then r.backer_name = e.backer_name end end)
+    pcall(function() if e.health and e.max_health and e.health < e.max_health then r.health = MCP.round(e.health, 1) end end)
+  end
+  out[i] = r
+  local sk = (e.type == "entity-ghost") and ("ghost:" .. e.ghost_name) or e.name
+  summary[sk] = (summary[sk] or 0) + 1
+end
+return { surface = surface.name, total = total, returned = #out, truncated = truncated, counts_in_returned = summary, entities = MCP.arr(out) }
