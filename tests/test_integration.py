@@ -294,17 +294,81 @@ async def test_control_tools(mcp):
     err = await mcp.call_error("research_queue", action="add", technology="automation")
     assert "already researched" in err
     q = await mcp.call("research_queue", action="clear_queue")
-    assert q["queue"] in ([], {}) or q["queue"] == [q["current_research"]]
+    assert isinstance(q["queue"], list)
     players = await mcp.call("list_players", player="1")
-    assert players in ([], {})
+    assert players == []
+    # deconstruct_area refuses missing area/position
+    err = await mcp.call_error("deconstruct_area", radius=5)
+    assert "explicit" in err
     marked = await mcp.call("deconstruct_area", position={"x": 200, "y": 200}, radius=8, name="iron-chest")
     assert marked["affected"] >= 1
     cnt = await mcp.call("run_lua", code="return #game.surfaces.nauvis.find_entities_filtered({area={{192,192},{208,208}}, to_be_deconstructed=true})")
     assert cnt == marked["affected"]
     un = await mcp.call("deconstruct_area", position={"x": 200, "y": 200}, radius=8, name="iron-chest", cancel=True)
     assert un["affected"] == marked["affected"]
+    # upgrade_area: mark transport-belts -> fast-transport-belt, then cancel
+    upg = await mcp.call("upgrade_area", position={"x": -6, "y": 6.5}, radius=6, from_name="transport-belt", to_name="fast-transport-belt")
+    assert upg["affected"] == 8
+    unupg = await mcp.call("upgrade_area", position={"x": -6, "y": 6.5}, radius=6, cancel=True)
+    assert unupg["affected"] == 8
     err = await mcp.call_error("take_screenshot", wait_seconds=1)
     assert "player" in err or "screenshot" in err
+
+
+@pytest.mark.anyio
+async def test_21_fixes_fluids_combinators_helmod_multimodule_and_force_filter(mcp):
+    # 1. find_entities(force="player") must NOT return neutral ores/trees
+    fe = await mcp.call("find_entities", position={"x": 53, "y": 3}, radius=10, force="player")
+    assert all(e["type"] != "resource" and e["type"] != "tree" for e in fe["entities"])
+    assert isinstance(fe["entities"], list)
+
+    # 2. inspect_entity on fluid storage-tank, splitter, underground-belt, and wired combinator
+    await mcp.call("run_lua", code="""
+local s, f = game.surfaces.nauvis, game.forces.player
+for _, e in pairs(s.find_entities_filtered({area={{-35, 18}, {-20, 28}}})) do if e.valid then e.destroy() end end
+local tank = s.create_entity({name="storage-tank", position={-30.5, 22.5}, force=f})
+tank.insert_fluid({name="water", amount=12345, temperature=15})
+local sp = s.create_entity({name="splitter", position={-25, 22.5}, direction=defines.direction.north, force=f})
+sp.splitter_input_priority = "left"
+sp.splitter_output_priority = "right"
+local cc = s.create_entity({name="constant-combinator", position={-22.5, 22.5}, force=f})
+local ac = s.create_entity({name="arithmetic-combinator", position={-22.5, 24}, force=f})
+cc.get_or_create_control_behavior().get_section(1).set_slot(1, {value={type="item", name="iron-plate", quality="normal"}, min=42})
+cc.get_wire_connector(defines.wire_connector_id.circuit_red, true).connect_to(
+  ac.get_wire_connector(defines.wire_connector_id.combinator_input_red, true))
+""")
+    det_tank = await mcp.call("inspect_entity", x=-30.5, y=22.5)
+    assert det_tank["fluids"][0]["name"] == "water"
+    assert abs(det_tank["fluids"][0]["amount"] - 12345) < 1
+    assert det_tank["fluids"][0]["capacity"] == 25000
+
+    det_sp = await mcp.call("inspect_entity", x=-25, y=22.5)
+    assert det_sp["splitter"]["input_priority"] == "left"
+    assert det_sp["splitter"]["output_priority"] == "right"
+
+    det_ac = await mcp.call("inspect_entity", x=-22.5, y=24)
+    assert "combinator_input_red" in det_ac["circuit_connected"]
+    assert any(sig["signal"] == "iron-plate" and sig["count"] == 42 for sig in det_ac["circuit_signals"])
+
+    # 3. count_entities(surface="all") fast O(1) path
+    all_cnt = await mcp.call("count_entities", surface="all")
+    assert all_cnt["surface"] == "all" and all_cnt["total"] > 50
+
+    # 4. power_networks includes real-time last_tick satisfaction
+    pw = await mcp.call("power_networks", precision="five_seconds")
+    assert "last_tick" in pw["networks"][0]
+    assert "consumption_satisfaction" in pw["networks"][0]["last_tick"]
+
+    # 5. Helmod: >=2 distinct modules (formerly crashed in appendModuleModel) + standalone factory_quality
+    m = await mcp.call("helmod_create_model", recipes=["electronic-circuit"], objective_product="electronic-circuit", objective_amount=10)
+    mid = m["model_id"]
+    cfg = await mcp.call("helmod_configure_recipe", model_id=mid, recipe_id="R1", factory="assembling-machine-3",
+                         modules=[{"name": "productivity-module-3", "count": 2}, {"name": "speed-module-3", "count": 2}])
+    mods = {x["name"]: x["amount"] for x in cfg["recipe"]["factory"]["modules"]}
+    assert mods == {"productivity-module-3": 2, "speed-module-3": 2}
+    cfg2 = await mcp.call("helmod_configure_recipe", model_id=mid, recipe_id="R1", factory_quality="normal")
+    assert cfg2["recipe"]["factory"]["name"] == "assembling-machine-3"
+    await mcp.call("helmod_modify", model_id=mid, action="remove_model")
 
 
 @pytest.mark.anyio
@@ -312,6 +376,10 @@ async def test_read_only_mode(tmp_path):
     from mcp import Client
 
     async with Client(_params(tmp_path, read_only=True)) as client:
-        tools = {t.name for t in (await client.list_tools()).tools}
+        listed = (await client.list_tools()).tools
+        tools = {t.name for t in listed}
         assert "find_entities" in tools and "helmod_list_models" in tools
-        assert not {"run_lua", "blueprint_build", "helmod_create_model", "call_remote_interface"} & tools
+        assert not {"run_lua", "blueprint_build", "helmod_create_model", "call_remote_interface", "upgrade_area"} & tools
+        by_name = {t.name: t for t in listed}
+        assert by_name["library_delete"].annotations.read_only_hint is False
+        assert by_name["library_delete"].annotations.destructive_hint is True

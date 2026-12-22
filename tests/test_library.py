@@ -33,9 +33,27 @@ def test_rejects_invalid_and_escaping_paths(tmp_path):
     lib = Library(tmp_path / "lib")
     with pytest.raises(bp.BlueprintError):
         lib.save("bad", "0garbage")
+    with pytest.raises(ValueError):
+        lib.save(".txt", sample())
     e = lib.save("../../etc/evil", sample())
     assert e["path"] == "etc/evil"  # '..' components are dropped
     assert (tmp_path / "lib" / "etc" / "evil.txt").exists()
+    # whitespace-padded '..' must not escape or delete the library root
+    e2 = lib.save("a/.. /b", sample())
+    assert e2["path"] == "a/b"
+    lib.delete("a/b")
+    assert (tmp_path / "lib").exists()
+
+
+def test_book_search_matches_nested_children(tmp_path):
+    lib = Library(tmp_path)
+    child = bp.create_blueprint([{"name": "oil-refinery", "x": 0, "y": 0, "recipe": "advanced-oil-processing"}],
+                                label="Refinery", position_mode="tile")
+    book = bp.create_book([child], label="Oil Book")
+    lib.save("oil/main", bp.encode(book))
+    assert lib.list(query="oil-refinery")[0]["path"] == "oil/main"
+    assert lib.list(query="advanced-oil")[0]["path"] == "oil/main"
+    assert lib.list(query="refinery")[0]["path"] == "oil/main"
 
 
 def test_invalid_files_are_listed_with_error(tmp_path):

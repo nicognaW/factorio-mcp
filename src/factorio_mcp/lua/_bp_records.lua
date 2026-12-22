@@ -4,32 +4,46 @@ local function shelf_records(args)
   local pl = MCP.player(args)
   return pl.blueprints, "player:" .. pl.name
 end
-local function rec_info(rec, depth, max_depth)
+local function rec_info(rec, depth, max_depth, budget, q)
+  if budget and budget.n >= budget.max then budget.truncated = true return nil end
+  local label_str
+  pcall(function() label_str = rec.label end)
+  local self_match = (not q) or (label_str and string.find(string.lower(label_str), q, 1, true) ~= nil)
   local e = { type = rec.type }
   pcall(function() e.record_id = rec.record_id end)
-  pcall(function() e.label = rec.label end)
+  if label_str then e.label = label_str end
   pcall(function() local d = rec.blueprint_description if d and d ~= "" then e.description = d:sub(1, 300) end end)
   pcall(function() e.is_preview = rec.is_preview or nil end)
   pcall(function() if rec.type == "blueprint" then e.entity_count = rec.get_blueprint_entity_count() end end)
   pcall(function()
     local icons = rec.preview_icons or rec.default_icons
-    if icons then local l = {} for _, i in pairs(icons) do l[#l + 1] = (i.signal and i.signal.name) or i.name end e.icons = l end
+    if icons then local l = {} for _, i in pairs(icons) do l[#l + 1] = (i.signal and i.signal.name) or i.name end if #l > 0 then e.icons = l end end
   end)
   if rec.type == "blueprint-book" then
-    local ok = pcall(function()
+    local matched_children = {}
+    pcall(function()
       e.contents_size = rec.contents_size
       if depth < max_depth then
-        local c = {}
-        for idx, child in pairs(rec.contents) do
-          local ci = rec_info(child, depth + 1, max_depth)
-          ci.index = idx
-          c[#c + 1] = ci
+        local keys = {}
+        for idx, _ in pairs(rec.contents) do keys[#keys + 1] = idx end
+        table.sort(keys)
+        for _, idx in ipairs(keys) do
+          if budget and budget.n >= budget.max then budget.truncated = true break end
+          local child = rec.contents[idx]
+          local ci = rec_info(child, depth + 1, max_depth, budget, self_match and nil or q)
+          if ci then
+            ci.index = idx
+            matched_children[#matched_children + 1] = ci
+          end
         end
-        table.sort(c, function(a, b) return a.index < b.index end)
-        e.contents = c
+        e.contents = MCP.arr(matched_children)
       end
     end)
+    if q and not self_match and #matched_children == 0 then return nil end
+  else
+    if q and not self_match then return nil end
   end
+  if budget then budget.n = budget.n + 1 end
   return e
 end
 -- path = {top_index, book_index, ...}

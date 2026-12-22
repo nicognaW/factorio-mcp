@@ -152,6 +152,55 @@ def test_signals_and_tiles():
 
 def test_planner_summaries():
     up = {"upgrade_planner": {"item": "upgrade-planner", "settings": {"mappers": [
-        {"from": {"type": "entity", "name": "transport-belt"}, "to": {"type": "entity", "name": "fast-transport-belt"}, "index": 0}]}}}
+        {"from": {"type": "entity", "name": "transport-belt"}, "to": {"type": "entity", "name": "fast-transport-belt"}, "index": 0},
+        {"from": None, "to": {"type": "entity", "name": "express-transport-belt"}, "index": 1},
+    ]}}}
     s = bp.summarize(bp.decode(bp.encode(up)))
-    assert s["mappers"] == [{"from": "transport-belt", "to": "fast-transport-belt"}]
+    assert s["mappers"] == [
+        {"from": "transport-belt", "to": "fast-transport-belt"},
+        {"from": None, "to": "express-transport-belt"},
+    ]
+    # settings=None must not crash
+    up2 = {"upgrade_planner": {"item": "upgrade-planner", "settings": None}}
+    assert bp.summarize(up2)["mappers"] == []
+
+
+def test_module_items_counts_stack_quantities():
+    obj = make_sample()
+    am = next(e for e in obj["blueprint"]["entities"] if e["name"] == "assembling-machine-2")
+    am["items"] = [
+        {"id": {"name": "coal"}, "items": {"in_inventory": [{"inventory": 1, "stack": 0, "count": 50}]}},
+        {"id": {"name": "battery-equipment"}, "items": {"grid_count": 3}},
+    ]
+    bom = bp.summarize(obj)["bill_of_materials_approx"]
+    assert bom["coal"] == 50
+    assert bom["battery-equipment"] == 3
+
+
+def test_transform_splitter_storage_tank_and_snap():
+    obj = bp.create_blueprint([
+        {"name": "splitter", "x": 0, "y": 0, "direction": "north", "input_priority": "left", "output_priority": "right"},
+        {"name": "storage-tank", "x": 3, "y": 0, "direction": "north"},
+        {"name": "oil-refinery", "x": 6, "y": 0, "direction": "north"},
+        {"name": "transport-belt", "x": 0, "y": 2, "direction": "east"},
+    ], position_mode="tile", snap_to_grid=(12, 6))
+    mir = bp.transform(obj, flip_x=True)
+    ents = {e["name"]: e for e in mir["blueprint"]["entities"]}
+    assert ents["splitter"]["input_priority"] == "right"
+    assert ents["splitter"]["output_priority"] == "left"
+    assert "mirror" not in ents["splitter"]
+    assert "mirror" not in ents["transport-belt"]
+    assert ents["oil-refinery"]["mirror"] is True
+    assert ents["storage-tank"]["direction"] == 4
+    rot = bp.transform(obj, rotate=1)
+    assert rot["blueprint"]["snap-to-grid"] == {"x": 6, "y": 12}
+
+
+def test_railgun_overlap_not_exempt():
+    with pytest.raises(bp.BlueprintError, match="overlaps"):
+        bp.create_blueprint([
+            {"name": "railgun-turret", "x": 0, "y": 0},
+            {"name": "small-lamp", "x": 1, "y": 1},
+        ], position_mode="tile")
+    with pytest.raises(bp.BlueprintError, match="0..15"):
+        bp.create_blueprint([{"name": "transport-belt", "x": 0, "y": 0, "direction": 99}], position_mode="tile")

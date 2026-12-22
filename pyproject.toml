@@ -10,7 +10,7 @@ requires-python = ">=3.12"
 license = "MIT"
 keywords = ["factorio", "mcp", "helmod", "blueprint", "rcon"]
 dependencies = [
-    "mcp>=1.20",
+    "mcp>=2.0",
 ]
 
 [project.scripts]

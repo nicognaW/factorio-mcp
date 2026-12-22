@@ -3,13 +3,23 @@
 local recs, shelf = shelf_records(args)
 local out = {}
 local max_depth = args.depth or 3
-for idx, rec in pairs(recs) do
-  local q = args.query and string.lower(args.query)
-  local e = rec_info(rec, 0, max_depth)
-  e.index = idx
-  if not q or (e.label and string.find(string.lower(e.label), q, 1, true)) or (rec.type == "blueprint-book") then
+local q = args.query and string.lower(args.query) or nil
+local budget = { n = 0, max = args.limit or 200, truncated = false }
+local keys = {}
+for idx, _ in pairs(recs) do keys[#keys + 1] = idx end
+table.sort(keys)
+for _, idx in ipairs(keys) do
+  if budget.n >= budget.max then budget.truncated = true break end
+  local e = rec_info(recs[idx], 0, max_depth, budget, q)
+  if e then
+    e.index = idx
     out[#out + 1] = e
   end
 end
-table.sort(out, function(a, b) return a.index < b.index end)
-return { shelf = shelf, count = #out, records = out, note = "use path = {index, book_index, ...} to export/build a record" }
+return {
+  shelf = shelf,
+  count = #out,
+  truncated = budget.truncated or nil,
+  records = MCP.arr(out),
+  note = "use path = [index, book_index, ...] (1-based) to export/build a record",
+}

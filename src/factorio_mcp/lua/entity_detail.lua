@@ -3,19 +3,48 @@ local e
 if args.unit_number then
   e = game.get_entity_by_unit_number(args.unit_number)
   if not e then
-    -- most prototypes lack the get-by-unit-number flag: fall back to a scan
-    local surfaces = args.surface and { MCP.surface(args) } or game.surfaces
-    for _, s in pairs(surfaces) do
-      for _, c in pairs(s.find_entities_filtered({ name = args.name, area = args.position and MCP.area(args, args.radius or 8) or nil })) do
-        if c.unit_number == args.unit_number then e = c break end
+    -- most prototypes lack the get-by-unit-number flag: check default surface + force first
+    local force = MCP.force(args)
+    local area = args.position and MCP.area(args, args.radius or 8) or nil
+    local def_surf = MCP.surface(args)
+    local surfaces = args.surface and { def_surf } or { def_surf }
+    if not args.surface then
+      for _, s in pairs(game.surfaces) do
+        if s.index ~= def_surf.index then surfaces[#surfaces + 1] = s end
       end
-      if e then break end
+    end
+    local function scan(s, f_override)
+      local flt = { name = args.name, area = area, force = f_override }
+      if not area and not args.name and s.count_entities_filtered(flt) > 1000000 then
+        return "too_large"
+      end
+      local ents = s.find_entities_filtered(flt)
+      for i = 1, #ents do
+        if ents[i].unit_number == args.unit_number then return ents[i] end
+      end
+      return nil
+    end
+    local hit_cap = false
+    for _, s in ipairs(surfaces) do
+      local r = scan(s, force)
+      if r == "too_large" then hit_cap = true
+      elseif r then e = r break end
+    end
+    if not e and not hit_cap then
+      for _, s in ipairs(surfaces) do
+        local r = scan(s, nil)
+        if r == "too_large" then hit_cap = true
+        elseif r then e = r break end
+      end
+    end
+    if not e and hit_cap then
+      MCP.err("entity unit_number " .. tostring(args.unit_number) .. " not directly indexed and surface has >100k entities; pass x, y (and surface) from find_entities to locate it instantly")
     end
   end
 else
   local surface = MCP.surface(args)
   local pos = args.position or { x = args.x, y = args.y }
-  if not pos or pos.x == nil then MCP.err("give unit_number or position") end
+  if not pos or pos.x == nil or pos.y == nil then MCP.err("give unit_number or position (x, y)") end
   local found = surface.find_entities_filtered({ position = pos, radius = args.radius or 0.5, name = args.name, limit = 8 })
   local best, bd
   for _, f in pairs(found) do
@@ -30,6 +59,8 @@ local function try(k, f) local ok, v = pcall(f) if ok and v ~= nil then r[k] = v
 try("unit_number", function() return e.unit_number end)
 try("force", function() return e.force.name end)
 try("direction", function() if e.supports_direction then return MCP.dir(e.direction) end end)
+try("mirroring", function() if e.mirroring then return true end end)
+try("rail_layer", function() return e.rail_layer end)
 try("bounding_box", function() return MCP.B(e.bounding_box) end)
 try("health", function() if e.max_health and e.max_health > 0 then return { health = MCP.round(e.health, 1), max = e.max_health } end end)
 try("status", function() return MCP.status_name(e) end)
@@ -41,6 +72,15 @@ try("crafting_progress", function() return MCP.round(e.crafting_progress, 3) end
 try("crafting_speed", function() return MCP.round(e.crafting_speed, 4) end)
 try("products_finished", function() return e.products_finished end)
 try("productivity_bonus", function() if e.productivity_bonus > 0 then return MCP.round(e.productivity_bonus, 4) end end)
+try("beacons_count", function() if e.beacons_count and e.beacons_count > 0 then return e.beacons_count end end)
+try("effects", function()
+  local eff = e.effects
+  if eff then
+    local out = {}
+    for k, v in pairs(eff) do if type(v) == "number" and math.abs(v) > 1e-9 then out[k] = MCP.round(v, 4) end end
+    if next(out) then return out end
+  end
+end)
 try("mining_target", function() if e.mining_target then return { name = e.mining_target.name, amount = e.mining_target.amount } end end)
 try("amount", function() if e.type == "resource" then return e.amount end end)
 try("energy", function() if e.energy > 0 then return MCP.round(e.energy, 1) end end)
@@ -50,8 +90,41 @@ try("drop_position", function() return MCP.P(e.drop_position) end)
 try("pickup_position", function() return MCP.P(e.pickup_position) end)
 try("drop_target", function() if e.drop_target then return MCP.S(e.drop_target) end end)
 try("pickup_target", function() if e.pickup_target then return MCP.S(e.pickup_target) end end)
-try("filters", function() if e.filter_slot_count and e.filter_slot_count > 0 then local f = {} for i = 1, e.filter_slot_count do local x = e.get_filter(i) if x then f[#f + 1] = MCP.S(x) end end return f end end)
-try("fuel", function() if e.burner then return { remaining = MCP.round(e.burner.remaining_burning_fuel, 1), currently_burning = e.burner.currently_burning and e.burner.currently_burning.name.name, inventory = MCP.contents(e.burner.inventory) } end end)
+try("splitter", function()
+  if e.type == "splitter" then
+    local sf = e.splitter_filter
+    return {
+      input_priority = e.splitter_input_priority,
+      output_priority = e.splitter_output_priority,
+      filter = sf and { name = sf.name, quality = sf.quality } or nil,
+    }
+  end
+end)
+try("underground_belt", function()
+  if e.type == "underground-belt" then
+    local nb = e.underground_belt_neighbour
+    return {
+      belt_to_ground_type = e.belt_to_ground_type,
+      neighbour = nb and { unit_number = nb.unit_number, position = MCP.P(nb.position) } or nil,
+    }
+  end
+end)
+try("loader_type", function() if e.type == "loader" or e.type == "loader-1x1" then return e.loader_type end end)
+try("filters", function() if e.filter_slot_count and e.filter_slot_count > 0 then local f = {} for i = 1, e.filter_slot_count do local x = e.get_filter(i) if x then f[#f + 1] = MCP.S(x) end end if #f > 0 then return f end end end)
+try("fuel", function()
+  if e.burner then
+    local cb = e.burner.currently_burning
+    local res = {
+      remaining = MCP.round(e.burner.remaining_burning_fuel, 1),
+      currently_burning = cb and cb.name.name or nil,
+      currently_burning_quality = cb and cb.quality and cb.quality.name ~= "normal" and cb.quality.name or nil,
+      inventory = MCP.contents(e.burner.inventory),
+    }
+    local br = MCP.contents(e.burner.burnt_result_inventory)
+    if br and next(br) then res.burnt_result = br end
+    return res
+  end
+end)
 try("inventories", function()
   local inv = {}
   for i = 1, e.get_max_inventory_index() do
@@ -68,12 +141,21 @@ try("inventories", function()
   if next(inv) then return inv end
 end)
 try("fluids", function()
-  local fb = e.fluidbox
-  if fb and #fb > 0 then
+  -- Factorio 2.1 replaced LuaEntity.fluidbox with fluids_count / get_fluid(i) / get_fluid_capacity(i)
+  local n = e.fluids_count
+  if n and n > 0 then
     local fl = {}
-    for i = 1, #fb do
-      local f = fb[i]
-      fl[#fl + 1] = f and { name = f.name, amount = MCP.round(f.amount, 2), temperature = f.temperature and MCP.round(f.temperature, 1) } or "empty"
+    for i = 1, n do
+      local f = e.get_fluid(i)
+      local cap
+      pcall(function() cap = e.get_fluid_capacity(i) end)
+      local flt
+      pcall(function() flt = e.get_fluid_filter(i) end)
+      if f then
+        fl[i] = { name = f.name, amount = MCP.round(f.amount, 2), capacity = cap, temperature = f.temperature and MCP.round(f.temperature, 1), filter = flt }
+      else
+        fl[i] = { empty = true, capacity = cap, filter = flt }
+      end
     end
     return fl
   end
@@ -82,10 +164,18 @@ try("electric", function()
   if e.type == "electric-pole" then
     local st = e.electric_network_statistics
     local prod, cons = {}, {}
-    -- electric stats: input = consumption, output = production (see LuaFlowStatistics)
-    for n, v in pairs(st.input_counts) do cons[n] = v end
-    for n, v in pairs(st.output_counts) do prod[n] = v end
-    return { network_id = e.electric_network_id, total_energy_produced_by_entity = prod, total_energy_consumed_by_entity = cons, hint = "use the power tool for watt averages" }
+    local function fill(dst, qmap)
+      for q, tbl in pairs(qmap or {}) do
+        for n, v in pairs(tbl) do
+          local k = (q ~= "normal") and (n .. "@" .. q) or n
+          dst[k] = (dst[k] or 0) + v
+        end
+      end
+    end
+    -- electric stats: input = consumption, output = production
+    fill(cons, st.input_quality_counts)
+    fill(prod, st.output_quality_counts)
+    return { network_id = e.electric_network_id, total_energy_produced_by_entity = prod, total_energy_consumed_by_entity = cons, hint = "use power_networks for watt averages and satisfaction" }
   end
 end)
 try("train", function()
@@ -96,24 +186,42 @@ try("train", function()
   end
 end)
 try("trains_count", function() if e.type == "train-stop" then return e.trains_count end end)
-try("trains_limit", function() if e.type == "train-stop" then return e.trains_limit end end)
+try("trains_limit", function() if e.type == "train-stop" then return e.trains_limit < 4294967295 and e.trains_limit or nil end end)
 try("circuit_connected", function()
+  local wnames = MCP.rev(defines.wire_connector_id)
   local w = {}
   for id, con in pairs(e.get_wire_connectors(false)) do
-    if con.connection_count > 0 then
+    local cname = wnames[id] or tostring(id)
+    if con.connection_count > 0 and not cname:find("copper") then
       local targets = {}
-      for _, c in pairs(con.connections) do targets[#targets + 1] = { entity = c.target.owner.name, unit_number = c.target.owner.unit_number } end
-      w[tostring(id)] = targets
+      for _, c in pairs(con.connections) do
+        targets[#targets + 1] = { entity = c.target.owner.name, unit_number = c.target.owner.unit_number }
+      end
+      w[cname] = targets
     end
   end
   if next(w) then return w end
 end)
 try("circuit_signals", function()
+  local wnames = MCP.rev(defines.wire_connector_id)
   local sig = {}
-  for _, wire in pairs({ defines.wire_connector_id.circuit_red, defines.wire_connector_id.circuit_green }) do
-    local net = e.get_circuit_network(wire)
-    if net and net.signals then
-      for _, s in pairs(net.signals) do sig[#sig + 1] = { signal = s.signal.name, type = s.signal.type, count = s.count, wire = wire == defines.wire_connector_id.circuit_red and "red" or "green" } end
+  local cids = {
+    defines.wire_connector_id.circuit_red,
+    defines.wire_connector_id.circuit_green,
+    defines.wire_connector_id.combinator_input_red,
+    defines.wire_connector_id.combinator_input_green,
+    defines.wire_connector_id.combinator_output_red,
+    defines.wire_connector_id.combinator_output_green,
+  }
+  for _, wid in ipairs(cids) do
+    local ok_n, net = pcall(function() return e.get_circuit_network(wid) end)
+    if ok_n and net and net.signals then
+      local wlabel = wnames[wid] or tostring(wid)
+      for _, s in pairs(net.signals) do
+        local row = { signal = s.signal.name, type = s.signal.type or "item", count = s.count, wire = wlabel }
+        if s.signal.quality and s.signal.quality ~= "normal" then row.quality = s.signal.quality end
+        sig[#sig + 1] = row
+      end
     end
   end
   if #sig > 0 then return sig end

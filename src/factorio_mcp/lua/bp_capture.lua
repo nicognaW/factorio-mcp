@@ -24,7 +24,12 @@ local ok, res = pcall(function()
     if args.absolute_snapping then st.blueprint_absolute_snapping = true end
   end
   local cost = {}
-  pcall(function() for _, c in pairs(st.cost_to_build) do cost[c.name] = (cost[c.name] or 0) + c.count end end)
+  pcall(function()
+    for _, c in pairs(st.cost_to_build) do
+      local k = (c.quality and c.quality ~= "normal") and (c.name .. "@" .. c.quality) or c.name
+      cost[k] = (cost[k] or 0) + c.count
+    end
+  end)
   return { blueprint_string = st.export_stack(), entity_count = st.get_blueprint_entity_count(), cost_to_build = cost }
 end)
 inv.destroy()

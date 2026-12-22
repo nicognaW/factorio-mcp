@@ -96,7 +96,7 @@ Generic `mcp.json` (Claude Desktop, Cursor, ...):
 | `FACTORIO_SCRIPT_OUTPUT` | OS default | the game client's `script-output` folder (only used by `take_screenshot`) |
 | `--transport` | `stdio` | or `streamable-http` (`--http-host`, `--http-port`) |
 
-## Tools (49)
+## Tools (50)
 
 Tools marked ✏️ can change the game. They are not registered in read-only mode.
 
@@ -152,7 +152,8 @@ Tools marked ✏️ can change the game. They are not registered in read-only mo
 |---|---|
 | ✏️ `game_print` | message in the in-game chat (everyone or one player) |
 | ✏️ `research_queue` | queue a technology, cancel the current research, clear the queue |
-| ✏️ `deconstruct_area` | order or cancel deconstruction in an area, optionally only some names/types (e.g. trees) |
+| ✏️ `deconstruct_area` | order or cancel deconstruction in an explicit area (or position+radius), optionally only some names/types (e.g. trees) |
+| ✏️ `upgrade_area` | order or cancel upgrades of entities in an explicit area (prototype and/or quality) |
 | `take_screenshot` | render a screenshot and return it as an image. Only works when a Factorio client on the same machine renders the game (you host from your client); headless servers can't render. Uses `FACTORIO_SCRIPT_OUTPUT` (default: the OS user-data `script-output` folder). |
 
 ### Helmod

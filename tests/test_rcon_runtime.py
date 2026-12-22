@@ -138,6 +138,84 @@ def test_lua_long_string_escapes_closing_brackets():
     s = lua_long_string("a]]b]=]c")
     assert s.startswith("[==[") and s.endswith("]==]")
     assert "]==]" not in s[4:-4]
+    # trailing ] / ]= must not merge with the closing delimiter
+    s2 = lua_long_string("foo]")
+    assert s2 == "[=[\nfoo]]=]"
+    s3 = lua_long_string("]]foo]=")
+    assert s3 == "[==[\n]]foo]=]==]"
+
+
+@pytest.mark.anyio
+async def test_cancelled_execute_drops_socket():
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_client(reader, writer):
+        try:
+            while True:
+                size = struct.unpack("<i", await reader.readexactly(4))[0]
+                data = await reader.readexactly(size)
+                pid, ptype = struct.unpack("<ii", data[:8])
+                if ptype == 3:
+                    writer.write(FakeFactorio._pack(pid, 2, b""))
+                    await writer.drain()
+                elif ptype == 2:
+                    started.set()
+                    await release.wait()
+                    writer.write(FakeFactorio._pack(pid, 0, b"stale"))
+                    await writer.drain()
+        except Exception:
+            pass
+        finally:
+            writer.close()
+
+    srv = await asyncio.start_server(slow_client, "127.0.0.1", 0)
+    port = srv.sockets[0].getsockname()[1]
+    try:
+        rc = RconClient("127.0.0.1", port, "pw", timeout=10)
+        task = asyncio.create_task(rc.execute("/slow"))
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        # socket must have been dropped so subsequent commands cannot read stale bytes
+        assert not rc.connected
+    finally:
+        release.set()
+        srv.close()
+        await asyncio.wait_for(srv.wait_closed(), 5)
+
+
+@pytest.mark.anyio
+async def test_clean_float_preserves_large_precision():
+    from factorio_mcp.runtime import _clean_float
+
+    assert _clean_float("0.23400000000000004") == 0.234
+    assert _clean_float("-0.30000000000000004") == -0.3
+    assert _clean_float("5.62949953421312e+14") == 5.62949953421312e+14
+
+
+@pytest.mark.anyio
+async def test_empty_reply_not_retried_after_unlock():
+    calls = {"n": 0}
+
+    def handler(cmd):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return '{"ok":true,"result":1}'
+        return ""  # subsequent empty reply should NOT auto-resend
+
+    fake = FakeFactorio(handler=handler)
+    port = await fake.start()
+    try:
+        f = Factorio(RconClient("127.0.0.1", port, "pw"))
+        assert await f.run("return 1") == 1
+        with pytest.raises(FactorioError, match="empty response"):
+            await f.run("return 2")
+        assert calls["n"] == 2
+        await f.rcon.close()
+    finally:
+        await fake.stop()
 
 
 def test_command_embeds_args_as_json():

@@ -16,21 +16,34 @@ from __future__ import annotations
 import json
 import re
 import uuid
+from contextlib import asynccontextmanager
 from functools import lru_cache
 from importlib import resources
-from typing import Any
+from typing import Any, AsyncIterator
 
-from .rcon import RconClient, RconError, MAX_PACKET
+from .rcon import MAX_PACKET, RconClient, RconError
 
 # Factorio accepts multi-megabyte RCON packets (tested 8 MB on 2.1), so text is
-# normally inlined; only really large payloads are uploaded in chunks.
+# normally inlined; only really large payloads are uploaded in chunks (bytes).
 UPLOAD_CHUNK = 1_000_000
 INLINE_LIMIT = 4_000_000
 
 
-def _clean_float(s: str) -> float | int:
-    f = float(f"{float(s):.12g}")
-    return int(f) if f.is_integer() and abs(f) < 2**53 and "e" not in s.lower() and "." not in s else f
+def _restore_empty_arrays(val: Any) -> Any:
+    if val == "__MCP_EMPTY_ARRAY__":
+        return []
+    if isinstance(val, list):
+        return [_restore_empty_arrays(x) for x in val]
+    if isinstance(val, dict):
+        return {k: _restore_empty_arrays(v) for k, v in val.items()}
+    return val
+
+
+def _clean_float(s: str) -> float:
+    # Factorio prints doubles with 17 significant digits (0.234 -> 0.23400000000000004).
+    # 15 significant digits preserves full double precision for large numbers while
+    # stripping IEEE-754 representation tails.
+    return float(f"{float(s):.15g}")
 
 
 _LINE_RE = re.compile(r'\[string "local MCP = \{\}\.\.\."\]:(\d+):')
@@ -77,13 +90,40 @@ def _strip_lua(src: str) -> str:
 
 
 def lua_long_string(text: str) -> str:
-    """Quote arbitrary text as a Lua long string ``[==[...]==]``."""
+    """Quote arbitrary text as a Lua long string ``[==[...]==]``.
+
+    Handles both embedded closing delimiters and trailing ``]`` / ``]=...``
+    that would otherwise merge with the closing delimiter.
+    """
     level = 0
-    while f"]{'=' * level}]" in text:
+    while True:
+        closer = f"]{'=' * level}]"
+        if closer not in text and not text.endswith(closer[:-1]):
+            break
         level += 1
     eq = "=" * level
     # a leading newline inside a long string is dropped by Lua -> pad it
     return f"[{eq}[\n{text}]{eq}]"
+
+
+def _iter_utf8_chunks(text: str, max_bytes: int) -> list[str]:
+    """Split text into chunks each encoding to at most ``max_bytes`` UTF-8 bytes."""
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return [text]
+    chunks: list[str] = []
+    pos = 0
+    n = len(raw)
+    while pos < n:
+        end = min(pos + max_bytes, n)
+        # do not split in the middle of a multi-byte UTF-8 sequence (10xxxxxx)
+        while end > pos and end < n and (raw[end] & 0xC0) == 0x80:
+            end -= 1
+        if end == pos:
+            end = min(pos + 4, n)
+        chunks.append(raw[pos:end].decode("utf-8"))
+        pos = end
+    return chunks
 
 
 _MOD_RE = re.compile(r"^[A-Za-z0-9_\-]+$")
@@ -94,6 +134,8 @@ class Factorio:
         self.rcon = rcon
         self.read_only = read_only
         self._version: str | None = None
+        # connect_count for which we already observed a non-empty Lua reply
+        self._unlocked_conn: int = -1
 
     # ---------------------------------------------------------------- core
     def build_command(self, body: str, args: dict[str, Any] | None = None, mod: str | None = None) -> str:
@@ -131,19 +173,21 @@ class Factorio:
         cmd = self.build_command(body, args, mod)
         # line number of the first body line inside the Lua chunk (for readable errors)
         offset = cmd[: cmd.index("local function __main(args)\n")].count("\n") + 1
-        if len(cmd.encode("utf-8")) > MAX_PACKET - 64:
-            raise RconError(f"Lua command too large ({len(cmd)} bytes)")
+        cmd_bytes = len(cmd.encode("utf-8"))
+        if cmd_bytes > MAX_PACKET - 64:
+            raise RconError(f"Lua command too large ({cmd_bytes} bytes)")
         raw = await self.rcon.execute(cmd, timeout=timeout)
-        if not raw.strip():
+        if not raw.strip() and self._unlocked_conn != self.rcon.connect_count:
             # The very first Lua command on a save is swallowed by Factorio's
             # "Using Lua console commands will disable achievements. Please
-            # repeat the command to proceed." guard.  Our wrapper always prints
-            # JSON, so an empty reply means the command did not run -> repeat.
+            # repeat the command to proceed." guard.  Repeat once per connection.
             raw = await self.rcon.execute(cmd, timeout=timeout)
         try:
-            return self._parse(raw)
+            res = self._parse(raw)
         except FactorioError as e:
             raise FactorioError(_fix_lines(str(e), offset)) from None
+        self._unlocked_conn = self.rcon.connect_count
+        return res
 
     async def snippet(self, name: str, args: dict[str, Any] | None = None, *, mod: str | None = None,
                       timeout: float | None = None) -> Any:
@@ -161,7 +205,6 @@ class Factorio:
             line = line.strip()
             if line.startswith('{"ok":') or line.startswith('{"error":') or line.startswith('{"result":'):
                 try:
-                    # Factorio prints doubles with 17 significant digits (0.234 -> 0.23400000000000004)
                     data = json.loads(line, parse_float=_clean_float)
                     break
                 except json.JSONDecodeError:
@@ -170,29 +213,60 @@ class Factorio:
             raise FactorioError(f"unexpected response from Factorio: {text[:2000]}")
         if not data["ok"]:
             raise FactorioError(str(data.get("error")))
-        return data.get("result")
+        return _restore_empty_arrays(data.get("result"))
 
     # -------------------------------------------------------------- upload
     async def upload(self, text: str, *, mod: str | None = None) -> str:
         """Store a large string in ``storage`` in chunks; returns a key for ``MCP.take_upload``."""
         key = uuid.uuid4().hex[:12]
-        for n, i in enumerate(range(0, max(len(text), 1), UPLOAD_CHUNK), start=1):
-            chunk = text[i : i + UPLOAD_CHUNK]
-            body = (
-                "storage.__factorio_mcp_upload = storage.__factorio_mcp_upload or {}\n"
-                f"local t = storage.__factorio_mcp_upload['{key}'] or {{}}\n"
-                f"storage.__factorio_mcp_upload['{key}'] = t\n"
-                f"t[{n}] = {lua_long_string(chunk)}\n"
-                "return #t"
-            )
-            await self.run(body, mod=mod)
+        chunks = _iter_utf8_chunks(text, UPLOAD_CHUNK)
+        body = (
+            "storage.__factorio_mcp_upload = storage.__factorio_mcp_upload or {}\n"
+            "local t = storage.__factorio_mcp_upload[args.k] or {}\n"
+            "storage.__factorio_mcp_upload[args.k] = t\n"
+            "t[args.n] = args.c\n"
+            "return #t"
+        )
+        try:
+            for n, chunk in enumerate(chunks, start=1):
+                await self.run(body, {"k": key, "n": n, "c": chunk}, mod=mod)
+        except BaseException:
+            await self.cleanup_upload(key, mod=mod)
+            raise
         return key
+
+    async def cleanup_upload(self, key: str, *, mod: str | None = None) -> None:
+        """Best-effort delete an unconsumed upload from ``storage``."""
+        try:
+            await self.run(
+                "local st = storage.__factorio_mcp_upload\n"
+                "if st then st[args.k] = nil if next(st) == nil then storage.__factorio_mcp_upload = nil end end\n"
+                "return true",
+                {"k": key},
+                mod=mod,
+                timeout=5.0,
+            )
+        except Exception:
+            pass
 
     async def pass_text(self, text: str, *, mod: str | None = None, inline_limit: int = INLINE_LIMIT) -> dict[str, str]:
         """Return an args fragment carrying ``text`` inline or via upload key."""
-        if len(text) <= inline_limit:
+        if len(text.encode("utf-8")) <= inline_limit:
             return {"text": text}
         return {"upload_key": await self.upload(text, mod=mod)}
+
+    @asynccontextmanager
+    async def text_args(
+        self, text: str, *, mod: str | None = None, inline_limit: int = INLINE_LIMIT
+    ) -> AsyncIterator[dict[str, str]]:
+        """Like ``pass_text``, but cleans up any uploaded chunks if the caller fails."""
+        frag = await self.pass_text(text, mod=mod, inline_limit=inline_limit)
+        try:
+            yield frag
+        except BaseException:
+            if "upload_key" in frag:
+                await self.cleanup_upload(frag["upload_key"], mod=mod)
+            raise
 
     # --------------------------------------------------------------- utils
     async def raw_command(self, command: str) -> str:

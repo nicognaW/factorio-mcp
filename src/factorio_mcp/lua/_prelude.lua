@@ -3,10 +3,20 @@
 -- (important for multiplayer determinism / desync safety).
 local MCP = {}
 
+local EMPTY_ARRAY = "__MCP_EMPTY_ARRAY__"
+
+-- Mark an empty Lua table so runtime.py restores it to JSON [] instead of {}.
+function MCP.arr(t)
+  if t == nil or next(t) == nil then return EMPTY_ARRAY end
+  return t
+end
+
 local function round(n, p)
   if type(n) ~= "number" then return n end
   if n ~= n or n == math.huge or n == -math.huge then return tostring(n) end
-  return tonumber(string.format("%." .. (p or 2) .. "f", n))
+  local r = tonumber(string.format("%." .. (p or 2) .. "f", n))
+  if r == 0 then return 0 end
+  return r
 end
 MCP.round = round
 
@@ -35,10 +45,13 @@ local _dir_names = rev(defines.direction)
 function MCP.dir(d) if d == nil then return nil end return _dir_names[d] or d end
 
 -- Convert arbitrary Lua values (incl. LuaObjects) to JSON-safe data.
-local function S(v, depth, seen)
+local function S(v, depth, seen, max_entries)
   depth = depth or 6
   local tv = type(v)
-  if tv == "number" then return round(v, 6)
+  if tv == "number" then
+    if v ~= v or v == math.huge or v == -math.huge then return tostring(v) end
+    if v == 0 then return 0 end
+    return v
   elseif tv == "string" or tv == "boolean" or tv == "nil" then return v
   elseif tv == "function" then return "<function>"
   elseif tv == "userdata" then
@@ -66,14 +79,25 @@ local function S(v, depth, seen)
     end
     local r = {}
     if n == 0 then seen[v] = nil return {} end
+    local cap = max_entries or 20000
     if is_array and maxk <= n * 2 then
-      for i = 1, maxk do
-        local x = S(v[i], depth - 1, seen)
+      local lim = math.min(maxk, cap)
+      for i = 1, lim do
+        local x = S(v[i], depth - 1, seen, max_entries)
         if x == nil then x = "<nil>" end
         r[i] = x
       end
+      if maxk > lim then r[lim + 1] = string.format("<... %d more items>", maxk - lim) end
     else
-      for k, x in pairs(v) do r[tostring(k)] = S(x, depth - 1, seen) end
+      local written = 0
+      for k, x in pairs(v) do
+        written = written + 1
+        if written > cap then
+          r["__truncated__"] = string.format("%d more keys omitted", n - cap)
+          break
+        end
+        r[tostring(k)] = S(x, depth - 1, seen, max_entries)
+      end
     end
     seen[v] = nil
     return r
@@ -93,7 +117,7 @@ function MCP.surface(args)
     if not surf then
       -- allow space platform names and planet names
       for _, cand in pairs(game.surfaces) do
-        local ok = pcall(function()
+        pcall(function()
           if (cand.platform and cand.platform.name == s) or (cand.planet and cand.planet.name == s) then surf = cand end
         end)
         if surf then break end
@@ -108,7 +132,11 @@ function MCP.surface(args)
   end
   local pl = MCP.player(args, true)
   if pl and pl.surface then return pl.surface end
-  return game.get_surface("nauvis") or game.surfaces[1]
+  local first = game.get_surface("nauvis")
+  if first then return first end
+  local _, any_surf = next(game.surfaces)
+  if not any_surf then err("no surfaces in the game") end
+  return any_surf
 end
 
 function MCP.player(args, optional)
@@ -130,7 +158,11 @@ function MCP.force(args)
   if f == nil then
     local pl = MCP.player(args, true)
     if pl then return pl.force end
-    return game.forces["player"]
+    local pf = game.forces["player"]
+    if pf then return pf end
+    local _, any_f = next(game.forces)
+    if not any_f then err("no forces in the game") end
+    return any_f
   end
   local force = game.forces[f]
   if not force then err("unknown force: " .. tostring(f)) end
@@ -143,20 +175,28 @@ function MCP.area(args, default_radius)
   if a then
     local lt = a.left_top or a[1]
     local rb = a.right_bottom or a[2]
-    return { { lt.x or lt[1], lt.y or lt[2] }, { rb.x or rb[1], rb.y or rb[2] } }
+    local x1, y1 = lt.x or lt[1], lt.y or lt[2]
+    local x2, y2 = rb.x or rb[1], rb.y or rb[2]
+    if x1 == nil or y1 == nil or x2 == nil or y2 == nil then err("invalid area coordinates") end
+    if x1 > x2 then x1, x2 = x2, x1 end
+    if y1 > y2 then y1, y2 = y2, y1 end
+    return { { x1, y1 }, { x2, y2 } }
   end
   local c = args.position
-  if not c and args.x and args.y then c = { x = args.x, y = args.y } end
+  if not c and args.x ~= nil and args.y ~= nil then c = { x = args.x, y = args.y } end
   if not c then
     local pl = MCP.player(args, true)
-    if pl and (pl.surface == nil or args.surface == nil or pl.surface.name == args.surface) then
-      c = pl.position
+    if pl and pl.surface then
+      if args.surface == nil or pl.surface.index == MCP.surface(args).index then
+        c = pl.position
+      end
     end
   end
   if not c then c = { x = 0, y = 0 } end
   local r = args.radius or default_radius
   if not r then return nil end
   local cx, cy = c.x or c[1], c.y or c[2]
+  if cx == nil or cy == nil then err("position must contain numeric x and y") end
   return { { cx - r, cy - r }, { cx + r, cy + r } }
 end
 

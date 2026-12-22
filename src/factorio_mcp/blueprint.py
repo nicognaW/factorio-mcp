@@ -30,9 +30,11 @@ DIRECTION_NAMES = {v: k for k, v in DIRECTIONS.items() if len(k) > 2}
 
 BLUEPRINT_KINDS = ("blueprint", "blueprint_book", "deconstruction_planner", "upgrade_planner")
 
-# Tile footprint (width, height) of common vanilla / Space Age entities, used
-# only when converting top-left tile coordinates to entity centers offline.
-# When a game connection is available the server asks the game instead.
+# Cap decompressed blueprint JSON to guard against zip bombs (128 MiB).
+MAX_DECODED_BYTES = 128 * 1024 * 1024
+
+# Tile footprint (width, height) of vanilla + Space Age entities, verified
+# against Factorio 2.1.28 prototypes. Used offline when no game is connected.
 ENTITY_SIZES: dict[str, tuple[int, int]] = {
     **{n: (1, 1) for n in [
         "transport-belt", "fast-transport-belt", "express-transport-belt", "turbo-transport-belt",
@@ -42,41 +44,75 @@ ENTITY_SIZES: dict[str, tuple[int, int]] = {
         "steel-chest", "passive-provider-chest", "active-provider-chest", "storage-chest", "buffer-chest",
         "requester-chest", "pipe", "pipe-to-ground", "stone-wall", "small-lamp", "constant-combinator",
         "programmable-speaker", "land-mine", "heat-pipe", "linked-chest", "display-panel",
-        "rail-signal", "rail-chain-signal", "lightning-rod", "gate",
+        "rail-signal", "rail-chain-signal", "lightning-rod", "gate", "offshore-pump",
+    ]},
+    **{n: (2, 1) for n in [
+        "splitter", "fast-splitter", "express-splitter", "turbo-splitter",
     ]},
     **{n: (1, 2) for n in [
-        "pump", "offshore-pump", "arithmetic-combinator", "decider-combinator", "selector-combinator",
+        "pump", "arithmetic-combinator", "decider-combinator", "selector-combinator",
+        "loader", "fast-loader", "express-loader", "turbo-loader",
     ]},
     **{n: (2, 2) for n in [
         "stone-furnace", "steel-furnace", "big-electric-pole", "substation", "accumulator",
         "burner-mining-drill", "train-stop", "gun-turret", "laser-turret", "power-switch",
-        "lightning-collector",
+        "lightning-collector", "straight-rail", "elevated-straight-rail",
+        "half-diagonal-rail", "elevated-half-diagonal-rail",
+        "curved-rail-b", "elevated-curved-rail-b",
+    ]},
+    **{n: (2, 4) for n in [
+        "recycler", "curved-rail-a", "elevated-curved-rail-a",
     ]},
     **{n: (3, 3) for n in [
         "assembling-machine-1", "assembling-machine-2", "assembling-machine-3", "electric-furnace",
         "electric-mining-drill", "solar-panel", "lab", "beacon", "chemical-plant", "storage-tank",
         "radar", "centrifuge", "pumpjack", "artillery-turret", "biochamber", "agricultural-tower",
-        "heating-tower", "asteroid-collector", "rocket-turret", "tesla-turret",
+        "heating-tower", "asteroid-collector", "rocket-turret", "rail-support",
     ]},
-    **{n: (4, 4) for n in ["roboport", "electromagnetic-plant", "cargo-bay"]},
+    **{n: (4, 4) for n in [
+        "roboport", "electromagnetic-plant", "cargo-bay", "landing-pad-unloading-bay", "tesla-turret",
+    ]},
     **{n: (5, 5) for n in [
         "oil-refinery", "foundry", "nuclear-reactor", "cryogenic-plant", "big-mining-drill",
-        "captive-biter-spawner",
+        "captive-biter-spawner", "biolab",
     ]},
     "steam-engine": (3, 5),
     "steam-turbine": (3, 5),
     "fusion-generator": (3, 5),
+    "railgun-turret": (3, 5),
     "boiler": (3, 2),
     "heat-exchanger": (3, 2),
     "flamethrower-turret": (2, 3),
     "crusher": (2, 3),
-    "recycler": (2, 4),
     "thruster": (4, 5),
     "fusion-reactor": (6, 6),
-    "railgun-turret": (7, 7),
     "space-platform-hub": (8, 8),
+    "cargo-landing-pad": (8, 8),
     "rocket-silo": (9, 9),
+    "rail-ramp": (2, 16),
+    "locomotive": (2, 6),
+    "cargo-wagon": (2, 5),
+    "fluid-wagon": (2, 5),
+    "artillery-wagon": (2, 5),
 }
+
+_RAIL_ENTITIES = frozenset({
+    "straight-rail", "curved-rail", "curved-rail-a", "curved-rail-b", "half-diagonal-rail",
+    "elevated-straight-rail", "elevated-curved-rail-a", "elevated-curved-rail-b",
+    "elevated-half-diagonal-rail", "legacy-straight-rail", "legacy-curved-rail", "rail-ramp",
+})
+
+_SPLITTER_ENTITIES = frozenset({
+    "splitter", "fast-splitter", "express-splitter", "turbo-splitter",
+})
+
+# Entities whose fluid boxes / ports are asymmetric and support Factorio's `mirror` flag.
+_MIRRORABLE_ENTITIES = frozenset({
+    "oil-refinery", "chemical-plant", "assembling-machine-2", "assembling-machine-3",
+    "foundry", "electromagnetic-plant", "cryogenic-plant", "biochamber", "centrifuge",
+    "pumpjack", "boiler", "heat-exchanger", "fusion-generator", "fusion-reactor",
+    "thruster", "crusher", "recycler", "electric-mining-drill", "big-mining-drill",
+})
 
 
 class BlueprintError(ValueError):
@@ -90,12 +126,27 @@ def decode(bp_string: str) -> dict[str, Any]:
     if not s:
         raise BlueprintError("empty blueprint string")
     if s.startswith("{"):
-        return json.loads(s)
+        try:
+            obj = json.loads(s)
+        except json.JSONDecodeError as e:
+            raise BlueprintError(f"invalid blueprint JSON: {e}") from e
+        if not isinstance(obj, dict):
+            raise BlueprintError("blueprint JSON must be an object")
+        return obj
     if s[0] != "0":
         raise BlueprintError(f"unsupported blueprint string version byte {s[0]!r} (expected '0')")
     try:
         raw = base64.b64decode(s[1:] + "=" * (-len(s[1:]) % 4))
-        return json.loads(zlib.decompress(raw).decode("utf-8"))
+        dobj = zlib.decompressobj()
+        out = dobj.decompress(raw, MAX_DECODED_BYTES + 1)
+        if len(out) > MAX_DECODED_BYTES or dobj.unconsumed_tail:
+            raise BlueprintError(f"blueprint exceeds maximum decoded size ({MAX_DECODED_BYTES} bytes)")
+        obj = json.loads(out.decode("utf-8"))
+        if not isinstance(obj, dict):
+            raise BlueprintError("blueprint JSON must be an object")
+        return obj
+    except BlueprintError:
+        raise
     except Exception as e:  # noqa: BLE001
         raise BlueprintError(f"invalid blueprint string: {e}") from e
 
@@ -103,7 +154,10 @@ def decode(bp_string: str) -> dict[str, Any]:
 def encode(obj: dict[str, Any] | str) -> str:
     """Encode a blueprint JSON object (or JSON text) into an exchange string."""
     if isinstance(obj, str):
-        obj = json.loads(obj)
+        try:
+            obj = json.loads(obj)
+        except json.JSONDecodeError as e:
+            raise BlueprintError(f"invalid blueprint JSON: {e}") from e
     raw = json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     return "0" + base64.b64encode(zlib.compress(raw, 9)).decode("ascii")
 
@@ -120,6 +174,12 @@ def int_to_version(v: int) -> str:
 
 
 DEFAULT_VERSION = version_to_int("2.0.0")
+_V2 = version_to_int("2.0.0")
+
+
+def _is_v1(bp_body: dict[str, Any]) -> bool:
+    v = bp_body.get("version")
+    return isinstance(v, int) and 0 < v < _V2
 
 
 def kind_of(obj: dict[str, Any]) -> str:
@@ -153,25 +213,36 @@ def _module_items(entity: dict[str, Any]) -> Counter:
     if isinstance(items, dict):  # 1.1: {"speed-module": 2}
         for k, v in items.items():
             c[k] += int(v)
-    elif isinstance(items, list):  # 2.x: [{"id": {"name": ..}, "items": {"in_inventory": [...]}}]
+    elif isinstance(items, list):  # 2.x: [{"id": {"name": ..}, "items": {"in_inventory": [{"count": N, ...}]}}]
         for req in items:
-            ident = req.get("id", {})
+            if not isinstance(req, dict):
+                continue
+            ident = req.get("id") or {}
             name = ident.get("name")
+            if not name:
+                continue
             q = ident.get("quality")
             key = f"{name}@{q}" if q and q != "normal" else name
-            inv = req.get("items", {})
-            n = sum(len(v) for v in inv.values() if isinstance(v, list)) or 1
-            c[key] += n
+            inv = req.get("items") or {}
+            n = 0
+            if isinstance(inv, dict):
+                for v in inv.values():
+                    if isinstance(v, list):
+                        n += sum(int(slot.get("count", 1)) if isinstance(slot, dict) else 1 for slot in v)
+                    elif isinstance(v, (int, float)):
+                        n += int(v)
+            c[key] += n or 1
     return c
 
 
 def bounding_box(entities: list[dict[str, Any]], tiles: list[dict[str, Any]] | None = None,
-                 sizes: dict[str, tuple[int, int]] | None = None) -> dict[str, float] | None:
+                 sizes: dict[str, tuple[int, int]] | None = None, *, v1: bool = False) -> dict[str, float] | None:
     xs0, ys0, xs1, ys1 = [], [], [], []
+    ew_dirs = (2, 6) if v1 else (4, 12)
     for e in entities:
         w, h = entity_size(e["name"], sizes)
         d = e.get("direction", 0)
-        if d in (4, 12):
+        if d in ew_dirs:
             w, h = h, w
         x, y = e["position"]["x"], e["position"]["y"]
         xs0.append(x - w / 2); xs1.append(x + w / 2)
@@ -186,7 +257,8 @@ def bounding_box(entities: list[dict[str, Any]], tiles: list[dict[str, Any]] | N
             "width": math.ceil(r - l - 1e-9), "height": math.ceil(b - t_ - 1e-9)}
 
 
-def summarize(obj: dict[str, Any], *, max_depth: int = 6, _depth: int = 0) -> dict[str, Any]:
+def summarize(obj: dict[str, Any], *, max_depth: int = 6, _depth: int = 0,
+              sizes: dict[str, tuple[int, int]] | None = None) -> dict[str, Any]:
     """Human/LLM friendly summary of a blueprint / book / planner object."""
     kind = kind_of(obj)
     body = obj[kind]
@@ -218,7 +290,7 @@ def summarize(obj: dict[str, Any], *, max_depth: int = 6, _depth: int = 0) -> di
         recipes = Counter(e["recipe"] for e in ents if e.get("recipe"))
         if recipes:
             out["recipes"] = dict(recipes.most_common())
-        bb = bounding_box(ents, tiles)
+        bb = bounding_box(ents, tiles, sizes, v1=_is_v1(body))
         if bb:
             out["size"] = {"width": bb["width"], "height": bb["height"]}
         if body.get("schedules"):
@@ -237,7 +309,7 @@ def summarize(obj: dict[str, Any], *, max_depth: int = 6, _depth: int = 0) -> di
             entry: dict[str, Any] = {"index": child.get("index")}
             try:
                 if _depth < max_depth:
-                    entry.update(summarize(child, max_depth=max_depth, _depth=_depth + 1))
+                    entry.update(summarize(child, max_depth=max_depth, _depth=_depth + 1, sizes=sizes))
                 else:
                     ck = kind_of(child)
                     entry.update({"type": ck, "label": child[ck].get("label")})
@@ -247,11 +319,13 @@ def summarize(obj: dict[str, Any], *, max_depth: int = 6, _depth: int = 0) -> di
         out["count"] = len(children)
         out["contents"] = children
     elif kind == "deconstruction_planner":
-        out["settings"] = body.get("settings", {})
+        out["settings"] = body.get("settings") or {}
     elif kind == "upgrade_planner":
+        settings = body.get("settings") or {}
         out["mappers"] = [
-            {"from": m.get("from", {}).get("name"), "to": m.get("to", {}).get("name")}
-            for m in body.get("settings", {}).get("mappers", [])
+            {"from": (m.get("from") or {}).get("name"), "to": (m.get("to") or {}).get("name")}
+            for m in (settings.get("mappers") or [])
+            if isinstance(m, dict)
         ]
     return out
 
@@ -290,7 +364,10 @@ def _norm_direction(d: Any) -> int:
         if key not in DIRECTIONS:
             raise BlueprintError(f"unknown direction {d!r}")
         return DIRECTIONS[key]
-    return int(d)
+    val = int(d)
+    if not (0 <= val < 16):
+        raise BlueprintError(f"direction integer must be in 0..15, got {val}")
+    return val
 
 
 def make_signal(name: str) -> dict[str, Any]:
@@ -308,11 +385,13 @@ def create_blueprint(
     description: str | None = None,
     icons: list[str] | None = None,
     tiles: list[dict[str, Any]] | None = None,
+    wires: list[list[int]] | None = None,
     position_mode: str = "center",
     sizes: dict[str, tuple[int, int]] | None = None,
     version: int = DEFAULT_VERSION,
     snap_to_grid: tuple[int, int] | None = None,
     absolute_snapping: bool = False,
+    check_overlap: bool = True,
 ) -> dict[str, Any]:
     """Build a blueprint JSON object from a compact entity list.
 
@@ -328,6 +407,7 @@ def create_blueprint(
     occupied: dict[tuple[int, int], str] = {}
     for i, raw in enumerate(entities, start=1):
         e = dict(raw)
+        e.pop("entity_number", None)
         name = e.pop("name", None)
         if not name:
             raise BlueprintError(f"entity #{i} has no name")
@@ -343,19 +423,20 @@ def create_blueprint(
             w, h = h, w
         if position_mode == "tile":
             x, y = x + w / 2, y + h / 2
-        # collision check on tile footprint (best effort, helps LLM-made layouts)
-        left, top = math.floor(x - w / 2 + 1e-6), math.floor(y - h / 2 + 1e-6)
-        for tx in range(left, left + w):
-            for ty in range(top, top + h):
-                if (tx, ty) in occupied and not name.endswith("rail") and "rail" not in occupied[(tx, ty)]:
-                    raise BlueprintError(
-                        f"entity #{i} {name} at ({x},{y}) overlaps {occupied[(tx, ty)]} on tile ({tx},{ty})"
-                    )
-                occupied[(tx, ty)] = f"#{i} {name}"
+        if check_overlap and name not in _RAIL_ENTITIES and w > 0 and h > 0:
+            left, top = math.floor(x - w / 2 + 1e-6), math.floor(y - h / 2 + 1e-6)
+            for tx in range(left, left + w):
+                for ty in range(top, top + h):
+                    if (tx, ty) in occupied:
+                        raise BlueprintError(
+                            f"entity #{i} {name} at ({x},{y}) overlaps {occupied[(tx, ty)]} on tile ({tx},{ty})"
+                        )
+                    occupied[(tx, ty)] = f"#{i} {name}"
         ent: dict[str, Any] = {"entity_number": i, "name": name, "position": {"x": x, "y": y}}
         if direction:
             ent["direction"] = direction
         ent.update(e)
+        ent["entity_number"] = i  # never allow caller extras to break numbering
         out_entities.append(ent)
 
     bp: dict[str, Any] = {"item": "blueprint", "version": version}
@@ -370,12 +451,14 @@ def create_blueprint(
             {"name": t["name"], "position": t.get("position") or {"x": int(t["x"]), "y": int(t["y"])}}
             for t in tiles
         ]
+    if wires:
+        bp["wires"] = wires
     if not out_entities and not tiles:
         raise BlueprintError("a blueprint needs at least one entity or tile")
     if icons:
         bp["icons"] = [{"signal": make_signal(n), "index": k} for k, n in enumerate(icons[:4], start=1)]
-    else:
-        common = Counter(e["name"] for e in out_entities).most_common(1) or [(bp["tiles"][0]["name"], 1)]
+    elif out_entities:
+        common = Counter(e["name"] for e in out_entities).most_common(1)
         bp["icons"] = [{"signal": {"name": common[0][0]}, "index": 1}]
     if snap_to_grid:
         bp["snap-to-grid"] = {"x": int(snap_to_grid[0]), "y": int(snap_to_grid[1])}
@@ -402,22 +485,33 @@ def create_book(children: list[dict[str, Any]], *, label: str | None = None,
 
 
 # ---------------------------------------------------------------- transforms
-def _rotate_dir(d: int, quarter_turns: int) -> int:
-    return (d + 4 * quarter_turns) % 16
+def _swap_lr(val: str | None) -> str | None:
+    if val == "left":
+        return "right"
+    if val == "right":
+        return "left"
+    return val
 
 
 def transform(obj: dict[str, Any], *, rotate: int = 0, flip_x: bool = False, flip_y: bool = False,
               offset: tuple[float, float] = (0, 0), sizes: dict[str, tuple[int, int]] | None = None) -> dict[str, Any]:
     """Rotate (clockwise quarter turns), mirror and/or translate a blueprint's entities and tiles.
 
-    Mirroring only flips positions and directions; asymmetric entities (e.g.
-    oil refineries, chemical plants) also get Factorio's "mirror" flag.
+    Supports both Factorio 2.x (16-way) and 1.1 (8-way) blueprints. On mirror
+    (``flip_x != flip_y``), swaps splitter priorities, adjusts 2-way storage
+    tanks, and toggles ``mirror`` on asymmetric entities. Note: for blueprints
+    with chiral rails (curved/diagonal rails), prefer in-game flipping via
+    ``blueprint_build(flip_horizontal=..., flip_vertical=...)``.
     """
     obj = json.loads(json.dumps(obj))
     if kind_of(obj) != "blueprint":
         raise BlueprintError("transform only supports single blueprints")
     bp = obj["blueprint"]
+    v1 = _is_v1(bp)
+    mod = 8 if v1 else 16
+    step = 2 if v1 else 4
     q = rotate % 4
+    mirrored = flip_x != flip_y
 
     def rot(x: float, y: float) -> tuple[float, float]:
         for _ in range(q):
@@ -428,40 +522,67 @@ def transform(obj: dict[str, Any], *, rotate: int = 0, flip_x: bool = False, fli
             y = -y
         return x + offset[0], y + offset[1]
 
-    for e in bp.get("entities") or []:
+    ents = bp.get("entities") or []
+    tiles = bp.get("tiles") or []
+    has_rails = any(e["name"] in _RAIL_ENTITIES for e in ents)
+
+    for e in ents:
         x, y = rot(e["position"]["x"], e["position"]["y"])
-        d = _rotate_dir(e.get("direction", 0), q)
-        if flip_x and d % 8 != 0:
-            d = (16 - d) % 16
+        d = (e.get("direction", 0) + step * q) % mod
+        if flip_x:
+            d = (mod - d) % mod
         if flip_y:
-            d = (8 - d) % 16
-        if flip_x != flip_y:
-            if e.get("mirror"):
-                e.pop("mirror")
-            else:
-                e["mirror"] = True
+            d = (mod // 2 - d) % mod
+        name = e["name"]
+        if mirrored:
+            if name in _SPLITTER_ENTITIES:
+                for k in ("input_priority", "output_priority"):
+                    if k in e:
+                        e[k] = _swap_lr(e[k])
+            elif name == "storage-tank":
+                # storage-tank is 2-way L-shaped (north/east); mirroring flips its orientation
+                d = (d + step) % (2 * step)
+            elif name in _MIRRORABLE_ENTITIES or e.get("mirror"):
+                if e.get("mirror"):
+                    e.pop("mirror")
+                else:
+                    e["mirror"] = True
         e["position"] = {"x": x, "y": y}
         if d:
             e["direction"] = d
         else:
             e.pop("direction", None)
-    for t in bp.get("tiles") or []:
+
+    for t in tiles:
         # tiles are addressed by their top-left corner -> rotate the tile center
         cx, cy = t["position"]["x"] + 0.5, t["position"]["y"] + 0.5
         nx, ny = rot(cx, cy)
         t["position"] = {"x": int(math.floor(nx - 0.5 + 1e-6)), "y": int(math.floor(ny - 0.5 + 1e-6))}
+
+    if "snap-to-grid" in bp and q % 2 == 1:
+        stg = bp["snap-to-grid"]
+        stg["x"], stg["y"] = stg["y"], stg["x"]
+
     # recentre around the origin so the blueprint stays grid aligned
-    ents = bp.get("entities") or []
-    if ents and offset == (0, 0):
-        bb = bounding_box(ents, bp.get("tiles"), sizes)
+    if (ents or tiles) and offset == (0, 0):
+        bb = bounding_box(ents, tiles, sizes, v1=v1)
         if bb:
             dx, dy = -math.floor(bb["left"]), -math.floor(bb["top"])
+            if has_rails:
+                # rails sit on a 2x2 grid: keep translation even
+                dx -= dx % 2
+                dy -= dy % 2
             for e in ents:
                 e["position"]["x"] += dx
                 e["position"]["y"] += dy
-            for t in bp.get("tiles") or []:
+            for t in tiles:
                 t["position"]["x"] += dx
                 t["position"]["y"] += dy
+            if "position-relative-to-grid" in bp:
+                prg = bp["position-relative-to-grid"]
+                nx, ny = rot(prg["x"], prg["y"])
+                prg["x"] = int(round(nx)) + dx
+                prg["y"] = int(round(ny)) + dy
     return obj
 
 
@@ -471,9 +592,10 @@ def ascii_preview(obj: dict[str, Any], *, max_size: int = 120,
     if kind_of(obj) != "blueprint":
         raise BlueprintError("ascii preview only supports single blueprints")
     bp = obj["blueprint"]
+    v1 = _is_v1(bp)
     ents = bp.get("entities") or []
     tiles = bp.get("tiles") or []
-    bb = bounding_box(ents, tiles, sizes)
+    bb = bounding_box(ents, tiles, sizes, v1=v1)
     if not bb:
         return "(empty)"
     left, top = math.floor(bb["left"]), math.floor(bb["top"])
@@ -488,7 +610,8 @@ def ascii_preview(obj: dict[str, Any], *, max_size: int = 120,
             grid[y][x] = ","
     symbols: dict[str, str] = {}
     pool = iter("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789#$%&*+=?@")
-    arrows = {0: "^", 4: ">", 8: "v", 12: "<"}
+    arrows = {0: "^", 2: ">", 4: "v", 6: "<"} if v1 else {0: "^", 4: ">", 8: "v", 12: "<"}
+    ew_dirs = (2, 6) if v1 else (4, 12)
     belt_like = ("transport-belt", "inserter")
     for e in sorted(ents, key=lambda e: -(entity_size(e["name"], sizes)[0] * entity_size(e["name"], sizes)[1])):
         name = e["name"]
@@ -503,7 +626,7 @@ def ascii_preview(obj: dict[str, Any], *, max_size: int = 120,
                     symbols[name] = "?"
             sym = symbols[name]
         ew, eh = entity_size(name, sizes)
-        if e.get("direction", 0) in (4, 12):
+        if e.get("direction", 0) in ew_dirs:
             ew, eh = eh, ew
         x0 = math.floor(e["position"]["x"] - ew / 2 + 1e-6) - left
         y0 = math.floor(e["position"]["y"] - eh / 2 + 1e-6) - top

@@ -7,7 +7,7 @@ for id, m in pairs(storage.models or {}) do
   if m.share and m.share > 0 then e.share = m.share end
   local names = {}
   for _, c in pairs(HM.sorted_children(root)) do names[#names + 1] = (c.class == "Block" and "[block] " or "") .. tostring(c.name) end
-  e.children = names
+  e.children = MCP.arr(names)
   e.blocks = table_size(m.blocks or {})
   e.products = HM.elements(root.products)
   e.ingredients = HM.elements(root.ingredients)
@@ -17,4 +17,4 @@ for id, m in pairs(storage.models or {}) do
   if args.owner == nil or args.owner == m.owner then out[#out + 1] = e end
 end
 table.sort(out, function(a, b) return (a.index or 0) < (b.index or 0) end)
-return { helmod_version = script.active_mods["helmod"], count = #out, models = out, note = "amounts are per model time unit (time=1: per second, 60: per minute, 3600: per hour)" }
+return { helmod_version = script.active_mods["helmod"], count = #out, models = MCP.arr(out), note = "amounts are per model time unit (time=1: per second, 60: per minute, 3600: per hour)" }

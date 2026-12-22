@@ -6,19 +6,20 @@ local HM = {}
 HM.prev_player = Player.native()
 -- Helmod resolves "the current player" through Player.native(); make it point at
 -- the requested (or first) player, or at a stand-in admin when no player exists
--- (e.g. a fresh dedicated server). Restored by HM.done().
+-- (e.g. a fresh dedicated server). Restored by HM.run().
 function HM.use_player(args)
   local pl = MCP.player(args, true)
   if args.player ~= nil and not pl then MCP.err("unknown player: " .. tostring(args.player)) end
   -- a disconnected player (or one without character) cannot serve Helmod's player
-  -- queries (e.g. character crafting speed) -> use a stand-in that keeps the owner name
+  -- queries (e.g. character crafting speed) -> use a stand-in that keeps owner & force
   if pl and pl.connected and pl.character then
     Player.set(pl)
     return pl.name
   end
   local owner = (pl and pl.name) or args.owner or "admin"
+  local force = (args.force and MCP.force(args)) or (pl and pl.force) or MCP.force(args)
   Player.set({ name = owner, index = 0, admin = true, valid = true, connected = false,
-    force = game.forces[args.force or "player"], mod_settings = {}, character_crafting_speed_modifier = 0,
+    force = force, mod_settings = {}, character_crafting_speed_modifier = 0,
     print = function() end })
   return owner
 end
@@ -46,7 +47,7 @@ function HM.block(model, block_id)
   return b
 end
 -- element list (products/ingredients of blocks) as compact rows
-function HM.elements(t, time)
+function HM.elements(t)
   local out = {}
   for key, el in pairs(t or {}) do
     if math.abs(el.amount or el.count or 0) < 1e-9 and el.input == nil then goto continue end
@@ -59,11 +60,11 @@ function HM.elements(t, time)
     ::continue::
   end
   table.sort(out, function(a, b) return (a.amount or 0) > (b.amount or 0) end)
-  return out
+  return MCP.arr(out)
 end
 function HM.factory(f)
   if not f then return nil end
-  local r = { name = f.name, quality = f.quality, count = MCP.round(f.count, 3), speed = MCP.round(f.speed, 4), energy_total_w = MCP.round(f.energy_total, 0) }
+  local r = { name = f.name, quality = (f.quality and f.quality ~= "normal") and f.quality or nil, count = MCP.round(f.count, 3), speed = MCP.round(f.speed, 4), energy_total_w = MCP.round(f.energy_total, 0) }
   if f.effects then
     local eff = {}
     for k, v in pairs(f.effects) do if type(v) == "number" and math.abs(v) > 1e-9 then eff[k] = MCP.round(v, 4) end end
@@ -71,12 +72,19 @@ function HM.factory(f)
   end
   if f.limit and f.limit > 0 then r.limit = f.limit end
   if f.input then r.forced_count = f.input end
-  if f.fuel then r.fuel = type(f.fuel) == "table" and f.fuel.name or f.fuel end
+  if f.fuel then
+    r.fuel = type(f.fuel) == "table" and f.fuel.name or f.fuel
+    if f.fuel_quality and f.fuel_quality ~= "normal" then r.fuel_quality = f.fuel_quality end
+  end
   local mods = {}
-  for _, m in pairs(f.modules or {}) do mods[#mods + 1] = { name = m.name, quality = m.quality, amount = m.amount } end
+  for _, m in pairs(f.modules or {}) do
+    mods[#mods + 1] = { name = m.name, quality = (m.quality and m.quality ~= "normal") and m.quality or nil, amount = m.amount }
+  end
   if #mods > 0 then r.modules = mods end
   local prio = {}
-  for _, m in pairs(f.module_priority or f.module_priorities or {}) do prio[#prio + 1] = { name = m.name, quality = m.quality, value = m.value } end
+  for _, m in pairs(f.module_priority or f.module_priorities or {}) do
+    prio[#prio + 1] = { name = m.name, quality = (m.quality and m.quality ~= "normal") and m.quality or nil, amount = m.amount or m.value }
+  end
   if #prio > 0 then r.module_priority = prio end
   return r
 end
@@ -86,10 +94,33 @@ function HM.sorted_children(block)
   table.sort(list, function(a, b) return (a.index or 0) < (b.index or 0) end)
   return list
 end
+-- Compute per-recipe products/ingredients directly inside __helmod__ (no remote.call/deepcopy)
+local function recipe_flows(c)
+  local prods, ings = {}, {}
+  local ok = pcall(function()
+    local rp = RecipePrototype(c)
+    for _, lp in pairs(rp:getQualityProducts(c) or {}) do
+      local pp = Product(lp)
+      local row = { name = lp.name, type = lp.type, amount = MCP.round(pp:countProduct(c), 4) }
+      if lp.quality and lp.quality ~= "normal" then row.quality = lp.quality end
+      if lp.temperature then row.temperature = lp.temperature end
+      prods[#prods + 1] = row
+    end
+    for _, li in pairs(rp:getQualityIngredients(c) or {}) do
+      local ip = Product(li)
+      local row = { name = li.name, type = li.type, amount = MCP.round(ip:countIngredient(c), 4) }
+      if li.quality and li.quality ~= "normal" then row.quality = li.quality end
+      if li.temperature then row.temperature = li.temperature end
+      ings[#ings + 1] = row
+    end
+  end)
+  if ok then return MCP.arr(prods), MCP.arr(ings) end
+  return nil, nil
+end
 function HM.child(c, depth, opts)
   local e = { class = c.class, id = c.id, name = c.name, type = c.type, index = c.index }
   if c.class == "Recipe" then
-    e.quality = c.quality
+    if c.quality and c.quality ~= "normal" then e.quality = c.quality end
     e.count = MCP.round(c.count, 4)
     e.production = c.production
     e.time = c.time
@@ -104,16 +135,8 @@ function HM.child(c, depth, opts)
     e.power_w = MCP.round(c.power or c.energy_total, 0)
     e.pollution = MCP.round(c.pollution, 4)
     if opts.with_flows then
-      local ok, rr = pcall(function() return remote.call("helmod_interface", "get_recipe", table.deepcopy(c)) end)
-      if ok and rr then
-        local function flows(list)
-          local o = {}
-          for _, p in pairs(list or {}) do o[#o + 1] = { name = p.name, type = p.type, amount = MCP.round(p.count or p.amount, 4) } end
-          return o
-        end
-        e.products = flows(rr.products)
-        e.ingredients = flows(rr.ingredients)
-      end
+      local pr, ig = recipe_flows(c)
+      if pr then e.products = pr e.ingredients = ig end
     end
   else
     e.count = MCP.round(c.count, 4)
@@ -121,13 +144,15 @@ function HM.child(c, depth, opts)
     e.pollution = MCP.round(c.pollution, 4)
     e.by_product = c.by_product ~= false
     e.by_factory = c.by_factory == true
+    e.by_limit = c.by_limit == true or nil
+    e.solver = c.solver == true or nil
     e.unlinked = c.unlinked == true
     e.products = HM.elements(c.products)
     e.ingredients = HM.elements(c.ingredients)
     if depth > 0 then
       local ch = {}
       for _, cc in pairs(HM.sorted_children(c)) do ch[#ch + 1] = HM.child(cc, depth - 1, opts) end
-      e.children = ch
+      e.children = MCP.arr(ch)
     else
       e.children_count = table_size(c.children or {})
     end
