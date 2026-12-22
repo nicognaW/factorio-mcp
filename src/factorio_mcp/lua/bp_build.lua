@@ -1,0 +1,74 @@
+--#include _bp_records
+-- bp_build: place a blueprint (string or library record) on the map as ghosts (optionally revive them)
+local surface = MCP.surface(args)
+local force = MCP.force(args)
+local pos = args.position or { x = args.x or 0, y = args.y or 0 }
+local dir = args.direction
+if type(dir) == "string" then dir = defines.direction[dir] end
+local modes = defines.build_mode
+local mode = modes[args.build_mode or "forced"] or modes.forced
+local by_player = nil
+if args.by_player then by_player = MCP.player({ player = args.by_player }) end
+local inv = game.create_inventory(1)
+local ok, res = pcall(function()
+  local bp
+  local import_code
+  if args.path then
+    bp = resolve(args)
+  else
+    local text = args.text or (args.upload_key and MCP.take_upload(args.upload_key))
+    if not text then MCP.err("blueprint text missing") end
+    import_code = inv[1].import_stack(text)
+    if import_code == 1 then MCP.err("blueprint string import failed") end
+    bp = inv[1]
+  end
+  -- descend into books
+  local depth = 0
+  while bp.type == "blueprint-book" or (bp.is_blueprint_book) do
+    depth = depth + 1
+    if depth > 10 then MCP.err("book nesting too deep") end
+    local idx = (args.book_index and args.book_index[depth])
+    if bp.object_name == "LuaRecord" then
+      if not idx then
+        local who = by_player or MCP.player({}, true)
+        if who then pcall(function() idx = bp.get_active_index(who) end) end
+      end
+      if not idx then for k, _ in pairs(bp.contents) do if not idx or k < idx then idx = k end end end
+      bp = idx and bp.contents[idx]
+    else
+      local binv = bp.get_inventory(defines.inventory.item_main)
+      idx = idx or bp.active_index or 1
+      bp = binv[idx]
+    end
+    if not bp then MCP.err("no blueprint at book index " .. tostring(idx)) end
+  end
+  local is_bp = (bp.object_name == "LuaRecord" and bp.type == "blueprint") or (bp.object_name ~= "LuaRecord" and bp.is_blueprint)
+  if not is_bp then MCP.err("selected item is not a blueprint") end
+  if not bp.is_blueprint_setup() then MCP.err("blueprint is empty") end
+  local expected = bp.get_blueprint_entity_count()
+  local ghosts = bp.build_blueprint({ surface = surface, force = force, position = pos, direction = dir, build_mode = mode, skip_fog_of_war = args.skip_fog_of_war ~= false, by_player = by_player, raise_built = args.raise_built == true })
+  local counts, revived, failed, placed_entities = {}, 0, 0, 0
+  local minx, miny, maxx, maxy
+  for _, g in pairs(ghosts) do
+    if g.valid then
+      local n = g.type == "entity-ghost" and g.ghost_name or (g.type == "tile-ghost" and ("tile:" .. g.ghost_name)) or g.name
+      counts[n] = (counts[n] or 0) + 1
+      if g.type ~= "tile-ghost" then placed_entities = placed_entities + 1 end
+      local p = g.position
+      minx = math.min(minx or p.x, p.x) miny = math.min(miny or p.y, p.y)
+      maxx = math.max(maxx or p.x, p.x) maxy = math.max(maxy or p.y, p.y)
+    end
+  end
+  if args.revive then
+    for _, g in pairs(ghosts) do
+      if g.valid and (g.type == "entity-ghost" or g.type == "tile-ghost") then
+        local okr, a = pcall(function() return g.revive({ raise_revive = args.raise_built == true }) end)
+        if okr and a then revived = revived + 1 else failed = failed + 1 end
+      end
+    end
+  end
+  return { surface = surface.name, force = force.name, position = MCP.P(pos), ghosts_created = #ghosts, by_name = counts, revived = args.revive and revived or nil, revive_failed = (args.revive and failed > 0) and failed or nil, import_code = import_code, blueprint_entities = expected, not_placed = (expected > placed_entities) and (expected - placed_entities) or nil, extent = minx and { left_top = { x = minx, y = miny }, right_bottom = { x = maxx, y = maxy } } or nil, note = (expected > placed_entities) and "some entities were not placed (blocked by existing entities/water or out of bounds) - check render_map, move, or use build_mode='superforced'" or nil }
+end)
+inv.destroy()
+if not ok then error(res, 0) end
+return res

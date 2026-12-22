@@ -1,0 +1,43 @@
+# Local Factorio headless server for developing / testing factorio-mcp.
+#   docker compose -f dev/docker-compose.yml up -d --build
+# RCON: 127.0.0.1:27115  password: factorio-mcp-dev
+services:
+  factorio:
+    build:
+      context: ..
+      dockerfile: dev/Dockerfile
+    container_name: factorio-mcp-dev
+    platform: linux/amd64
+    ports:
+      - "127.0.0.1:27115:27015/tcp"
+      - "127.0.0.1:34297:34197/udp"
+    volumes:
+      - ./data/saves:/factorio/saves
+      - ./mods:/factorio/mods
+      - ./data/script-output:/factorio/script-output
+      - ./server-settings.json:/factorio/server-settings.json:ro
+      - ./entrypoint.sh:/entrypoint.sh:ro
+    environment:
+      RCON_PASSWORD: factorio-mcp-dev
+    restart: "no"
+
+  # Same server with the Space Age expansion enabled (multi-surface, quality):
+  #   docker compose -f dev/docker-compose.yml --profile space-age up -d
+  # RCON: 127.0.0.1:27116
+  factorio-sa:
+    profiles: ["space-age"]
+    build:
+      context: ..
+      dockerfile: dev/Dockerfile
+    container_name: factorio-mcp-dev-sa
+    platform: linux/amd64
+    ports:
+      - "127.0.0.1:27116:27015/tcp"
+    volumes:
+      - ./data-sa/saves:/factorio/saves
+      - ./mods-sa:/factorio/mods
+      - ./server-settings.json:/factorio/server-settings.json:ro
+      - ./entrypoint.sh:/entrypoint.sh:ro
+    environment:
+      RCON_PASSWORD: factorio-mcp-dev
+    restart: "no"

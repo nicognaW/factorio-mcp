@@ -1,0 +1,201 @@
+# factorio-mcp
+
+An MCP (Model Context Protocol) server for **Factorio 2.x** (tested on 2.1.28, with and without Space Age). An AI assistant can use it to:
+
+- **Read the map**: surfaces, players, entity search and deep inspection, ore patches, an ASCII map renderer, production / power / research / train / logistic statistics, and prototype and recipe lookup.
+- **Work with blueprints**: decode, encode and create blueprints offline; capture an area of the live map; build blueprints as ghosts (or instantly); read and export the **in-game blueprint library** (game shelf + a player's personal shelf); read what a player is holding; hand a blueprint to a player; and keep a **local file-based blueprint library**.
+- **Access other mods**, mainly **Helmod**: list, read, create and edit Helmod production models (recipes, objectives, machines, modules, beacons, automatic recipe chains, export/import). Any mod works the same way: read its `storage`, call its remote interfaces, or run Lua inside its Lua state.
+
+> **Nothing has to be installed in the game.** The server connects over RCON and runs small, self-contained `/sc` Lua snippets. It reaches other mods with Factorio's `/sc __modname__ <lua>` feature, which runs code inside that mod's Lua state with full access to its data. No helper mod is needed, so your save's mod list stays unchanged.
+
+中文简介：Factorio 2.x 的 MCP 服务器，覆盖三块需求：
+- 地图数据读取：实体、矿区、ASCII 地图、产量/电力/科研/火车/物流统计。
+- 蓝图：游戏内蓝图库读取与导出、从地图截取蓝图、离线创建/编解码/旋转、放置为虚影，外加本地蓝图库。
+- 访问其它 mod：主要是 Helmod，可读取、创建、编辑规划模型，也能自动补全配方链。
+
+通过 RCON 连接，游戏里不需要装任何 mod。
+
+## How it works
+
+```mermaid
+flowchart LR
+  A["AI client (Claude, Cursor, ...)"] -- MCP stdio/http --> S["factorio-mcp (Python)"]
+  S -- "RCON: /sc lua" --> F["Factorio (headless server or client hosting MP)"]
+  S -- "RCON: /sc __helmod__ lua" --> H["Helmod Lua state (storage.models, ModelBuilder, ModelCompute)"]
+  S -- files --> L["local blueprint library (~/.factorio-mcp/blueprints)"]
+```
+
+- Every call is one stateless `/sc` command. Snippets only use `local`s and never define globals, so they are deterministic and safe in multiplayer. The JSON result comes back through `rcon.print(helpers.table_to_json(...))`.
+- Arguments are embedded as JSON (Lua long strings), so blueprint strings of several MB work. Payloads above 4 MB are uploaded in chunks.
+- Factorio swallows the first Lua command on a save with "Using Lua console commands will disable achievements, please repeat". The server detects this and repeats the command automatically.
+
+> [!WARNING]
+> Lua console commands disable achievements for that save, the same as typing `/c` yourself.
+
+## Setup
+
+### 1. Give Factorio an RCON port
+
+**Dedicated / headless server:** add the RCON flags to the start command.
+
+```sh
+factorio --start-server my-save.zip --rcon-port 27015 --rcon-password 'secret'
+```
+
+**Your normal game client (single-player style):**
+1. Edit `config.ini` in the [user data directory](https://wiki.factorio.com/Application_directory#User_data_directory), section `[other]`:
+   ```ini
+   local-rcon-socket=127.0.0.1:27015
+   local-rcon-password=secret
+   ```
+2. Load your save with **Multiplayer → Host saved game**. You can keep it private.
+
+Plain single-player games have no RCON.
+
+### 2. Install and register the MCP server
+
+Requires Python ≥ 3.12 and [uv](https://docs.astral.sh/uv/).
+
+```sh
+git clone <this repo> factorio-mcp && cd factorio-mcp && uv sync
+```
+
+Claude Code:
+
+```sh
+claude mcp add factorio -e FACTORIO_RCON_HOST=127.0.0.1 -e FACTORIO_RCON_PORT=27015 \
+  -e FACTORIO_RCON_PASSWORD=secret -- uv --directory /path/to/factorio-mcp run factorio-mcp
+```
+
+Generic `mcp.json` (Claude Desktop, Cursor, ...):
+
+```json
+{
+  "mcpServers": {
+    "factorio": {
+      "command": "uv",
+      "args": ["--directory", "/path/to/factorio-mcp", "run", "factorio-mcp"],
+      "env": {
+        "FACTORIO_RCON_HOST": "127.0.0.1",
+        "FACTORIO_RCON_PORT": "27015",
+        "FACTORIO_RCON_PASSWORD": "secret"
+      }
+    }
+  }
+}
+```
+
+| env var / flag | default | meaning |
+|---|---|---|
+| `FACTORIO_RCON_HOST` / `--host` | `127.0.0.1` | RCON host |
+| `FACTORIO_RCON_PORT` / `--port` | `27015` | RCON port |
+| `FACTORIO_RCON_PASSWORD` / `--password` | – | RCON password. Without it, only the offline blueprint and library tools work. |
+| `FACTORIO_MCP_READ_ONLY=1` / `--read-only` | off | Leaves out every tool that can change the game: `run_lua`, building, Helmod edits, remote calls, giving blueprints. |
+| `FACTORIO_MCP_LIBRARY` / `--library` | `~/.factorio-mcp/blueprints` | local blueprint library folder |
+| `FACTORIO_RCON_TIMEOUT` / `--timeout` | `30` | seconds per command |
+| `--transport` | `stdio` | or `streamable-http` (`--http-host`, `--http-port`) |
+
+## Tools (45)
+
+Tools marked ✏️ can change the game. They are not registered in read-only mode.
+
+### Game and map data
+| tool | what it does |
+|---|---|
+| `factorio_status` | version, tick, mods, players, surfaces, forces, research, remote interfaces |
+| `list_surfaces` | planets and platforms, daytime, seed, map size, pollution, optional chunk and entity counts |
+| `list_players` | position, surface, controller, selection, cursor, inventory |
+| `find_entities` | filtered search (area/position+radius, name, type, force) with total count |
+| `count_entities` | counts by name and type in an area or on a whole surface (ghosts included) |
+| `inspect_entity` | status, recipe and progress, inventories, fluids, energy, fuel, modules, wires and signals, train, inserter targets |
+| `find_resources` | resource totals plus clustered ore patches (amount, center, bounding box) |
+| `render_map` | ASCII map with legend (letters = buildings, arrows = belt/inserter facing, lowercase = ores, `~` = water) |
+| `production_stats` | items and fluids produced and consumed per minute over a chosen window, totals, kills, pollution |
+| `power_networks` | per-network production and consumption in watts by entity type, accumulators |
+| `research_status` | current research, queue, researchable technologies, or one technology's details |
+| `trains` | stops (limit, count) and trains (state, schedule, cargo) |
+| `logistic_networks` | robots, roboports, stored items |
+| `search_prototypes` | internal names of items, recipes, entities, technologies… with details (works with any mod set) |
+| `recipe_info` | recipe details, machines that can craft it, unlocking technology, `produced_by` / `used_by` |
+
+### Blueprints
+| tool | what it does |
+|---|---|
+| `blueprint_decode` | summary (counts, size, approximate bill of materials, recipes, book tree), ASCII preview, full JSON, or one child of a book |
+| `blueprint_encode` | JSON → exchange string |
+| `blueprint_create` | build a blueprint from a compact entity list. Tile coordinates, overlap check; uses the game for modded entity sizes when connected; optional in-game validation |
+| `blueprint_transform` | rotate or mirror |
+| `blueprint_book_create` | bundle blueprints (or `lib:` paths) into a book |
+| `blueprint_validate` | import into the live game (nothing placed): unknown prototypes, real cost to build |
+| `blueprint_capture` | blueprint an area of the live map |
+| ✏️ `blueprint_build` | place a blueprint string, library entry or in-game library record as ghosts. Normal, forced or superforced mode, rotation, book slot, optional instant build (`revive`). Reports entities that could not be placed |
+| `game_blueprint_library` | list the in-game library (game shelf or a player's "My blueprints") |
+| `game_blueprint_export` | export a library record as a string, optionally save it locally |
+| `player_blueprint` | export what a player holds (item or library record) |
+| ✏️ `give_blueprint_to_player` | put a blueprint into a player's cursor so they can press **Add to library** |
+| `library_list` / `library_get` / `library_save` / `library_delete` | local file library: one `.txt` exchange string per blueprint, folders allowed, git-friendly |
+
+> [!NOTE]
+> The Factorio API lets scripts read and edit existing blueprint library records but not create new ones. New blueprints therefore reach a player's library through `give_blueprint_to_player` (the player presses "Add to library") or through the local file library.
+
+### Mods (generic)
+| tool | what it does |
+|---|---|
+| `list_mods` | active mods, every remote interface with its function names, optionally mod settings |
+| ✏️ `call_remote_interface` | `remote.call(interface, function, ...)` |
+| `read_mod_storage` | read any mod's `storage` (or the scenario's via `mod="level"`) by key path, with `keys_only` exploration |
+| ✏️ `run_lua` | run arbitrary Lua, optionally inside a mod's state (`mod="helmod"`). Prelude helpers are available as `MCP.*` |
+
+### Helmod
+| tool | what it does |
+|---|---|
+| `helmod_list_models` | models (sheets): owner, time unit, recipes and blocks, final products and inputs with rates, power, building count |
+| `helmod_get_model` | full tree: blocks → recipes → machine count, modules, beacons, per-recipe rates, power, pollution, building summary |
+| ✏️ `helmod_create_model` | new model with recipes and a production target. It appears in the owner's Helmod GUI. |
+| ✏️ `helmod_add_recipe` | add a recipe (or a mining/pumping/energy "recipe") to a block, optionally as a new sub-block, with machine and modules |
+| ✏️ `helmod_set_objective` | set or clear a block's target amount |
+| ✏️ `helmod_configure_recipe` | machine, quality, fuel, modules, fixed or limited machine count, beacons |
+| ✏️ `helmod_build_chain` | automatically add producer recipes for every missing ingredient until only raw or excluded items are left (like clicking each ingredient in Helmod) |
+| ✏️ `helmod_modify` | change time unit, remove a recipe or block, delete a model, change block options, recompute |
+| `helmod_export_model` / ✏️ `helmod_import_model` | Helmod's own share strings |
+
+Helmod's internal API needs a "current player". The server uses the requested player, or the first connected one. On a dedicated server with nobody online it uses a stand-in admin, so models are created with owner `admin`; admins see them in the Helmod GUI. Helmod's own state is restored after every call.
+
+## Example prompts
+
+- "What's my iron plate production per minute and which assemblers are starved of input?"
+- "Show me the area around the main bus as a map and suggest where a 12-furnace steel line fits."
+- "Make a blueprint of my red circuit build, rotate it 90°, save it as `circuits/red-v2` and stamp it 30 tiles east."
+- "In Helmod, plan 2 blue circuits/s with assembling machine 3 + 4 productivity modules, treat plates as inputs, and tell me how many machines and how much power I need."
+- "Export the 'Rail world' book from the game blueprint library into my local library."
+
+## Development
+
+```sh
+uv sync
+uv run pytest                         # offline unit tests (codec, library, RCON/runtime with a fake server)
+
+# real end-to-end tests: Factorio 2.1 headless + Helmod in Docker
+curl -L -o vendor/factorio-headless.tar.xz https://factorio.com/get-download/stable/headless/linux64
+git clone --depth 1 --branch 2.4.3 https://github.com/Helfima/helmod vendor/helmod-src
+cp -R vendor/helmod-src/src dev/mods/helmod_2.4.3
+docker compose -f dev/docker-compose.yml up -d --build      # RCON 127.0.0.1:27115, password factorio-mcp-dev
+FACTORIO_TEST_RCON=127.0.0.1:27115:factorio-mcp-dev uv run pytest tests/test_integration.py -v
+# Space Age variant (RCON :27116): docker compose -f dev/docker-compose.yml --profile space-age up -d
+```
+
+Layout:
+
+```
+src/factorio_mcp/
+  server.py      MCP tool definitions (mcp>=2 MCPServer)
+  rcon.py        asyncio Source-RCON client
+  runtime.py     builds /sc commands, JSON envelope, retries, chunked uploads
+  blueprint.py   offline codec, summaries, builder, transforms, ASCII preview
+  library.py     local file library
+  lua/*.lua      the in-game snippets (_prelude, _helmod and _bp_records are shared includes)
+tests/           unit tests + end-to-end tests (fixtures/setup_base.lua builds a test base)
+dev/             Dockerfile / compose for a local headless test server
+```
+
+To add a capability, write `lua/<name>.lua` (a function body that gets `args` and returns a table) and expose it in `server.py` with `await self._snip("<name>", {...}, mod=...)`.

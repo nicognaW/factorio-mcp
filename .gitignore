@@ -1,0 +1,20 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# local dev artefacts
+vendor/
+scratch/
+dev/data/
+dev/data-sa/
+dev/mods/helmod_*/
+dev/mods-sa/helmod_*/
+.pytest_cache/
+dev/mods*/mod-settings.dat

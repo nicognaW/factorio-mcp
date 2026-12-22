@@ -1,0 +1,29 @@
+[project]
+name = "factorio-mcp"
+version = "0.1.0"
+description = "MCP server for Factorio: live map data, blueprints (library, capture, create, build) and mod access incl. Helmod - over RCON, no game mod required"
+readme = "README.md"
+authors = [
+    { name = "nk", email = "nk@mercallure.com" }
+]
+requires-python = ">=3.12"
+license = "MIT"
+keywords = ["factorio", "mcp", "helmod", "blueprint", "rcon"]
+dependencies = [
+    "mcp>=1.20",
+]
+
+[project.scripts]
+factorio-mcp = "factorio_mcp:main"
+
+[build-system]
+requires = ["uv_build>=0.13.7,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
