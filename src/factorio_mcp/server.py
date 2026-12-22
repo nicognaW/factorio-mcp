@@ -68,6 +68,7 @@ class FactorioMCP:
         self.library = Library(library_root)
         self.mcp = MCPServer(name="factorio", instructions=INSTRUCTIONS, version=_version())
         self._register()
+        self._register_prompts()
 
     # ------------------------------------------------------------ plumbing
     def _need_game(self) -> Factorio:
@@ -130,6 +131,40 @@ class FactorioMCP:
 
         return deco
 
+    def _register_prompts(self) -> None:
+        @self.mcp.prompt(title="Factory overview")
+        def factory_overview(surface: str = "nauvis") -> str:
+            """Survey the factory: status, production, power, research and bottlenecks."""
+            return (
+                f"Give me an overview of my Factorio factory on surface '{surface}'. Use factorio_status, "
+                "production_stats (one_hour window, sort by produced and by consumed), power_networks, research_status, "
+                "logistic_networks and find_entities(type='assembling-machine'/'furnace'/'mining-drill', details=true) to find "
+                "machines that are not 'working' (no ingredients, output full, no power...). Summarize the main production rates, "
+                "power headroom, research progress and the top bottlenecks with concrete suggestions."
+            )
+
+        @self.mcp.prompt(title="Plan with Helmod")
+        def helmod_plan(product: str, rate: str, inputs: str = "iron-plate, copper-plate") -> str:
+            """Plan a production line in Helmod and report machines, power and raw inputs."""
+            return (
+                f"Plan production of {product} at {rate} using Helmod. Steps: helmod_create_model with the recipe that makes "
+                f"{product} and the objective (choose the time unit that matches the rate), then helmod_build_chain with "
+                f"exclude=[{inputs}] so those stay external inputs, optionally helmod_configure_recipe(recipe_id='all', ...) "
+                "for machine tiers/modules, then helmod_get_model. Report the machine counts per recipe (rounded up), total "
+                "power, and the required input rates. The model will show up in the player's Helmod GUI."
+            )
+
+        @self.mcp.prompt(title="Design and place a blueprint")
+        def blueprint_design(description: str, near_x: float = 0, near_y: float = 0) -> str:
+            """Design a blueprint from a description, check it, and place it near a position."""
+            return (
+                f"Design a Factorio blueprint: {description}. Look up exact prototype names with search_prototypes/recipe_info, "
+                "lay it out with blueprint_create (position_mode='tile', directions north/east/south/west) and check the ASCII "
+                "preview, validate it with validate_in_game=true. Then render_map around "
+                f"({near_x}, {near_y}) to find free space and place it with blueprint_build (ghosts, build_mode='forced'). "
+                "Report the blueprint string and where it was placed; save it to the local library if it is reusable."
+            )
+
     def run(self, transport: str = "stdio", **kw: Any) -> None:
         self.mcp.run(transport, **kw)  # type: ignore[arg-type]
 
@@ -141,7 +176,7 @@ class FactorioMCP:
         Player = Annotated[str | None, Field(description="player name or index (default: first connected player)")]
         Pos = Annotated[dict[str, float] | None, Field(description="center position {x, y} (default: player position or 0,0)")]
         Radius = Annotated[float | None, Field(description="half size of the square area around position, in tiles")]
-        Area = Annotated[dict[str, Any] | None, Field(description="explicit area {left_top:{x,y}, right_bottom:{x,y}}; overrides position/radius")]
+        Area = Annotated[dict[str, Any] | list[Any] | None, Field(description="explicit area {left_top:{x,y}, right_bottom:{x,y}} or [[x1,y1],[x2,y2]]; overrides position/radius")]
 
         # ============================================================ meta
         @T(title="Game status")

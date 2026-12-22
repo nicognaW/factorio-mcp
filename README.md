@@ -172,6 +172,25 @@ Changes are written straight into Helmod's data. If the Helmod window is already
 
 Helmod's internal API needs a "current player". The server uses the requested player, or the first connected one. On a dedicated server with nobody online it uses a stand-in admin, so models are created with owner `admin`; admins see them in the Helmod GUI. Helmod's own state is restored after every call.
 
+## MCP prompts
+
+`factory_overview`, `helmod_plan(product, rate, inputs)` and `blueprint_design(description, near_x, near_y)` are ready-made workflows for clients that support MCP prompts.
+
+## 中文快速上手
+
+1. **让游戏开 RCON**
+   - 专用服务器：启动参数加 `--rcon-port 27015 --rcon-password 密码`。
+   - 自己的客户端：在 `config.ini` 的 `[other]` 段写 `local-rcon-socket=127.0.0.1:27015` 和 `local-rcon-password=密码`，再用「多人游戏 → 创建存档游戏」打开存档。纯单机模式没有 RCON。
+2. **注册 MCP**：`uv sync`，然后按上面的 `claude mcp add ...` 或 `mcp.json` 配好 `FACTORIO_RCON_*` 环境变量。
+3. **常用说法**
+   - 「看看我铁板每分钟产量，哪些组装机缺料」：调用 `production_stats` 和 `find_entities(details)`。
+   - 「把 (0,0) 附近 20 格画成地图」：调用 `render_map`。
+   - 「把这片区域做成蓝图，存到本地库 `circuits/green`，再往东 30 格放一份」：依次调用 `blueprint_capture`、`library_save`、`blueprint_build`。
+   - 「用 Helmod 规划每秒 2 个蓝板，板材当输入，全部换 3 级组装机 + 3 级产能插件」：依次调用 `helmod_create_model`、`helmod_build_chain`、`helmod_configure_recipe(recipe_id="all")`。
+   - 「列出游戏蓝图库，导出第 3 本书到本地」：调用 `game_blueprint_library` 和 `game_blueprint_export`。
+4. **只读模式**：设 `FACTORIO_MCP_READ_ONLY=1`，所有会改动游戏的工具都不会注册。
+5. **注意**：Lua 控制台命令会让这个存档不能再拿成就。Helmod 里的改动要重新打开 Helmod 窗口才看得到。
+
 ## Example prompts
 
 - "What's my iron plate production per minute and which assemblers are starved of input?"
