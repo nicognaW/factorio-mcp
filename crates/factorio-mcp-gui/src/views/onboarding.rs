@@ -141,20 +141,20 @@ fn step_welcome(_s: &AppState, k: &Kit) -> El {
         .child(feature_tile(
             k,
             "cap-map",
-            "实时地图与工厂数据",
-            "查询实体、矿脉分布、ASCII 地形图、生产/电力/物流统计、科研进度与列车调度，支持 Space Age 2.x 全部星球与太空平台。",
+            "已探索地图与工厂诊断",
+            "严格遵守战争迷雾：仅读取玩家已探索区块的实体、矿脉、ASCII 地形图、生产/电力/物流/电路/告警数据，绝不破雾偷图。",
         ))
         .child(feature_tile(
             k,
             "cap-bp",
-            "蓝图编解码与建造",
-            "离线解码/生成/旋转镜像蓝图与 ASCII 预览，访问游戏内蓝图库与本地蓝图库，捕获地图区域或放置虚影供机器人建造。",
+            "纯蓝图字符串设计与缺料对比",
+            "AI 离线生成、旋转镜像并输出蓝图交换字符串（0eNp...）与 ASCII 预览，支持对比物流库存缺料——由你亲自粘贴进游戏，绝不直接改图。",
         ))
         .child(feature_tile(
             k,
             "cap-mod",
-            "Helmod 与任意 Mod 联动",
-            "无需安装任何额外桥接 Mod！直接通过 Factorio 原生 /sc __helmod__ 读取/新建/自动补全 Helmod 产线，并调用任意 Mod 远程接口。",
+            "Helmod 产线规划与 Mod 只读",
+            "无需安装任何额外桥接 Mod！直接联动 Helmod 产线计算器，并支持只读查看已安装 Mod 状态，彻底屏蔽任意 Lua 执行等作弊口子。",
         ));
 
     col()
@@ -191,8 +191,8 @@ fn step_welcome(_s: &AppState, k: &Kit) -> El {
             "warn-ach",
             c.info.icon,
             c.info.bg,
-            "重要须知 ②：成就禁用提示与安全只读模式",
-            "首次执行 /sc Lua 指令会触发 Factorio 成就禁用确认（本工具会自动重发一次，建议先备份存档）。如果只希望 AI 读取数据、绝不修改游戏，可在第 4 步开启「只读模式」。",
+            "重要须知 ②：严格零作弊机制（永久禁用改图 / 瞬建 / 破雾 / Lua 控制台）",
+            "本工具已彻底移除所有作弊及疑似作弊能力：AI 不能直接放置蓝图、不能给物品、不能拆建、不能破除战争迷雾、不能执行任意 Lua。所有蓝图均输出蓝图字符串由你自行导入粘贴。如希望连 Helmod 计算表也不允许写入，可在第 4 步开启「纯只读模式」。",
         ))
 }
 
@@ -569,7 +569,7 @@ fn step_connect_ai(s: &AppState, k: &Kit) -> El {
                 .child(el().grow(1.0))
                 .child(
                     Switch::new(s.config.read_only)
-                        .label("只读安全模式（禁止 AI 拆建/改档）")
+                        .label("纯只读模式（连 Helmod 产线也禁止写入）")
                         .on_toggle(|st: &mut AppState| {
                             st.config.read_only = !st.config.read_only;
                             let _ = st.config.save();

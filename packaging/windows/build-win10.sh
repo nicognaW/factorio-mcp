@@ -41,17 +41,18 @@ Factorio MCP (Rust + Rune GUI) - Windows 10/11 x64 便携版
 包含文件：
 1. factorio-mcp-gui.exe  —— 图形界面（推荐双击启动）
    - 内置 5 步交互式新手引导（自动探测并一键写入 Factorio config.ini）
+   - 严格零作弊公平模式：遵守战争迷雾，禁止直接放蓝图/改图/瞬建/注入物品/任意 Lua
    - RCON 连接体检、Helmod 模组检测与排错提示
-   - 一键生成 Claude Desktop / Cursor / Claude Code 配置
-   - 50 个 MCP 工具交互式调试器 + Lua / Mod 实时控制台 (REPL)
-   - 离线蓝图解码、ASCII 布局预览、旋转镜像与本地蓝图库浏览
+   - 一键生成并自动写入 Claude Desktop / Cursor / Claude Code 配置
+   - 47 个零作弊 MCP 工具交互式调试器与工厂健康体检
+   - 离线蓝图解码、ASCII 布局预览、旋转镜像、物流缺料对比与本地蓝图库浏览
    - 内置 Streamable HTTP MCP 服务器与实时调用日志
 
 2. factorio-mcp.exe      —— 轻量级无头 MCP 服务端（供 AI 客户端 stdio 调用）
    - 启动耗时 < 5ms，零窗口闪烁，零 GPU 依赖
    - 自动读取 GUI 保存的配置，也支持环境变量与命令行参数：
      FACTORIO_RCON_HOST / FACTORIO_RCON_PORT / FACTORIO_RCON_PASSWORD
-     FACTORIO_MCP_READ_ONLY=true（只读安全模式）
+     FACTORIO_MCP_READ_ONLY=true（纯只读模式：连 Helmod 产线也禁止写入）
      FACTORIO_MCP_LIBRARY（本地蓝图库目录）
    - 快速命令行测试：
      factorio-mcp.exe --host 127.0.0.1 --port 27015 --password 你的密码 --test-rcon

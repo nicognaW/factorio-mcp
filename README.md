@@ -6,15 +6,17 @@ An MCP (Model Context Protocol) server for **Factorio 2.x** (tested on 2.1.28, w
 - **Work with blueprints**: decode, encode and create blueprints offline; capture an area of the live map; build blueprints as ghosts (or instantly); read and export the **in-game blueprint library** (game shelf + a player's personal shelf); read what a player is holding; hand a blueprint to a player; and keep a **local file-based blueprint library**.
 - **Access other mods**, mainly **Helmod**: list, read, create and edit Helmod production models (recipes, objectives, machines, modules, beacons, automatic recipe chains, export/import). Any mod works the same way: read its `storage`, call its remote interfaces, or run Lua inside its Lua state.
 
-> **Nothing has to be installed in the game.** The server connects over RCON and runs small, self-contained `/sc` Lua snippets. It reaches other mods with Factorio's `/sc __modname__ <lua>` feature, which runs code inside that mod's Lua state with full access to its data. No helper mod is needed, so your save's mod list stays unchanged.
+> **Strict Zero-Cheat / Fair-Play Design:**
+> - **No direct world editing or instant building**: AI cannot stamp blueprints, revive ghosts, deconstruct/upgrade entities, modify research, inject cursor items, or run arbitrary Lua.
+> - **Blueprints are output as exchange strings (`0...`)**: AI designs, transforms, validates prototypes in memory, checks logistic stock shortages, and outputs blueprint strings for **you** to copy and paste in-game.
+> - **Strict fog-of-war**: Unexplored chunks (`not is_chunk_charted`) and out-of-vision mobile enemies (`not is_chunk_visible`) are hidden; only your own force's data is accessible.
+> - **Nothing has to be installed in the game.** Connects over RCON using read-only `/sc` queries (and `/sc __helmod__` for Helmod production planning). No helper mod is needed.
 
-中文简介：Factorio 2.x 的 **Rust MCP 服务器 + Rune 桌面 GUI**，覆盖三块核心需求与完整图形配置调试：
-- 地图数据读取：实体、矿区、ASCII 地图、产量/电力/科研/火车/物流统计。
-- 蓝图：游戏内蓝图库读取与导出、从地图截取蓝图、离线创建/编解码/旋转、放置为虚影，外加本地蓝图库。
-- 访问其它 mod：主要是 Helmod，可读取、创建、编辑规划模型，也能自动补全配方链。
-- **Rune 桌面 GUI (`factorio-mcp-gui`)**：内置 5 步交互式新手引导、Factorio `config.ini` 自动探测与一键写入、50 个 MCP 工具交互式调试器、Lua/Mod REPL、离线蓝图 ASCII 预览以及内置 Streamable HTTP 服务与实时日志。
-
-通过 RCON 连接，游戏里不需要装任何 mod。
+中文简介：Factorio 2.x 的 **严格零作弊 Rust MCP 服务器 + Rune 桌面 GUI**，完全杜绝一切作弊与疑似作弊行为：
+- **严格迷雾与零改图**：只读玩家已探索（已绘图）区块数据，敌军单位仅在雷达/玩家实时视野内可见；彻底移除直接放蓝图、免费瞬建、拆建、改科研、塞物品、调用远程接口与任意 Lua 执行。
+- **蓝图由 AI 吐字符串、玩家亲自粘贴**：AI 负责设计蓝图、离线旋转镜像、内存校验原型与物流缺料对比，并输出蓝图交换字符串（`0eNp...`）由你自行导入游戏粘贴建造。
+- **Helmod 产线计算器联动**：直接读取与规划 Helmod 产线（纯计算器，不触碰地图与物品）；开启 `FACTORIO_MCP_READ_ONLY=1` 时连 Helmod 写入也一并禁止。
+- **Rune 桌面 GUI (`factorio-mcp-gui`)**：内置 5 步新手引导、Factorio `config.ini` 自动探测与一键写入、Claude Desktop/Cursor 一键配置、47 工具调试台、离线蓝图 ASCII 预览与内置 HTTP 服务日志。
 
 ## How it works
 
@@ -110,17 +112,17 @@ Generic `mcp.json` (Claude Desktop, Cursor, ...):
 
 Built with [Rune](https://github.com/anomalyco/rune) (`factorio-mcp-gui`):
 - **5-step beginner onboarding wizard** with automatic Factorio `config.ini` detection & one-click backup/write, live RCON + Helmod diagnostic check, one-click Claude Desktop / Cursor config installation, and interactive first-run trials.
-- **Interactive 55-tool debugger**, **Lua / Mod REPL**, **offline blueprint decoder & ASCII previewer** with live logistic BOM shortage check, and an embedded **Streamable HTTP MCP server** with live call logs.
+- **Interactive 47-tool zero-cheat debugger**, **offline blueprint decoder & ASCII previewer** with live logistic BOM shortage check, and an embedded **Streamable HTTP MCP server** with live call logs.
 
-| Onboarding & Diagnostics | 55-Tool Interactive Debugger |
+| Onboarding & Diagnostics | 47-Tool Zero-Cheat Debugger |
 |---|---|
 | ![Onboarding](docs/screenshots/onboarding-verify.png) | ![Debugger](docs/screenshots/debugger.png) |
 
 ### Windows 10/11 Portable Build
 
-Download `factorio-mcp-0.2.0-win10-x64.zip` from [GitHub Releases](https://github.com/nicognaW/factorio-mcp/releases), extract anywhere, and double-click `factorio-mcp-gui.exe` (no Python, Node.js, or external DLLs required).
+Download `factorio-mcp-0.3.0-win10-x64.zip` from [GitHub Releases](https://github.com/nicognaW/factorio-mcp/releases), extract anywhere, and double-click `factorio-mcp-gui.exe` (no Python, Node.js, or external DLLs required).
 
-## Tools (55)
+## Tools (47 Zero-Cheat Tools)
 
 Tools marked ✏️ can change the game. They are not registered in read-only mode.
 
@@ -156,34 +158,26 @@ Tools marked ✏️ can change the game. They are not registered in read-only mo
 | `blueprint_book_create` | bundle blueprints (or `lib:` paths) into a book |
 | `blueprint_validate` | import into the live game (nothing placed): unknown prototypes, real cost to build |
 | `blueprint_bom_compare` | compare a blueprint's BOM against live logistic network storage to list available vs. missing items |
-| `blueprint_capture` | blueprint an area of the live map |
-| ✏️ `blueprint_build` | place a blueprint string, library entry or in-game library record as ghosts. Normal, forced or superforced mode, rotation, book slot, optional instant build (`revive`). Reports entities that could not be placed |
+| `blueprint_capture` | capture an explored (charted) area of the live map into a blueprint string |
 | `game_blueprint_library` | list the in-game library (game shelf or a player's "My blueprints") |
 | `game_blueprint_export` | export a library record as a string, optionally save it locally |
 | `player_blueprint` | export what a player holds (item or library record) |
-| ✏️ `give_blueprint_to_player` | put a blueprint into a player's cursor so they can press **Add to library** |
 | `library_list` / `library_get` / `library_save` / `library_delete` | local file library: one `.txt` exchange string per blueprint, folders allowed, git-friendly |
 
 > [!NOTE]
-> The Factorio API lets scripts read and edit existing blueprint library records but not create new ones. New blueprints therefore reach a player's library through `give_blueprint_to_player` (the player presses "Add to library") or through the local file library.
+> In strict zero-cheat mode, AI **never** places blueprints or injects items directly into your game. AI outputs blueprint strings (`0...`) for you to copy and paste (`Ctrl+V`) in-game yourself.
 
-### Mods (generic)
+### Mods (read-only)
 | tool | what it does |
 |---|---|
-| `list_mods` | active mods, every remote interface with its function names, optionally mod settings |
-| ✏️ `call_remote_interface` | `remote.call(interface, function, ...)` |
-| `read_mod_storage` | read any mod's `storage` (or the scenario's via `mod="level"`) by key path, with `keys_only` exploration |
-| ✏️ `run_lua` | run arbitrary Lua, optionally inside a mod's state (`mod="helmod"`). Prelude helpers are available as `MCP.*` |
+| `list_mods` | active mods, registered remote interfaces, optionally mod settings |
+| `read_mod_storage` | read an installed mod's `storage` (e.g. `helmod`; scenario `level` internals are blocked) |
 
-### Control and visuals
+### Map tags & screenshots (read-only)
 | tool | what it does |
 |---|---|
-| ✏️ `game_print` | message in the in-game chat (everyone or one player) |
-| ✏️ `research_queue` | queue a technology, cancel the current research, clear the queue |
-| ✏️ `deconstruct_area` | order or cancel deconstruction in an explicit area (or position+radius), optionally only some names/types (e.g. trees) |
-| ✏️ `upgrade_area` | order or cancel upgrades of entities in an explicit area (prototype and/or quality) |
-| `take_screenshot` | render a screenshot and return it as an image. Only works when a Factorio client on the same machine renders the game (you host from your client); headless servers can't render. Uses `FACTORIO_SCRIPT_OUTPUT` (default: the OS user-data `script-output` folder). |
-| `map_tags` | list, add, or delete Factorio map chart tags/pins on a surface (`add`/`delete` blocked in read-only mode) |
+| `map_tags` | read-only listing of Factorio map chart tags/pins on a surface |
+| `take_screenshot` | render a screenshot of an explored (charted) area at actual in-game daytime (rendering client only) |
 
 ### Helmod
 | tool | what it does |

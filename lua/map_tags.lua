@@ -25,38 +25,6 @@ if action == "list" then
     end
   end
   return { surface = s.name, count = #out, tags = MCP.arr(out) }
-elseif action == "add" then
-  if args.x == nil or args.y == nil then MCP.err("x and y coordinates are required to add a map tag") end
-  local spec = { position = { x = args.x, y = args.y }, text = args.text or "" }
-  if args.icon and args.icon ~= "" then
-    local ty, nm = args.icon:match("^([^:]+):(.+)$")
-    if ty and nm then
-      spec.icon = { type = ty, name = nm }
-    else
-      spec.icon = { type = "item", name = args.icon }
-    end
-  end
-  -- Ensure the chunk is charted so add_chart_tag succeeds
-  f.chart(s, { { args.x - 16, args.y - 16 }, { args.x + 16, args.y + 16 } })
-  local tag = f.add_chart_tag(s, spec)
-  if not tag then MCP.err("failed to add chart tag (is the chunk generated and charted?)") end
-  return { added = fmt_tag(tag) }
-elseif action == "delete" then
-  local tags = f.find_chart_tags(s)
-  local removed = 0
-  for _, t in pairs(tags) do
-    local match = false
-    if args.tag_number ~= nil and t.tag_number == args.tag_number then
-      match = true
-    elseif args.text ~= nil and t.text == args.text then
-      match = true
-    end
-    if match then
-      t.destroy()
-      removed = removed + 1
-    end
-  end
-  return { surface = s.name, removed = removed }
 else
-  MCP.err("unknown map_tags action: " .. tostring(action))
+  MCP.err("map_tags only supports read-only action='list' in zero-cheat mode")
 end

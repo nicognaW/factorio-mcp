@@ -121,7 +121,7 @@ pub fn view(s: &AppState, k: &Kit) -> El {
     let mut log_rows = col().key("log-rows").w_full().gap(6.0);
     if s.logs.is_empty() {
         log_rows = log_rows.child(
-            text("暂无调用日志。启动 HTTP MCP 服务、或在「工具调试器 / Lua REPL / 新手引导」中执行任何操作，都会在此实时记录耗时与结果。")
+            text("暂无调用日志。启动 HTTP MCP 服务、或在「工具调试器 / 新手引导」中执行任何操作，都会在此实时记录耗时与结果。")
                 .font(k.ty.small)
                 .color(c.text_faint)
                 .wrap()
@@ -202,7 +202,7 @@ pub fn view(s: &AppState, k: &Kit) -> El {
             k,
             "log-panel",
             "实时 MCP / RCON 调用日志",
-            Some("记录来自 GUI 调试器、Lua REPL、连接体检及 HTTP MCP 客户端的每次调用耗时与摘要。"),
+            Some("记录来自 GUI 调试器、连接体检及 HTTP MCP 客户端的每次调用耗时与摘要。"),
             log_body,
         ))
 }

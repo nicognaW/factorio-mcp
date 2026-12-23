@@ -22,18 +22,27 @@ use crate::rcon::RconClient;
 use crate::runtime::Factorio;
 
 pub const INSTRUCTIONS: &str = "\
-Factorio MCP server. Reads the live game (map, entities, resources, production,
-power, research, trains, logistics, prototypes), works with blueprints
-(decode/encode/create offline, capture from the map, build as ghosts, the
-in-game blueprint library, a local file library) and with other mods - mainly
-Helmod (production planner: read, create and edit its models) - plus generic
-access to any mod's storage and remote interfaces.
+Factorio MCP server (Zero-Cheat / Fair-Play edition).
+Reads your explored (charted) live game (map, entities, resources, production,
+power, research, trains, logistics, alerts, circuit signals, prototypes), works
+with blueprints (decode/encode/create/transform offline, validate prototypes in
+memory, compare BOM against logistic storage, capture explored map areas, read
+the in-game blueprint library, manage a local file library) and plans production
+lines in Helmod (plus read-only inspection of other mods).
+
+Strict Zero-Cheat Rules:
+- Fog-of-war is strictly enforced: unexplored chunks and out-of-vision mobile
+  enemies are hidden; only your own force's data is accessible.
+- Direct world modification, instant building, item/cursor injection, and
+  arbitrary Lua execution are permanently disabled.
+- Blueprints MUST be output as blueprint exchange strings ('0...') via
+  blueprint_create / blueprint_encode / blueprint_transform so the player can
+  copy, import, and build them in-game themselves.
 
 Conventions: positions are map tiles {x, y}; areas are
-{left_top:{x,y}, right_bottom:{x,y}} or position+radius. When no player/surface
-is given the first connected player (or nauvis) is used. Directions are
-north/east/south/west (Factorio 2.x uses 16-way numbers: N=0 E=4 S=8 W=12).
-Start with factorio_status. Prefer render_map for spatial questions.
+{left_top:{x,y}, right_bottom:{x,y}} or position+radius. Directions are
+north/east/south/west (Factorio 2.x 16-way: N=0 E=4 S=8 W=12).
+Start with factorio_status or factory_health_check. Prefer render_map for spatial questions.
 ";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,12 +59,12 @@ pub enum ToolCategory {
 impl ToolCategory {
     pub fn label_zh(self) -> &'static str {
         match self {
-            Self::Meta => "状态与脚本",
+            Self::Meta => "状态与诊断",
             Self::Map => "地图与数据",
-            Self::Blueprint => "蓝图工具",
+            Self::Blueprint => "蓝图设计",
             Self::Library => "本地蓝图库",
-            Self::Mods => "模组接口",
-            Self::Control => "游戏控制",
+            Self::Mods => "模组只读",
+            Self::Control => "标注与截图",
             Self::Helmod => "Helmod 产线",
         }
     }
@@ -238,10 +247,12 @@ impl FactorioService {
     }
 
     pub async fn snip(&self, name: &str, args: Map<String, Value>, mod_name: Option<&str>) -> Result<Value> {
-        let clean: Map<String, Value> = args
+        let mut clean: Map<String, Value> = args
             .into_iter()
             .filter(|(_, v)| !v.is_null())
             .collect();
+        // Always enforce fair-play fog-of-war and own-force boundaries inside Lua snippets.
+        clean.insert("_fair_play".into(), json!(true));
         self.need_game()?
             .snippet(name, Value::Object(clean), mod_name, None)
             .await
@@ -414,13 +425,14 @@ impl FactorioService {
                 let near_x = str_arg("near_x", "0");
                 let near_y = str_arg("near_y", "0");
                 (
-                    "Design a blueprint from a description, check it, and place it near a position.",
+                    "Design a blueprint from a description, check it, and output the exchange string for the player.",
                     format!(
                         "Design a Factorio blueprint: {description}. Look up exact prototype names with search_prototypes/recipe_info, \
                          lay it out with blueprint_create (position_mode='tile', directions north/east/south/west) and check the ASCII \
-                         preview, validate it with validate_in_game=true. Then render_map around \
-                         ({near_x}, {near_y}) to find free space and place it with blueprint_build (ghosts, build_mode='forced'). \
-                         Report the blueprint string and where it was placed; save it to the local library if it is reusable."
+                         preview, validate it with validate_in_game=true, and check material stock with blueprint_bom_compare. \
+                         Optionally inspect explored space near ({near_x}, {near_y}) with render_map. \
+                         Output the full blueprint exchange string ('0...') clearly so the player can copy and paste it in-game themselves, \
+                         and save it to the local library if it is reusable."
                     ),
                 )
             }

@@ -125,7 +125,7 @@ pub fn view(s: &AppState, k: &Kit) -> El {
                 .center_y()
                 .child(
                     Switch::new(s.config.read_only)
-                        .label("只读安全模式（屏蔽 blueprint_build / deconstruct_area / helmod 写入 / run_lua 等修改类工具）")
+                        .label("纯只读模式（禁止写入 Helmod 产线；游戏改图、直接放蓝图与 Lua 控制台已永久禁用）")
                         .on_toggle(|st: &mut AppState| {
                             st.config.read_only = !st.config.read_only;
                         })

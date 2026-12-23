@@ -1,5 +1,7 @@
 -- map_ascii: character grid of an area (tiles, resources, entities) for spatial reasoning
 local surface = MCP.surface(args)
+local force = MCP.force(args)
+local fair = args._fair_play == true
 local area = MCP.area(args, args.radius or 16)
 local x0, y0 = math.floor(area[1][1]), math.floor(area[1][2])
 local x1, y1 = math.ceil(area[2][1]), math.ceil(area[2][2])
@@ -8,14 +10,24 @@ local maxc = args.max_cells or 10000
 if w <= 0 or h <= 0 then MCP.err("empty area") end
 if w * h > maxc then MCP.err(string.format("area %dx%d too large (max %d cells); use a smaller radius", w, h, maxc)) end
 local grid = {}
+local any_fog = false
 for y = 1, h do
   local row = {}
-  for x = 1, w do row[x] = "." end
+  local wy = y0 + y - 1
+  for x = 1, w do
+    if fair and not MCP.is_charted(surface, force, x0 + x - 1, wy) then
+      row[x] = "?"
+      any_fog = true
+    else
+      row[x] = "."
+    end
+  end
   grid[y] = row
 end
 local legend = {}
+if any_fog then legend["unexplored (fog of war)"] = "?" end
 -- pre-reserve fixed symbols so dynamic entity/resource letters never collide with them
-local used = { ["."] = true, ["~"] = true, ["!"] = true, ["_"] = true, [" "] = true, ["t"] = true, ["|"] = true, ["r"] = true, ["@"] = true, ["^"] = true, [">"] = true, ["v"] = true, ["<"] = true }
+local used = { ["."] = true, ["~"] = true, ["!"] = true, ["_"] = true, [" "] = true, ["?"] = true, ["t"] = true, ["|"] = true, ["r"] = true, ["@"] = true, ["^"] = true, [">"] = true, ["v"] = true, ["<"] = true }
 local function sym_for(name, preferred)
   if legend[name] then return legend[name] end
   local cands = preferred or ""
@@ -43,7 +55,7 @@ for i = 1, #tiles do
   end
   if c then
     local gx, gy = t.position.x - x0 + 1, t.position.y - y0 + 1
-    if grid[gy] and grid[gy][gx] then grid[gy][gx] = c legend["tile:" .. n] = c end
+    if grid[gy] and grid[gy][gx] and grid[gy][gx] ~= "?" then grid[gy][gx] = c legend["tile:" .. n] = c end
   end
 end
 
@@ -53,13 +65,15 @@ local resources, obstacles, buildings = {}, {}, {}
 local ents = surface.find_entities_filtered({ area = area })
 for i = 1, #ents do
   local e = ents[i]
-  local et = e.type
-  if et == "resource" then
-    resources[#resources + 1] = e
-  elseif et == "tree" or et == "simple-entity" or et == "cliff" then
-    if args.trees ~= false then obstacles[#obstacles + 1] = e end
-  elseif not skip[et] then
-    buildings[#buildings + 1] = e
+  if not fair or MCP.can_see(surface, force, e) then
+    local et = e.type
+    if et == "resource" then
+      resources[#resources + 1] = e
+    elseif et == "tree" or et == "simple-entity" or et == "cliff" then
+      if args.trees ~= false then obstacles[#obstacles + 1] = e end
+    elseif not skip[et] then
+      buildings[#buildings + 1] = e
+    end
   end
 end
 

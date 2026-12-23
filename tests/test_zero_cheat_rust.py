@@ -1,0 +1,183 @@
+"""Live end-to-end verification of the Rust zero-cheat Factorio MCP server.
+
+Verifies against a running Factorio 2.1 + Helmod server that:
+1. All cheat and direct-world-write tools are permanently absent and blocked.
+2. Fog-of-war is strictly enforced on uncharted chunks.
+3. All 47 zero-cheat tools (map reading, diagnostics, blueprint string design,
+   BOM comparison, local library, Helmod calculator, read-only mod inspection) work.
+4. Read-only mode drops the 7 Helmod write tools (40 tools total).
+"""
+
+import json
+import os
+from pathlib import Path
+
+import pytest
+
+TARGET = os.environ.get("FACTORIO_TEST_RCON")
+BIN = os.environ.get("FACTORIO_MCP_BIN")
+pytestmark = pytest.mark.skipif(
+    not (TARGET and BIN),
+    reason="set FACTORIO_TEST_RCON=host:port:password and FACTORIO_MCP_BIN=/path/to/factorio-mcp",
+)
+
+
+@pytest.fixture(scope="module")
+def anyio_backend():
+    return "asyncio"
+
+
+def _params(tmp_library: Path, read_only: bool = False):
+    from mcp.client.stdio import StdioServerParameters
+
+    host, port, password = TARGET.split(":", 2)
+    env = dict(os.environ)
+    env.update(
+        FACTORIO_RCON_HOST=host,
+        FACTORIO_RCON_PORT=port,
+        FACTORIO_RCON_PASSWORD=password,
+        FACTORIO_MCP_LIBRARY=str(tmp_library),
+    )
+    if read_only:
+        env["FACTORIO_MCP_READ_ONLY"] = "1"
+    else:
+        env.pop("FACTORIO_MCP_READ_ONLY", None)
+    return StdioServerParameters(command=BIN, args=[], env=env)
+
+
+class Session:
+    def __init__(self, client):
+        self.c = client
+
+    async def call(self, _tool: str, **args):
+        res = await self.c.call_tool(_tool, args)
+        text = "".join(getattr(b, "text", "") for b in res.content)
+        if res.is_error:
+            raise AssertionError(f"{_tool} failed: {text}")
+        return json.loads(text)
+
+    async def call_error(self, _tool: str, **args) -> str:
+        res = await self.c.call_tool(_tool, args)
+        text = "".join(getattr(b, "text", "") for b in res.content)
+        assert res.is_error, f"{_tool} unexpectedly succeeded: {text[:300]}"
+        return text
+
+
+FORBIDDEN_TOOLS = {
+    "run_lua",
+    "call_remote_interface",
+    "blueprint_build",
+    "give_blueprint_to_player",
+    "deconstruct_area",
+    "upgrade_area",
+    "research_queue",
+    "game_print",
+}
+
+
+@pytest.mark.anyio
+async def test_zero_cheat_tool_surface_and_guards(tmp_path):
+    from mcp import Client
+
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        tools = {t.name for t in (await client.list_tools()).tools}
+        assert len(tools) == 47, f"expected 47 zero-cheat tools, got {len(tools)}: {sorted(tools)}"
+        assert not (FORBIDDEN_TOOLS & tools), f"forbidden tools leaked: {FORBIDDEN_TOOLS & tools}"
+
+        s = Session(client)
+        for bad in FORBIDDEN_TOOLS:
+            err = await s.call_error(bad)
+            assert "unknown tool" in err.lower()
+
+        # map_tags write actions blocked
+        err = await s.call_error("map_tags", action="add", x=0, y=0, text="cheat")
+        assert "read-only" in err.lower() or "zero-cheat" in err.lower()
+        tags = await s.call("map_tags")
+        assert "tags" in tags
+
+        # scenario 'level' storage blocked, installed mod 'helmod' allowed
+        err = await s.call_error("read_mod_storage", mod="level", keys_only=True)
+        assert "zero-cheat" in err.lower()
+        hm_st = await s.call("read_mod_storage", mod="helmod", keys_only=True)
+        assert "keys" in hm_st
+
+
+@pytest.mark.anyio
+async def test_fog_of_war_blocks_uncharted_peeking(tmp_path):
+    from mcp import Client
+
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        s = Session(client)
+        # Far coordinates (10000, 10000) are guaranteed uncharted
+        m = await s.call("render_map", position={"x": 10000, "y": 10000}, radius=6)
+        assert set(m["map"].replace("\n", "")) == {"?"}
+        assert any("fog of war" in line for line in m["legend"])
+
+        res = await s.call("find_resources", position={"x": 10000, "y": 10000}, radius=32)
+        assert res["patch_count"] == 0 and res["patches"] == []
+
+        err = await s.call_error("blueprint_capture", position={"x": 10000, "y": 10000}, radius=8)
+        assert "unexplored" in err.lower() or "fog of war" in err.lower()
+
+
+@pytest.mark.anyio
+async def test_legit_status_blueprints_and_helmod(tmp_path):
+    from mcp import Client
+
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        s = Session(client)
+        st = await s.call("factorio_status")
+        assert st["game_version"].startswith("2.")
+        assert "helmod" in st["mods"]
+
+        hc = await s.call("factory_health_check")
+        assert hc["surface"] == "nauvis"
+        assert "machines" in hc
+
+        al = await s.call("alerts")
+        assert "alerts" in al
+
+        # AI designs & outputs blueprint string (never stamps it directly)
+        bp = await s.call(
+            "blueprint_create",
+            label="Zero-Cheat Gear Cell",
+            entities=[
+                {"name": "assembling-machine-2", "x": 0, "y": 0, "recipe": "iron-gear-wheel"},
+                {"name": "fast-inserter", "x": 3, "y": 1, "direction": "east"},
+                {"name": "transport-belt", "x": 4, "y": 1, "direction": "north"},
+            ],
+            validate_in_game=True,
+            save_to_library="demo/gear",
+        )
+        assert bp["blueprint_string"].startswith("0")
+        assert bp["validation"]["import_ok"] is True
+        assert bp["validation"].get("unknown_entities", []) == []
+        assert "AAA>^" in bp["ascii"]
+
+        cmp = await s.call("blueprint_bom_compare", library_path="demo/gear")
+        assert "missing" in cmp and "sufficient" in cmp
+
+        # Helmod calculator planning works cleanly
+        m = await s.call(
+            "helmod_create_model",
+            recipes=["electronic-circuit"],
+            objective_product="electronic-circuit",
+            objective_amount=60,
+            time="minute",
+        )
+        mid = m["model_id"]
+        chain = await s.call("helmod_build_chain", model_id=mid, exclude=["iron-plate", "copper-plate"])
+        assert "copper-cable" in [a["recipe"] for a in chain["added"]]
+        await s.call("helmod_modify", model_id=mid, action="remove_model")
+
+
+@pytest.mark.anyio
+async def test_read_only_mode_drops_helmod_writes(tmp_path):
+    from mcp import Client
+
+    async with Client(_params(tmp_path, read_only=True)) as client:
+        tools = {t.name for t in (await client.list_tools()).tools}
+        assert len(tools) == 40
+        assert "helmod_list_models" in tools
+        assert "helmod_create_model" not in tools
+        assert not (FORBIDDEN_TOOLS & tools)

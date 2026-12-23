@@ -52,7 +52,6 @@ pub enum NavPage {
     Onboarding,
     Config,
     Debugger,
-    Repl,
     Blueprint,
     Logs,
 }
@@ -95,11 +94,6 @@ pub enum WorkerCmd {
         tool: String,
         args_json: String,
         for_onboarding: bool,
-    },
-    RunLua {
-        cfg: AppConfig,
-        mod_name: Option<String>,
-        code: String,
     },
     StartHttpServer(AppConfig),
     StopHttpServer,
@@ -153,14 +147,6 @@ pub struct AppState {
     pub tool_latency_ms: Option<u64>,
     pub tool_output: String,
     pub tool_error: Option<String>,
-
-    // Lua / Mod REPL
-    pub repl_mod_edit: TextEdit,
-    pub repl_code_edit: TextEdit,
-    pub repl_busy: bool,
-    pub repl_latency_ms: Option<u64>,
-    pub repl_output: String,
-    pub repl_error: Option<String>,
 
     // Blueprint offline debugger + library browser
     pub bp_input_edit: TextEdit,
@@ -250,14 +236,6 @@ impl AppState {
             tool_latency_ms: None,
             tool_output: String::new(),
             tool_error: None,
-            repl_mod_edit: TextEdit::new("level"),
-            repl_code_edit: TextEdit::new(
-                "return {\n  tick = game.tick,\n  surface = game.surfaces[1].name,\n  mods = script.active_mods\n}",
-            ),
-            repl_busy: false,
-            repl_latency_ms: None,
-            repl_output: String::new(),
-            repl_error: None,
             bp_input_edit: TextEdit::new(sample_blueprint_string()),
             bp_summary: String::new(),
             bp_ascii: String::new(),
@@ -559,25 +537,6 @@ impl AppState {
         }
     }
 
-    pub fn run_repl(&mut self) {
-        self.sync_config_from_edits();
-        self.repl_busy = true;
-        self.repl_error = None;
-        let mod_txt = self.repl_mod_edit.text.trim().to_owned();
-        let mod_name = if mod_txt.is_empty() || mod_txt == "level" {
-            None
-        } else {
-            Some(mod_txt)
-        };
-        if let Some(tx) = &self.worker {
-            let _ = tx.send(WorkerCmd::RunLua {
-                cfg: self.config.clone(),
-                mod_name,
-                code: self.repl_code_edit.text.clone(),
-            });
-        }
-    }
-
     pub fn decode_current_blueprint(&mut self) {
         let input = self.bp_input_edit.text.trim();
         if input.is_empty() {
@@ -873,53 +832,6 @@ pub fn spawn_worker(handle: AppHandle<AppState>) -> mpsc::UnboundedSender<Worker
                                             Err(e) => {
                                                 s.tool_error = Some(e);
                                             }
-                                        }
-                                    }
-                                });
-                            });
-                        }
-                        WorkerCmd::RunLua { cfg, mod_name, code } => {
-                            let h = handle.clone();
-                            tokio::spawn(async move {
-                                let svc = FactorioService::from_config(&cfg);
-                                let t0 = Instant::now();
-                                let res = match svc.need_game() {
-                                    Ok(game) => game
-                                        .run(&code, json!({}), mod_name.as_deref(), None)
-                                        .await
-                                        .map(|v| serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string()))
-                                        .map_err(|e| e.to_string()),
-                                    Err(e) => Err(e.to_string()),
-                                };
-                                let ms = t0.elapsed().as_millis() as u64;
-                                svc.close().await;
-                                h.update(move |s, _| {
-                                    s.repl_busy = false;
-                                    s.repl_latency_ms = Some(ms);
-                                    let target = mod_name.as_deref().unwrap_or("level");
-                                    match res {
-                                        Ok(txt) => {
-                                            s.repl_output = txt.clone();
-                                            s.repl_error = None;
-                                            s.push_log(LogEvent {
-                                                timestamp: chrono::Local::now().format("%H:%M:%S").to_string(),
-                                                source: format!("repl:{target}"),
-                                                tool: "run_lua".into(),
-                                                duration_ms: ms,
-                                                ok: true,
-                                                summary: txt.replace('\n', " ").chars().take(100).collect(),
-                                            });
-                                        }
-                                        Err(e) => {
-                                            s.repl_error = Some(e.clone());
-                                            s.push_log(LogEvent {
-                                                timestamp: chrono::Local::now().format("%H:%M:%S").to_string(),
-                                                source: format!("repl:{target}"),
-                                                tool: "run_lua".into(),
-                                                duration_ms: ms,
-                                                ok: false,
-                                                summary: e,
-                                            });
                                         }
                                     }
                                 });

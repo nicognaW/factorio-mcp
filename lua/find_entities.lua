@@ -38,23 +38,40 @@ if args.exclude_resources ~= false and not args.type and not args.name and not a
   end
   filter.type = types
 end
+local force = MCP.force(args)
+local fair = args._fair_play == true
 local limit = args.limit or 200
--- fetch limit+1 so we know if truncated without always doing a full-surface count
-filter.limit = limit + 1
+if not fair then
+  -- fetch limit+1 so we know if truncated without always doing a full-surface count
+  filter.limit = limit + 1
+end
 local ents = surface.find_entities_filtered(filter)
-local truncated = #ents > limit
+local visible_ents = ents
+if fair then
+  visible_ents = {}
+  for i = 1, #ents do
+    local e = ents[i]
+    if MCP.can_see(surface, force, e) then
+      visible_ents[#visible_ents + 1] = e
+      if #visible_ents > limit and area == nil and args.count_total ~= true then break end
+    end
+  end
+end
+local truncated = #visible_ents > limit
 local total
 if not truncated then
-  total = #ents
+  total = #visible_ents
+elseif fair then
+  if area ~= nil or args.count_total == true then total = #visible_ents end
 elseif area ~= nil or args.count_total == true then
   filter.limit = nil
   total = surface.count_entities_filtered(filter)
 end
 local out = {}
 local summary = {}
-local n = math.min(#ents, limit)
+local n = math.min(#visible_ents, limit)
 for i = 1, n do
-  local e = ents[i]
+  local e = visible_ents[i]
   local r = { name = e.name, type = e.type, position = MCP.P(e.position) }
   if e.unit_number then r.unit_number = e.unit_number end
   if e.supports_direction and e.direction ~= 0 then r.direction = MCP.dir(e.direction) end

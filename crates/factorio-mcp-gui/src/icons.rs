@@ -20,12 +20,6 @@ pub static WRENCH: Icon = Icon {
     body: r#"<path d="M10.8 2.4a3.4 3.4 0 0 0-3.9 4.5L3 10.8a1.4 1.4 0 0 0 2 2l3.9-3.9a3.4 3.4 0 0 0 4.5-3.9l-1.9 1.9-1.6-1.6 1.9-1.9z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" fill="none"/>"#,
 };
 
-pub static TERMINAL: Icon = Icon {
-    name: "fm-terminal",
-    view: 16.0,
-    body: r#"<rect x="2" y="3" width="12" height="10" rx="2" stroke="currentColor" stroke-width="1.3" fill="none"/><path d="M4.8 6.3L6.8 8l-2 1.7M8 10h3.2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
-};
-
 pub static BLUEPRINT: Icon = Icon {
     name: "fm-blueprint",
     view: 16.0,

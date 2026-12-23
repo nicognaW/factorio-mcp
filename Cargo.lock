@@ -980,7 +980,7 @@ dependencies = [
 
 [[package]]
 name = "factorio-mcp"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "axum",
  "base64",
@@ -999,7 +999,7 @@ dependencies = [
 
 [[package]]
 name = "factorio-mcp-gui"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arboard",
  "chrono",

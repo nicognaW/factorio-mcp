@@ -5,7 +5,6 @@ pub mod config_view;
 pub mod debugger;
 pub mod logs_view;
 pub mod onboarding;
-pub mod repl;
 
 use rune::{Color, Cx, El, ScrollSpec, TextStyle, col, el, icon, row, text};
 use rune_kit::{
@@ -208,14 +207,6 @@ fn build_sidebar(s: &AppState, k: &Kit, dark: bool) -> El {
                         .key("nav-debugger"),
                 )
                 .row(
-                    SidebarRow::new("Lua / Mod REPL")
-                        .icon(&icons::TERMINAL)
-                        .selected(s.page == NavPage::Repl)
-                        .on_select(|st: &mut AppState, _| st.page = NavPage::Repl)
-                        .build(k)
-                        .key("nav-repl"),
-                )
-                .row(
                     SidebarRow::new("蓝图与蓝图库")
                         .icon(&icons::BLUEPRINT)
                         .selected(s.page == NavPage::Blueprint)
@@ -244,16 +235,18 @@ fn build_toolbar(s: &AppState, k: &Kit, _dark: bool) -> Toolbar {
     let title = match s.page {
         NavPage::Onboarding => format!("新手引导 · 第 {} / 5 步", s.onboarding_step + 1),
         NavPage::Config => "连接配置与 AI 客户端接入".to_owned(),
-        NavPage::Debugger => format!("MCP 工具调试器（{} 个工具）", s.tool_specs.len()),
-        NavPage::Repl => "Lua / Mod 实时控制台 (REPL)".to_owned(),
+        NavPage::Debugger => format!("MCP 工具调试器（{} 个零作弊工具）", s.tool_specs.len()),
         NavPage::Blueprint => "离线蓝图解码、ASCII 预览与本地蓝图库".to_owned(),
         NavPage::Logs => "Streamable HTTP MCP 服务与调用日志".to_owned(),
     };
 
     let mut tb = Toolbar::new().title(title);
-    if s.config.read_only {
-        tb = tb.trailing(Badge::new("只读模式").variant(BadgeVariant::Accent).standard().build(k));
-    }
+    tb = tb.trailing(
+        Badge::new(if s.config.read_only { "纯只读 · 零作弊" } else { "零作弊公平模式" })
+            .variant(BadgeVariant::Accent)
+            .standard()
+            .build(k),
+    );
     if let Some(ref hm) = s.conn.helmod_version {
         tb = tb.trailing(
             Badge::new(format!("Helmod {hm}"))
@@ -280,7 +273,6 @@ fn build_main_pane(s: &AppState, k: &Kit) -> El {
         NavPage::Onboarding => onboarding::view(s, k),
         NavPage::Config => config_view::view(s, k),
         NavPage::Debugger => debugger::view(s, k),
-        NavPage::Repl => repl::view(s, k),
         NavPage::Blueprint => blueprint_view::view(s, k),
         NavPage::Logs => logs_view::view(s, k),
     };

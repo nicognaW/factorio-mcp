@@ -50,24 +50,6 @@ pub fn specs() -> Vec<ToolSpec> {
             example_args: "{}",
         },
         ToolSpec {
-            name: "run_lua",
-            title: "Run Lua",
-            category: ToolCategory::Meta,
-            description: "Execute arbitrary Lua in the game (escape hatch for anything the other tools don't cover). The return value is converted to JSON. Runs as a /sc console command, deterministic for multiplayer; never assign globals.",
-            input_schema: obj_schema(
-                json!({
-                    "code": { "type": "string", "description": "Lua function body. Use `return <table>` to send data back; `args` holds the args table; prelude helpers live in `MCP`." },
-                    "mod": { "type": "string", "description": "run inside this mod's Lua state (e.g. 'helmod') to access its storage/functions; default is the scenario (level)" },
-                    "args": { "type": "object", "description": "JSON args passed to the code as `args`" }
-                }),
-                &["code"],
-            ),
-            write: true,
-            read_only_hint: false,
-            destructive_hint: true,
-            example_args: r#"{"code": "return { tick = game.tick, surface = game.surfaces[1].name }"}"#,
-        },
-        ToolSpec {
             name: "list_surfaces",
             title: "Surfaces",
             category: ToolCategory::Map,
@@ -430,16 +412,6 @@ pub async fn dispatch(
 ) -> Result<ToolOutput> {
     let val = match name {
         "factorio_status" => svc.snip("server_info", Map::new(), None).await?,
-        "run_lua" => {
-            let code = str_opt(&args, "code")
-                .ok_or_else(|| Error::Tool("missing required argument 'code'".into()))?
-                .to_owned();
-            let mod_name = str_opt(&args, "mod").map(ToOwned::to_owned);
-            let lua_args = args.remove("args").unwrap_or_else(|| json!({}));
-            svc.need_game()?
-                .run(&code, lua_args, mod_name.as_deref(), None)
-                .await?
-        }
         "list_surfaces" => svc.snip("surfaces", args, None).await?,
         "list_players" => {
             let mut m = Map::new();

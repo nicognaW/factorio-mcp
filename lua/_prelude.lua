@@ -154,6 +154,15 @@ function MCP.player(args, optional)
 end
 
 function MCP.force(args)
+  if args._fair_play then
+    local pl = MCP.player(args, true)
+    if pl then return pl.force end
+    local pf = game.forces["player"]
+    if pf then return pf end
+    local _, any_f = next(game.forces)
+    if not any_f then err("no forces in the game") end
+    return any_f
+  end
   local f = args.force
   if f == nil then
     local pl = MCP.player(args, true)
@@ -229,6 +238,49 @@ function MCP.status_name(entity)
   if not ok or st == nil then return nil end
   MCP._status = MCP._status or rev(defines.entity_status)
   return MCP._status[st] or st
+end
+
+-- Fast per-call memoized fog-of-war / charting checks for fair-play mode.
+local _chart_cache = {}
+local _vis_cache = {}
+local _mobile_types = {
+  unit = true, ["spider-unit"] = true, ["segmented-unit"] = true,
+  character = true, car = true, ["spider-vehicle"] = true,
+  locomotive = true, ["cargo-wagon"] = true, ["fluid-wagon"] = true, ["artillery-wagon"] = true,
+}
+
+function MCP.is_charted(surface, force, x, y)
+  local cx, cy = math.floor(x / 32), math.floor(y / 32)
+  local key = (surface.index * 1000003 + cx) * 1000003 + cy
+  local v = _chart_cache[key]
+  if v == nil then
+    v = force.is_chunk_charted(surface, { cx, cy }) and true or false
+    _chart_cache[key] = v
+  end
+  return v
+end
+
+function MCP.is_visible(surface, force, x, y)
+  local cx, cy = math.floor(x / 32), math.floor(y / 32)
+  local key = (surface.index * 1000003 + cx) * 1000003 + cy
+  local v = _vis_cache[key]
+  if v == nil then
+    v = force.is_chunk_visible(surface, { cx, cy }) and true or false
+    _vis_cache[key] = v
+  end
+  return v
+end
+
+function MCP.can_see(surface, force, e)
+  if e.force and e.force == force then return true end
+  local pos = e.position
+  if not e.force or e.force.name == "neutral" then
+    return MCP.is_charted(surface, force, pos.x, pos.y)
+  end
+  if _mobile_types[e.type] then
+    return MCP.is_visible(surface, force, pos.x, pos.y)
+  end
+  return MCP.is_charted(surface, force, pos.x, pos.y)
 end
 
 -- recipe categories: 2.1 has `categories` (multiple), 2.0 had `category`

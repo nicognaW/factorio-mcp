@@ -160,36 +160,6 @@ pub fn specs() -> Vec<ToolSpec> {
             example_args: r#"{"position": {"x": 0, "y": 0}, "radius": 16, "label": "Captured"}"#,
         },
         ToolSpec {
-            name: "blueprint_build",
-            title: "Build blueprint",
-            category: ToolCategory::Blueprint,
-            description: "Place a blueprint on the map as ghosts (construction robots build them), optionally instantly revived. Use render_map first to find free space.",
-            input_schema: obj_schema(
-                json!({
-                    "x": { "type": "number", "description": "target position x (blueprint center)" },
-                    "y": { "type": "number", "description": "target position y" },
-                    "blueprint_string": { "type": "string" },
-                    "library_path": { "type": "string" },
-                    "game_library_path": { "type": "array", "items": { "type": "integer" } },
-                    "shelf": { "type": "string", "enum": ["game", "player"], "default": "game" },
-                    "player": { "description": "player name or index" },
-                    "surface": { "description": "surface name or index" },
-                    "force": { "type": "string" },
-                    "direction": { "type": "string", "enum": ["north", "east", "south", "west"] },
-                    "build_mode": { "type": "string", "enum": ["normal", "forced", "superforced"], "default": "forced" },
-                    "book_index": { "type": "array", "items": { "type": "integer" } },
-                    "skip_fog_of_war": { "type": "boolean", "default": false },
-                    "revive": { "type": "boolean", "default": false },
-                    "as_player": { "type": "boolean", "default": false }
-                }),
-                &["x", "y"],
-            ),
-            write: true,
-            read_only_hint: false,
-            destructive_hint: true,
-            example_args: r#"{"x": 10, "y": 10, "blueprint_string": "", "build_mode": "forced"}"#,
-        },
-        ToolSpec {
             name: "game_blueprint_library",
             title: "In-game blueprint library",
             category: ToolCategory::Blueprint,
@@ -241,25 +211,6 @@ pub fn specs() -> Vec<ToolSpec> {
             read_only_hint: true,
             destructive_hint: false,
             example_args: "{}",
-        },
-        ToolSpec {
-            name: "give_blueprint_to_player",
-            title: "Give blueprint to player",
-            category: ToolCategory::Blueprint,
-            description: "Put a blueprint into a player's cursor (or inventory). The player can then place it or press 'Add to library'.",
-            input_schema: obj_schema(
-                json!({
-                    "blueprint_string": { "type": "string" },
-                    "library_path": { "type": "string" },
-                    "player": { "description": "player name or index" },
-                    "to_inventory": { "type": "boolean", "default": false }
-                }),
-                &[],
-            ),
-            write: true,
-            read_only_hint: false,
-            destructive_hint: true,
-            example_args: r#"{"blueprint_string": "", "to_inventory": false}"#,
         },
         ToolSpec {
             name: "library_list",
@@ -591,64 +542,6 @@ pub async fn dispatch(
             }
             res
         }
-        "blueprint_build" => {
-            let x = args
-                .get("x")
-                .and_then(Value::as_f64)
-                .ok_or_else(|| Error::Tool("missing required argument 'x'".into()))?;
-            let y = args
-                .get("y")
-                .and_then(Value::as_f64)
-                .ok_or_else(|| Error::Tool("missing required argument 'y'".into()))?;
-            let mut lua_args = Map::new();
-            lua_args.insert("position".into(), json!({ "x": x, "y": y }));
-            for k in ["surface", "force", "direction", "book_index"] {
-                if let Some(v) = args.get(k).filter(|v| !v.is_null()) {
-                    lua_args.insert(k.into(), v.clone());
-                }
-            }
-            lua_args.insert(
-                "build_mode".into(),
-                json!(str_opt(&args, "build_mode").unwrap_or("forced")),
-            );
-            lua_args.insert(
-                "skip_fog_of_war".into(),
-                json!(bool_or(&args, "skip_fog_of_war", false)),
-            );
-            lua_args.insert("revive".into(), json!(bool_or(&args, "revive", false)));
-            if bool_or(&args, "as_player", false) {
-                let by = args
-                    .get("player")
-                    .filter(|v| !v.is_null())
-                    .cloned()
-                    .unwrap_or(Value::Bool(true));
-                lua_args.insert("by_player".into(), by);
-            }
-            if let Some(glp) = args.get("game_library_path").filter(|v| !v.is_null()) {
-                lua_args.insert("path".into(), glp.clone());
-                lua_args.insert(
-                    "shelf".into(),
-                    json!(str_opt(&args, "shelf").unwrap_or("game")),
-                );
-                if let Some(p) = args.get("player").filter(|v| !v.is_null()) {
-                    lua_args.insert("player".into(), p.clone());
-                }
-                svc.snip("bp_build", lua_args, None).await?
-            } else {
-                let s = svc.resolve_bp(
-                    str_opt(&args, "blueprint_string"),
-                    str_opt(&args, "library_path"),
-                )?;
-                svc.need_game()?
-                    .with_text_arg(&s, None, |frag| async move {
-                        for (k, v) in frag {
-                            lua_args.insert(k, v);
-                        }
-                        svc.snip("bp_build", lua_args, None).await
-                    })
-                    .await?
-            }
-        }
         "game_blueprint_library" => {
             args.entry("shelf").or_insert_with(|| json!("game"));
             args.entry("depth").or_insert_with(|| json!(3));
@@ -687,21 +580,6 @@ pub async fn dispatch(
                 obj.insert("summary".into(), sum);
             }
             res
-        }
-        "give_blueprint_to_player" => {
-            let s = svc.resolve_bp(str_opt(&args, "blueprint_string"), str_opt(&args, "library_path"))?;
-            let player = args.remove("player");
-            let to_inv = bool_or(&args, "to_inventory", false);
-            svc.need_game()?
-                .with_text_arg(&s, None, |mut frag| async move {
-                    if let Some(p) = player.filter(|v| !v.is_null()) {
-                        frag.insert("player".into(), p);
-                    }
-                    frag.insert("give".into(), json!(true));
-                    frag.insert("to_inventory".into(), json!(to_inv));
-                    svc.snip("bp_player", frag, None).await
-                })
-                .await?
         }
         "library_list" => {
             let limit = i64_or(&args, "limit", 200).max(1) as usize;

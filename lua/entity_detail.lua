@@ -54,6 +54,12 @@ else
   e = best or found[1]
 end
 if not e or not e.valid then MCP.err("entity not found") end
+if args._fair_play then
+  local f = MCP.force(args)
+  if not MCP.can_see(e.surface, f, e) then
+    MCP.err("entity is in unexplored territory / fog of war (fair-play mode)")
+  end
+end
 local r = { name = e.name, type = e.type, position = MCP.P(e.position), surface = e.surface.name }
 local function try(k, f) local ok, v = pcall(f) if ok and v ~= nil then r[k] = v end end
 try("unit_number", function() return e.unit_number end)

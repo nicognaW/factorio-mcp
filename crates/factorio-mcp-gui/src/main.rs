@@ -76,14 +76,6 @@ const SCENES: &[(&str, fn(&mut AppState))] = &[
         s.tool_latency_ms = Some(8);
         s.tool_output = "{\n  \"models\": [\n    {\n      \"id\": \"model_1\",\n      \"owner\": \"Engineer\",\n      \"time\": \"minute\",\n      \"products\": [{ \"name\": \"electronic-circuit\", \"count\": 60 }]\n    }\n  ]\n}".into();
     }),
-    ("repl", |s| {
-        demo_connected(s);
-        s.page = NavPage::Repl;
-        s.repl_mod_edit.replace_text("helmod");
-        s.repl_code_edit.replace_text("local keys = {}\nfor k, v in pairs(storage) do\n  keys[tostring(k)] = type(v)\nend\nreturn keys");
-        s.repl_latency_ms = Some(5);
-        s.repl_output = "{\n  \"models\": \"table\",\n  \"users\": \"table\"\n}".into();
-    }),
     ("blueprint", |s| {
         demo_connected(s);
         s.page = NavPage::Blueprint;

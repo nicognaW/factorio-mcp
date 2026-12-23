@@ -1,6 +1,8 @@
 -- resources: resource patches in an area, clustered into connected patches
 -- Uses zero-string numeric row-run clustering so 40k+ ore tiles finish in ~0.05-0.3s.
 local surface = MCP.surface(args)
+local force = MCP.force(args)
+local fair = args._fair_play == true
 local area = MCP.area(args, args.radius or 64)
 local filter = { area = area, type = "resource" }
 if args.name then filter.name = args.name end
@@ -8,10 +10,14 @@ local ents = surface.find_entities_filtered(filter)
 local gap = args.gap or 2
 local by_name = {}
 local totals = {}
+local skipped_uncharted = 0
 for i = 1, #ents do
   local e = ents[i]
-  local n = e.name
   local pos = e.position
+  if fair and not MCP.is_charted(surface, force, pos.x, pos.y) then
+    skipped_uncharted = skipped_uncharted + 1
+  else
+  local n = e.name
   local x, y = math.floor(pos.x), math.floor(pos.y)
   local amt = e.amount
   local t = totals[n]
@@ -32,6 +38,7 @@ for i = 1, #ents do
     grp.xs[c] = x
     grp.ys[c] = y
     grp.amts[c] = amt
+  end
   end
 end
 
@@ -103,4 +110,5 @@ return {
   totals = MCP.arr(tl),
   patch_count = #list,
   patches = MCP.arr(trimmed),
+  uncharted_tiles_hidden = (skipped_uncharted > 0) and skipped_uncharted or nil,
 }

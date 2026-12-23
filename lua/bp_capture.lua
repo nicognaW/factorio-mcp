@@ -3,6 +3,24 @@ local surface = MCP.surface(args)
 local force = MCP.force(args)
 local area = MCP.area(args, nil)
 if not area then MCP.err("area (or position+radius) is required") end
+if args._fair_play then
+  local x1, y1, x2, y2 = area[1][1], area[1][2], area[2][1], area[2][2]
+  local cx1, cy1 = math.floor(x1 / 32), math.floor(y1 / 32)
+  local cx2, cy2 = math.floor(x2 / 32), math.floor(y2 / 32)
+  local any_charted = false
+  for cx = cx1, cx2 do
+    for cy = cy1, cy2 do
+      if force.is_chunk_charted(surface, { cx, cy }) then
+        any_charted = true
+        break
+      end
+    end
+    if any_charted then break end
+  end
+  if not any_charted then
+    MCP.err("target area is completely unexplored (fog of war); explore it first")
+  end
+end
 local inv = game.create_inventory(1)
 local ok, res = pcall(function()
   local st = inv[1]

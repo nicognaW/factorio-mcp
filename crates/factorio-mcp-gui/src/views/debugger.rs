@@ -15,8 +15,8 @@ const ALL_CATS: [(Option<ToolCategory>, &str); 8] = [
     (Some(ToolCategory::Blueprint), "蓝图"),
     (Some(ToolCategory::Library), "蓝图库"),
     (Some(ToolCategory::Helmod), "Helmod"),
-    (Some(ToolCategory::Mods), "Mod"),
-    (Some(ToolCategory::Control), "控制"),
+    (Some(ToolCategory::Mods), "Mod只读"),
+    (Some(ToolCategory::Control), "标注/截图"),
 ];
 
 pub fn view(s: &AppState, k: &Kit) -> El {
