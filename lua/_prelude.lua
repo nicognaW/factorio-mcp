@@ -345,7 +345,28 @@ function MCP.fx_area(surface, force, area, label, color, ttl)
     local arm = math.max(1.2, math.min(5.0, math.min(w, h) * 0.25))
     local forces = force and { force } or nil
 
-    -- Crisp hollow perimeter frame with dark backing outline (zero interior fill!)
+    -- Subtle properly-premultiplied 14% tint ONLY on localized boxes (<= 48x48 tiles);
+    -- never fills large/full-screen areas so the screen never washes out.
+    if w <= 48 and h <= 48 then
+      local fa = 0.14
+      local tint = {
+        r = ((color and color.r) or 1.0) * fa,
+        g = ((color and color.g) or 0.72) * fa,
+        b = ((color and color.b) or 0.18) * fa,
+        a = fa,
+      }
+      rendering.draw_rectangle({
+        color = tint,
+        filled = true,
+        left_top = { x1, y1 },
+        right_bottom = { x2, y2 },
+        surface = surface,
+        forces = forces,
+        time_to_live = life,
+      })
+    end
+
+    -- Crisp perimeter frame with dark backing outline
     rendering.draw_rectangle({
       color = shadow,
       width = 7,
