@@ -1,5 +1,6 @@
 //! Broadcast-ready Livestream Stage (`直播看板`) showing step-by-step AI process,
-//! live visual output (ASCII map / blueprint / health / BOM), and cross-process timeline.
+//! GPU-rendered 2D Factorio visuals (CAD blueprint / tactical minimap / health / BOM / Helmod),
+//! and cross-process timeline.
 
 use factorio_mcp::StreamPhase;
 use rune::{El, ScrollSpec, TextStyle, col, el, row, text};
@@ -7,7 +8,7 @@ use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit, SegmentedControl, Switch,
 };
 
-use super::{code_box, panel};
+use super::{canvas, panel};
 use crate::icons;
 use crate::state::AppState;
 
@@ -246,14 +247,22 @@ pub fn view(s: &AppState, k: &Kit) -> El {
                 ),
         );
     }
-    visual_col = visual_col.child(code_box(k, "stream-visual-box", &s.stream_visual_text, 360.0));
+    let (bw, bh) = if s.obs_compact_mode { (620.0, 290.0) } else { (520.0, 270.0) };
+    visual_col = visual_col.child(canvas::render_visual_payload(
+        k,
+        s.stream_visual.as_ref(),
+        &s.stream_visual_text,
+        bw,
+        bh,
+    ));
 
     let visual_title = match s.stream_visual_kind.as_deref() {
-        Some("ascii_map") => "实时视觉输出 · 战术 ASCII 地图",
-        Some("blueprint") => "实时视觉输出 · 蓝图 ASCII 布局",
-        Some("health") => "实时视觉输出 · 工厂健康体检报告",
-        Some("bom") => "实时视觉输出 · 蓝图物流缺料对比",
-        _ => "实时视觉输出舞台",
+        Some("map") | Some("ascii_map") => "实时可视化舞台 · 2D 战术小地图",
+        Some("blueprint") => "实时可视化舞台 · 2D 蓝图工程图",
+        Some("health") => "实时可视化舞台 · 工厂健康体检",
+        Some("bom") => "实时可视化舞台 · 蓝图物流缺料对比",
+        Some("helmod") => "实时可视化舞台 · Helmod 产线规划",
+        _ => "实时 2D 视觉演出舞台",
     };
 
     let mut timeline_rows = col().key("stream-timeline-rows").w_full().gap(6.0);

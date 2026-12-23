@@ -1,6 +1,7 @@
 //! Root Rune view shell (`SplitView` + `Sidebar` + `Toolbar` + page content + `ToastRegion`).
 
 pub mod blueprint_view;
+pub mod canvas;
 pub mod config_view;
 pub mod debugger;
 pub mod logs_view;
@@ -247,7 +248,7 @@ fn build_toolbar(s: &AppState, k: &Kit, _dark: bool) -> Toolbar {
         NavPage::Stream => "直播演出看板 · 实时 AI 操作过程 (OBS)".to_owned(),
         NavPage::Config => "连接配置与 AI 客户端接入".to_owned(),
         NavPage::Debugger => format!("MCP 工具调试器（{} 个零作弊工具）", s.tool_specs.len()),
-        NavPage::Blueprint => "离线蓝图解码、ASCII 预览与本地蓝图库".to_owned(),
+        NavPage::Blueprint => "离线蓝图 2D 工程图、变换与本地蓝图库".to_owned(),
         NavPage::Logs => "Streamable HTTP MCP 服务与调用日志".to_owned(),
     };
 

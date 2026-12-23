@@ -2,9 +2,9 @@
 
 An MCP (Model Context Protocol) server for **Factorio 2.x** (tested on 2.1.28, with and without Space Age). An AI assistant can use it to:
 
-- **Read the map**: surfaces, players, entity search and deep inspection, ore patches, an ASCII map renderer, production / power / research / train / logistic statistics, and prototype and recipe lookup.
-- **Work with blueprints**: decode, encode and create blueprints offline; capture an area of the live map; build blueprints as ghosts (or instantly); read and export the **in-game blueprint library** (game shelf + a player's personal shelf); read what a player is holding; hand a blueprint to a player; and keep a **local file-based blueprint library**.
-- **Access other mods**, mainly **Helmod**: list, read, create and edit Helmod production models (recipes, objectives, machines, modules, beacons, automatic recipe chains, export/import). Any mod works the same way: read its `storage`, call its remote interfaces, or run Lua inside its Lua state.
+- **Read the map (strict fog-of-war)**: surfaces, players, entity search and deep inspection, ore patches, explored-area map data, production / power / research / train / logistic / alert / circuit statistics, factory bottleneck health check, and prototype/recipe lookup.
+- **Work with blueprints (zero-cheat string output)**: decode, encode, transform (rotate/mirror), and create blueprints offline; capture an explored area of the live map; validate prototypes in memory and compare BOM against live logistic stock; read/export the **in-game blueprint library**; keep a **local file-based blueprint library**; always output exchange strings (`0...`) for you to paste in-game.
+- **Access other mods**, mainly **Helmod**: list, read, create and edit Helmod production models (recipes, objectives, machines, modules, beacons, automatic recipe chains, export/import), plus read-only inspection of other installed mods.
 
 > **Strict Zero-Cheat / Fair-Play Design:**
 > - **No direct world editing or instant building**: AI cannot stamp blueprints, revive ghosts, deconstruct/upgrade entities, modify research, inject cursor items, or run arbitrary Lua.
@@ -16,7 +16,7 @@ An MCP (Model Context Protocol) server for **Factorio 2.x** (tested on 2.1.28, w
 - **严格迷雾与零改图**：只读玩家已探索（已绘图）区块数据，敌军单位仅在雷达/玩家实时视野内可见；彻底移除直接放蓝图、免费瞬建、拆建、改科研、塞物品、调用远程接口与任意 Lua 执行。
 - **蓝图由 AI 吐字符串、玩家亲自粘贴**：AI 负责设计蓝图、离线旋转镜像、内存校验原型与物流缺料对比，并输出蓝图交换字符串（`0eNp...`）由你自行导入游戏粘贴建造。
 - **Helmod 产线计算器联动**：直接读取与规划 Helmod 产线（纯计算器，不触碰地图与物品）；开启 `FACTORIO_MCP_READ_ONLY=1` 时连 Helmod 写入也一并禁止。
-- **Rune 桌面 GUI (`factorio-mcp-gui`)**：内置 5 步新手引导、Factorio `config.ini` 自动探测与一键写入、Claude Desktop/Cursor 一键配置、47 工具调试台、离线蓝图 ASCII 预览与内置 HTTP 服务日志。
+- **Rune 桌面 GUI (`factorio-mcp-gui`)**：内置 5 步新手引导、**2D GPU 蓝图工程图 & 战术小地图直播看板（OBS 精简挂件 + 游戏内纯视觉扫描高亮）**、Factorio `config.ini` 自动探测与一键写入、Claude Desktop/Cursor 一键配置、47 工具调试台、离线蓝图 2D CAD 预览与内置 HTTP 服务日志。
 
 ## How it works
 
@@ -111,17 +111,21 @@ Generic `mcp.json` (Claude Desktop, Cursor, ...):
 ## Desktop GUI (Rune)
 
 Built with [Rune](https://github.com/anomalyco/rune) (`factorio-mcp-gui`):
-- **Livestream Stage (`直播演出看板` + OBS Compact Mode)**: real-time step-by-step AI process narration, human-like pacing (`0ms` / `600ms` / `1200ms`), automatic live sync from external `stdio` AI clients (Claude Desktop / Cursor), live ASCII map / blueprint / factory health visual stage with one-click copy blueprint string, plus pure-cosmetic in-game `LuaRendering` scan boxes & target reticles (zero gameplay impact!).
+- **Livestream Stage (`直播演出看板` + OBS Compact Mode)**: real-time step-by-step AI process narration, human-like pacing (`0ms` / `600ms` / `1200ms`), automatic live sync from external `stdio` AI clients (Claude Desktop / Cursor), **GPU-rendered 2D Factorio CAD Blueprint Canvas & 2D Tactical Minimap** (authentic Factorio colors, directional arrows, fog-of-war shading, structured health/BOM/Helmod cards — zero ASCII clutter!), one-click copy blueprint string, plus pure-cosmetic in-game `LuaRendering` scan boxes & target reticles.
 - **5-step beginner onboarding wizard** with automatic Factorio `config.ini` detection & one-click backup/write, live RCON + Helmod diagnostic check, one-click Claude Desktop / Cursor config installation, and interactive first-run trials.
-- **Interactive 47-tool zero-cheat debugger**, **offline blueprint decoder & ASCII previewer** with live logistic BOM shortage check, and an embedded **Streamable HTTP MCP server** with live call logs.
+- **Interactive 47-tool zero-cheat debugger**, **offline 2D CAD blueprint viewer & transform workbench** with live logistic BOM shortage visualization, and an embedded **Streamable HTTP MCP server** with live call logs.
 
-| Livestream Stage (OBS Ready) | 47-Tool Zero-Cheat Debugger |
+| Livestream Stage (2D CAD Blueprint) | OBS Compact Mode (2D Tactical Minimap) |
 |---|---|
-| ![Stream Stage](docs/screenshots/stream-stage.png) | ![Debugger](docs/screenshots/debugger.png) |
+| ![Stream Stage](docs/screenshots/stream-stage.png) | ![OBS Minimap](docs/screenshots/stream-obs-map.png) |
+
+| Offline 2D Blueprint CAD Workbench | 47-Tool Zero-Cheat Debugger |
+|---|---|
+| ![Blueprint CAD](docs/screenshots/blueprint-cad.png) | ![Debugger](docs/screenshots/debugger.png) |
 
 ### Windows 10/11 Portable Build
 
-Download `factorio-mcp-0.4.0-win10-x64.zip` from [GitHub Releases](https://github.com/nicognaW/factorio-mcp/releases), extract anywhere, and double-click `factorio-mcp-gui.exe` (no Python, Node.js, or external DLLs required).
+Download `factorio-mcp-0.4.1-win10-x64.zip` from [GitHub Releases](https://github.com/nicognaW/factorio-mcp/releases), extract anywhere, and double-click `factorio-mcp-gui.exe` (no Python, Node.js, or external DLLs required).
 
 ## Tools (47 Zero-Cheat Tools)
 
@@ -244,7 +248,7 @@ Layout:
 ```
 crates/
   factorio-mcp/       Rust core library & headless MCP server (stdio + Streamable HTTP)
-  factorio-mcp-gui/   Rune desktop GUI (5-step onboarding, config.ini helper, 55-tool debugger, REPL)
+  factorio-mcp-gui/   Rune desktop GUI (5-step onboarding, 2D CAD/minimap livestream stage, 47-tool debugger)
 lua/*.lua             Embedded Factorio 2.x Lua snippets (_prelude, _helmod, _bp_records)
 packaging/windows/    Cross-compile build script for standalone Win10 x64 zip
 tests/                Unit tests + live Factorio 2.1 + Helmod integration tests

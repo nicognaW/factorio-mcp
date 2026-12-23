@@ -14,8 +14,11 @@ mod state;
 mod theme;
 mod views;
 
+use factorio_mcp::blueprint as bp;
 use factorio_mcp::config::AppConfig;
-use factorio_mcp::stream_feed::{StreamEvent, StreamPhase};
+use factorio_mcp::stream_feed::{
+    MapVisual, StreamEvent, StreamPhase, VisualPayload, blueprint_visual_from_obj,
+};
 use factorio_mcp::tools::LogEvent;
 use rune::AppSpec;
 use state::{AppState, NavPage, ThemePref, sample_blueprint_string, spawn_worker};
@@ -70,6 +73,10 @@ const SCENES: &[(&str, fn(&mut AppState))] = &[
         demo_connected(s);
         s.page = NavPage::Stream;
         s.config.stream_pacing_ms = 600;
+        let sample = sample_blueprint_string();
+        let bp_vis = bp::decode(&sample)
+            .ok()
+            .and_then(|obj| blueprint_visual_from_obj(&obj));
         s.ingest_stream_event(StreamEvent {
             id: 1,
             timestamp: "22:18:02".into(),
@@ -81,6 +88,7 @@ const SCENES: &[(&str, fn(&mut AppState))] = &[
             duration_ms: 11,
             visual_kind: Some("health".into()),
             visual_text: None,
+            visual: None,
             blueprint_string: None,
             metrics: vec![],
         });
@@ -91,10 +99,11 @@ const SCENES: &[(&str, fn(&mut AppState))] = &[
             source: "stdio".into(),
             tool: "render_map".into(),
             category: "地图侦察".into(),
-            narration: "已完成 nauvis 战术地图绘制（16×16 格）".into(),
+            narration: "已完成 nauvis 战术小地图侦察（16×16 格）".into(),
             duration_ms: 9,
-            visual_kind: Some("ascii_map".into()),
+            visual_kind: Some("map".into()),
             visual_text: None,
+            visual: None,
             blueprint_string: None,
             metrics: vec![],
         });
@@ -108,11 +117,9 @@ const SCENES: &[(&str, fn(&mut AppState))] = &[
             narration: "蓝图「齿轮示范单元」已就绪（8 个实体）· 请点击复制并在游戏中 Ctrl+V 导入".into(),
             duration_ms: 6,
             visual_kind: Some("blueprint".into()),
-            visual_text: Some(
-                "origin(top-left) = (0,0), size 5x5; '.' empty, ',' tile\nv.B..\nvAAA.\n<AAA<\n.AAA^\n....^\nlegend:\n  A = assembling-machine-2\n  ^>v< = belt/inserter facing\n  B = medium-electric-pole"
-                    .into(),
-            ),
-            blueprint_string: Some(sample_blueprint_string()),
+            visual_text: None,
+            visual: bp_vis.map(VisualPayload::Blueprint),
+            blueprint_string: Some(sample),
             metrics: vec![
                 ("名称".into(), "齿轮示范单元".into()),
                 ("实体数".into(), "8".into()),
@@ -127,23 +134,89 @@ const SCENES: &[(&str, fn(&mut AppState))] = &[
         s.obs_compact_mode = true;
         s.sidebar.set_open(false);
         s.ingest_stream_event(StreamEvent {
+            id: 8,
+            timestamp: "22:19:01".into(),
+            phase: StreamPhase::Finished,
+            source: "stdio".into(),
+            tool: "factorio_status".into(),
+            category: "工厂概览".into(),
+            narration: "已连接 Factorio 2.1.28（游玩时长 1h25m，2 个模组）".into(),
+            duration_ms: 6,
+            visual_kind: None,
+            visual_text: None,
+            visual: None,
+            blueprint_string: None,
+            metrics: vec![],
+        });
+        s.ingest_stream_event(StreamEvent {
+            id: 9,
+            timestamp: "22:19:07".into(),
+            phase: StreamPhase::Finished,
+            source: "stdio".into(),
+            tool: "factory_health_check".into(),
+            category: "工厂体检".into(),
+            narration: "工厂体检完成：运行 24 台，停机 3 台，受损 0 处".into(),
+            duration_ms: 11,
+            visual_kind: None,
+            visual_text: None,
+            visual: None,
+            blueprint_string: None,
+            metrics: vec![],
+        });
+        s.ingest_stream_event(StreamEvent {
             id: 10,
             timestamp: "22:19:12".into(),
             phase: StreamPhase::Started,
             source: "stdio".into(),
             tool: "render_map".into(),
             category: "地图侦察".into(),
-            narration: "正在侦察 (0, 0) 周围 16 格已探索区域并绘制战术图...".into(),
+            narration: "正在侦察 (0, 0) 周围 16 格已探索区域并渲染 2D 战术小地图...".into(),
             duration_ms: 0,
-            visual_kind: Some("ascii_map".into()),
-            visual_text: Some(
-                "origin(top-left) = (-6,-6), size 12x12\n............\n..iii.......\n..iiAAA>v...\n....AAA.v...\n....AAA.v...\n....^<<<v...\n\n图例：A = assembling-machine-2 | i = iron-ore | ^>v< = 传送带/机械臂"
-                    .into(),
-            ),
+            visual_kind: Some("map".into()),
+            visual_text: None,
+            visual: Some(VisualPayload::Map(MapVisual {
+                surface: "nauvis".into(),
+                origin_x: -8,
+                origin_y: -8,
+                width: 16,
+                height: 16,
+                rows: vec![
+                    "~~~..tttt....???".into(),
+                    "~~...tt......???".into(),
+                    "~..iiii......???".into(),
+                    "...iiiii..cc.???".into(),
+                    "...iii>>>vcc..??".into(),
+                    ".....AAA.vccc.??".into(),
+                    ".....AAA.vcc....".into(),
+                    "..@..AAA.v......".into(),
+                    ".....^<<<v..BB..".into(),
+                    "....t....v..BB..".into(),
+                    "...tt.kk.>>>>...".into(),
+                    ".....kkk...AAA..".into(),
+                    ".....kk....AAA..".into(),
+                    "..........sAAA..".into(),
+                    "??.......sss..oo".into(),
+                    "???.......ss..oo".into(),
+                ],
+                legend: vec![
+                    ("~".into(), "水域".into()),
+                    ("i".into(), "铁矿".into()),
+                    ("c".into(), "铜矿".into()),
+                    ("k".into(), "煤矿".into()),
+                    ("s".into(), "石矿".into()),
+                    ("o".into(), "原油".into()),
+                    ("t".into(), "森林".into()),
+                    (">".into(), "传送带".into()),
+                    ("A".into(), "组装机".into()),
+                    ("B".into(), "电炉".into()),
+                    ("@".into(), "玩家".into()),
+                    ("?".into(), "未探索迷雾".into()),
+                ],
+            })),
             blueprint_string: None,
             metrics: vec![
                 ("表面".into(), "nauvis".into()),
-                ("区域尺寸".into(), "12×12".into()),
+                ("区域尺寸".into(), "16×16".into()),
                 ("迷雾保护".into(), "已开启".into()),
             ],
         });
@@ -161,6 +234,7 @@ const SCENES: &[(&str, fn(&mut AppState))] = &[
     }),
     ("blueprint", |s| {
         demo_connected(s);
+        s.config.library_root = "~/.factorio-mcp/blueprints".into();
         s.page = NavPage::Blueprint;
         s.decode_current_blueprint();
     }),

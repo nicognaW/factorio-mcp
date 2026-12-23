@@ -14,5 +14,8 @@ pub mod tools;
 
 pub use config::AppConfig;
 pub use error::{Error, Result};
-pub use stream_feed::{StreamEvent, StreamPhase};
+pub use stream_feed::{
+    BlueprintVisual, BomItemRow, BomVisual, CanvasEntity, HealthVisual, HelmodRecipeRow,
+    HelmodVisual, MapVisual, StreamEvent, StreamPhase, VisualPayload, blueprint_visual_from_obj,
+};
 pub use tools::{FactorioService, LogEvent, ToolCategory, ToolOutput, ToolSpec};

@@ -1,9 +1,9 @@
-//! Offline blueprint decoder, ASCII previewer, transform toolbar, and local blueprint library browser.
+//! Offline blueprint decoder, GPU 2D CAD previewer, transform toolbar, and local blueprint library browser.
 
 use rune::{El, ScrollSpec, col, el, row, text};
 use rune_kit::{Badge, Button, ButtonVariant, ControlSize, Kit, TextArea};
 
-use super::{code_box, notice_box, panel};
+use super::{canvas, code_box, notice_box, panel};
 use crate::icons;
 use crate::state::{AppState, sample_blueprint_string};
 
@@ -101,15 +101,43 @@ pub fn view(s: &AppState, k: &Kit) -> El {
         ));
     }
 
-    if !s.bp_bom_output.is_empty() {
+    if let Some(err) = &s.bp_bom_error {
+        top = top.child(notice_box(
+            k,
+            "bp-bom-err",
+            c.danger.icon,
+            c.danger.bg,
+            "物流库存缺料对比失败",
+            err,
+        ));
+    } else if let Some(bom) = &s.bp_bom_visual {
         top = top.child(
             col()
                 .w_full()
-                .gap(4.0)
+                .gap(6.0)
                 .child(text("物流库存缺料对比结果 (blueprint_bom_compare)").font(k.ty.small_medium).color(c.text_accent))
-                .child(code_box(k, "bp-bom-box", &s.bp_bom_output, 160.0)),
+                .child(canvas::bom_card(k, bom)),
         );
     }
+
+    let cad_view = if let Some(bv) = &s.bp_visual {
+        canvas::blueprint_canvas(k, bv, 540.0, 280.0)
+    } else {
+        col()
+            .key("bp-cad-empty")
+            .w_full()
+            .h(240.0)
+            .center()
+            .radius(k.radius.md)
+            .fill(c.bg_deep)
+            .border(0.5, c.border_base)
+            .child(
+                text("（蓝图集 / 规划器不含单张网格图，请查看右侧结构摘要，或粘贴单张蓝图预览 2D 工程图）")
+                    .font(k.ty.small)
+                    .color(c.text_faint)
+                    .wrap(),
+            )
+    };
 
     let preview_split = row()
         .key("bp-split")
@@ -118,19 +146,19 @@ pub fn view(s: &AppState, k: &Kit) -> El {
         .items_start()
         .child(
             col()
-                .grow(1.0)
+                .grow(1.45)
                 .shrink()
                 .gap(6.0)
-                .child(text("结构摘要与物料清单 (BOM)").font(k.ty.small_medium).color(c.text_muted))
-                .child(code_box(k, "bp-sum-box", &s.bp_summary, 280.0)),
+                .child(text("2D 蓝图工程图（实体配色 + 传送带/机械臂朝向 + 物料图例）").font(k.ty.small_medium).color(c.text_accent))
+                .child(cad_view),
         )
         .child(
             col()
                 .grow(1.0)
                 .shrink()
                 .gap(6.0)
-                .child(text("ASCII 空间布局预览").font(k.ty.small_medium).color(c.text_muted))
-                .child(code_box(k, "bp-ascii-box", &s.bp_ascii, 280.0)),
+                .child(text("结构元数据 (JSON)").font(k.ty.small_medium).color(c.text_muted))
+                .child(code_box(k, "bp-sum-box", &s.bp_summary, 330.0)),
         );
 
     // Local library browser
@@ -232,15 +260,15 @@ pub fn view(s: &AppState, k: &Kit) -> El {
         .child(panel(
             k,
             "bp-decoder",
-            "离线蓝图解码与变换调试",
-            Some("无需连接游戏即可解码蓝图/蓝图集，查看物料清单、尺寸与 ASCII 布局，支持离线旋转与镜像（自动处理分流器优先级与非对称建筑镜像）。"),
+            "离线蓝图 2D 工程图与变换调试",
+            Some("无需连接游戏即可解码蓝图/蓝图集，以 2D 工程蓝图方式预览每个实体尺寸、朝向与配色物料清单，支持离线旋转与镜像。"),
             top.child(preview_split),
         ))
         .child(panel(
             k,
             "bp-library",
             "本地文件蓝图库",
-            Some("点击任意蓝图条目即可立即载入上方解析器查看结构与 ASCII 布局。"),
+            Some("点击任意蓝图条目即可立即载入上方解析器查看 2D 工程图与结构信息。"),
             lib_body,
         ))
 }

@@ -11,6 +11,7 @@ use chrono::Local;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::blueprint as bp;
 use crate::config::AppConfig;
 use crate::tools::ToolOutput;
 
@@ -23,6 +24,165 @@ pub enum StreamPhase {
     Started,
     Finished,
     Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CanvasEntity {
+    pub name: String,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub dir: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlueprintVisual {
+    pub label: String,
+    pub width: i64,
+    pub height: i64,
+    pub left: f32,
+    pub top: f32,
+    pub entities: Vec<CanvasEntity>,
+    pub bom: Vec<(String, u64)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MapVisual {
+    pub surface: String,
+    pub origin_x: i64,
+    pub origin_y: i64,
+    pub width: usize,
+    pub height: usize,
+    /// Row-major single-char cells (parsed into Factorio minimap colors in Rune GUI).
+    pub rows: Vec<String>,
+    /// `(char, label)` legend entries.
+    pub legend: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HealthVisual {
+    pub surface: String,
+    pub total: i64,
+    pub working: i64,
+    pub stalled: i64,
+    pub ghosts: i64,
+    pub damaged: i64,
+    pub power_warnings: usize,
+    pub issues: Vec<(String, i64)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BomItemRow {
+    pub item: String,
+    pub required: i64,
+    pub available: i64,
+    pub shortage: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BomVisual {
+    pub ready: bool,
+    pub missing: Vec<BomItemRow>,
+    pub sufficient: Vec<BomItemRow>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HelmodRecipeRow {
+    pub name: String,
+    pub machine: String,
+    pub count: f64,
+    pub power_kw: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HelmodVisual {
+    pub model_id: String,
+    pub time_unit: String,
+    pub total_power_kw: f64,
+    pub recipes: Vec<HelmodRecipeRow>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum VisualPayload {
+    Blueprint(BlueprintVisual),
+    Map(MapVisual),
+    Health(HealthVisual),
+    Bom(BomVisual),
+    Helmod(HelmodVisual),
+    Summary { items: Vec<(String, String)> },
+}
+
+/// Extract a 2D BlueprintVisual from a decoded Factorio blueprint JSON object.
+pub fn blueprint_visual_from_obj(obj: &Value) -> Option<BlueprintVisual> {
+    if bp::kind_of(obj).ok()? != "blueprint" {
+        return None;
+    }
+    let body = obj.get("blueprint")?.as_object()?;
+    let ents = body.get("entities").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
+    let tiles = body.get("tiles").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
+    let v1 = body
+        .get("version")
+        .and_then(Value::as_u64)
+        .is_some_and(|v| v > 0 && v < bp::DEFAULT_VERSION);
+    let bb = bp::bounding_box(ents, tiles, None, v1)?;
+    let left = bb.left.floor() as f32;
+    let top = bb.top.floor() as f32;
+    let mut canvas_ents = Vec::with_capacity(ents.len().min(600));
+    for e in ents.iter().take(600) {
+        let Some(name) = e.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let px = e.pointer("/position/x").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+        let py = e.pointer("/position/y").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+        let mut dir = e.get("direction").and_then(Value::as_i64).unwrap_or(0);
+        if v1 {
+            dir *= 2;
+        }
+        let (mut ew, mut eh) = bp::entity_size(name, None);
+        if dir == 4 || dir == 12 {
+            std::mem::swap(&mut ew, &mut eh);
+        }
+        canvas_ents.push(CanvasEntity {
+            name: name.to_owned(),
+            x: (px - ew as f32 / 2.0) - left,
+            y: (py - eh as f32 / 2.0) - top,
+            w: ew as f32,
+            h: eh as f32,
+            dir,
+            recipe: e.get("recipe").and_then(Value::as_str).map(ToOwned::to_owned),
+        });
+    }
+    let sum = bp::summarize(obj, 2, None).ok();
+    let mut bom = Vec::new();
+    if let Some(bm) = sum
+        .as_ref()
+        .and_then(|s| s.get("bill_of_materials_approx"))
+        .and_then(Value::as_object)
+    {
+        for (k, v) in bm {
+            if let Some(n) = v.as_u64() {
+                bom.push((k.clone(), n));
+            }
+        }
+    }
+    Some(BlueprintVisual {
+        label: body
+            .get("label")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("未命名蓝图")
+            .to_owned(),
+        width: bb.width.max(1),
+        height: bb.height.max(1),
+        left,
+        top,
+        entities: canvas_ents,
+        bom,
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -39,6 +199,8 @@ pub struct StreamEvent {
     pub visual_kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visual_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visual: Option<VisualPayload>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blueprint_string: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -133,6 +295,7 @@ pub fn build_start_event(source: &str, tool: &str, args: &Map<String, Value>) ->
         duration_ms: 0,
         visual_kind: None,
         visual_text: None,
+        visual: None,
         blueprint_string: None,
         metrics: Vec::new(),
     }
@@ -148,7 +311,7 @@ pub fn build_finish_event(
     let (category, _) = narrate_start(tool, args);
     match result {
         Ok(out) => {
-            let (narration, visual_kind, visual_text, blueprint_string, metrics) =
+            let (narration, visual_kind, visual_text, visual, blueprint_string, metrics) =
                 narrate_success(tool, out, duration_ms);
             StreamEvent {
                 id: next_event_id(),
@@ -161,6 +324,7 @@ pub fn build_finish_event(
                 duration_ms,
                 visual_kind,
                 visual_text,
+                visual,
                 blueprint_string,
                 metrics,
             }
@@ -176,6 +340,7 @@ pub fn build_finish_event(
             duration_ms,
             visual_kind: Some("error".into()),
             visual_text: Some(e.to_string()),
+            visual: None,
             blueprint_string: None,
             metrics: vec![("耗时".into(), format!("{duration_ms} ms"))],
         },
@@ -232,7 +397,7 @@ fn narrate_start(tool: &str, args: &Map<String, Value>) -> (&'static str, String
             let cnt = args.get("entities").and_then(Value::as_array).map_or(0, Vec::len);
             ("蓝图设计", format!("正在离线设计蓝图「{lbl}」（{cnt} 个实体），即将输出蓝图字符串..."))
         }
-        "blueprint_decode" => ("蓝图解析", "正在解码蓝图字符串并生成物料清单与 ASCII 空间预览...".into()),
+        "blueprint_decode" => ("蓝图解析", "正在解码蓝图字符串并生成 2D 工程图与物料清单...".into()),
         "blueprint_transform" => ("蓝图变换", "正在对蓝图执行旋转/镜像变换并重算对齐...".into()),
         "blueprint_capture" => ("蓝图捕获", format!("正在从 {} 附近的已探索区域捕获现有布局...", pos_label(args))),
         "blueprint_bom_compare" => ("缺料对比", "正在对比蓝图物料清单与游戏内物流网络库存...".into()),
@@ -254,6 +419,7 @@ type SuccessInfo = (
     String,
     Option<String>,
     Option<String>,
+    Option<VisualPayload>,
     Option<String>,
     Vec<(String, String)>,
 );
@@ -264,6 +430,7 @@ fn narrate_success(tool: &str, out: &ToolOutput, duration_ms: u64) -> SuccessInf
             format!("{tool} 执行完成"),
             Some("text".into()),
             Some(out.to_pretty_string()),
+            None,
             None,
             vec![("耗时".into(), format!("{duration_ms} ms"))],
         );
@@ -280,77 +447,119 @@ fn narrate_success(tool: &str, out: &ToolOutput, duration_ms: u64) -> SuccessInf
             metrics.push(("游玩时长".into(), pt.into()));
             metrics.push(("模组数".into(), format!("{mods}")));
             metrics.push(("表面数".into(), format!("{surfs}")));
+            let mod_list = v
+                .get("mods")
+                .and_then(Value::as_object)
+                .map(|m| {
+                    m.iter()
+                        .map(|(k, v)| format!("{k} {}", v.as_str().unwrap_or("")))
+                        .collect::<Vec<_>>()
+                        .join(" · ")
+                })
+                .unwrap_or_default();
+            let surf_list = v
+                .get("surfaces")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.get("name").and_then(Value::as_str))
+                        .collect::<Vec<_>>()
+                        .join(" · ")
+                })
+                .unwrap_or_default();
             (
                 format!("已连接 Factorio {ver}（时长 {pt}，{mods} 个模组）"),
-                Some("json".into()),
-                Some(serde_json::to_string_pretty(v).unwrap_or_default()),
+                Some("summary".into()),
+                None,
+                Some(VisualPayload::Summary {
+                    items: vec![
+                        ("游戏版本".into(), format!("Factorio {ver}")),
+                        ("游玩时长".into(), pt.into()),
+                        ("已加载模组".into(), mod_list),
+                        ("活动表面".into(), surf_list),
+                    ],
+                }),
                 None,
                 metrics,
             )
         }
         "factory_health_check" => {
+            let surf = v["surface"].as_str().unwrap_or("nauvis").to_owned();
             let total = v["machines"]["total"].as_i64().unwrap_or(0);
             let working = v["machines"]["working"].as_i64().unwrap_or(0);
             let stalled = v["machines"]["stalled"].as_i64().unwrap_or(0);
             let ghosts = v["construction_backlog"]["ghosts"].as_i64().unwrap_or(0);
             let damaged = v["damaged"]["total"].as_i64().unwrap_or(0);
+            let pw_warn = v["power_warnings"].as_array().map_or(0, Vec::len);
             metrics.push(("运行中".into(), format!("{working}/{total}")));
             metrics.push(("停机设备".into(), format!("{stalled}")));
             metrics.push(("待建虚影".into(), format!("{ghosts}")));
             metrics.push(("受损建筑".into(), format!("{damaged}")));
-            let mut lines = vec![format!(
-                "表面：{}  |  总生产设备：{total}  运行中：{working}  停机：{stalled}",
-                v["surface"].as_str().unwrap_or("nauvis")
-            )];
-            if let Some(issues) = v["machines"]["by_issue"].as_array()
-                && !issues.is_empty()
-            {
-                lines.push("\n停机原因分布：".into());
-                for it in issues.iter().take(6) {
-                    lines.push(format!(
-                        "  • {} : {} 台",
-                        it["status"].as_str().unwrap_or("?"),
-                        it["count"].as_i64().unwrap_or(0)
+            let mut issues = Vec::new();
+            if let Some(arr) = v["machines"]["by_issue"].as_array() {
+                for it in arr.iter().take(8) {
+                    issues.push((
+                        it["status"].as_str().unwrap_or("?").to_owned(),
+                        it["count"].as_i64().unwrap_or(0),
                     ));
                 }
-            }
-            if let Some(pw) = v["power_warnings"].as_array()
-                && !pw.is_empty()
-            {
-                lines.push(format!("\n⚠ 发现 {} 个供电不足电网！", pw.len()));
-            }
-            if ghosts > 0 {
-                lines.push(format!("\n待建造虚影：{ghosts} 个"));
             }
             (
                 format!("工厂体检完成：运行 {working} 台，停机 {stalled} 台，受损 {damaged} 处"),
                 Some("health".into()),
-                Some(lines.join("\n")),
+                None,
+                Some(VisualPayload::Health(HealthVisual {
+                    surface: surf,
+                    total,
+                    working,
+                    stalled,
+                    ghosts,
+                    damaged,
+                    power_warnings: pw_warn,
+                    issues,
+                })),
                 None,
                 metrics,
             )
         }
         "render_map" => {
-            let w = v["width"].as_i64().unwrap_or(0);
-            let h = v["height"].as_i64().unwrap_or(0);
-            let surf = v["surface"].as_str().unwrap_or("nauvis");
-            let map_str = v["map"].as_str().unwrap_or("");
-            let leg: String = v["legend"]
+            let w = v["width"].as_u64().unwrap_or(0) as usize;
+            let h = v["height"].as_u64().unwrap_or(0) as usize;
+            let ox = v["origin"]["x"].as_i64().unwrap_or(0);
+            let oy = v["origin"]["y"].as_i64().unwrap_or(0);
+            let surf = v["surface"].as_str().unwrap_or("nauvis").to_owned();
+            let rows: Vec<String> = v["map"]
+                .as_str()
+                .unwrap_or("")
+                .lines()
+                .map(ToOwned::to_owned)
+                .collect();
+            let legend: Vec<(String, String)> = v["legend"]
                 .as_array()
                 .map(|arr| {
                     arr.iter()
                         .filter_map(Value::as_str)
-                        .collect::<Vec<_>>()
-                        .join("  |  ")
+                        .filter_map(|s| s.split_once(" = "))
+                        .map(|(k, name)| (k.trim().to_owned(), name.trim().to_owned()))
+                        .collect()
                 })
                 .unwrap_or_default();
-            metrics.push(("表面".into(), surf.into()));
+            metrics.push(("表面".into(), surf.clone()));
             metrics.push(("区域尺寸".into(), format!("{w}×{h}")));
             metrics.push(("耗时".into(), format!("{duration_ms} ms")));
             (
-                format!("已完成 {surf} 战术地图绘制（{w}×{h} 格）"),
-                Some("ascii_map".into()),
-                Some(format!("{map_str}\n\n图例：{leg}")),
+                format!("已完成 {surf} 战术小地图侦察（{w}×{h} 格）"),
+                Some("map".into()),
+                None,
+                Some(VisualPayload::Map(MapVisual {
+                    surface: surf,
+                    origin_x: ox,
+                    origin_y: oy,
+                    width: w,
+                    height: h,
+                    rows,
+                    legend,
+                })),
                 None,
                 metrics,
             )
@@ -361,32 +570,35 @@ fn narrate_success(tool: &str, out: &ToolOutput, duration_ms: u64) -> SuccessInf
                 .or_else(|| v.get("child_blueprint_string"))
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned);
-            let label = v
-                .pointer("/summary/label")
-                .and_then(Value::as_str)
-                .unwrap_or("蓝图");
-            let ent_cnt = v
-                .pointer("/summary/entity_count")
-                .or_else(|| v.get("entity_count"))
-                .and_then(Value::as_i64)
-                .unwrap_or(0);
-            let w = v.pointer("/summary/size/width").and_then(Value::as_i64);
-            let h = v.pointer("/summary/size/height").and_then(Value::as_i64);
-            metrics.push(("名称".into(), label.into()));
+            let bp_vis = bp_str
+                .as_deref()
+                .and_then(|s| bp::decode(s).ok())
+                .and_then(|obj| blueprint_visual_from_obj(&obj));
+            let label = bp_vis
+                .as_ref()
+                .map(|b| b.label.clone())
+                .or_else(|| v.pointer("/summary/label").and_then(Value::as_str).map(ToOwned::to_owned))
+                .unwrap_or_else(|| "蓝图".into());
+            let ent_cnt = bp_vis
+                .as_ref()
+                .map(|b| b.entities.len() as i64)
+                .unwrap_or_else(|| {
+                    v.pointer("/summary/entity_count")
+                        .or_else(|| v.get("entity_count"))
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0)
+                });
+            metrics.push(("名称".into(), label.clone()));
             metrics.push(("实体数".into(), format!("{ent_cnt}")));
-            if let (Some(w), Some(h)) = (w, h) {
-                metrics.push(("尺寸".into(), format!("{w}×{h}")));
+            if let Some(ref bv) = bp_vis {
+                metrics.push(("尺寸".into(), format!("{}×{}", bv.width, bv.height)));
             }
             metrics.push(("耗时".into(), format!("{duration_ms} ms")));
-            let ascii = v
-                .get("ascii")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| serde_json::to_string_pretty(v).unwrap_or_default());
             (
                 format!("蓝图「{label}」已就绪（{ent_cnt} 个实体）· 请点击复制并在游戏中 Ctrl+V 导入"),
                 Some("blueprint".into()),
-                Some(ascii),
+                None,
+                bp_vis.map(VisualPayload::Blueprint),
                 bp_str,
                 metrics,
             )
@@ -394,23 +606,31 @@ fn narrate_success(tool: &str, out: &ToolOutput, duration_ms: u64) -> SuccessInf
         "blueprint_bom_compare" => {
             let ready = v["ready"].as_bool().unwrap_or(false);
             let missing_cnt = v["missing_count"].as_i64().unwrap_or(0);
-            metrics.push(("库存状态".into(), if ready { "物料充足".into() } else { format!("缺 {missing_cnt} 种") }));
+            metrics.push((
+                "库存状态".into(),
+                if ready {
+                    "物料充足".into()
+                } else {
+                    format!("缺 {missing_cnt} 种")
+                },
+            ));
             metrics.push(("耗时".into(), format!("{duration_ms} ms")));
-            let mut lines = Vec::new();
-            if ready {
-                lines.push("✓ 物流网络库存完全满足该蓝图所需物料！".into());
-            } else if let Some(arr) = v["missing"].as_array() {
-                lines.push("缺少物料清单：".into());
-                for m in arr.iter().take(12) {
-                    lines.push(format!(
-                        "  • {}  需要 {} / 现有 {} / 缺 {}",
-                        m["item"].as_str().unwrap_or("?"),
-                        m["required"].as_i64().unwrap_or(0),
-                        m["available"].as_i64().unwrap_or(0),
-                        m["shortage"].as_i64().unwrap_or(0),
-                    ));
-                }
-            }
+            let parse_rows = |key: &str| -> Vec<BomItemRow> {
+                v.get(key)
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .take(14)
+                            .map(|m| BomItemRow {
+                                item: m["item"].as_str().unwrap_or("?").to_owned(),
+                                required: m["required"].as_i64().unwrap_or(0),
+                                available: m["available"].as_i64().unwrap_or(0),
+                                shortage: m["shortage"].as_i64().unwrap_or(0),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
             (
                 if ready {
                     "蓝图缺料对比完成：物流库存完全充足！".into()
@@ -418,36 +638,82 @@ fn narrate_success(tool: &str, out: &ToolOutput, duration_ms: u64) -> SuccessInf
                     format!("蓝图缺料对比完成：还缺少 {missing_cnt} 种物料")
                 },
                 Some("bom".into()),
-                Some(lines.join("\n")),
+                None,
+                Some(VisualPayload::Bom(BomVisual {
+                    ready,
+                    missing: parse_rows("missing"),
+                    sufficient: parse_rows("sufficient"),
+                })),
                 None,
                 metrics,
             )
         }
         _ if tool.starts_with("helmod_") => {
-            let mid = v.get("model_id").and_then(Value::as_str).unwrap_or("-");
-            metrics.push(("模型".into(), mid.into()));
-            if let Some(pw) = v.pointer("/root/power_w").and_then(Value::as_f64) {
-                metrics.push(("总功耗".into(), format!("{:.1} kW", pw / 1000.0)));
+            let mid = v.get("model_id").and_then(Value::as_str).unwrap_or("-").to_owned();
+            let time_unit = v.get("time_unit").and_then(Value::as_str).unwrap_or("per minute").to_owned();
+            let total_kw = v.pointer("/root/power_w").and_then(Value::as_f64).unwrap_or(0.0) / 1000.0;
+            let mut recipes = Vec::new();
+            if let Some(children) = v.pointer("/root/children").and_then(Value::as_array) {
+                for ch in children.iter().take(12) {
+                    recipes.push(HelmodRecipeRow {
+                        name: ch["name"].as_str().unwrap_or("?").to_owned(),
+                        machine: ch.pointer("/factory/name").and_then(Value::as_str).unwrap_or("-").to_owned(),
+                        count: ch.pointer("/factory/count").and_then(Value::as_f64).unwrap_or(0.0),
+                        power_kw: ch["power_w"].as_f64().unwrap_or(0.0) / 1000.0,
+                    });
+                }
+            }
+            metrics.push(("模型".into(), mid.clone()));
+            if total_kw > 0.0 {
+                metrics.push(("总功耗".into(), format!("{total_kw:.1} kW")));
             }
             metrics.push(("耗时".into(), format!("{duration_ms} ms")));
-            let pretty = serde_json::to_string_pretty(v).unwrap_or_default();
-            let clipped: String = pretty.chars().take(1800).collect();
+            let vis = if !recipes.is_empty() {
+                Some(VisualPayload::Helmod(HelmodVisual {
+                    model_id: mid.clone(),
+                    time_unit,
+                    total_power_kw: total_kw,
+                    recipes,
+                }))
+            } else {
+                Some(VisualPayload::Summary {
+                    items: vec![
+                        ("Helmod 操作".into(), tool.into()),
+                        ("模型 ID".into(), mid.clone()),
+                        ("耗时".into(), format!("{duration_ms} ms")),
+                    ],
+                })
+            };
             (
                 format!("Helmod 产线规划已更新（模型 {mid}，{duration_ms} ms）"),
                 Some("helmod".into()),
-                Some(clipped),
+                None,
+                vis,
                 None,
                 metrics,
             )
         }
         _ => {
             metrics.push(("耗时".into(), format!("{duration_ms} ms")));
-            let pretty = serde_json::to_string_pretty(v).unwrap_or_default();
-            let clipped: String = pretty.chars().take(1800).collect();
+            let mut items = Vec::new();
+            if let Some(obj) = v.as_object() {
+                for (k, val) in obj.iter().take(8) {
+                    let s = match val {
+                        Value::String(st) => st.clone(),
+                        Value::Number(n) => n.to_string(),
+                        Value::Bool(b) => b.to_string(),
+                        Value::Array(a) => format!("{} 项", a.len()),
+                        Value::Object(o) => format!("{} 项", o.len()),
+                        Value::Null => "—".into(),
+                    };
+                    items.push((k.clone(), s));
+                }
+            }
             (
                 format!("{tool} 执行完成（{duration_ms} ms）"),
-                Some("json".into()),
-                Some(clipped),
+                Some("summary".into()),
+                None,
+                Some(VisualPayload::Summary { items }),
                 None,
                 metrics,
             )

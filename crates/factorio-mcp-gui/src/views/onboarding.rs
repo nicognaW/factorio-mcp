@@ -142,13 +142,13 @@ fn step_welcome(_s: &AppState, k: &Kit) -> El {
             k,
             "cap-map",
             "已探索地图与工厂诊断",
-            "严格遵守战争迷雾：仅读取玩家已探索区块的实体、矿脉、ASCII 地形图、生产/电力/物流/电路/告警数据，绝不破雾偷图。",
+            "严格遵守战争迷雾：仅读取玩家已探索区块的实体、矿脉、2D 战术小地图、生产/电力/物流/电路/告警数据，绝不破雾偷图。",
         ))
         .child(feature_tile(
             k,
             "cap-bp",
-            "纯蓝图字符串设计与缺料对比",
-            "AI 离线生成、旋转镜像并输出蓝图交换字符串（0eNp...）与 ASCII 预览，支持对比物流库存缺料——由你亲自粘贴进游戏，绝不直接改图。",
+            "纯蓝图字符串设计与 2D 工程图",
+            "AI 离线生成、旋转镜像并输出蓝图交换字符串（0eNp...）与 2D 蓝图工程图，支持对比物流库存缺料——由你亲自粘贴进游戏，绝不直接改图。",
         ))
         .child(feature_tile(
             k,
@@ -655,7 +655,7 @@ fn step_first_try(s: &AppState, k: &Kit) -> El {
                 .build(k),
         )
         .child(
-            Button::new("② 绘制出生点 ASCII 地图")
+            Button::new("② 侦察出生点地图")
                 .variant(ButtonVariant::Neutral)
                 .control_size(ControlSize::Large)
                 .disabled(s.onboarding_try_busy)

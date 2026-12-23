@@ -12,7 +12,10 @@ use factorio_mcp::config::{
 };
 use factorio_mcp::library::{Entry as LibraryEntry, Library};
 use factorio_mcp::mcp::{HttpServerHandle, spawn_http_server};
-use factorio_mcp::stream_feed::{self, StreamEvent, StreamPhase};
+use factorio_mcp::stream_feed::{
+    self, BlueprintVisual, BomItemRow, BomVisual, StreamEvent, StreamPhase, VisualPayload,
+    blueprint_visual_from_obj,
+};
 use factorio_mcp::tools::{FactorioService, LogEvent, ToolCategory, ToolSpec};
 use rune::{AppHandle, TextEdit};
 use rune_kit::PaneState;
@@ -154,10 +157,11 @@ pub struct AppState {
     // Blueprint offline debugger + library browser
     pub bp_input_edit: TextEdit,
     pub bp_summary: String,
-    pub bp_ascii: String,
+    pub bp_visual: Option<BlueprintVisual>,
     pub bp_error: Option<String>,
     pub bp_bom_busy: bool,
-    pub bp_bom_output: String,
+    pub bp_bom_visual: Option<BomVisual>,
+    pub bp_bom_error: Option<String>,
     pub bp_capture_busy: bool,
     pub bp_library_entries: Vec<LibraryEntry>,
 
@@ -173,6 +177,7 @@ pub struct AppState {
     pub stream_demo_busy: bool,
     pub stream_current: Option<StreamEvent>,
     pub stream_visual_kind: Option<String>,
+    pub stream_visual: Option<VisualPayload>,
     pub stream_visual_text: String,
     pub stream_latest_blueprint: Option<String>,
     pub stream_history: VecDeque<StreamEvent>,
@@ -250,10 +255,11 @@ impl AppState {
             tool_error: None,
             bp_input_edit: TextEdit::new(sample_blueprint_string()),
             bp_summary: String::new(),
-            bp_ascii: String::new(),
+            bp_visual: None,
             bp_error: None,
             bp_bom_busy: false,
-            bp_bom_output: String::new(),
+            bp_bom_visual: None,
+            bp_bom_error: None,
             bp_capture_busy: false,
             bp_library_entries: Vec::new(),
             http_running: false,
@@ -265,6 +271,7 @@ impl AppState {
             stream_demo_busy: false,
             stream_current: None,
             stream_visual_kind: None,
+            stream_visual: None,
             stream_visual_text: String::new(),
             stream_latest_blueprint: None,
             stream_history: VecDeque::with_capacity(120),
@@ -491,7 +498,8 @@ impl AppState {
             return;
         }
         self.bp_bom_busy = true;
-        self.bp_bom_output.clear();
+        self.bp_bom_visual = None;
+        self.bp_bom_error = None;
         if let Some(tx) = &self.worker {
             let _ = tx.send(WorkerCmd::CompareBlueprintBom {
                 cfg: self.config.clone(),
@@ -560,7 +568,7 @@ impl AppState {
         let input = self.bp_input_edit.text.trim();
         if input.is_empty() {
             self.bp_summary.clear();
-            self.bp_ascii.clear();
+            self.bp_visual = None;
             self.bp_error = None;
             return;
         }
@@ -570,16 +578,12 @@ impl AppState {
                 self.bp_summary = bp::summarize(&obj, 6, None)
                     .map(|v| serde_json::to_string_pretty(&v).unwrap_or_default())
                     .unwrap_or_default();
-                self.bp_ascii = if bp::kind_of(&obj).ok() == Some("blueprint") {
-                    bp::ascii_preview(&obj, 80, None).unwrap_or_default()
-                } else {
-                    "（蓝图集 / 规划器不支持单张 ASCII 预览，请查看左侧结构摘要）".into()
-                };
+                self.bp_visual = blueprint_visual_from_obj(&obj);
             }
             Err(e) => {
                 self.bp_error = Some(e.to_string());
                 self.bp_summary.clear();
-                self.bp_ascii.clear();
+                self.bp_visual = None;
             }
         }
     }
@@ -647,9 +651,14 @@ impl AppState {
     }
 
     pub fn ingest_stream_event(&mut self, ev: StreamEvent) {
-        if let Some(ref vt) = ev.visual_text
+        if let Some(ref vis) = ev.visual {
+            self.stream_visual = Some(vis.clone());
+            self.stream_visual_kind = ev.visual_kind.clone();
+            self.stream_visual_text.clear();
+        } else if let Some(ref vt) = ev.visual_text
             && !vt.is_empty()
         {
+            self.stream_visual = None;
             self.stream_visual_text = vt.clone();
             self.stream_visual_kind = ev.visual_kind.clone();
         }
@@ -963,16 +972,35 @@ pub fn spawn_worker(handle: AppHandle<AppState>) -> mpsc::UnboundedSender<Worker
                                         "blueprint_bom_compare",
                                         json!({ "blueprint_string": bp_string }),
                                     )
-                                    .await
-                                    .map(|o| o.to_pretty_string())
-                                    .map_err(|e| e.to_string());
+                                    .await;
                                 let ms = t0.elapsed().as_millis() as u64;
                                 svc.close().await;
                                 h.update(move |s, _| {
                                     s.bp_bom_busy = false;
                                     match res {
-                                        Ok(txt) => {
-                                            s.bp_bom_output = txt;
+                                        Ok(factorio_mcp::ToolOutput::Json(v)) => {
+                                            let parse_rows = |key: &str| -> Vec<BomItemRow> {
+                                                v.get(key)
+                                                    .and_then(Value::as_array)
+                                                    .map(|arr| {
+                                                        arr.iter()
+                                                            .take(16)
+                                                            .map(|m| BomItemRow {
+                                                                item: m["item"].as_str().unwrap_or("?").to_owned(),
+                                                                required: m["required"].as_i64().unwrap_or(0),
+                                                                available: m["available"].as_i64().unwrap_or(0),
+                                                                shortage: m["shortage"].as_i64().unwrap_or(0),
+                                                            })
+                                                            .collect()
+                                                    })
+                                                    .unwrap_or_default()
+                                            };
+                                            s.bp_bom_visual = Some(BomVisual {
+                                                ready: v["ready"].as_bool().unwrap_or(false),
+                                                missing: parse_rows("missing"),
+                                                sufficient: parse_rows("sufficient"),
+                                            });
+                                            s.bp_bom_error = None;
                                             s.push_log(LogEvent {
                                                 timestamp: chrono::Local::now().format("%H:%M:%S").to_string(),
                                                 source: "gui-bp".into(),
@@ -982,9 +1010,11 @@ pub fn spawn_worker(handle: AppHandle<AppState>) -> mpsc::UnboundedSender<Worker
                                                 summary: "BOM 物流缺料对比完成".into(),
                                             });
                                         }
+                                        Ok(_) => {}
                                         Err(e) => {
-                                            s.bp_bom_output = format!("对比失败：{e}");
-                                            s.notify("物流库存对比失败", Some(e), true);
+                                            let msg = e.to_string();
+                                            s.bp_bom_error = Some(msg.clone());
+                                            s.notify("物流库存对比失败", Some(msg), true);
                                         }
                                     }
                                 });
