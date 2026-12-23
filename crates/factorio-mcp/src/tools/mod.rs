@@ -43,16 +43,27 @@ Strict Zero-Cheat Rules:
 - Hand-placing buildings via `place_from_inventory` is allowed ONLY using real
   items deducted from the player's actual inventory within real `build_distance`
   and unlocked recipes.
-- Autonomous Fair-Play AI Engineer Companion (`ai_spawn`, `ai_status`,
-  `ai_walk_to`, `ai_mine`, `ai_craft`, `ai_place`, `ai_transfer`, `ai_research`,
-  `ai_place_ghosts`): spawns an independent real `character` entity in the same
-  world so the human player can purely spectate while the AI Engineer plays from
-  crash-site to rocket launch using real walking, mining, crafting, inventory,
-  research queueing, and ghost blueprints (zero teleporting, zero free items).
+- Autonomous Fair-Play AI Engineer Companion (`ai_spawn`, `ai_status`, `ai_hud`,
+  `ai_walk_to`, `ai_mine`, `ai_craft`, `ai_wait`, `ai_cancel`, `ai_place`,
+  `ai_transfer`, `ai_research`, `ai_place_ghosts`): spawns an independent real
+  `character` entity in the same world so the human player can purely spectate
+  while the AI Engineer plays from crash-site to rocket launch using real
+  walking, mining, crafting, inventory, research queueing, and ghost blueprints
+  (zero teleporting, zero free items).
+- 1-Shot Decision Intelligence: prefer `factory_snapshot` (1-tick executive
+  briefing replacing 8-10 separate read calls), `find_build_site` (exact valid
+  area / offshore-pump shoreline / mining-drill + drop_position coordinates),
+  and `craft_plan` (recursive BOM + real backpack deficit + prerequisite tech
+  chain).
+- True Fair-Play Multitasking: pass `wait=false` on `ai_craft`, `ai_walk_to`,
+  and `ai_mine` to walk & hand-craft simultaneously while running
+  `factory_snapshot`, `find_build_site`, `blueprint_create`, `helmod_*`, or
+  `ai_research` in parallel, then synchronize with `ai_wait`.
 - DO NOT write external pixel-analysis/screenshot-scraping scripts or OS
   keyboard/mouse automation scripts — you already have full native structured
-  perception (`render_map`, `find_resources`, `find_entities`, `ai_status`) and
-  fair-play action control (`ai_*` + `code_mode`).
+  perception (`factory_snapshot`, `find_build_site`, `craft_plan`, `render_map`,
+  `find_resources`, `find_entities`, `ai_status`) and fair-play action control
+  (`ai_*` + `code_mode`).
 - Use `code_mode` to orchestrate multi-step scouting, math, planning, and
   `place_from_inventory` / `ai_*` actions in a single sandboxed SDK script turn.
 - Read MCP resource `factorio://guide/autonomous-engineer` (and
@@ -170,6 +181,7 @@ pub struct FactorioService {
     cached_game_version: Arc<RwLock<Option<u64>>>,
     static_cache: Arc<RwLock<HashMap<String, (Instant, Value)>>>,
     pub ai_agent_active: Arc<AtomicBool>,
+    pub default_agent_id: String,
     specs: Vec<ToolSpec>,
 }
 
@@ -223,6 +235,7 @@ impl FactorioService {
             cached_game_version: Arc::new(RwLock::new(None)),
             static_cache: Arc::new(RwLock::new(HashMap::new())),
             ai_agent_active: Arc::new(AtomicBool::new(false)),
+            default_agent_id: "ai".to_owned(),
             specs,
         }
     }
@@ -238,6 +251,15 @@ impl FactorioService {
     pub fn with_stream_options(mut self, in_game_fx: bool, pacing_ms: u64) -> Self {
         self.stream_in_game_fx = in_game_fx;
         self.stream_pacing_ms = pacing_ms;
+        self
+    }
+
+    pub fn with_default_agent_id(mut self, agent_id: impl Into<String>) -> Self {
+        let s = agent_id.into();
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            self.default_agent_id = trimmed.to_owned();
+        }
         self
     }
 
@@ -261,6 +283,7 @@ impl FactorioService {
             cached_game_version: self.cached_game_version.clone(),
             static_cache: self.static_cache.clone(),
             ai_agent_active: self.ai_agent_active.clone(),
+            default_agent_id: self.default_agent_id.clone(),
             specs: self.specs.clone(),
         }
     }
@@ -420,7 +443,7 @@ impl FactorioService {
             return;
         }
         let mut args = Map::new();
-        args.insert("agent_id".into(), json!("ai"));
+        args.insert("agent_id".into(), json!(self.default_agent_id));
         if let Some(st) = state {
             args.insert("state".into(), json!(st));
         }
@@ -534,8 +557,13 @@ impl FactorioService {
                     | "logistic_networks"
                     | "search_prototypes"
                     | "recipe_info"
+                    | "factory_snapshot"
+                    | "find_build_site"
+                    | "craft_plan"
                     | "ai_status"
                     | "ai_hud"
+                    | "ai_wait"
+                    | "ai_cancel"
                     | "lookup_locale"
             ) {
                 self.stream_pacing_ms.min(120)

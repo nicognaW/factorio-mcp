@@ -12,11 +12,17 @@ Use this skill whenever you are connected to `factorio-mcp` to diagnose a factor
 ## 1. Golden Rules (Read First)
 
 1. **NEVER write screenshot/pixel-analysis or OS keyboard/mouse scripts** (`/dev/uinput`, `xdotool`, `pyautogui`, `SendInput`, PIL pixel parsers). You already have full native structured perception (`render_map`, `find_resources`, `find_entities`, `factory_health_check`, `ai_status`) and fair-play physical character control (`ai_*` + `code_mode`).
-2. **Batch work with `code_mode` instead of 15 separate turns.** Combine scouting, coordinate math, loops, live livestream narration (`say("...")`), crafting, placing, and refueling into ONE sandboxed Rhai script call.
-3. **Never spam polling tools.** Do not call `research_status`, `recipe_info`, `list_players`, or `count_entities` in tight loops:
-   - Use `recipe_info(recipes=[...])` to fetch up to 32 recipes in one call.
-   - Read state once per phase, execute a concrete build/mine/craft step, then re-check.
-4. **Respect Strict Fair-Play Constraints:**
+2. **Start every planning cycle with 1-shot decision tools (`factory_snapshot`, `find_build_site`, `craft_plan`)**:
+   - Call **`factory_snapshot()`** instead of 8 separate read calls — it returns AI status, active background jobs, craftable items, distance-sorted stalled machines (with exact `fuel_count` & `output_items`), 1m production/power, research + Factorio 2.1 `research_trigger`s, and nearest charted ores + water in **1 single tick**.
+   - Call **`find_build_site`** (`mode="offshore_pump"`, `mode="mining_drill"`, `mode="area"`, or `mode="check"`) to get guaranteed-valid build coordinates & exact drill `drop_position` / `direct_furnace_position` on the first try — never guess coordinates blindly!
+   - Call **`craft_plan(item, count)`** to compute the full recursive BOM, exact `missing_from_backpack` deficit, and topological prerequisite tech chain in one shot.
+3. **Multitask like a real human engineer (`wait: false` + `ai_wait`)**:
+   - Fire **`ai_craft(recipe, count, wait=false)`** AND **`ai_walk_to(x, y, wait=false)`** together so the AI Engineer physically walks along its glowing cyan A* route **while hand-crafting simultaneously**, and while in transit run `factory_snapshot`, `find_build_site`, `blueprint_create`, `helmod_*`, or `ai_research` in parallel! Then synchronize with **`ai_wait(until=["walk", "craft"])`** right before placing.
+4. **Batch work with `code_mode` instead of 15 separate turns.** Combine `snapshot()`, `find_build_site(...)`, coordinate math, loops, live livestream narration (`say("...")`), non-blocking `ai_craft_async` + `ai_walk_async` + `ai_wait`, placing, and refueling into ONE sandboxed Rhai script call.
+5. **Never spam polling tools.** Do not call `research_status`, `recipe_info`, `list_players`, or `count_entities` in tight loops:
+   - Use `recipe_info(recipes=[...])` to fetch up to 32 recipes in one call, or `craft_plan` for recursive trees.
+   - Read state once per phase (`factory_snapshot`), execute a concrete build/mine/craft step, then re-check.
+6. **Respect Strict Fair-Play Constraints:**
    - Zero free items: `ai_place` and `place_from_inventory` deduct real items from real backpacks.
    - Zero teleporting: `ai_walk_to` physically walks using Factorio's `walking_state`.
    - Zero fog-of-war peeking: explore organically by walking the AI Engineer or checking charted areas.

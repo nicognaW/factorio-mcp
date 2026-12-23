@@ -12,7 +12,7 @@
 
 **English** · [简体中文](README.zh-CN.md)
 
-[Features](#highlights) · [Screenshots](#desktop-gui--livestream-stage) · [Quick Start](#quick-start) · [Tools (60)](#tool-reference-60-tools) · [Architecture](#architecture) · [Development](#development)
+[Features](#highlights) · [Screenshots](#desktop-gui--livestream-stage) · [Quick Start](#quick-start) · [Tools (65)](#tool-reference-65-tools) · [Architecture](#architecture) · [Development](#development)
 
 <br />
 
@@ -27,7 +27,7 @@
 - **Strict Zero-Cheat Fair Play** — Enforces fog-of-war on every map query, restricts visibility to your own force, and permanently excludes all world-editing, instant-building, item-spawning, and arbitrary Lua execution tools.
 - **Blueprints as Exchange Strings** — AI designs, rotates, mirrors, validates prototypes in memory, compares Bills of Materials against live logistic stock, and outputs standard `0...` blueprint strings for **you** to copy and paste (`Ctrl+V`) in-game.
 - **Zero Helper Mods Required** — Connects over Factorio's built-in RCON using stateless read-only `/sc` queries (plus Helmod calculator integration). Drop nothing into your `mods/` folder.
-- **Autonomous AI Engineer Companion (`ai_spawn` → `ai_walk_to` / `ai_mine` / `ai_craft` / `ai_place` / `ai_transfer` / `ai_research` / `ai_place_ghosts`)** — Spawn a real independent `character` entity in the same world (cyan suit + floating `[AI Engineer]` tag, zero mods!) so **you can purely spectate** while the AI plays end-to-end from crash-site to rocket launch without pixel-scraping or OS keyboard/mouse hacks — zero teleporting, zero free items.
+- **Autonomous AI Engineer Companion & Multitasking (`ai_spawn` → `ai_walk_to` / `ai_mine` / `ai_craft` / `ai_wait` / `ai_cancel` / `ai_place` / `ai_transfer` / `ai_research` / `ai_place_ghosts` / `ai_hud`)** — Spawn a real independent `character` entity in the same world (cyan suit + live micro-HUD + persistent A* pathfinding route, zero mods!) so **you can purely spectate** while the AI walks and hand-crafts in the background (`wait=false`) and plans simultaneously via `factory_snapshot`, `find_build_site`, and `craft_plan` — with a 45×–107× multiplayer-desync-safe Lua cache (`~16 ms`/call) and concurrent MCP `stdio`/batch dispatch.
 - **Fair-Play Backpack Placement (`place_from_inventory`)** — Take 1–64 buildings directly from your own inventory and place them one by one in a single call, strictly deducting real items, respecting real `build_distance` reach, manual collisions, and unlocked recipes (with `-1` flying text, build sound & highlight rings).
 - **Sandboxed Code Mode (`code_mode`)** — Built-in pure-Rust Rhai SDK script engine so AI can scout, compute layouts with loops/math, narrate live (`say(...)`), generate blueprints, and call `place_batch(...)` in **one LLM turn** with zero raw Lua or cheat escapes.
 - **Native Rust + Rune Desktop Studio** — Ships with a 5-step beginner onboarding wizard, automatic `config.ini` patching, one-click Claude Desktop / Cursor configuration, an interactive 49-tool debugger, and an embedded Streamable HTTP MCP server.
@@ -213,7 +213,7 @@ cp -r skills/factorio-autonomous-engineer ~/.claude/skills/
 
 ---
 
-## Tool Reference (60 Tools)
+## Tool Reference (65 Tools)
 
 Tools marked `✏️` perform fair-play writes (AI Engineer actions, player backpack placement, or Helmod sheets) and are omitted in `--read-only` (43 tools). Use `--offline` for 11 guaranteed zero-RCON achievement-safe tools (blueprints, local library, `lookup_locale`, offline `code_mode`).
 
@@ -225,6 +225,10 @@ Tools marked `✏️` perform fair-play writes (AI Engineer actions, player back
 | `✏️ ai_spawn` | Spawn (or dismiss) an independent real `character` entity in the same world (zero mods, empty backpack by default or fair item handover from player) |
 | `ai_status` | Read AI Engineer position, health, walking/mining/crafting state, live HUD, reach & real backpack inventory |
 | `ai_hud` | Update the AI Engineer's compact overhead status icon (thinking/script/working/idle) and short next-step caption |
+| `ai_wait` / `ai_cancel` | Wait for (`mode="all"\|"any"`) or cancel non-blocking background `walk` / `mine` / `craft` jobs |
+| `factory_snapshot` | 1-tick executive decision briefing (AI + jobs + stalled machines with fuel/output + economy + research triggers + nearest ores/water) |
+| `find_build_site` | Fair-play geometric build solver (`area` / `offshore_pump` / `mining_drill` with `drop_position` / `check` dry-run) |
+| `craft_plan` | Recursive crafting BOM + real backpack deficit + topological prerequisite tech chain |
 | `✏️ ai_walk_to` | Physically walk to `(x, y)` using real `walking_state` with closed-loop obstacle steering (zero teleporting) |
 | `✏️ ai_mine` | Walk into reach and hand-mine ore, trees, rocks, or own buildings using real `mining_state` |
 | `✏️ ai_craft` | Hand-craft unlocked recipes in the AI Engineer's real crafting queue using its own backpack ingredients |

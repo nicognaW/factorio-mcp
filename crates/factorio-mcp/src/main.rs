@@ -57,6 +57,10 @@ struct Cli {
     #[arg(long, env = "FACTORIO_RCON_TIMEOUT")]
     timeout: Option<f64>,
 
+    /// Default AI Engineer agent_id for multi-agent co-op isolation (default: 'ai')
+    #[arg(long, default_value = "ai", env = "FACTORIO_MCP_AGENT_ID")]
+    agent_id: String,
+
     /// MCP transport
     #[arg(long, value_enum, default_value = "stdio", env = "FACTORIO_MCP_TRANSPORT")]
     transport: Transport,
@@ -130,7 +134,8 @@ async fn main() {
             timeout,
         )
         .with_offline_options(offline, factorio_data)
-        .with_stream_options(saved.stream_in_game_fx, saved.stream_pacing_ms),
+        .with_stream_options(saved.stream_in_game_fx, saved.stream_pacing_ms)
+        .with_default_agent_id(cli.agent_id),
     );
 
     if cli.test_rcon {

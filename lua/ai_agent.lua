@@ -9,6 +9,104 @@ storage.__factorio_mcp_agents = storage.__factorio_mcp_agents or {}
 
 local hud_snapshot
 local ensure_tick_pilot
+local active_jobs_snapshot
+
+local function inv_total_count(c)
+  local tot = 0
+  local inv = c.get_main_inventory()
+  if not inv or not inv.valid then return 0 end
+  for _, it in pairs(inv.get_contents()) do
+    tot = tot + (it.count or 0)
+  end
+  return tot
+end
+
+-- Fair-play trigger & production stats sync for playerless AI Engineer character (Factorio 2.0/2.1).
+-- Only called after genuine in-game hand-craft completion, real backpack placement, or real mining.
+local function record_fair_play_trigger(c, kind, name, count, stream_fx)
+  if not c or not c.valid or type(name) ~= "string" or name == "" then return {} end
+  local n = math.floor(tonumber(count) or 0)
+  if n <= 0 then return {} end
+  if kind == "craft" then
+    pcall(function()
+      local stats = c.force.get_item_production_statistics(c.surface)
+      if stats then stats.on_flow(name, n) end
+    end)
+  end
+  local unlocked = {}
+  pcall(function()
+    local trig_type = (kind == "craft" and "craft-item")
+      or (kind == "build" and "build-entity")
+      or (kind == "mine" and "mine-entity")
+    if not trig_type then return end
+    for tname, tech in pairs(c.force.technologies) do
+      if not tech.researched and tech.enabled then
+        local trig = tech.prototype and tech.prototype.research_trigger
+        if trig and trig.type == trig_type then
+          local target = nil
+          if trig_type == "craft-item" then
+            target = (type(trig.item) == "table" and trig.item.name) or trig.item
+          else
+            target = (type(trig.entity) == "table" and trig.entity.name) or trig.entity
+          end
+          if target == name then
+            local prereqs_ok = true
+            for _, pre in pairs(tech.prerequisites or {}) do
+              if not pre.researched then prereqs_ok = false break end
+            end
+            if prereqs_ok then
+              local need = math.max(1, tonumber(trig.count) or 1)
+              local next_prog = math.min(1.0, (tech.saved_progress or 0) + (n / need))
+              tech.saved_progress = next_prog
+              if next_prog >= 0.999999 then
+                tech.researched = true
+                unlocked[#unlocked + 1] = tname
+                if stream_fx then
+                  MCP.fx_banner(c.force, "[AI] 触发解锁科技: " .. tname, { r = 0.35, g = 0.95, b = 0.65, a = 0.96 }, 420)
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+  end)
+  return unlocked
+end
+
+local function sync_craft_completions(aid, c, stream_fx)
+  local crafts = storage and storage.__factorio_mcp_crafts
+  local cw = crafts and crafts[aid]
+  if not cw or not c or not c.valid then return {} end
+  local ainv = c.get_main_inventory()
+  if not ainv or not ainv.valid then return {} end
+  local unlocked = {}
+  local any_left = false
+  local qsize = c.crafting_queue_size or 0
+  for item_name, entry in pairs(cw.items or {}) do
+    local cur = ainv.get_item_count(item_name)
+    local gain = cur - (entry.last_count or cur)
+    if gain > 0 and (entry.remaining or 0) > 0 then
+      local credit = math.min(gain, entry.remaining)
+      entry.remaining = entry.remaining - credit
+      local u = record_fair_play_trigger(c, "craft", item_name, credit, stream_fx)
+      for _, tn in ipairs(u) do unlocked[#unlocked + 1] = tn end
+    end
+    entry.last_count = cur
+    if (entry.remaining or 0) > 0 then any_left = true end
+  end
+  if qsize == 0 or not any_left then
+    crafts[aid] = nil
+  end
+  return unlocked
+end
+
+__factorio_mcp_sync_crafts = function(aid)
+  local agents = storage and storage.__factorio_mcp_agents
+  local rec = agents and agents[aid or "ai"]
+  if not rec or not rec.entity or not rec.entity.valid then return {} end
+  return sync_craft_completions(aid or "ai", rec.entity, true)
+end
 
 local function get_record()
   local rec = storage.__factorio_mcp_agents[agent_id]
@@ -71,6 +169,7 @@ local function agent_info(rec)
     crafting_queue = crafting_snapshot(c),
     inventory = inv_snapshot(c),
     hud = hud_snapshot(rec),
+    active_jobs = active_jobs_snapshot(rec.agent_id or agent_id, c),
   }
 end
 
@@ -530,10 +629,45 @@ local function dir_8way(dx, dy, step_offset)
   return math.floor(d16 / 2) * 2
 end
 
--- ==================== NATIVE FACTORIO PATHFINDER + 60-HZ WAYPOINT PILOT + LIVE HUD ====================
+active_jobs_snapshot = function(aid, c)
+  local walks = storage and storage.__factorio_mcp_walks
+  local mines = storage and storage.__factorio_mcp_mines
+  local wj = walks and walks[aid]
+  local mj = mines and mines[aid]
+  local qsz = 0
+  pcall(function() qsz = c.crafting_queue_size or 0 end)
+  local out = {
+    walking = wj ~= nil and wj.active == true,
+    mining = mj ~= nil and mj.active == true,
+    crafting = qsz > 0,
+    crafting_queue_size = qsz,
+  }
+  if out.walking and c and c.valid then
+    local p = c.position
+    local d = math.sqrt((wj.tx - p.x)^2 + (wj.ty - p.y)^2)
+    out.walk = {
+      target = { x = MCP.round(wj.tx, 2), y = MCP.round(wj.ty, 2) },
+      distance = MCP.round(d, 2),
+      wp_idx = wj.wp_idx or 1,
+      waypoints = (wj.waypoints and #wj.waypoints) or 1,
+    }
+  end
+  if out.mining then
+    out.mine = {
+      target = mj.target_name,
+      gained = mj.gained or 0,
+      target_count = mj.target_count or 1,
+      waiting_walk = mj.waiting_walk == true,
+    }
+  end
+  return out
+end
+
+-- ==================== NATIVE FACTORIO PATHFINDER + 60-HZ WAYPOINT PILOT + LIVE HUD + BG JOBS ====================
 __factorio_mcp_tick_fn = function(ev)
   local agents = storage and storage.__factorio_mcp_agents
   local walks = storage and storage.__factorio_mcp_walks
+  local mines = storage and storage.__factorio_mcp_mines
 
   if walks and next(walks) then
     for aid, job in pairs(walks) do
@@ -600,12 +734,101 @@ __factorio_mcp_tick_fn = function(ev)
     end
   end
 
-  -- Refresh compact overhead HUD (icon + animated thinking dots + next-step caption) at 4 Hz
-  if agents and (ev.tick % 15 == 0) then
-    for aid, rec in pairs(agents) do
-      if rec and rec.entity and rec.entity.valid then
-        rec.agent_id = aid
-        update_hud_render(rec, ev.tick)
+  -- Background mining jobs + craft completion trigger tracking + HUD refresh at 4 Hz
+  if ev.tick % 15 == 0 then
+    if mines and next(mines) then
+      for aid, mjob in pairs(mines) do
+        local rec = agents and agents[aid]
+        local c = rec and rec.entity
+        if not c or not c.valid then
+          mines[aid] = nil
+        elseif mjob.active then
+          if ev.tick >= (mjob.expire_tick or (ev.tick + 1)) then
+            c.mining_state = { mining = false }
+            mjob.active = false
+            mjob.timed_out = true
+            set_hud(rec, { state = "thinking", clear_icon = true })
+          elseif mjob.waiting_walk then
+            local wj = walks and walks[aid]
+            if not wj or not wj.active then
+              mjob.waiting_walk = false
+              mjob.start_total = inv_total_count(c)
+              mjob.last_total = mjob.start_total
+            end
+          else
+            local cur_tot = inv_total_count(c)
+            local step_gain = cur_tot - (mjob.last_total or cur_tot)
+            if step_gain > 0 then
+              mjob.gained = (mjob.gained or 0) + step_gain
+              record_fair_play_trigger(c, "mine", mjob.target_name or "", step_gain, true)
+            end
+            mjob.last_total = cur_tot
+            if (mjob.gained or 0) >= (mjob.target_count or 1) then
+              c.mining_state = { mining = false }
+              mjob.active = false
+              mjob.completed = true
+              set_hud(rec, { state = "thinking", clear_icon = true })
+            else
+              local still_mining = false
+              pcall(function() still_mining = c.mining_state.mining end)
+              if not still_mining then
+                local hits = c.surface.find_entities_filtered({ position = { mjob.tx, mjob.ty }, radius = 2.0 })
+                local picked = nil
+                for _, e in pairs(hits) do
+                  if e.valid and e ~= c and (not mjob.target_name or e.name == mjob.target_name) then
+                    picked = e break
+                  end
+                end
+                if picked then
+                  local rd = 10
+                  pcall(function()
+                    if picked.type == "resource" and c.resource_reach_distance then
+                      rd = c.resource_reach_distance
+                    else
+                      rd = c.reach_distance
+                    end
+                  end)
+                  local max_d = (picked.type == "resource") and math.max(1.5, rd - 0.15) or (rd + 0.5)
+                  local dist = math.sqrt((picked.position.x - c.position.x)^2 + (picked.position.y - c.position.y)^2)
+                  if dist <= max_d then
+                    c.walking_state = { walking = false }
+                    c.selected = picked
+                    c.mining_state = { mining = true, position = picked.position }
+                    mjob.target_name = picked.name
+                    still_mining = true
+                  end
+                end
+              end
+              if not still_mining then
+                mjob.idle_polls = (mjob.idle_polls or 0) + 1
+                if mjob.idle_polls >= 4 then
+                  c.mining_state = { mining = false }
+                  mjob.active = false
+                  mjob.depleted = true
+                  set_hud(rec, { state = "thinking", clear_icon = true })
+                end
+              else
+                mjob.idle_polls = 0
+                set_hud(rec, {
+                  state = "working",
+                  auto_text = string.format("采集 %s (%d/%d)", tostring(mjob.target_name or "资源"), mjob.gained or 0, mjob.target_count or 1),
+                  icon = "item/burner-mining-drill",
+                  hold_secs = 2.0,
+                })
+              end
+            end
+          end
+        end
+      end
+    end
+
+    if agents then
+      for aid, rec in pairs(agents) do
+        if rec and rec.entity and rec.entity.valid then
+          rec.agent_id = aid
+          sync_craft_completions(aid, rec.entity, true)
+          update_hud_render(rec, ev.tick)
+        end
       end
     end
   end
@@ -741,6 +964,8 @@ if action == "dismiss" then
   c.destroy()
   storage.__factorio_mcp_agents[agent_id] = nil
   if storage.__factorio_mcp_walks then storage.__factorio_mcp_walks[agent_id] = nil end
+  if storage.__factorio_mcp_mines then storage.__factorio_mcp_mines[agent_id] = nil end
+  if storage.__factorio_mcp_crafts then storage.__factorio_mcp_crafts[agent_id] = nil end
   return { ok = true, dismissed = true, agent_id = agent_id, returned_to_player = returned }
 end
 
@@ -988,6 +1213,193 @@ if action == "walk_stop" then
   return { ok = true, position = MCP.P(c.position), path_visible = false }
 end
 
+-- ==================== JOB STATUS / CANCEL (MULTITASKING) ====================
+if action == "job_status" then
+  local rec = get_record()
+  if not rec then return { active = false, agent_id = agent_id } end
+  local c = rec.entity
+  ensure_tick_pilot()
+  local unlocked = sync_craft_completions(agent_id, c, args._stream_fx == true)
+  local walks = storage.__factorio_mcp_walks or {}
+  local mines = storage.__factorio_mcp_mines or {}
+  local wj, mj = walks[agent_id], mines[agent_id]
+  return {
+    active = true,
+    agent_id = agent_id,
+    position = MCP.P(c.position),
+    active_jobs = active_jobs_snapshot(agent_id, c),
+    walk_result = wj and not wj.active and { arrived = wj.arrived == true, timed_out = wj.timed_out == true } or nil,
+    mine_result = mj and not mj.active and {
+      target = mj.target_name,
+      gained = mj.gained or 0,
+      completed = mj.completed == true,
+      depleted = mj.depleted == true,
+      timed_out = mj.timed_out == true,
+    } or nil,
+    unlocked_technologies = (#unlocked > 0) and MCP.arr(unlocked) or nil,
+    inventory = inv_snapshot(c),
+    hud = hud_snapshot(rec),
+  }
+end
+
+if action == "cancel" then
+  local rec = get_record()
+  if not rec then return { ok = true, active = false, agent_id = agent_id } end
+  local c = rec.entity
+  local wanted = {}
+  if type(args.jobs) == "table" and #args.jobs > 0 then
+    for _, j in ipairs(args.jobs) do wanted[tostring(j)] = true end
+  else
+    wanted.walk = true; wanted.mine = true; wanted.craft = true
+  end
+  local cancelled = {}
+  if wanted.walk then
+    if storage.__factorio_mcp_walks then storage.__factorio_mcp_walks[agent_id] = nil end
+    c.walking_state = { walking = false }
+    clear_path_fx(rec)
+    cancelled[#cancelled + 1] = "walk"
+  end
+  if wanted.mine then
+    if storage.__factorio_mcp_mines then storage.__factorio_mcp_mines[agent_id] = nil end
+    c.mining_state = { mining = false }
+    cancelled[#cancelled + 1] = "mine"
+  end
+  if wanted.craft then
+    local qsz = c.crafting_queue_size or 0
+    if qsz > 0 then
+      -- Fair-play cancel_crafting refunds unused ingredients into character's real backpack
+      for _ = 1, qsz do
+        local q = c.crafting_queue
+        if not q or #q == 0 then break end
+        pcall(function() c.cancel_crafting({ index = 1, count = q[1].count }) end)
+      end
+    end
+    if storage.__factorio_mcp_crafts then storage.__factorio_mcp_crafts[agent_id] = nil end
+    cancelled[#cancelled + 1] = "craft"
+  end
+  set_hud(rec, { state = "thinking", clear_icon = true })
+  return {
+    ok = true,
+    agent_id = agent_id,
+    cancelled = MCP.arr(cancelled),
+    position = MCP.P(c.position),
+    active_jobs = active_jobs_snapshot(agent_id, c),
+    inventory = inv_snapshot(c),
+  }
+end
+
+-- ==================== MINE BACKGROUND (ON_TICK MULTITASKING) ====================
+if action == "mine_bg" then
+  local rec, c = require_agent()
+  local s = c.surface
+  ensure_tick_pilot()
+  local target = nil
+  if args.unit_number then
+    local un = tonumber(args.unit_number)
+    local near = s.find_entities_filtered({ position = c.position, radius = 64 })
+    for _, e in pairs(near) do
+      if e.unit_number == un then target = e break end
+    end
+  end
+  if not target and args.x ~= nil and args.y ~= nil then
+    local tx, ty = tonumber(args.x), tonumber(args.y)
+    local hits = s.find_entities_filtered({ position = { tx, ty }, radius = 2.0 })
+    for _, e in pairs(hits) do
+      if e.valid and e ~= c then
+        if args.name and e.name == args.name then target = e break end
+        if not target then target = e end
+      end
+    end
+  end
+  if not target or not target.valid then
+    return { ok = false, reason = "no_mineable_target" }
+  end
+  if not MCP.can_see(s, c.force, target) then
+    return { ok = false, reason = "unexplored_fog_of_war" }
+  end
+  local rd = 10
+  pcall(function()
+    if target.type == "resource" and c.resource_reach_distance then
+      rd = c.resource_reach_distance
+    else
+      rd = c.reach_distance
+    end
+  end)
+  local dx, dy = target.position.x - c.position.x, target.position.y - c.position.y
+  local dist = math.sqrt(dx * dx + dy * dy)
+  local max_mine_dist = (target.type == "resource") and math.max(1.5, rd - 0.15) or (rd + 0.5)
+  local need_walk = dist > max_mine_dist
+  if need_walk and args.auto_walk == false then
+    return {
+      ok = false,
+      reason = "out_of_reach",
+      target_position = MCP.P(target.position),
+      agent_position = MCP.P(c.position),
+      distance = MCP.round(dist, 2),
+      reach_distance = MCP.round(rd, 2),
+    }
+  end
+  local target_count = math.max(1, math.min(50, math.floor(tonumber(args.count) or 5)))
+  local max_ticks = math.max(120, math.floor((tonumber(args.timeout_secs) or 25) * 60))
+  storage.__factorio_mcp_mines = storage.__factorio_mcp_mines or {}
+  local cur_tot = inv_total_count(c)
+  storage.__factorio_mcp_mines[agent_id] = {
+    active = true,
+    waiting_walk = need_walk,
+    tx = target.position.x,
+    ty = target.position.y,
+    target_name = target.name,
+    target_count = target_count,
+    start_total = cur_tot,
+    last_total = cur_tot,
+    gained = 0,
+    idle_polls = 0,
+    expire_tick = game.tick + max_ticks,
+  }
+  if need_walk then
+    local wps = args.waypoints
+    if type(wps) ~= "table" or #wps == 0 then wps = { { x = target.position.x, y = target.position.y } } end
+    storage.__factorio_mcp_walks = storage.__factorio_mcp_walks or {}
+    storage.__factorio_mcp_walks[agent_id] = {
+      active = true,
+      arrived = false,
+      timed_out = false,
+      tx = target.position.x,
+      ty = target.position.y,
+      stop_dist = (target.type == "resource") and 2.0 or 3.0,
+      waypoints = wps,
+      wp_idx = 1,
+      steer_offset = 0,
+      expire_tick = game.tick + max_ticks,
+    }
+    if args._stream_fx then
+      draw_path_fx(rec, wps, target.position.x, target.position.y, max_ticks)
+    end
+  else
+    c.walking_state = { walking = false }
+    clear_path_fx(rec)
+    c.selected = target
+    c.mining_state = { mining = true, position = target.position }
+  end
+  set_hud(rec, {
+    state = "working",
+    text = args.hud,
+    auto_text = string.format("采集 %s (0/%d)", target.name, target_count),
+    icon = "item/burner-mining-drill",
+    hold_secs = max_ticks / 60,
+  })
+  return {
+    ok = true,
+    started = true,
+    background = true,
+    waiting_walk = need_walk,
+    target_name = target.name,
+    target_position = MCP.P(target.position),
+    target_count = target_count,
+    active_jobs = active_jobs_snapshot(agent_id, c),
+  }
+end
+
 -- ==================== MINE ====================
 if action == "mine_start" then
   local rec, c = require_agent()
@@ -1018,10 +1430,17 @@ if action == "mine_start" then
     return { ok = false, reason = "unexplored_fog_of_war" }
   end
   local rd = 10
-  pcall(function() rd = c.reach_distance end)
+  pcall(function()
+    if target.type == "resource" and c.resource_reach_distance then
+      rd = c.resource_reach_distance
+    else
+      rd = c.reach_distance
+    end
+  end)
   local dx, dy = target.position.x - c.position.x, target.position.y - c.position.y
   local dist = math.sqrt(dx * dx + dy * dy)
-  if dist > rd + 1.5 then
+  local max_mine_dist = (target.type == "resource") and math.max(1.5, rd - 0.15) or (rd + 0.5)
+  if dist > max_mine_dist then
     return {
       ok = false,
       reason = "out_of_reach",
@@ -1081,11 +1500,15 @@ end
 
 if action == "mine_stop" then
   local rec = get_record()
+  if storage.__factorio_mcp_mines then storage.__factorio_mcp_mines[agent_id] = nil end
   if not rec then return { ok = true } end
   local c = rec.entity
   c.mining_state = { mining = false }
+  if type(args.target_name) == "string" and tonumber(args.gained) and tonumber(args.gained) > 0 then
+    record_fair_play_trigger(c, "mine", args.target_name, tonumber(args.gained), args._stream_fx == true)
+  end
   set_hud(rec, { state = "thinking", clear_icon = true })
-  return { ok = true, position = MCP.P(c.position), inventory = inv_snapshot(c) }
+  return { ok = true, position = MCP.P(c.position), inventory = inv_snapshot(c), active_jobs = active_jobs_snapshot(agent_id, c) }
 end
 
 -- ==================== CRAFT ====================
@@ -1106,14 +1529,46 @@ if action == "craft" then
     return { ok = false, reason = "cannot_hand_craft", recipe = recipe, detail = tostring(err_c) }
   end
   if crafted == 0 then
+    local missing = {}
+    pcall(function()
+      local ainv = c.get_main_inventory()
+      for _, ing in pairs(fr.ingredients or {}) do
+        if ing.type == "item" then
+          local need = (ing.amount or 1) * count
+          local have = ainv.get_item_count(ing.name)
+          if have < need then missing[ing.name] = need - have end
+        end
+      end
+    end)
     return {
       ok = false,
       reason = "missing_ingredients_or_not_hand_craftable",
       recipe = recipe,
       requested = count,
+      missing = next(missing) and missing or nil,
       inventory = inv_snapshot(c),
     }
   end
+  -- Track real queued craft products so on_tick records production stats & research_trigger fairly on completion
+  pcall(function()
+    local ainv = c.get_main_inventory()
+    storage.__factorio_mcp_crafts = storage.__factorio_mcp_crafts or {}
+    local cw = storage.__factorio_mcp_crafts[agent_id] or { items = {} }
+    storage.__factorio_mcp_crafts[agent_id] = cw
+    for _, prod in pairs(fr.products or {}) do
+      if prod.type == "item" and prod.name then
+        local per = tonumber(prod.amount) or tonumber(prod.amount_max) or 1
+        local expected = math.max(1, math.floor(per * crafted))
+        local entry = cw.items[prod.name]
+        if entry then
+          entry.remaining = (entry.remaining or 0) + expected
+          entry.last_count = ainv.get_item_count(prod.name)
+        else
+          cw.items[prod.name] = { remaining = expected, last_count = ainv.get_item_count(prod.name) }
+        end
+      end
+    end
+  end)
   set_hud(rec, {
     state = "working",
     text = args.hud,
@@ -1127,6 +1582,7 @@ if action == "craft" then
     queued = crafted,
     requested = count,
     crafting_queue_size = c.crafting_queue_size or 0,
+    active_jobs = active_jobs_snapshot(agent_id, c),
     inventory = inv_snapshot(c),
   }
 end
@@ -1193,7 +1649,38 @@ if action == "place" then
   local can_m = surface.can_place_entity({ name = name, position = { x, y }, direction = dir, force = force, build_check_type = defines.build_check_type.manual })
   local can_s = surface.can_place_entity({ name = name, position = { x, y }, direction = dir, force = force, build_check_type = defines.build_check_type.script })
   if not (can_m and can_s) then
-    return { ok = false, reason = "placement_blocked", name = name, position = { x = x, y = y } }
+    local blocked_by = {}
+    pcall(function()
+      local bb = proto.collision_box
+      local r_x = bb and math.max(1.0, (bb.right_bottom.x - bb.left_top.x) * 0.6) or 1.0
+      local r_y = bb and math.max(1.0, (bb.right_bottom.y - bb.left_top.y) * 0.6) or 1.0
+      local hits = surface.find_entities_filtered({ area = { { x - r_x, y - r_y }, { x + r_x, y + r_y } } })
+      for _, e in pairs(hits) do
+        if e.valid and e.type ~= "resource" and #blocked_by < 6 then
+          blocked_by[#blocked_by + 1] = {
+            name = e.name,
+            type = e.type,
+            unit_number = e.unit_number,
+            position = MCP.P(e.position),
+          }
+        end
+      end
+    end)
+    local near_free = nil
+    pcall(function()
+      local nf = surface.find_non_colliding_position(name, { x, y }, 10, 0.5)
+      if nf and MCP.is_charted(surface, force, nf.x, nf.y) then
+        near_free = MCP.P(nf)
+      end
+    end)
+    return {
+      ok = false,
+      reason = "placement_blocked",
+      name = name,
+      position = { x = x, y = y },
+      blocked_by = (#blocked_by > 0) and MCP.arr(blocked_by) or nil,
+      nearest_free_position = near_free,
+    }
   end
 
   local quality = ent.quality or "normal"
@@ -1263,6 +1750,7 @@ if action == "place" then
   end
 
   ensure_tick_pilot()
+  local unlocked = record_fair_play_trigger(c, "build", created.name, 1, args._stream_fx == true)
   set_hud(rec, {
     state = "working",
     text = args.hud,
@@ -1284,6 +1772,9 @@ if action == "place" then
     },
     consumed = { item = chosen_item, count = chosen_count, quality = quality },
     remaining_in_inventory = ainv.get_item_count({ name = chosen_item, quality = quality }),
+    unlocked_technologies = (#unlocked > 0) and MCP.arr(unlocked) or nil,
+    agent_position = MCP.P(c.position),
+    active_jobs = active_jobs_snapshot(agent_id, c),
   }
 end
 
@@ -1346,16 +1837,24 @@ if action == "transfer" then
     end
   end
 
-  -- Take output/chest items from target entity into AI backpack
+  -- Take output/chest items from target entity into AI backpack (Factorio 2.0 + 2.1 safe!)
+  -- In Factorio 2.1, furnace_result & assembling_machine_output were unified into crafter_output;
+  -- lookup by string key skips nil entries instead of aborting ipairs() at index 1.
   local out_invs = {}
-  for _, inv_id in ipairs({
-    defines.inventory.furnace_result,
-    defines.inventory.assembling_machine_output,
-    defines.inventory.chest,
-    defines.inventory.burnt_result,
+  local seen_inv = {}
+  for _, key in ipairs({
+    "crafter_output",
+    "furnace_result",
+    "assembling_machine_output",
+    "chest",
+    "burnt_result",
   }) do
-    local ok_i, inv = pcall(function() return target.get_inventory(inv_id) end)
-    if ok_i and inv and inv.valid then out_invs[#out_invs + 1] = inv end
+    local inv_id = defines.inventory[key]
+    if inv_id and not seen_inv[inv_id] then
+      seen_inv[inv_id] = true
+      local ok_i, inv = pcall(function() return target.get_inventory(inv_id) end)
+      if ok_i and inv and inv.valid then out_invs[#out_invs + 1] = inv end
+    end
   end
 
   if args.take_all == true then
@@ -1403,6 +1902,8 @@ if action == "transfer" then
     target = { name = target.name, unit_number = target.unit_number, position = MCP.P(target.position) },
     put = put_done,
     taken = take_done,
+    agent_position = MCP.P(c.position),
+    active_jobs = active_jobs_snapshot(agent_id, c),
     inventory = inv_snapshot(c),
   }
 end

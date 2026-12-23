@@ -142,10 +142,15 @@ for n, grp in pairs(by_name) do
       if y > p.bottom then p.bottom = y end
     end
   end
+  local ref_x = (area[1][1] + area[2][1]) * 0.5
+  local ref_y = (area[1][2] + area[2][2]) * 0.5
   for _, p in pairs(patches) do
+    local cx = MCP.round(p.sx / p.tiles + 0.5, 1)
+    local cy = MCP.round(p.sy / p.tiles + 0.5, 1)
     list[#list + 1] = {
       name = p.name, tiles = p.tiles, amount = p.amount,
-      center = { x = MCP.round(p.sx / p.tiles + 0.5, 1), y = MCP.round(p.sy / p.tiles + 0.5, 1) },
+      center = { x = cx, y = cy },
+      distance = MCP.round(math.sqrt((cx - ref_x)^2 + (cy - ref_y)^2), 1),
       area = { left_top = { x = p.left, y = p.top }, right_bottom = { x = p.right + 1, y = p.bottom + 1 } },
     }
   end

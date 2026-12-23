@@ -429,6 +429,17 @@ fn narrate_start(tool: &str, args: &Map<String, Value>) -> (&'static str, String
             let tech = args.get("technology").and_then(Value::as_str).unwrap_or("科技");
             ("AI 科研", format!("AI 工程师正在排队研发科技：{tech}（消耗实验室真实科技包）..."))
         }
+        "ai_wait" => ("AI 同步", "AI 工程师等待后台并行任务完成（走路/采矿/手搓）...".into()),
+        "ai_cancel" => ("AI 取消", "AI 工程师取消当前后台任务...".into()),
+        "factory_snapshot" => ("全局简报", "一帧汇总 AI 状态、瓶颈机器、产耗、电网、科研与最近矿脉...".into()),
+        "find_build_site" => {
+            let m = args.get("mode").and_then(Value::as_str).unwrap_or("area");
+            ("几何选址", format!("正在已探索区域计算合法建厂点位（模式：{m}）..."))
+        }
+        "craft_plan" => {
+            let tgt = args.get("item").or_else(|| args.get("recipe")).or_else(|| args.get("technology")).and_then(Value::as_str).unwrap_or("目标");
+            ("配方规划", format!("递归展开 {tgt} 原料树、背包缺口与前置科技链..."))
+        }
         "ai_place_ghosts" => ("AI 虚影规划", format!("AI 工程师正在 {} 放置蓝图虚影（仅虚影，由机器人或真实物品建造）...", pos_label(args))),
         "place_from_inventory" => {
             let cnt = args

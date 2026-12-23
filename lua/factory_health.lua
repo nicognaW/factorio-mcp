@@ -55,11 +55,32 @@ for _, e in pairs(ents) do
       local rec = nil
       local rok, r = pcall(function() return e.get_recipe() end)
       if rok and r then rec = r.name end
+      local fuel_n, out_items = nil, nil
+      pcall(function()
+        local finv = e.get_fuel_inventory()
+        if finv and finv.valid then
+          local tot = 0
+          for _, it in pairs(finv.get_contents()) do tot = tot + (it.count or 0) end
+          fuel_n = tot
+        end
+      end)
+      for _, key in ipairs({ "crafter_output", "furnace_result", "assembling_machine_output", "chest" }) do
+        local id = defines.inventory[key]
+        if id then
+          local ok_i, inv = pcall(function() return e.get_inventory(id) end)
+          if ok_i and inv and inv.valid then
+            local c = MCP.contents(inv)
+            if c and next(c) then out_items = c break end
+          end
+        end
+      end
       arr[#arr + 1] = {
         name = e.name,
         unit_number = e.unit_number,
         position = MCP.P(e.position),
         recipe = rec,
+        fuel_count = fuel_n,
+        output_items = out_items,
       }
     end
   end

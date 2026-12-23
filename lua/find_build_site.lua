@@ -1,0 +1,362 @@
+-- find_build_site: Fair-play geometric placement solver on charted chunks only.
+-- Modes:
+--   "area"          : nearest clear WxH buildable rectangle (optionally listing trees to clear)
+--   "offshore_pump" : exact valid shoreline {x, y, direction} + boiler/steam-engine layout check
+--   "mining_drill"  : non-overlapping drill sites on a charted ore patch + exact drop_position
+--   "check"         : dry-run batch check returning per-entity ok / blocked_by / nearest_free_position
+local surface = MCP.surface(args)
+local force = MCP.force(args)
+local fair = args._fair_play == true
+local mode = args.mode or "area"
+
+local ref_x, ref_y = 0, 0
+if args.position then
+  ref_x = tonumber(args.position.x or args.position[1]) or 0
+  ref_y = tonumber(args.position.y or args.position[2]) or 0
+elseif args.x ~= nil and args.y ~= nil then
+  ref_x = tonumber(args.x) or 0
+  ref_y = tonumber(args.y) or 0
+else
+  local agents = storage and storage.__factorio_mcp_agents
+  local rec = agents and agents[args.agent_id or "ai"]
+  if rec and rec.entity and rec.entity.valid then
+    ref_x, ref_y = rec.entity.position.x, rec.entity.position.y
+  else
+    local pl = MCP.player(args, true)
+    if pl and pl.valid then ref_x, ref_y = pl.position.x, pl.position.y end
+  end
+end
+
+local function parse_dir(d)
+  if d == nil then return defines.direction.north end
+  if type(d) == "number" then return math.floor(d) % 16 end
+  if type(d) == "string" then
+    local v = defines.direction[string.lower(d)]
+    if v ~= nil then return v end
+  end
+  return defines.direction.north
+end
+
+local function charted_box(x1, y1, x2, y2)
+  if not fair then return true end
+  return MCP.is_charted(surface, force, x1, y1)
+    and MCP.is_charted(surface, force, x2, y1)
+    and MCP.is_charted(surface, force, x1, y2)
+    and MCP.is_charted(surface, force, x2, y2)
+    and MCP.is_charted(surface, force, (x1 + x2) * 0.5, (y1 + y2) * 0.5)
+end
+
+-- ==================== MODE: CHECK (DRY-RUN BATCH VALIDATOR) ====================
+if mode == "check" then
+  local ents = args.entities
+  if type(ents) ~= "table" or #ents == 0 then MCP.err("mode='check' requires entities array") end
+  local results = {}
+  local ok_count = 0
+  for idx, ent in ipairs(ents) do
+    local name = ent.name
+    local x, y = tonumber(ent.x), tonumber(ent.y)
+    local dir = parse_dir(ent.direction)
+    local proto = name and prototypes.entity[name]
+    if not proto or x == nil or y == nil then
+      results[#results + 1] = { index = idx - 1, ok = false, reason = "invalid_entity_or_coords", name = name }
+    elseif fair and not MCP.is_charted(surface, force, x, y) then
+      results[#results + 1] = { index = idx - 1, ok = false, reason = "unexplored_fog_of_war", name = name, position = { x = x, y = y } }
+    else
+      local can_m = surface.can_place_entity({ name = name, position = { x, y }, direction = dir, force = force, build_check_type = defines.build_check_type.manual })
+      local can_s = surface.can_place_entity({ name = name, position = { x, y }, direction = dir, force = force, build_check_type = defines.build_check_type.script })
+      if can_m and can_s then
+        ok_count = ok_count + 1
+        results[#results + 1] = { index = idx - 1, ok = true, name = name, position = { x = x, y = y }, direction = MCP.dir(dir) }
+      else
+        local blocked_by = {}
+        pcall(function()
+          local bb = proto.collision_box
+          local rx = bb and math.max(1.0, (bb.right_bottom.x - bb.left_top.x) * 0.6) or 1.0
+          local ry = bb and math.max(1.0, (bb.right_bottom.y - bb.left_top.y) * 0.6) or 1.0
+          for _, e in pairs(surface.find_entities_filtered({ area = { { x - rx, y - ry }, { x + rx, y + ry } } })) do
+            if e.valid and e.type ~= "resource" and #blocked_by < 5 then
+              blocked_by[#blocked_by + 1] = { name = e.name, type = e.type, unit_number = e.unit_number, position = MCP.P(e.position) }
+            end
+          end
+        end)
+        local nf = nil
+        pcall(function()
+          local p = surface.find_non_colliding_position(name, { x, y }, 10, 0.5)
+          if p and (not fair or MCP.is_charted(surface, force, p.x, p.y)) then nf = MCP.P(p) end
+        end)
+        results[#results + 1] = {
+          index = idx - 1,
+          ok = false,
+          reason = "placement_blocked",
+          name = name,
+          position = { x = x, y = y },
+          blocked_by = (#blocked_by > 0) and MCP.arr(blocked_by) or nil,
+          nearest_free_position = nf,
+        }
+      end
+    end
+  end
+  return { mode = "check", total = #ents, ok_count = ok_count, failed_count = #ents - ok_count, results = MCP.arr(results) }
+end
+
+-- ==================== MODE: OFFSHORE PUMP (SHORELINE + BOILER SPACE) ====================
+if mode == "offshore_pump" then
+  local radius = math.max(16, math.min(200, tonumber(args.radius) or 120))
+  local limit = math.max(1, math.min(8, tonumber(args.limit) or 5))
+  local wnames = {}
+  for _, tn in ipairs({ "water", "deepwater", "water-shallow", "water-mud", "water-green", "deepwater-green" }) do
+    if prototypes.tile[tn] then wnames[#wnames + 1] = tn end
+  end
+  local wtiles = surface.find_tiles_filtered({
+    area = { { ref_x - radius, ref_y - radius }, { ref_x + radius, ref_y + radius } },
+    name = wnames,
+  })
+  -- Find water tiles adjacent to land (shoreline candidates)
+  local wset = {}
+  for i = 1, #wtiles do
+    local p = wtiles[i].position
+    wset[p.x .. "," .. p.y] = true
+  end
+  local shore = {}
+  local dirs = {
+    { dx = 0, dy = -1, dir = defines.direction.north },
+    { dx = 1, dy = 0,  dir = defines.direction.east },
+    { dx = 0, dy = 1,  dir = defines.direction.south },
+    { dx = -1, dy = 0, dir = defines.direction.west },
+  }
+  local checked_land = {}
+  for i = 1, #wtiles do
+    local p = wtiles[i].position
+    if not fair or MCP.is_charted(surface, force, p.x, p.y) then
+      for _, d in ipairs(dirs) do
+        local lx, ly = p.x + d.dx, p.y + d.dy
+        local k = lx .. "," .. ly
+        if not wset[k] and not checked_land[k] then
+          checked_land[k] = true
+          local dist2 = (lx - ref_x)^2 + (ly - ref_y)^2
+          shore[#shore + 1] = { x = lx + 0.5, y = ly + 0.5, wx = p.x + 0.5, wy = p.y + 0.5, d2 = dist2 }
+        end
+      end
+    end
+  end
+  table.sort(shore, function(a, b) return a.d2 < b.d2 end)
+
+  local sites = {}
+  local try_dirs = { defines.direction.north, defines.direction.east, defines.direction.south, defines.direction.west }
+  for i = 1, math.min(#shore, 400) do
+    if #sites >= limit then break end
+    local c = shore[i]
+    -- Test both the shoreline land tile and the adjacent water tile across all 4 cardinal directions
+    local found_dir = nil
+    local px, py = c.x, c.y
+    for _, cand in ipairs({ { c.x, c.y }, { c.wx, c.wy } }) do
+      for _, dir in ipairs(try_dirs) do
+        if surface.can_place_entity({ name = "offshore-pump", position = cand, direction = dir, force = force, build_check_type = defines.build_check_type.manual }) then
+          found_dir = dir
+          px, py = cand[1], cand[2]
+          break
+        end
+      end
+      if found_dir then break end
+    end
+    if found_dir then
+      -- Dedupe sites within 4 tiles of an already-found site
+      local too_close = false
+      for _, prev in ipairs(sites) do
+        if (prev.pump.x - px)^2 + (prev.pump.y - py)^2 < 16 then too_close = true break end
+      end
+      if not too_close then
+        -- Pump output side is opposite its intake (in Factorio, pump direction points OUT toward land/pipe!)
+        local out_dx, out_dy = 0, 0
+        if found_dir == defines.direction.north then out_dy = -1
+        elseif found_dir == defines.direction.south then out_dy = 1
+        elseif found_dir == defines.direction.east then out_dx = 1
+        elseif found_dir == defines.direction.west then out_dx = -1 end
+        local boiler_hint = { x = px + out_dx * 3, y = py + out_dy * 3 }
+        local boiler_free = surface.find_non_colliding_position("boiler", boiler_hint, 6, 0.5)
+        sites[#sites + 1] = {
+          distance = MCP.round(math.sqrt(c.d2), 1),
+          pump = { name = "offshore-pump", x = px, y = py, direction = MCP.dir(found_dir) },
+          boiler_area_hint = boiler_free and MCP.P(boiler_free) or MCP.P(boiler_hint),
+        }
+      end
+    end
+  end
+  if args._stream_fx and #sites > 0 then
+    local p = sites[1].pump
+    MCP.fx_area(surface, force, { { p.x - 1.5, p.y - 1.5 }, { p.x + 1.5, p.y + 1.5 } }, "[AI] 抽水泵推荐位", { r = 0.25, g = 0.85, b = 1.0, a = 0.95 }, 600)
+  end
+  return { mode = "offshore_pump", count = #sites, sites = MCP.arr(sites) }
+end
+
+-- ==================== MODE: MINING DRILL (ORE PATCH + EXACT DROP POSITION) ====================
+if mode == "mining_drill" then
+  local drill_name = args.entity or "burner-mining-drill"
+  local proto = prototypes.entity[drill_name]
+  if not proto then MCP.err("unknown drill entity '" .. tostring(drill_name) .. "'") end
+  local resource_name = args.resource or args.name or "iron-ore"
+  local radius = math.max(16, math.min(200, tonumber(args.radius) or 120))
+  local count = math.max(1, math.min(12, tonumber(args.count) or 4))
+  local dir = parse_dir(args.direction)
+
+  local ores = surface.find_entities_filtered({
+    area = { { ref_x - radius, ref_y - radius }, { ref_x + radius, ref_y + radius } },
+    type = "resource",
+    name = resource_name,
+  })
+  local cands = {}
+  for _, e in ipairs(ores) do
+    local p = e.position
+    if not fair or MCP.is_charted(surface, force, p.x, p.y) then
+      cands[#cands + 1] = { x = math.floor(p.x) + 0.5, y = math.floor(p.y) + 0.5, d2 = (p.x - ref_x)^2 + (p.y - ref_y)^2 }
+    end
+  end
+  table.sort(cands, function(a, b) return a.d2 < b.d2 end)
+
+  local bb = proto.collision_box
+  local w = bb and math.ceil(bb.right_bottom.x - bb.left_top.x) or 2
+  local h = bb and math.ceil(bb.right_bottom.y - bb.left_top.y) or 2
+  local half_w, half_h = w * 0.5, h * 0.5
+  -- For even-sized entities (2x2 burner drill), center sits on integer coords; odd (3x3 electric drill) on .5 coords
+  local snap = function(v, size)
+    if size % 2 == 0 then return math.floor(v + 0.5) else return math.floor(v) + 0.5 end
+  end
+
+  local sites = {}
+  local seen = {}
+  local try_dirs = args.direction ~= nil and { dir } or { defines.direction.east, defines.direction.south, defines.direction.west, defines.direction.north }
+  for i = 1, math.min(#cands, 350) do
+    if #sites >= count then break end
+    local cx = snap(cands[i].x, w)
+    local cy = snap(cands[i].y, h)
+    local key = cx .. "," .. cy
+    if not seen[key] then
+      seen[key] = true
+      -- Ensure non-overlapping with already chosen drills
+      local overlap = false
+      for _, prev in ipairs(sites) do
+        if math.abs(prev.x - cx) < w and math.abs(prev.y - cy) < h then overlap = true break end
+      end
+      if not overlap then
+        for _, d in ipairs(try_dirs) do
+          if surface.can_place_entity({ name = drill_name, position = { cx, cy }, direction = d, force = force, build_check_type = defines.build_check_type.manual }) then
+            -- Compute exact drop_position right outside the drill's output edge
+            local drop_x, drop_y = cx, cy
+            if d == defines.direction.north then drop_y = cy - half_h - 0.5
+            elseif d == defines.direction.south then drop_y = cy + half_h + 0.5
+            elseif d == defines.direction.east then drop_x = cx + half_w + 0.5
+            elseif d == defines.direction.west then drop_x = cx - half_w - 0.5 end
+            -- Suggest 2x2 stone-furnace center that directly receives from drop_position
+            local furn_x, furn_y = cx, cy
+            if d == defines.direction.north then furn_y = cy - half_h - 1.0
+            elseif d == defines.direction.south then furn_y = cy + half_h + 1.0
+            elseif d == defines.direction.east then furn_x = cx + half_w + 1.0
+            elseif d == defines.direction.west then furn_x = cx - half_w - 1.0 end
+            local can_furn = surface.can_place_entity({ name = "stone-furnace", position = { furn_x, furn_y }, force = force, build_check_type = defines.build_check_type.manual })
+            sites[#sites + 1] = {
+              name = drill_name,
+              x = cx,
+              y = cy,
+              direction = MCP.dir(d),
+              distance = MCP.round(math.sqrt(cands[i].d2), 1),
+              drop_position = { x = drop_x, y = drop_y },
+              direct_furnace_position = can_furn and { x = furn_x, y = furn_y } or nil,
+            }
+            break
+          end
+        end
+      end
+    end
+  end
+  if args._stream_fx and #sites > 0 then
+    local s0 = sites[1]
+    MCP.fx_area(surface, force, { { s0.x - half_w, s0.y - half_h }, { s0.x + half_w, s0.y + half_h } }, "[AI] 采矿机推荐位", { r = 1.0, g = 0.78, b = 0.22, a = 0.95 }, 600)
+  end
+  return { mode = "mining_drill", drill = drill_name, resource = resource_name, count = #sites, sites = MCP.arr(sites) }
+end
+
+-- ==================== MODE: AREA (CLEAR WxH BUILDABLE RECTANGLE) ====================
+local width = math.max(2, math.min(40, math.floor(tonumber(args.width) or 8)))
+local height = math.max(2, math.min(40, math.floor(tonumber(args.height) or 8)))
+local radius = math.max(12, math.min(160, tonumber(args.radius) or 64))
+local step = math.max(2, math.floor(tonumber(args.step) or 4))
+local allow_trees = args.allow_trees ~= false
+local hw, hh = width * 0.5, height * 0.5
+
+local bad_tile_names = {}
+for name, tp in pairs(prototypes.tile) do
+  if name:find("water") or name:find("lava") or name:find("oil%-ocean") or name:find("out%-of%-map") or name:find("empty%-space") then
+    bad_tile_names[#bad_tile_names + 1] = name
+  end
+end
+
+local best = nil
+for r = 0, radius, step do
+  local rings = (r == 0) and { { 0, 0 } } or {}
+  if r > 0 then
+    for dx = -r, r, step do
+      rings[#rings + 1] = { dx, -r }
+      rings[#rings + 1] = { dx, r }
+    end
+    for dy = -r + step, r - step, step do
+      rings[#rings + 1] = { -r, dy }
+      rings[#rings + 1] = { r, dy }
+    end
+  end
+  for _, off in ipairs(rings) do
+    local cx = math.floor(ref_x + off[1])
+    local cy = math.floor(ref_y + off[2])
+    local x1, y1, x2, y2 = cx - hw, cy - hh, cx + hw, cy + hh
+    if charted_box(x1, y1, x2, y2) then
+      local blocked_tiles = (#bad_tile_names > 0) and surface.count_tiles_filtered({ area = { { x1, y1 }, { x2, y2 } }, name = bad_tile_names }) or 0
+      if blocked_tiles == 0 then
+        local ents = surface.find_entities_filtered({ area = { { x1, y1 }, { x2, y2 } } })
+        local hard_block = false
+        local has_char = false
+        local trees = {}
+        for _, e in ipairs(ents) do
+          local et = e.type
+          if et == "tree" or et == "simple-entity" then
+            if not allow_trees then hard_block = true break end
+            if #trees < 12 then trees[#trees + 1] = { name = e.name, type = et, position = MCP.P(e.position) } end
+          elseif et == "character" then
+            has_char = true
+          elseif et ~= "resource" and et ~= "corpse" and et ~= "item-entity" and et ~= "fish" then
+            hard_block = true
+            break
+          end
+        end
+        if not hard_block then
+          local dist = math.sqrt((cx - ref_x)^2 + (cy - ref_y)^2)
+          -- Prefer an immediately buildable spot right beside the engineer rather than directly under its feet
+          local score = dist + (#trees * 3.0) + (has_char and 12.0 or 0.0)
+          if not best or score < best.score then
+            best = {
+              score = score,
+              center = { x = cx, y = cy },
+              area = { left_top = { x = x1, y = y1 }, right_bottom = { x = x2, y = y2 } },
+              distance = MCP.round(dist, 1),
+              trees_to_clear = MCP.arr(trees),
+              tree_count = #trees,
+              contains_character = has_char or nil,
+            }
+          end
+        end
+      end
+    end
+  end
+  if best and best.tree_count == 0 and not best.contains_character then break end
+end
+
+if not best then
+  return { mode = "area", found = false, width = width, height = height, searched_radius = radius }
+end
+if args._stream_fx then
+  MCP.fx_area(surface, force, best.area, string.format("[AI] 推荐建厂空地 %dx%d", width, height), { r = 0.35, g = 0.95, b = 0.65, a = 0.95 }, 600)
+end
+best.score = nil
+best.mode = "area"
+best.found = true
+best.width = width
+best.height = height
+return best

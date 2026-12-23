@@ -364,6 +364,91 @@ pub fn specs() -> Vec<ToolSpec> {
             example_args: r#"{"lang": "zh-CN", "keys": ["assembling-machine-2", "electronic-circuit"]}"#,
         },
         ToolSpec {
+            name: "factory_snapshot",
+            title: "1-Call Factory & AI Decision Briefing",
+            category: ToolCategory::Map,
+            description: "One-shot executive decision briefing in a single tick: returns AI Engineer status, active background jobs, \
+                          backpack inventory + items craftable right now, stalled machines sorted by distance (with exact unit_number, \
+                          fuel_count & output_items), top 1m production/consumption, power summary, research progress + next 8 available \
+                          technologies (with Factorio 2.1 research_trigger requirements), and nearest charted resources + water. \
+                          Prefer this over calling 6-10 separate read tools!",
+            input_schema: obj_schema(
+                json!({
+                    "surface": surface_prop(),
+                    "force": force_prop(),
+                    "agent_id": { "type": "string", "description": "AI Engineer agent_id (defaults to server default)." },
+                    "sample_limit": { "type": "integer", "default": 8, "description": "Max stalled machine samples." },
+                    "resource_radius": { "type": "number", "default": 160, "description": "Search radius for nearest charted ore & water." }
+                }),
+                &[],
+            ),
+            write: false,
+            read_only_hint: true,
+            destructive_hint: false,
+            example_args: "{}",
+        },
+        ToolSpec {
+            name: "find_build_site",
+            title: "Fair-Play Geometric Build Site Solver",
+            category: ToolCategory::Map,
+            description: "Find exact valid build coordinates on charted chunks using Factorio's native collision checks (zero guesswork!). \
+                          Modes: \
+                          'area' (nearest clear WxH buildable rectangle + trees to clear), \
+                          'offshore_pump' (exact shoreline {x, y, direction} + boiler space hint), \
+                          'mining_drill' (non-overlapping drill spots on an ore patch + exact drop_position & direct_furnace_position), \
+                          'check' (dry-run batch validator returning ok / blocked_by / nearest_free_position for `entities`).",
+            input_schema: obj_schema(
+                json!({
+                    "mode": { "type": "string", "enum": ["area", "offshore_pump", "mining_drill", "check"], "default": "area" },
+                    "position": pos_prop(),
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "width": { "type": "integer", "default": 8, "description": "Rectangle width for mode='area'." },
+                    "height": { "type": "integer", "default": 8, "description": "Rectangle height for mode='area'." },
+                    "radius": { "type": "number", "default": 64 },
+                    "allow_trees": { "type": "boolean", "default": true },
+                    "entity": { "type": "string", "default": "burner-mining-drill", "description": "Drill name for mode='mining_drill'." },
+                    "resource": { "type": "string", "default": "iron-ore", "description": "Ore name for mode='mining_drill'." },
+                    "direction": { "description": "Optional preferred direction for mode='mining_drill'." },
+                    "count": { "type": "integer", "default": 4 },
+                    "limit": { "type": "integer", "default": 5 },
+                    "entities": { "type": "array", "items": { "type": "object" }, "description": "Entity list [{name, x, y, direction?}] for mode='check'." },
+                    "surface": surface_prop(),
+                    "force": force_prop(),
+                    "agent_id": { "type": "string" }
+                }),
+                &[],
+            ),
+            write: false,
+            read_only_hint: true,
+            destructive_hint: false,
+            example_args: r#"{"mode": "mining_drill", "resource": "iron-ore", "count": 3}"#,
+        },
+        ToolSpec {
+            name: "craft_plan",
+            title: "Recursive Craft BOM & Tech Chain Planner",
+            category: ToolCategory::Map,
+            description: "One-call recursive crafting & tech planner: expands `item`/`recipe` × `count` down to raw materials, \
+                          subtracts real items already in the AI Engineer's backpack to report exact `missing_from_backpack`, \
+                          lists exact hand-crafting `steps`, and computes the topological prerequisite `tech_chain` (including \
+                          Factorio 2.1 research_trigger requirements) if any recipe or `technology` is still locked.",
+            input_schema: obj_schema(
+                json!({
+                    "item": { "type": "string", "description": "Target item name (e.g. 'lab', 'stone-furnace')." },
+                    "recipe": { "type": "string", "description": "Or explicit recipe name." },
+                    "count": { "type": "integer", "default": 1 },
+                    "technology": { "type": "string", "description": "Optional target technology to compute prerequisite chain." },
+                    "force": force_prop(),
+                    "agent_id": { "type": "string" }
+                }),
+                &[],
+            ),
+            write: false,
+            read_only_hint: true,
+            destructive_hint: false,
+            example_args: r#"{"item": "lab", "count": 1}"#,
+        },
+        ToolSpec {
             name: "factory_health_check",
             title: "Factory health check",
             category: ToolCategory::Map,
@@ -555,6 +640,21 @@ pub async fn dispatch(
                 section,
                 limit,
             )?
+        }
+        "factory_snapshot" => {
+            args.entry("agent_id")
+                .or_insert_with(|| json!(svc.default_agent_id));
+            svc.snip("factory_snapshot", args, None).await?
+        }
+        "find_build_site" => {
+            args.entry("agent_id")
+                .or_insert_with(|| json!(svc.default_agent_id));
+            svc.snip("find_build_site", args, None).await?
+        }
+        "craft_plan" => {
+            args.entry("agent_id")
+                .or_insert_with(|| json!(svc.default_agent_id));
+            svc.snip("craft_plan", args, None).await?
         }
         "factory_health_check" => {
             args.entry("sample_limit").or_insert_with(|| json!(8));

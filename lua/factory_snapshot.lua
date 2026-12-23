@@ -1,0 +1,333 @@
+-- factory_snapshot: 1-tick executive decision briefing for 1-shot accurate planning.
+-- Strictly fair-play: charted chunks only, own force only, zero hidden info.
+local surface = MCP.surface(args)
+local force = MCP.force(args)
+local fair = args._fair_play == true
+local agent_id = args.agent_id or "ai"
+local sample_limit = math.max(1, math.min(20, tonumber(args.sample_limit) or 8))
+local res_radius = math.max(32, math.min(300, tonumber(args.resource_radius) or 160))
+
+-- Helper: 2.0 + 2.1 safe output/fuel inventory reads
+local function read_fuel_and_output(e)
+  local fuel_n = nil
+  pcall(function()
+    local finv = e.get_fuel_inventory()
+    if finv and finv.valid then
+      local tot = 0
+      for _, it in pairs(finv.get_contents()) do tot = tot + (it.count or 0) end
+      fuel_n = tot
+    end
+  end)
+  local out_items = nil
+  local seen = {}
+  for _, key in ipairs({ "crafter_output", "furnace_result", "assembling_machine_output", "chest" }) do
+    local id = defines.inventory[key]
+    if id and not seen[id] then
+      seen[id] = true
+      local ok_i, inv = pcall(function() return e.get_inventory(id) end)
+      if ok_i and inv and inv.valid then
+        local c = MCP.contents(inv)
+        if c and next(c) then out_items = c break end
+      end
+    end
+  end
+  return fuel_n, out_items
+end
+
+-- 1. AI Engineer Companion state + active background jobs + craftable_now
+local ref_x, ref_y = 0, 0
+local agent_out = { active = false, agent_id = agent_id }
+local agents = storage and storage.__factorio_mcp_agents
+local rec = agents and agents[agent_id]
+if rec and rec.entity and rec.entity.valid then
+  local c = rec.entity
+  if type(__factorio_mcp_sync_crafts) == "function" then
+    pcall(__factorio_mcp_sync_crafts, agent_id)
+  end
+  ref_x, ref_y = c.position.x, c.position.y
+  local inv = MCP.contents(c.get_main_inventory()) or {}
+  local walks = storage and storage.__factorio_mcp_walks
+  local mines = storage and storage.__factorio_mcp_mines
+  local wj, mj = walks and walks[agent_id], mines and mines[agent_id]
+  local qsz = c.crafting_queue_size or 0
+  local jobs = {
+    walking = wj ~= nil and wj.active == true,
+    mining = mj ~= nil and mj.active == true,
+    crafting = qsz > 0,
+    crafting_queue_size = qsz,
+  }
+  if jobs.walking then
+    jobs.walk = {
+      target = { x = MCP.round(wj.tx, 1), y = MCP.round(wj.ty, 1) },
+      distance = MCP.round(math.sqrt((wj.tx - ref_x)^2 + (wj.ty - ref_y)^2), 1),
+    }
+  end
+  if jobs.mining then
+    jobs.mine = { target = mj.target_name, gained = mj.gained or 0, target_count = mj.target_count or 1 }
+  end
+
+  -- Check which key early/mid-game items can be hand-crafted right now from backpack
+  local key_crafts = {
+    "wooden-chest", "iron-chest", "stone-furnace", "burner-mining-drill", "electric-mining-drill",
+    "burner-inserter", "inserter", "transport-belt", "underground-belt", "splitter",
+    "small-electric-pole", "pipe", "offshore-pump", "boiler", "steam-engine",
+    "assembling-machine-1", "assembling-machine-2", "lab", "automation-science-pack",
+    "logistic-science-pack", "iron-gear-wheel", "copper-cable", "electronic-circuit", "radar",
+  }
+  local craftable_now = {}
+  for _, rname in ipairs(key_crafts) do
+    local fr = force.recipes[rname]
+    if fr and fr.enabled then
+      local ok_cnt, max_n = pcall(function() return c.get_craftable_count(rname) end)
+      if ok_cnt and type(max_n) == "number" and max_n > 0 then
+        craftable_now[rname] = max_n
+      end
+    end
+  end
+
+  agent_out = {
+    active = true,
+    agent_id = agent_id,
+    name = rec.name or "AI 工程师",
+    position = MCP.P(c.position),
+    health = MCP.round(c.health, 1),
+    active_jobs = jobs,
+    inventory = inv,
+    craftable_now = craftable_now,
+    hud = rec.hud and { state = rec.hud.effective_state or rec.hud.state, text = rec.hud.text or "" } or nil,
+  }
+else
+  local pl = MCP.player(args, true)
+  if pl and pl.valid then
+    ref_x, ref_y = pl.position.x, pl.position.y
+  end
+end
+
+-- 2. Factory health & actionable stalled machines (sorted by distance from agent!)
+local prod_types = {
+  "assembling-machine", "furnace", "mining-drill", "lab", "rocket-silo",
+  "boiler", "generator", "reactor", "offshore-pump", "agricultural-tower", "fusion-reactor",
+}
+local status_names = {}
+for k, v in pairs(defines.entity_status) do status_names[v] = k end
+local ok_statuses = {
+  [defines.entity_status.working] = true,
+  [defines.entity_status.normal] = true,
+}
+local machines = surface.find_entities_filtered({ force = force, type = prod_types })
+local working = 0
+local issues_by_status = {}
+local stalled_all = {}
+local entity_counts = {}
+for _, e in ipairs(machines) do
+  entity_counts[e.name] = (entity_counts[e.name] or 0) + 1
+  local st = e.status
+  if st == nil or ok_statuses[st] then
+    working = working + 1
+  else
+    local sname = status_names[st] or tostring(st)
+    issues_by_status[sname] = (issues_by_status[sname] or 0) + 1
+    local p = e.position
+    local d = math.sqrt((p.x - ref_x)^2 + (p.y - ref_y)^2)
+    stalled_all[#stalled_all + 1] = { e = e, status = sname, dist = d }
+  end
+end
+table.sort(stalled_all, function(a, b) return a.dist < b.dist end)
+local actionable = {}
+for i = 1, math.min(#stalled_all, sample_limit) do
+  local item = stalled_all[i]
+  local e = item.e
+  local rname = nil
+  pcall(function() local r = e.get_recipe(); if r then rname = r.name end end)
+  local fuel_n, out_items = read_fuel_and_output(e)
+  actionable[#actionable + 1] = {
+    unit_number = e.unit_number,
+    name = e.name,
+    status = item.status,
+    position = MCP.P(e.position),
+    distance = MCP.round(item.dist, 1),
+    recipe = rname,
+    fuel_count = fuel_n,
+    output_items = out_items,
+  }
+end
+
+-- 3. Economy (top 12 items by 1m production/consumption) + Power summary
+local top_items = {}
+pcall(function()
+  local stats = force.get_item_production_statistics(surface)
+  local seen = {}
+  local list = {}
+  local prec = defines.flow_precision_index.one_minute
+  for iname, tot in pairs(stats.input_counts or {}) do
+    seen[iname] = true
+    local p1m = stats.get_flow_count({ name = iname, precision_index = prec, count = true, category = "input" }) or 0
+    local c1m = stats.get_flow_count({ name = iname, precision_index = prec, count = true, category = "output" }) or 0
+    list[#list + 1] = { name = iname, prod_1m = MCP.round(p1m, 1), cons_1m = MCP.round(c1m, 1), prod_total = tot }
+  end
+  for iname, tot in pairs(stats.output_counts or {}) do
+    if not seen[iname] then
+      local c1m = stats.get_flow_count({ name = iname, precision_index = prec, count = true, category = "output" }) or 0
+      list[#list + 1] = { name = iname, prod_1m = 0, cons_1m = MCP.round(c1m, 1), prod_total = 0, cons_total = tot }
+    end
+  end
+  table.sort(list, function(a, b)
+    local sa = a.prod_1m + a.cons_1m
+    local sb = b.prod_1m + b.cons_1m
+    if sa ~= sb then return sa > sb end
+    return (a.prod_total or 0) > (b.prod_total or 0)
+  end)
+  for i = 1, math.min(#list, 12) do top_items[i] = list[i] end
+end)
+
+local power_summary = { networks = 0, gen_kw = 0, cons_kw = 0, min_satisfaction = 1.0 }
+pcall(function()
+  local poles = surface.find_entities_filtered({ force = force, type = "electric-pole" })
+  local seen_net = {}
+  for _, pole in ipairs(poles) do
+    local nid = pole.electric_network_id
+    if nid and not seen_net[nid] then
+      seen_net[nid] = true
+      power_summary.networks = power_summary.networks + 1
+      local stats = pole.electric_network_statistics
+      if stats then
+        local g, c_w = 0, 0
+        for name, _ in pairs(stats.output_counts or {}) do
+          g = g + (stats.get_flow_count({ name = name, precision_index = defines.flow_precision_index.five_seconds, category = "output" }) or 0) * 60
+        end
+        for name, _ in pairs(stats.input_counts or {}) do
+          c_w = c_w + (stats.get_flow_count({ name = name, precision_index = defines.flow_precision_index.five_seconds, category = "input" }) or 0) * 60
+        end
+        power_summary.gen_kw = MCP.round(power_summary.gen_kw + g / 1000, 1)
+        power_summary.cons_kw = MCP.round(power_summary.cons_kw + c_w / 1000, 1)
+        if c_w > 0 and g < c_w then
+          local sat = g / c_w
+          if sat < power_summary.min_satisfaction then power_summary.min_satisfaction = MCP.round(sat, 2) end
+        end
+      end
+    end
+  end
+end)
+
+-- 4. Research summary + next 8 available technologies (with Factorio 2.1 research_trigger!)
+local cr = force.current_research
+local qnames = {}
+for _, q in ipairs(force.research_queue or {}) do qnames[#qnames + 1] = q.name end
+local researched_n, avail = 0, {}
+for tname, t in pairs(force.technologies) do
+  if t.researched then
+    researched_n = researched_n + 1
+  elseif t.enabled then
+    local ok = true
+    for _, pre in pairs(t.prerequisites or {}) do if not pre.researched then ok = false break end end
+    if ok then
+      local entry = { name = tname }
+      local cost = 999999
+      pcall(function()
+        if t.prototype.research_trigger then
+          entry.trigger = MCP.S(t.prototype.research_trigger, 8)
+          entry.saved_progress = MCP.round(t.saved_progress or 0, 3)
+          cost = 0
+        else
+          cost = t.research_unit_count or 100
+          entry.unit_count = cost
+          local ings = {}
+          for _, i in pairs(t.research_unit_ingredients or {}) do ings[#ings + 1] = i.name end
+          entry.packs = MCP.arr(ings)
+        end
+      end)
+      entry._cost = cost
+      avail[#avail + 1] = entry
+    end
+  end
+end
+table.sort(avail, function(a, b)
+  if a._cost ~= b._cost then return a._cost < b._cost end
+  return a.name < b.name
+end)
+local next_avail = {}
+for i = 1, math.min(#avail, 8) do
+  local a = avail[i]
+  a._cost = nil
+  next_avail[i] = a
+end
+
+-- 5. Nearest charted resources + water (sorted by distance from AI Engineer!)
+local nearest_res = {}
+local r_area = { { ref_x - res_radius, ref_y - res_radius }, { ref_x + res_radius, ref_y + res_radius } }
+local r_ents = surface.find_entities_filtered({ area = r_area, type = "resource" })
+local best_tile = {}
+for _, e in ipairs(r_ents) do
+  local p = e.position
+  if not fair or MCP.is_charted(surface, force, p.x, p.y) then
+    local d = (p.x - ref_x)^2 + (p.y - ref_y)^2
+    local cur = best_tile[e.name]
+    if not cur or d < cur.d2 then
+      best_tile[e.name] = { d2 = d, x = p.x, y = p.y, tiles = 1, amount = e.amount }
+    else
+      cur.tiles = cur.tiles + 1
+      cur.amount = cur.amount + e.amount
+    end
+  end
+end
+for rname, info in pairs(best_tile) do
+  nearest_res[rname] = {
+    nearest = { x = MCP.round(info.x, 1), y = MCP.round(info.y, 1) },
+    distance = MCP.round(math.sqrt(info.d2), 1),
+    visible_tiles = info.tiles,
+    visible_amount = info.amount,
+  }
+end
+-- Also locate nearest charted water tile for steam power
+pcall(function()
+  local wnames = {}
+  for _, tn in ipairs({ "water", "deepwater", "water-shallow", "water-mud" }) do
+    if prototypes.tile[tn] then wnames[#wnames + 1] = tn end
+  end
+  if #wnames > 0 then
+    local wtiles = surface.find_tiles_filtered({ area = r_area, name = wnames })
+    local step = (#wtiles > 4000) and math.ceil(#wtiles / 4000) or 1
+    local best_w = nil
+    for i = 1, #wtiles, step do
+      local p = wtiles[i].position
+      if not fair or MCP.is_charted(surface, force, p.x, p.y) then
+        local d2 = (p.x - ref_x)^2 + (p.y - ref_y)^2
+        if not best_w or d2 < best_w.d2 then best_w = { d2 = d2, x = p.x, y = p.y } end
+      end
+    end
+    if best_w then
+      nearest_res["water"] = {
+        nearest = { x = MCP.round(best_w.x, 1), y = MCP.round(best_w.y, 1) },
+        distance = MCP.round(math.sqrt(best_w.d2), 1),
+        tile_resource = true,
+      }
+    end
+  end
+end)
+
+return {
+  tick = game.tick,
+  surface = surface.name,
+  agent = agent_out,
+  factory = {
+    machines_total = #machines,
+    machines_working = working,
+    stalled_count = #stalled_all,
+    entity_counts = entity_counts,
+    issues_by_status = issues_by_status,
+    actionable_stalled = MCP.arr(actionable),
+    ghosts = surface.count_entities_filtered({ force = force, type = "entity-ghost" }),
+  },
+  economy = {
+    top_items_1m = MCP.arr(top_items),
+    power = power_summary,
+  },
+  research = {
+    researched_count = researched_n,
+    current = cr and cr.name or nil,
+    progress = cr and MCP.round(force.research_progress, 3) or 0,
+    queue = MCP.arr(qnames),
+    next_available = MCP.arr(next_avail),
+  },
+  nearest_resources = nearest_res,
+}

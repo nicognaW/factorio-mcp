@@ -18,9 +18,12 @@ let tags = tool("map_tags", #{});
 
 ## Available SDK Functions
 
-### Perception & Diagnostics
+### 1-Shot Decision Intelligence & Diagnostics
 | Function | Equivalent MCP Tool |
 | :--- | :--- |
+| `snapshot()` | `factory_snapshot` (1-tick executive briefing: AI + jobs + bottlenecks + economy + research + nearest ores/water) |
+| `find_build_site(opts)` | `find_build_site` (`mode`: `"area"` / `"offshore_pump"` / `"mining_drill"` / `"check"`) |
+| `craft_plan(item)` / `craft_plan(item, count)` | `craft_plan` (recursive BOM + real backpack deficit + tech chain) |
 | `status()` | `factorio_status` |
 | `players()` | `list_players` (returns array `[...]`) |
 | `surfaces()` | `list_surfaces` |
@@ -40,9 +43,11 @@ let tags = tool("map_tags", #{});
 | `ai_spawn()` / `ai_spawn(opts)` | `ai_spawn` (`#{ name, handover_from_player, dismiss }`) |
 | `ai_status()` | `ai_status` (includes live `hud` state) |
 | `ai_hud(text)` / `ai_hud(state, text)` | `ai_hud` (update AI Engineer overhead icon + short next-step caption) |
-| `ai_walk_to(x, y)` | `ai_walk_to` (Factorio native C++ pathfinder + 60Hz pilot + persistent route line) |
-| `ai_mine(x, y, count)` | `ai_mine` (auto-walks + real `mining_state`) |
-| `ai_craft(recipe, count)` | `ai_craft` (real hand-crafting queue, waits until done) |
+| `ai_walk_to(x, y)` / `ai_walk_async(x, y)` | `ai_walk_to` (native C++ pathfinder + 60Hz pilot; `_async` returns immediately for multitasking!) |
+| `ai_mine(x, y, count)` / `ai_mine_async(x, y, count)` | `ai_mine` (auto-walks + real `mining_state`; `_async` runs walk+mine in `on_tick`) |
+| `ai_craft(recipe, count)` / `ai_craft_async(recipe, count)` | `ai_craft` (real hand-crafting queue; `_async` crafts while walking!) |
+| `ai_wait(timeout_secs)` / `ai_wait_for(until, timeout_secs)` | `ai_wait` (wait for background `["walk", "mine", "craft"]` jobs to finish) |
+| `ai_cancel()` | `ai_cancel` (cancel active background walk/mine/craft cleanly) |
 | `ai_place(name, x, y)` / `ai_place_opts(name, x, y, opts)` | `ai_place` (single from AI backpack, auto-walks) |
 | `ai_place_batch(entities)` | `ai_place` (up to 64 buildings from AI backpack) |
 | `ai_transfer(unit_number, opts)` | `ai_transfer` (`#{ put: #{ coal: 5 }, take_all: true }`) |

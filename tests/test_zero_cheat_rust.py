@@ -87,14 +87,19 @@ async def test_zero_cheat_tool_surface_and_guards(tmp_path):
 
     async with Client(_params(tmp_path, read_only=False)) as client:
         tools = {t.name for t in (await client.list_tools()).tools}
-        assert len(tools) == 60, f"expected 60 fair-play tools, got {len(tools)}: {sorted(tools)}"
+        assert len(tools) == 65, f"expected 65 fair-play tools, got {len(tools)}: {sorted(tools)}"
         assert {
+            "factory_snapshot",
+            "find_build_site",
+            "craft_plan",
             "ai_spawn",
             "ai_status",
             "ai_hud",
             "ai_walk_to",
             "ai_mine",
             "ai_craft",
+            "ai_wait",
+            "ai_cancel",
             "ai_place",
             "ai_transfer",
             "ai_research",
@@ -386,6 +391,38 @@ async def test_ai_engineer_companion_live_walk_mine_craft_and_guards(tmp_path):
             st_hud = await s.call("ai_status", agent_id="test_ai")
             assert st_hud["hud"]["text"] == "准备采集矿石建石炉"
 
+            # 2c. 1-shot decision briefing + geometric site solver + recursive craft planner
+            snap = await s.call("factory_snapshot", agent_id="test_ai")
+            assert snap["agent"]["active"] is True
+            assert "factory" in snap and "economy" in snap and "research" in snap and "nearest_resources" in snap
+
+            site_area = await s.call("find_build_site", mode="area", x=0, y=0, width=6, height=6, radius=48)
+            assert site_area["mode"] == "area" and site_area["found"] is True
+
+            plan = await s.call("craft_plan", item="stone-furnace", count=2, agent_id="test_ai")
+            assert plan["recipe"] == "stone-furnace" and plan["count"] == 2
+            assert "missing_from_backpack" in plan and "steps" in plan
+
+            # 2d. True multitasking: start non-blocking walk (wait=false), run factory_snapshot in parallel while walking, then ai_wait!
+            bg_tx = wk2["position"]["x"] + 6.0
+            bg_ty = wk2["position"]["y"]
+            bg_walk = await s.call(
+                "ai_walk_to",
+                agent_id="test_ai",
+                x=bg_tx,
+                y=bg_ty,
+                stop_distance=1.5,
+                timeout_secs=10,
+                wait=False,
+                hud="后台并行寻路中",
+            )
+            assert bg_walk.get("background") is True and bg_walk.get("started") is True
+            # Run a read query while the AI Engineer is physically walking in-game!
+            mid_snap = await s.call("factory_snapshot", agent_id="test_ai")
+            assert mid_snap["agent"]["active"] is True
+            waited = await s.call("ai_wait", agent_id="test_ai", until=["walk"], timeout_secs=12)
+            assert waited["completed"] is True and waited["active_jobs"]["walking"] is False
+
             # 3. Real hand-mining from a charted resource patch (or nearby tree if seed has no ore within 24 tiles)
             res = await s.call("find_resources", position={"x": 0, "y": 0}, radius=80)
             if res["patches"]:
@@ -428,11 +465,35 @@ async def test_ai_engineer_companion_live_walk_mine_craft_and_guards(tmp_path):
             assert bad_place["placed_count"] == 0 and bad_place["failed_count"] == 1
             assert bad_place["failed"][0]["reason"] in {"missing_item", "placement_blocked"}
 
-            # 5. Test real hand-crafting + real placing from AI's freshly harvested materials!
+            # 5. Test real hand-crafting + real placing + Factorio 2.1 crafter_output/chest ai_transfer take_all!
             if mn["inventory"].get("stone", 0) >= 5:
                 cr = await s.call("ai_craft", agent_id="test_ai", recipe="stone-furnace", count=1, wait=True)
                 assert cr["ok"] is True and cr["completed"] is True
                 assert cr["inventory"].get("stone-furnace", 0) >= 1
+                # Place stone-furnace and verify Factorio 2.1 ai_transfer put + take_all works!
+                free_site = await s.call(
+                    "find_build_site",
+                    mode="area",
+                    x=mn["position"]["x"],
+                    y=mn["position"]["y"],
+                    width=4,
+                    height=4,
+                    radius=24,
+                    allow_trees=False,
+                )
+                if free_site.get("found"):
+                    pl = await s.call(
+                        "ai_place",
+                        agent_id="test_ai",
+                        name="stone-furnace",
+                        x=free_site["center"]["x"],
+                        y=free_site["center"]["y"],
+                        auto_walk=True,
+                    )
+                    assert pl["placed_count"] == 1, f"expected stone-furnace placement, got {pl}"
+                    u = pl["placed"][0]["entity"]["unit_number"]
+                    tr = await s.call("ai_transfer", agent_id="test_ai", unit_number=u, take_all=True)
+                    assert tr["ok"] is True
             elif mn["inventory"].get("wood", 0) >= 2:
                 cr = await s.call("ai_craft", agent_id="test_ai", recipe="wooden-chest", count=1, wait=True)
                 assert cr["ok"] is True and cr["completed"] is True
@@ -447,6 +508,14 @@ async def test_ai_engineer_companion_live_walk_mine_craft_and_guards(tmp_path):
                 )
                 assert pl["placed_count"] == 1
                 assert pl["consumed"].get("wooden-chest") == 1
+                u = pl["placed"][0]["entity"]["unit_number"]
+                # Put 1 item into chest then take_all back -> verifies Factorio 2.1 ai_transfer bug fix!
+                any_item = next((k for k, v in cr["inventory"].items() if v >= 1 and k != "wooden-chest"), None)
+                if any_item:
+                    tr_put = await s.call("ai_transfer", agent_id="test_ai", unit_number=u, put={any_item: 1})
+                    assert tr_put["ok"] is True and tr_put["put"].get(any_item) == 1
+                    tr_take = await s.call("ai_transfer", agent_id="test_ai", unit_number=u, take_all=True)
+                    assert tr_take["ok"] is True and tr_take["taken"].get(any_item) == 1
 
             # 6. Fair-play research guard (rejects locked or already-researched tech; allows legal researchable tech)
             locked = await s.call("ai_research", technology="rocket-silo", op="start")
@@ -481,11 +550,15 @@ async def test_read_only_mode_drops_helmod_writes(tmp_path):
 
     async with Client(_params(tmp_path, read_only=True)) as client:
         tools = {t.name for t in (await client.list_tools()).tools}
-        assert len(tools) == 43
+        assert len(tools) == 46
         assert "helmod_list_models" in tools
+        assert "factory_snapshot" in tools
+        assert "find_build_site" in tools
+        assert "craft_plan" in tools
         assert "ai_status" in tools
         assert "ai_spawn" not in tools
         assert "ai_walk_to" not in tools
+        assert "ai_wait" not in tools
         assert "code_mode" in tools
         assert "lookup_locale" in tools
         assert "helmod_create_model" not in tools

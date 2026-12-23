@@ -33,11 +33,12 @@ pub fn specs() -> Vec<ToolSpec> {
                       place_from_inventory in ONE turn (up to 32 SDK calls). Zero access to raw Lua/OS/cheats; \
                       all calls obey fog-of-war, real inventory, build reach, and --read-only.\n\
                       Available SDK functions:\n\
+                      - `snapshot()` (1-tick executive decision briefing), `find_build_site(opts)`, `craft_plan(item, count)`\n\
                       - `status()`, `players()`, `surfaces()`, `health()`, `health_area(x, y, r)`\n\
                       - `render_map(x, y, r)`, `find_entities(opts)`, `find_resources(opts)`, `inspect(unit_number)`\n\
                       - `production(opts)`, `power()`, `logistics()`, `recipe(name)`, `recipes(name_list)`\n\
                       - `place(name, x, y)`, `place_opts(name, x, y, opts)`, `place_batch(entities)` (inserter direction = PICKUP side!)\n\
-                      - AI Engineer Companion: `ai_spawn(opts)`, `ai_status()`, `ai_hud(text)` / `ai_hud(state, text)`, `ai_walk_to(x, y)`, `ai_mine(x, y, count)`, `ai_craft(recipe, count)`, `ai_place(name, x, y)`, `ai_place_opts(name, x, y, opts)`, `ai_place_batch(entities)`, `ai_transfer(unit_number, opts)`, `ai_research(tech)`, `ai_place_ghosts(bp_str, x, y)`\n\
+                      - AI Engineer Companion: `ai_spawn(opts)`, `ai_status()`, `ai_hud(text)` / `ai_hud(state, text)`, `ai_walk_to(x, y)`, `ai_walk_async(x, y)`, `ai_mine(x, y, count)`, `ai_mine_async(x, y, count)`, `ai_craft(recipe, count)`, `ai_craft_async(recipe, count)`, `ai_wait(timeout_secs)` / `ai_wait_for(until, timeout_secs)`, `ai_cancel()`, `ai_place(name, x, y)`, `ai_place_opts(name, x, y, opts)`, `ai_place_batch(entities)`, `ai_transfer(unit_number, opts)`, `ai_research(tech)`, `ai_place_ghosts(bp_str, x, y)`\n\
                       - `blueprint_create(entities, label)`, `blueprint_bom(bp_string)`\n\
                       - `helmod_list()`, `helmod_get(model_id)`\n\
                       - `tool(tool_name, args_map)` / `tool(tool_name)` (invoke any registered fair-play MCP tool)\n\
@@ -184,6 +185,7 @@ pub async fn dispatch(svc: &FactorioService, name: &str, args: Map<String, Value
 
         // Ergonomic read shortcuts
         for (fn_name, tool_name) in [
+            ("snapshot", "factory_snapshot"),
             ("status", "factorio_status"),
             ("players", "list_players"),
             ("surfaces", "list_surfaces"),
@@ -266,6 +268,24 @@ pub async fn dispatch(svc: &FactorioService, name: &str, args: Map<String, Value
             engine.register_fn("recipes", move |names: rhai::Array| {
                 let arr: Vec<Value> = names.iter().map(dyn_to_json).collect();
                 inv("recipe_info", json!({ "recipes": arr }))
+            });
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("find_build_site", move |opts: RhaiMap| {
+                inv("find_build_site", dyn_to_json(&Dynamic::from_map(opts)))
+            });
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("craft_plan", move |item: &str, count: i64| {
+                inv("craft_plan", json!({ "item": item, "count": count }))
+            });
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("craft_plan", move |item: &str| {
+                inv("craft_plan", json!({ "item": item, "count": 1 }))
             });
         }
         {
@@ -378,6 +398,59 @@ pub async fn dispatch(svc: &FactorioService, name: &str, args: Map<String, Value
             engine.register_fn("ai_craft", move |recipe: &str, count: i64| {
                 inv("ai_craft", json!({ "recipe": recipe, "count": count }))
             });
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("ai_walk_async", move |x: f64, y: f64| {
+                inv("ai_walk_to", json!({ "x": x, "y": y, "wait": false }))
+            });
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("ai_walk_async", move |x: i64, y: i64| {
+                inv("ai_walk_to", json!({ "x": x, "y": y, "wait": false }))
+            });
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("ai_mine_async", move |x: f64, y: f64, count: i64| {
+                inv("ai_mine", json!({ "x": x, "y": y, "count": count, "wait": false }))
+            });
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("ai_mine_async", move |x: i64, y: i64, count: i64| {
+                inv("ai_mine", json!({ "x": x, "y": y, "count": count, "wait": false }))
+            });
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("ai_craft_async", move |recipe: &str, count: i64| {
+                inv("ai_craft", json!({ "recipe": recipe, "count": count, "wait": false }))
+            });
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("ai_wait", move |timeout_secs: f64| {
+                inv("ai_wait", json!({ "timeout_secs": timeout_secs }))
+            });
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("ai_wait", move |timeout_secs: i64| {
+                inv("ai_wait", json!({ "timeout_secs": timeout_secs }))
+            });
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("ai_wait_for", move |until: rhai::Array, timeout_secs: i64| {
+                let arr: Vec<Value> = until.iter().map(dyn_to_json).collect();
+                inv("ai_wait", json!({ "until": arr, "timeout_secs": timeout_secs }))
+            });
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("ai_cancel", move || inv("ai_cancel", json!({})));
         }
         {
             let inv = invoke.clone();

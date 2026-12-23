@@ -102,6 +102,7 @@ pub fn specs() -> Vec<ToolSpec> {
                     "y": { "type": "number" },
                     "stop_distance": { "type": "number", "default": 1.5, "description": "Arrival threshold in tiles." },
                     "timeout_secs": { "type": "number", "default": 20.0, "description": "Max walk time in seconds (1..60)." },
+                    "wait": { "type": "boolean", "default": true, "description": "Wait for arrival (true) or return immediately while walking in the background at 60Hz (false) for multitasking." },
                     "hud": { "type": "string", "description": "Optional short overhead HUD caption describing next step." },
                     "agent_id": { "type": "string", "default": "ai" }
                 }
@@ -127,6 +128,7 @@ pub fn specs() -> Vec<ToolSpec> {
                     "name": { "type": "string", "description": "Optional preferred prototype name at (x, y)." },
                     "count": { "type": "integer", "default": 5, "description": "Target number of harvested items to collect (1..50)." },
                     "auto_walk": { "type": "boolean", "default": true, "description": "Walk into reach automatically if currently too far." },
+                    "wait": { "type": "boolean", "default": true, "description": "Wait until harvested (true) or run walk+mine in the background at 60Hz (false) for multitasking." },
                     "timeout_secs": { "type": "number", "default": 25.0 },
                     "hud": { "type": "string", "description": "Optional short overhead HUD caption." },
                     "agent_id": { "type": "string", "default": "ai" }
@@ -249,6 +251,52 @@ pub fn specs() -> Vec<ToolSpec> {
             read_only_hint: false,
             destructive_hint: false,
             example_args: r#"{"technology": "automation", "op": "start"}"#,
+        },
+        ToolSpec {
+            name: "ai_wait",
+            title: "Wait for AI Engineer background jobs",
+            category: ToolCategory::Agent,
+            description: "Wait for one or more non-blocking AI Engineer background jobs (`walk`, `mine`, `craft`) started with `wait=false` to finish. \
+                          Supports `mode='all'` (wait until all listed jobs finish) or `mode='any'` (wake up as soon as any listed job finishes), \
+                          returning the updated position, active_jobs, inventory, and any newly unlocked research_trigger technologies.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "until": {
+                        "type": "array",
+                        "items": { "type": "string", "enum": ["walk", "mine", "craft"] },
+                        "description": "Which background jobs to wait on (defaults to all currently active jobs)."
+                    },
+                    "mode": { "type": "string", "enum": ["all", "any"], "default": "all" },
+                    "timeout_secs": { "type": "number", "default": 25.0 },
+                    "agent_id": { "type": "string" }
+                }
+            }),
+            write: true,
+            read_only_hint: false,
+            destructive_hint: false,
+            example_args: r#"{"until": ["walk", "craft"], "mode": "all", "timeout_secs": 20}"#,
+        },
+        ToolSpec {
+            name: "ai_cancel",
+            title: "Cancel AI Engineer background jobs",
+            category: ToolCategory::Agent,
+            description: "Cleanly cancel active background `walk`, `mine`, and/or `craft` jobs (clearing path visuals and fairly refunding unused crafting ingredients to the AI Engineer's backpack).",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "jobs": {
+                        "type": "array",
+                        "items": { "type": "string", "enum": ["walk", "mine", "craft"] },
+                        "description": "Job types to cancel (omit to cancel all active background jobs)."
+                    },
+                    "agent_id": { "type": "string" }
+                }
+            }),
+            write: true,
+            read_only_hint: false,
+            destructive_hint: false,
+            example_args: r#"{"jobs": ["walk"]}"#,
         },
         ToolSpec {
             name: "ai_place_ghosts",
@@ -528,7 +576,9 @@ pub async fn dispatch(
     name: &str,
     mut args: Map<String, Value>,
 ) -> Result<ToolOutput> {
-    let agent_id = str_opt(&args, "agent_id").unwrap_or("ai").to_owned();
+    let agent_id = str_opt(&args, "agent_id")
+        .unwrap_or(&svc.default_agent_id)
+        .to_owned();
     let val = match name {
         "ai_spawn" => {
             let dismiss = bool_or(&args, "dismiss", false);
@@ -569,10 +619,44 @@ pub async fn dispatch(
                 .and_then(Value::as_f64)
                 .ok_or_else(|| Error::Tool("ai_walk_to requires numeric y".into()))?;
             let stop_dist = f64_or(&args, "stop_distance", 1.5).max(0.4);
-            let timeout = f64_or(&args, "timeout_secs", 20.0);
+            let timeout = f64_or(&args, "timeout_secs", 20.0).clamp(1.0, 60.0);
+            let wait = bool_or(&args, "wait", true);
             let hud_note = str_opt(&args, "hud").map(ToOwned::to_owned);
             svc.ai_agent_active.store(true, Ordering::Relaxed);
-            walk_loop(svc, &agent_id, tx, ty, stop_dist, timeout, hud_note.as_deref()).await?
+            if !wait {
+                // Non-blocking background walk: request native A* path, launch 60-Hz in-game pilot, return immediately!
+                let mut waypoints = request_native_path(svc, &agent_id, tx, ty, stop_dist.max(1.2))
+                    .await
+                    .unwrap_or_default();
+                let used_native = !waypoints.is_empty();
+                let total_waypoints = waypoints.len();
+                if waypoints.is_empty() {
+                    waypoints.push((tx, ty));
+                }
+                let wp_json: Vec<Value> = waypoints.iter().map(|(x, y)| json!({ "x": x, "y": y })).collect();
+                let mut start_args = Map::new();
+                start_args.insert("action".into(), json!("walk_start"));
+                start_args.insert("agent_id".into(), json!(agent_id));
+                start_args.insert("x".into(), json!(tx));
+                start_args.insert("y".into(), json!(ty));
+                start_args.insert("stop_distance".into(), json!(stop_dist));
+                start_args.insert("timeout_secs".into(), json!(timeout));
+                start_args.insert("waypoints".into(), Value::Array(wp_json));
+                start_args.insert("show_marker".into(), json!(true));
+                if let Some(ref h) = hud_note {
+                    start_args.insert("hud".into(), json!(h));
+                }
+                let mut res = svc.snip("ai_agent", start_args, None).await?;
+                if let Some(obj) = res.as_object_mut() {
+                    obj.insert("started".into(), json!(true));
+                    obj.insert("background".into(), json!(true));
+                    obj.insert("native_pathfinder".into(), json!(used_native));
+                    obj.insert("waypoints".into(), json!(total_waypoints));
+                }
+                res
+            } else {
+                walk_loop(svc, &agent_id, tx, ty, stop_dist, timeout, hud_note.as_deref()).await?
+            }
         }
         "ai_mine" => {
             let target_count = args
@@ -581,86 +665,164 @@ pub async fn dispatch(
                 .unwrap_or(5)
                 .clamp(1, 50);
             let auto_walk = bool_or(&args, "auto_walk", true);
+            let wait = bool_or(&args, "wait", true);
             let timeout = f64_or(&args, "timeout_secs", 25.0).clamp(2.0, 60.0);
+            svc.ai_agent_active.store(true, Ordering::Relaxed);
 
-            let mut start_args = args.clone();
-            start_args.insert("action".into(), json!("mine_start"));
-            start_args.insert("agent_id".into(), json!(agent_id.clone()));
-            let mut start = svc.snip("ai_agent", start_args.clone(), None).await?;
+            if !wait {
+                // Non-blocking background walk+mine driven completely inside Factorio on_tick!
+                let mut bg_args = args.clone();
+                bg_args.insert("action".into(), json!("mine_bg"));
+                bg_args.insert("agent_id".into(), json!(agent_id.clone()));
+                bg_args.insert("count".into(), json!(target_count));
+                bg_args.insert("timeout_secs".into(), json!(timeout));
+                if auto_walk
+                    && let (Some(tx), Some(ty)) = (
+                        args.get("x").and_then(Value::as_f64),
+                        args.get("y").and_then(Value::as_f64),
+                    )
+                    && let Some(wps) = request_native_path(svc, &agent_id, tx, ty, 2.0).await
+                {
+                    let wp_json: Vec<Value> = wps.iter().map(|(x, y)| json!({ "x": x, "y": y })).collect();
+                    bg_args.insert("waypoints".into(), Value::Array(wp_json));
+                }
+                svc.snip("ai_agent", bg_args, None).await?
+            } else {
+                let mut start_args = args.clone();
+                start_args.insert("action".into(), json!("mine_start"));
+                start_args.insert("agent_id".into(), json!(agent_id.clone()));
+                let mut start = svc.snip("ai_agent", start_args.clone(), None).await?;
 
-            // If out of reach and auto_walk is enabled, physically walk into reach first!
-            if start.get("reason").and_then(Value::as_str) == Some("out_of_reach") && auto_walk {
-                if let (Some(tx), Some(ty)) = (
-                    start.pointer("/target_position/x").and_then(Value::as_f64),
-                    start.pointer("/target_position/y").and_then(Value::as_f64),
-                ) {
-                    let hud_note = str_opt(&args, "hud").map(ToOwned::to_owned);
-                    let _ = walk_loop(svc, &agent_id, tx, ty, 3.0, timeout * 0.6, hud_note.as_deref()).await?;
-                    start = svc.snip("ai_agent", start_args, None).await?;
-                }
-            }
-            if start.get("ok").and_then(Value::as_bool) != Some(true) {
-                return Ok(ToolOutput::Json(start));
-            }
-
-            let target_name = start
-                .get("target_name")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned);
-            let tx = start.pointer("/target_position/x").and_then(Value::as_f64);
-            let ty = start.pointer("/target_position/y").and_then(Value::as_f64);
-            let before_inv = start.get("inventory").cloned().unwrap_or(json!({}));
-            let before_total = sum_inventory_counts(&before_inv);
-            let deadline = Instant::now() + Duration::from_secs_f64(timeout);
-            let mut last_inv = before_inv.clone();
-
-            loop {
-                tokio::time::sleep(Duration::from_millis(260)).await;
-                let mut poll_args = Map::new();
-                poll_args.insert("action".into(), json!("mine_poll"));
-                poll_args.insert("agent_id".into(), json!(agent_id.clone()));
-                if let Some(x) = tx {
-                    poll_args.insert("x".into(), json!(x));
-                }
-                if let Some(y) = ty {
-                    poll_args.insert("y".into(), json!(y));
-                }
-                if let Some(ref tn) = target_name {
-                    poll_args.insert("target_name".into(), json!(tn));
-                }
-                let poll = svc.snip("ai_agent", poll_args, None).await?;
-                last_inv = poll.get("inventory").cloned().unwrap_or(last_inv);
-                let gained = sum_inventory_counts(&last_inv) - before_total;
-                let still_mining = poll.get("mining").and_then(Value::as_bool).unwrap_or(false);
-                if gained >= target_count || !still_mining || Instant::now() >= deadline {
-                    break;
-                }
-            }
-
-            let mut stop_args = Map::new();
-            stop_args.insert("action".into(), json!("mine_stop"));
-            stop_args.insert("agent_id".into(), json!(agent_id));
-            let stopped = svc.snip("ai_agent", stop_args, None).await?;
-            let final_inv = stopped.get("inventory").cloned().unwrap_or(last_inv);
-            let mut delta: BTreeMap<String, i64> = BTreeMap::new();
-            if let Some(fm) = final_inv.as_object() {
-                let bm = before_inv.as_object();
-                for (k, v) in fm {
-                    let after = v.as_i64().unwrap_or(0);
-                    let before = bm.and_then(|m| m.get(k)).and_then(Value::as_i64).unwrap_or(0);
-                    if after > before {
-                        delta.insert(k.clone(), after - before);
+                // If out of reach and auto_walk is enabled, physically walk into reach first!
+                if start.get("reason").and_then(Value::as_str) == Some("out_of_reach") && auto_walk {
+                    if let (Some(tx), Some(ty)) = (
+                        start.pointer("/target_position/x").and_then(Value::as_f64),
+                        start.pointer("/target_position/y").and_then(Value::as_f64),
+                    ) {
+                        let hud_note = str_opt(&args, "hud").map(ToOwned::to_owned);
+                        let _ = walk_loop(svc, &agent_id, tx, ty, 2.0, timeout * 0.6, hud_note.as_deref()).await?;
+                        start = svc.snip("ai_agent", start_args, None).await?;
                     }
                 }
+                if start.get("ok").and_then(Value::as_bool) != Some(true) {
+                    return Ok(ToolOutput::Json(start));
+                }
+
+                let target_name = start
+                    .get("target_name")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                let tx = start.pointer("/target_position/x").and_then(Value::as_f64);
+                let ty = start.pointer("/target_position/y").and_then(Value::as_f64);
+                let before_inv = start.get("inventory").cloned().unwrap_or(json!({}));
+                let before_total = sum_inventory_counts(&before_inv);
+                let deadline = Instant::now() + Duration::from_secs_f64(timeout);
+                let mut last_inv = before_inv.clone();
+
+                loop {
+                    tokio::time::sleep(Duration::from_millis(220)).await;
+                    let mut poll_args = Map::new();
+                    poll_args.insert("action".into(), json!("mine_poll"));
+                    poll_args.insert("agent_id".into(), json!(agent_id.clone()));
+                    if let Some(x) = tx {
+                        poll_args.insert("x".into(), json!(x));
+                    }
+                    if let Some(y) = ty {
+                        poll_args.insert("y".into(), json!(y));
+                    }
+                    if let Some(ref tn) = target_name {
+                        poll_args.insert("target_name".into(), json!(tn));
+                    }
+                    let poll = svc.snip("ai_agent", poll_args, None).await?;
+                    last_inv = poll.get("inventory").cloned().unwrap_or(last_inv);
+                    let gained = sum_inventory_counts(&last_inv) - before_total;
+                    let still_mining = poll.get("mining").and_then(Value::as_bool).unwrap_or(false);
+                    if gained >= target_count || !still_mining || Instant::now() >= deadline {
+                        break;
+                    }
+                }
+
+                let gained_est = (sum_inventory_counts(&last_inv) - before_total).max(0);
+                let mut stop_args = Map::new();
+                stop_args.insert("action".into(), json!("mine_stop"));
+                stop_args.insert("agent_id".into(), json!(agent_id));
+                if let Some(ref tn) = target_name {
+                    stop_args.insert("target_name".into(), json!(tn));
+                    stop_args.insert("gained".into(), json!(gained_est));
+                }
+                let stopped = svc.snip("ai_agent", stop_args, None).await?;
+                let final_inv = stopped.get("inventory").cloned().unwrap_or(last_inv);
+                let mut delta: BTreeMap<String, i64> = BTreeMap::new();
+                if let Some(fm) = final_inv.as_object() {
+                    let bm = before_inv.as_object();
+                    for (k, v) in fm {
+                        let after = v.as_i64().unwrap_or(0);
+                        let before = bm.and_then(|m| m.get(k)).and_then(Value::as_i64).unwrap_or(0);
+                        if after > before {
+                            delta.insert(k.clone(), after - before);
+                        }
+                    }
+                }
+                json!({
+                    "ok": true,
+                    "target": target_name,
+                    "gained": delta,
+                    "total_gained": sum_inventory_counts(&final_inv) - before_total,
+                    "position": stopped.get("position"),
+                    "inventory": final_inv,
+                })
             }
-            json!({
-                "ok": true,
-                "target": target_name,
-                "gained": delta,
-                "total_gained": sum_inventory_counts(&final_inv) - before_total,
-                "position": stopped.get("position"),
-                "inventory": final_inv,
-            })
+        }
+        "ai_wait" => {
+            let timeout = f64_or(&args, "timeout_secs", 25.0).clamp(0.5, 60.0);
+            let mode = str_opt(&args, "mode").unwrap_or("all");
+            let wanted: Vec<String> = args
+                .get("until")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                        .collect()
+                })
+                .filter(|v: &Vec<String>| !v.is_empty())
+                .unwrap_or_else(|| vec!["walk".into(), "mine".into(), "craft".into()]);
+
+            let deadline = Instant::now() + Duration::from_secs_f64(timeout);
+            let mut last_status;
+            loop {
+                let mut js_args = Map::new();
+                js_args.insert("action".into(), json!("job_status"));
+                js_args.insert("agent_id".into(), json!(agent_id.clone()));
+                let st = svc.snip("ai_agent", js_args, None).await?;
+                let is_active = |k: &str| -> bool {
+                    match k {
+                        "walk" => st.pointer("/active_jobs/walking").and_then(Value::as_bool).unwrap_or(false),
+                        "mine" => st.pointer("/active_jobs/mining").and_then(Value::as_bool).unwrap_or(false),
+                        "craft" => st.pointer("/active_jobs/crafting").and_then(Value::as_bool).unwrap_or(false),
+                        _ => false,
+                    }
+                };
+                let done = if mode == "any" {
+                    wanted.iter().any(|k| !is_active(k))
+                } else {
+                    wanted.iter().all(|k| !is_active(k))
+                };
+                last_status = st;
+                if done || Instant::now() >= deadline {
+                    if let Some(obj) = last_status.as_object_mut() {
+                        obj.insert("completed".into(), json!(done));
+                        obj.insert("timed_out".into(), json!(!done));
+                    }
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(120)).await;
+            }
+            last_status
+        }
+        "ai_cancel" => {
+            args.insert("action".into(), json!("cancel"));
+            args.insert("agent_id".into(), json!(agent_id));
+            svc.snip("ai_agent", args, None).await?
         }
         "ai_craft" => {
             let wait = bool_or(&args, "wait", true);

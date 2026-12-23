@@ -9,7 +9,8 @@ use axum::response::IntoResponse;
 use axum::routing::post;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::oneshot;
+use tokio::sync::{Mutex, oneshot};
+use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use crate::error::{Error, Result};
@@ -200,12 +201,39 @@ pub async fn handle_rpc_message(
     Some(resp)
 }
 
-/// Serve MCP over stdin/stdout (newline-delimited JSON-RPC 2.0).
+async fn handle_batch_concurrent(
+    svc: &Arc<FactorioService>,
+    source: &'static str,
+    batch: Vec<Value>,
+) -> Option<Value> {
+    let mut set = JoinSet::new();
+    for (idx, item) in batch.into_iter().enumerate() {
+        let svc_c = svc.clone();
+        set.spawn(async move { (idx, handle_rpc_message(&svc_c, source, item).await) });
+    }
+    let mut indexed = Vec::new();
+    while let Some(res) = set.join_next().await {
+        if let Ok((idx, Some(reply))) = res {
+            indexed.push((idx, reply));
+        }
+    }
+    if indexed.is_empty() {
+        return None;
+    }
+    indexed.sort_by_key(|(idx, _)| *idx);
+    Some(Value::Array(indexed.into_iter().map(|(_, v)| v).collect()))
+}
+
+/// Serve MCP over stdin/stdout (newline-delimited JSON-RPC 2.0) with true concurrent request dispatch.
+///
+/// Spawns each incoming JSON-RPC request/batch onto its own Tokio task so parallel tool calls
+/// (e.g., offline blueprints + cached reads + live Factorio queries) never block head-of-line.
 pub async fn serve_stdio(svc: Arc<FactorioService>) -> Result<()> {
     let stdin = tokio::io::stdin();
-    let mut stdout = tokio::io::stdout();
+    let stdout = Arc::new(Mutex::new(tokio::io::stdout()));
     let mut reader = BufReader::new(stdin);
     let mut line = String::new();
+    let mut in_flight: JoinSet<()> = JoinSet::new();
 
     loop {
         line.clear();
@@ -213,6 +241,9 @@ pub async fn serve_stdio(svc: Arc<FactorioService>) -> Result<()> {
         if n == 0 {
             break;
         }
+        // Reap any already-completed tasks so JoinSet never grows unbounded.
+        while in_flight.try_join_next().is_some() {}
+
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -222,35 +253,34 @@ pub async fn serve_stdio(svc: Arc<FactorioService>) -> Result<()> {
             Err(e) => {
                 let err = jsonrpc_err(Value::Null, -32700, format!("Parse error: {e}"));
                 let out = format!("{}\n", serde_json::to_string(&err)?);
-                stdout.write_all(out.as_bytes()).await?;
-                stdout.flush().await?;
+                let mut guard = stdout.lock().await;
+                guard.write_all(out.as_bytes()).await?;
+                guard.flush().await?;
                 continue;
             }
         };
 
-        let response = if let Some(batch) = parsed.as_array() {
-            let mut replies = Vec::new();
-            for item in batch {
-                if let Some(r) = handle_rpc_message(&svc, "stdio", item.clone()).await {
-                    replies.push(r);
-                }
-            }
-            if replies.is_empty() {
-                None
+        let svc_c = svc.clone();
+        let stdout_c = stdout.clone();
+        in_flight.spawn(async move {
+            let response = if let Some(batch) = parsed.as_array() {
+                handle_batch_concurrent(&svc_c, "stdio", batch.clone()).await
             } else {
-                Some(Value::Array(replies))
+                handle_rpc_message(&svc_c, "stdio", parsed).await
+            };
+            if let Some(reply) = response
+                && let Ok(text) = serde_json::to_string(&reply)
+            {
+                let out = format!("{text}\n");
+                let mut guard = stdout_c.lock().await;
+                let _ = guard.write_all(out.as_bytes()).await;
+                let _ = guard.flush().await;
             }
-        } else {
-            handle_rpc_message(&svc, "stdio", parsed).await
-        };
-
-        if let Some(reply) = response {
-            let out = format!("{}\n", serde_json::to_string(&reply)?);
-            stdout.write_all(out.as_bytes()).await?;
-            stdout.flush().await?;
-        }
+        });
     }
 
+    // Drain any in-flight requests cleanly before closing stdin/stdout session.
+    while in_flight.join_next().await.is_some() {}
     svc.close().await;
     Ok(())
 }
@@ -288,17 +318,7 @@ async fn http_mcp_post(
     };
 
     let reply = if let Some(batch) = parsed.as_array() {
-        let mut replies = Vec::new();
-        for item in batch {
-            if let Some(r) = handle_rpc_message(&svc, "http", item.clone()).await {
-                replies.push(r);
-            }
-        }
-        if replies.is_empty() {
-            None
-        } else {
-            Some(Value::Array(replies))
-        }
+        handle_batch_concurrent(&svc, "http", batch.clone()).await
     } else {
         handle_rpc_message(&svc, "http", parsed).await
     };

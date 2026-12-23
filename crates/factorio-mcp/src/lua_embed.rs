@@ -38,6 +38,9 @@ fn raw_snippet(name: &str) -> Option<&'static str> {
         "read_mod_storage" => include_str!("../../../lua/read_mod_storage.lua"),
         "take_screenshot" => include_str!("../../../lua/take_screenshot.lua"),
         "factory_health" => include_str!("../../../lua/factory_health.lua"),
+        "factory_snapshot" => include_str!("../../../lua/factory_snapshot.lua"),
+        "find_build_site" => include_str!("../../../lua/find_build_site.lua"),
+        "craft_plan" => include_str!("../../../lua/craft_plan.lua"),
         "map_tags" => include_str!("../../../lua/map_tags.lua"),
         "alerts" => include_str!("../../../lua/alerts.lua"),
         "circuit_signals" => include_str!("../../../lua/circuit_signals.lua"),
@@ -97,6 +100,27 @@ pub fn load_snippet(name: &str) -> Result<&'static str> {
     Ok(leaked)
 }
 
+/// Deterministic 8-hex-char FNV-1a hash of a resolved snippet (for Factorio `storage.__fmcp` cache).
+pub fn snippet_hash(name: &str) -> Result<&'static str> {
+    static HASH_CACHE: OnceLock<std::sync::Mutex<HashMap<String, &'static str>>> = OnceLock::new();
+    let cache = HASH_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    if let Some(&cached) = cache.lock().expect("hash cache poisoned").get(name) {
+        return Ok(cached);
+    }
+    let body = load_snippet(name)?;
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in body.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    let hex: &'static str = Box::leak(format!("{:08x}", (h ^ (h >> 32)) as u32).into_boxed_str());
+    cache
+        .lock()
+        .expect("hash cache poisoned")
+        .insert(name.to_owned(), hex);
+    Ok(hex)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -135,6 +159,9 @@ mod tests {
             "read_mod_storage",
             "take_screenshot",
             "factory_health",
+            "factory_snapshot",
+            "find_build_site",
+            "craft_plan",
             "map_tags",
             "alerts",
             "circuit_signals",
