@@ -284,7 +284,7 @@ function MCP.is_visible(surface, force, x, y)
     _vis_cache[key] = v
   end
   if v then return true end
-  return _in_agent_sight(surface, force, x, y, 36)
+  return _in_agent_sight(surface, force, x, y, 48)
 end
 
 function MCP.can_see(surface, force, e)
@@ -389,16 +389,25 @@ local _CN_NAMES = {
   -- Military & science
   ["gun-turret"] = "机枪炮塔", ["laser-turret"] = "激光炮塔", ["stone-wall"] = "石墙", ["gate"] = "闸门",
   ["radar"] = "雷达", ["firearm-magazine"] = "常规弹匣", ["piercing-rounds-magazine"] = "穿甲弹匣",
+  ["repair-pack"] = "维修包", ["concrete"] = "混凝土", ["refined-concrete"] = "钢筋混凝土",
   ["automation-science-pack"] = "红瓶", ["logistic-science-pack"] = "绿瓶",
   ["military-science-pack"] = "灰瓶", ["chemical-science-pack"] = "蓝瓶",
   ["production-science-pack"] = "紫瓶", ["utility-science-pack"] = "黄瓶", ["space-science-pack"] = "白瓶",
   -- Common technologies
-  ["automation"] = "自动化", ["automation-2"] = "自动化2", ["logistics"] = "物流学", ["logistics-2"] = "物流学2",
+  ["automation"] = "自动化", ["automation-2"] = "自动化2", ["automation-3"] = "自动化3",
+  ["logistics"] = "物流学", ["logistics-2"] = "物流学2", ["logistics-3"] = "物流学3",
   ["steel-processing"] = "炼钢技术", ["military"] = "军工学", ["military-2"] = "军工学2",
   ["gun-turret-tech"] = "机枪炮塔", ["fast-inserter-tech"] = "高速机械臂",
-  ["advanced-material-processing"] = "高等冶炼处理", ["engine"] = "内燃机", ["fluid-handling"] = "流体处理",
-  ["oil-processing"] = "原油处理", ["plastics"] = "塑料", ["electronics"] = "电子学",
-  ["steam-power"] = "蒸汽发电", ["solar-energy"] = "太阳能", ["electric-energy-distribution-1"] = "输电技术1",
+  ["advanced-material-processing"] = "高等冶炼处理", ["advanced-material-processing-2"] = "高等冶炼处理2",
+  ["engine"] = "内燃机", ["fluid-handling"] = "流体处理",
+  ["oil-gathering"] = "原油采集", ["oil-processing"] = "原油处理", ["advanced-oil-processing"] = "高级原油处理",
+  ["plastics"] = "塑料", ["sulfur-processing"] = "硫磺处理", ["flammables"] = "易燃物",
+  ["electronics"] = "电子学", ["advanced-circuit"] = "高级电路", ["processing-unit"] = "处理器",
+  ["steam-power"] = "蒸汽发电", ["solar-energy"] = "太阳能", ["electric-energy-accumulators"] = "蓄电技术",
+  ["electric-energy-distribution-1"] = "输电技术1", ["electric-energy-distribution-2"] = "输电技术2",
+  ["railway"] = "铁路", ["automated-rail-transportation"] = "自动化铁路运输",
+  ["robotics"] = "机器人技术", ["construction-robotics"] = "建设机器人", ["logistic-robotics"] = "物流机器人",
+  ["rocketry"] = "火箭技术", ["rocket-silo"] = "火箭发射井",
 }
 
 function MCP.cn_name(raw)

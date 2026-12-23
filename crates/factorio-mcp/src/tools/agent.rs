@@ -39,6 +39,7 @@ pub fn specs() -> Vec<ToolSpec> {
                     "color": { "type": "object", "description": "Optional suit RGBA color (default cyan)." },
                     "handover_from_player": { "type": "boolean", "default": false, "description": "Transfer ALL items from human player's backpack to AI Engineer (fair spectator start)." },
                     "handover_items": { "type": "object", "description": "Transfer specific items {item_name: count} from player to AI Engineer." },
+                    "allow_unsafe": { "type": "boolean", "default": false, "description": "Allow spawning within 24 tiles of charted enemies (default false; omits unsafe Remote View camera positions automatically)." },
                     "dismiss": { "type": "boolean", "default": false, "description": "Return AI backpack items to player and despawn the AI Engineer." }
                 }
             }),
@@ -123,8 +124,9 @@ pub fn specs() -> Vec<ToolSpec> {
                     "y": { "type": "number" },
                     "stop_distance": { "type": "number", "default": 1.5, "description": "Arrival threshold in tiles." },
                     "timeout_secs": { "type": "number", "default": 20.0, "description": "Max walk time in seconds (1..60)." },
-                    "max_detour_ratio": { "type": "number", "default": 4.0, "description": "Safety cap rejecting runaway pathfinder detours exceeding max(120, straight_dist * ratio + 60) tiles (0 disables)." },
+                    "max_detour_ratio": { "type": "number", "default": 4.0, "description": "Safety cap rejecting runaway pathfinder detours exceeding max(120, straight_dist * ratio + 60) tiles and enabling off-course brake (0 disables)." },
                     "avoid_enemy_detour": { "type": "boolean", "default": true, "description": "Reject detours that route within 45 tiles of charted enemy spawners/worms when neither start nor goal is near them." },
+                    "abort_on_damage": { "type": "boolean", "default": true, "description": "Immediately abort walking and clear path FX if the AI Engineer takes combat damage mid-walk." },
                     "wait": { "type": "boolean", "default": true, "description": "Wait for arrival (true) or return immediately while walking in the background at 60Hz (false) for multitasking." },
                     "hud": { "type": "string", "description": "Optional short overhead HUD caption describing next step." },
                     "agent_id": { "type": "string", "default": "ai" }
@@ -326,6 +328,43 @@ pub fn specs() -> Vec<ToolSpec> {
             read_only_hint: false,
             destructive_hint: false,
             example_args: r#"{"x": 10, "y": 4, "bar": 4}"#,
+        },
+        ToolSpec {
+            name: "ai_repair",
+            title: "Repair damaged own buildings with repair-pack",
+            category: ToolCategory::Agent,
+            description: "Fair-play repair of damaged own-force entities within the AI Engineer's real `reach_distance` \
+                          consuming real `repair-pack` (repair-tool) durability from the AI Engineer's backpack \
+                          (zero free healing, zero teleporting — physically walks into reach when `auto_walk=true`). \
+                          Supports 3 modes:\n\
+                          1. Single target (`unit_number` or `x, y` / `position`, optional `name`).\n\
+                          2. Area repair (`radius`: 1..64, default `reach_distance` when no target is provided): repairs damaged own buildings along a nearest-neighbor route.\n\
+                          3. Batch repair (`targets: [...]`, up to 32).",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "unit_number": { "type": "integer", "description": "Single damaged own-force entity unit_number." },
+                    "x": { "type": "number", "description": "Target X coordinate or area repair center X." },
+                    "y": { "type": "number", "description": "Target Y coordinate or area repair center Y." },
+                    "position": { "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" } } },
+                    "name": { "type": "string", "description": "Optional entity prototype name filter." },
+                    "radius": { "type": "number", "description": "Area repair radius (1..64 tiles); if no target is given, defaults to 10 tiles around AI Engineer." },
+                    "targets": {
+                        "type": "array",
+                        "maxItems": 32,
+                        "description": "Optional batch list of {unit_number?, x?, y?, name?} (up to 32).",
+                        "items": { "type": "object" }
+                    },
+                    "limit": { "type": "integer", "default": 24, "description": "Max entities in area repair mode (1..32)." },
+                    "auto_walk": { "type": "boolean", "default": true },
+                    "hud": { "type": "string", "description": "Optional short overhead HUD caption." },
+                    "agent_id": { "type": "string", "default": "ai" }
+                }
+            }),
+            write: true,
+            read_only_hint: false,
+            destructive_hint: false,
+            example_args: r#"{"radius": 24, "auto_walk": true}"#,
         },
         ToolSpec {
             name: "ai_transfer",
@@ -608,7 +647,26 @@ async fn walk_loop(
     timeout_secs: f64,
     hud_note: Option<&str>,
 ) -> Result<Value> {
-    walk_loop_opts(svc, agent_id, tx, ty, stop_dist, timeout_secs, hud_note, 4.0, true).await
+    walk_loop_opts(svc, agent_id, tx, ty, stop_dist, timeout_secs, hud_note, 4.0, true, true).await
+}
+
+fn blocker_hint(blockers: Option<&Value>) -> String {
+    if let Some(arr) = blockers.and_then(Value::as_array) {
+        let names: Vec<&str> = arr
+            .iter()
+            .filter_map(|b| b.get("name").and_then(Value::as_str))
+            .collect();
+        if names.iter().any(|n| *n == "pipe") {
+            return "Character is blocked by pipe(s) (cannot walk over above-ground pipes); walk around the pipe line or replace crossing segments with pipe-to-ground.".into();
+        }
+        if !names.is_empty() {
+            return format!(
+                "Character made no progress and appears blocked by {:?}; walk around via an intermediate waypoint or clear the obstacle.",
+                names
+            );
+        }
+    }
+    "Character made no progress for >4.5s (stuck against an obstacle/pipe/water); walk around via an intermediate waypoint.".into()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -622,6 +680,7 @@ async fn walk_loop_opts(
     hud_note: Option<&str>,
     max_detour_ratio: f64,
     avoid_enemy_detour: bool,
+    abort_on_damage: bool,
 ) -> Result<Value> {
     let clamped_timeout = timeout_secs.clamp(1.0, 60.0);
     let deadline = Instant::now() + Duration::from_secs_f64(clamped_timeout);
@@ -653,6 +712,10 @@ async fn walk_loop_opts(
     start_args.insert("y".into(), json!(ty));
     start_args.insert("stop_distance".into(), json!(stop_dist));
     start_args.insert("timeout_secs".into(), json!(clamped_timeout));
+    start_args.insert("abort_on_damage".into(), json!(abort_on_damage));
+    if max_detour_ratio <= 0.0 {
+        start_args.insert("max_excursion".into(), json!(0.0));
+    }
     start_args.insert("waypoints".into(), Value::Array(wp_json));
     start_args.insert("show_marker".into(), json!(true));
     if let Some(h) = hud_note {
@@ -669,7 +732,7 @@ async fn walk_loop_opts(
     }
 
     // 3. Poll progress + one-sided wall-following / native replan if a dynamic obstacle blocks the route,
-    //    plus segment closest-approach & adaptive sleep defense-in-depth (fixes #1 comment #8000576474).
+    //    plus segment closest-approach, combat-damage abort, and stuck-on-obstacle watchdog.
     let steer_pattern: [i64; 7] = [0, 2, 4, 6, -2, -4, -6];
     let mut steer_idx: usize = 0;
     let mut steer_hold: usize = 0;
@@ -680,6 +743,8 @@ async fn walk_loop_opts(
         .pointer("/position/x")
         .and_then(Value::as_f64)
         .zip(res.pointer("/position/y").and_then(Value::as_f64));
+    let mut progress_anchor_pos = prev_pos;
+    let mut progress_anchor_time = Instant::now();
 
     loop {
         let t_poll = Instant::now();
@@ -702,6 +767,27 @@ async fn walk_loop_opts(
             return Ok(poll);
         }
 
+        if !active
+            && let Some(ab_reason) = poll.get("aborted_reason").and_then(Value::as_str).map(ToOwned::to_owned)
+        {
+            if ab_reason != "timed_out" {
+                let hint = match ab_reason.as_str() {
+                    "took_damage" => "AI Engineer took combat damage while walking; aborted immediately to avoid walking deeper into enemies.".to_owned(),
+                    "off_course_brake" => "AI Engineer drifted too far off the start-to-goal corridor; aborted by safety brake. Walk via shorter ~25-tile intermediate waypoints.".to_owned(),
+                    "stuck_blocked" => blocker_hint(poll.get("blocking_entities")),
+                    _ => format!("Walk aborted: {ab_reason}"),
+                };
+                if let Some(obj) = poll.as_object_mut() {
+                    obj.insert("ok".into(), json!(false));
+                    obj.insert("reason".into(), json!(ab_reason));
+                    obj.insert("hint".into(), json!(hint));
+                    obj.insert("native_pathfinder".into(), json!(used_native));
+                    obj.insert("waypoints".into(), json!(total_waypoints));
+                }
+                return Ok(poll);
+            }
+        }
+
         let cur_pos = poll
             .pointer("/position/x")
             .and_then(Value::as_f64)
@@ -710,6 +796,39 @@ async fn walk_loop_opts(
             .get("distance")
             .and_then(Value::as_f64)
             .unwrap_or(f64::MAX);
+
+        if let (Some((ax, ay)), Some((px, py))) = (progress_anchor_pos, cur_pos) {
+            let net_moved = ((px - ax).powi(2) + (py - ay).powi(2)).sqrt();
+            if net_moved >= 0.85 {
+                progress_anchor_pos = Some((px, py));
+                progress_anchor_time = Instant::now();
+            } else if replans >= 1 && progress_anchor_time.elapsed() >= Duration::from_millis(4500) {
+                let mut stop_args = Map::new();
+                stop_args.insert("action".into(), json!("walk_stop"));
+                stop_args.insert("agent_id".into(), json!(agent_id));
+                stop_args.insert("inspect_blockers".into(), json!(true));
+                stop_args.insert("x".into(), json!(tx));
+                stop_args.insert("y".into(), json!(ty));
+                let stopped = svc.snip("ai_agent", stop_args, None).await.unwrap_or(json!({}));
+                let blockers = stopped.get("blocking_entities").cloned();
+                let hint = blocker_hint(blockers.as_ref());
+                return Ok(json!({
+                    "ok": false,
+                    "active": false,
+                    "arrived": false,
+                    "reason": "stuck_blocked",
+                    "position": { "x": px, "y": py },
+                    "distance": (cur_dist * 100.0).round() / 100.0,
+                    "blocking_entities": blockers,
+                    "hint": hint,
+                    "native_pathfinder": used_native,
+                    "waypoints": total_waypoints,
+                }));
+            }
+        } else if cur_pos.is_some() {
+            progress_anchor_pos = cur_pos;
+            progress_anchor_time = Instant::now();
+        }
 
         if let (Some((ox, oy)), Some((px, py))) = (prev_pos, cur_pos) {
             // Segment closest-approach guard: if character crossed within stop_dist between polls, stop immediately
@@ -757,6 +876,10 @@ async fn walk_loop_opts(
                         re_args.insert("y".into(), json!(ty));
                         re_args.insert("stop_distance".into(), json!(stop_dist));
                         re_args.insert("timeout_secs".into(), json!(rem_secs));
+                        re_args.insert("abort_on_damage".into(), json!(abort_on_damage));
+                        if max_detour_ratio <= 0.0 {
+                            re_args.insert("max_excursion".into(), json!(0.0));
+                        }
                         re_args.insert("waypoints".into(), Value::Array(fw));
                         let _ = svc.snip("ai_agent", re_args, None).await;
                         steer_idx = 0;
@@ -868,6 +991,7 @@ pub async fn dispatch(
             let timeout = f64_or(&args, "timeout_secs", 20.0).clamp(1.0, 60.0);
             let max_detour_ratio = f64_or(&args, "max_detour_ratio", 4.0);
             let avoid_enemy_detour = bool_or(&args, "avoid_enemy_detour", true);
+            let abort_on_damage = bool_or(&args, "abort_on_damage", true);
             let wait = bool_or(&args, "wait", true);
             let hud_note = str_opt(&args, "hud").map(ToOwned::to_owned);
             svc.ai_agent_active.store(true, Ordering::Relaxed);
@@ -893,6 +1017,10 @@ pub async fn dispatch(
                 start_args.insert("y".into(), json!(ty));
                 start_args.insert("stop_distance".into(), json!(stop_dist));
                 start_args.insert("timeout_secs".into(), json!(timeout));
+                start_args.insert("abort_on_damage".into(), json!(abort_on_damage));
+                if max_detour_ratio <= 0.0 {
+                    start_args.insert("max_excursion".into(), json!(0.0));
+                }
                 start_args.insert("waypoints".into(), Value::Array(wp_json));
                 start_args.insert("show_marker".into(), json!(true));
                 if let Some(ref h) = hud_note {
@@ -907,7 +1035,19 @@ pub async fn dispatch(
                 }
                 res
             } else {
-                walk_loop_opts(svc, &agent_id, tx, ty, stop_dist, timeout, hud_note.as_deref(), max_detour_ratio, avoid_enemy_detour).await?
+                walk_loop_opts(
+                    svc,
+                    &agent_id,
+                    tx,
+                    ty,
+                    stop_dist,
+                    timeout,
+                    hud_note.as_deref(),
+                    max_detour_ratio,
+                    avoid_enemy_detour,
+                    abort_on_damage,
+                )
+                .await?
             }
         }
         "ai_mine" => {
@@ -1445,6 +1585,197 @@ pub async fn dispatch(
                 })
             } else {
                 args.insert("action".into(), json!("configure"));
+                args.insert("agent_id".into(), json!(agent_id.clone()));
+                let mut res = svc.snip("ai_agent", args.clone(), None).await?;
+                if res.get("reason").and_then(Value::as_str) == Some("out_of_reach") && auto_walk {
+                    if let (Some(tx), Some(ty)) = (
+                        res.pointer("/target_position/x").and_then(Value::as_f64),
+                        res.pointer("/target_position/y").and_then(Value::as_f64),
+                    ) {
+                        let _ = walk_loop(svc, &agent_id, tx, ty, 7.0, 18.0, hud_note.as_deref()).await?;
+                        res = svc.snip("ai_agent", args, None).await?;
+                    }
+                }
+                res
+            }
+        }
+        "ai_repair" => {
+            let auto_walk = bool_or(&args, "auto_walk", true);
+            let hud_note = str_opt(&args, "hud").map(ToOwned::to_owned);
+            svc.ai_agent_active.store(true, Ordering::Relaxed);
+
+            let has_targets = args
+                .get("targets")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty());
+            let has_single = args.get("unit_number").is_some()
+                || (args.get("x").is_some() && args.get("y").is_some())
+                || args.get("position").is_some();
+            let has_radius = args.get("radius").and_then(Value::as_f64).is_some()
+                || (!has_targets && !has_single);
+
+            if has_targets || has_radius {
+                let mut pending: Vec<Value> = if has_targets {
+                    args.get("targets")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .take(32)
+                        .collect()
+                } else {
+                    let mut plan_args = args.clone();
+                    plan_args.insert("action".into(), json!("repair_plan"));
+                    plan_args.insert("agent_id".into(), json!(agent_id.clone()));
+                    plan_args.entry("radius").or_insert_with(|| json!(10.0));
+                    let plan = svc.snip("ai_agent", plan_args, None).await?;
+                    let planned = plan
+                        .get("targets")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    if planned.is_empty() {
+                        return Ok(ToolOutput::Json(json!({
+                            "ok": true,
+                            "mode": "area",
+                            "repaired_count": 0,
+                            "total_hp_repaired": 0.0,
+                            "repair_packs_remaining": plan.get("repair_packs").cloned().unwrap_or(json!(0)),
+                            "repair_durability_remaining": plan.get("repair_durability").cloned().unwrap_or(json!(0)),
+                            "agent_position": plan.get("agent_position").cloned().unwrap_or(Value::Null),
+                            "note": "No damaged own-force entities found in radius.",
+                        })));
+                    }
+                    planned
+                        .into_iter()
+                        .map(|t| {
+                            let mut spec = Map::new();
+                            if let Some(u) = t.get("unit_number") {
+                                spec.insert("unit_number".into(), u.clone());
+                            }
+                            if let Some(x) = t.get("x") {
+                                spec.insert("x".into(), x.clone());
+                            }
+                            if let Some(y) = t.get("y") {
+                                spec.insert("y".into(), y.clone());
+                            }
+                            Value::Object(spec)
+                        })
+                        .collect()
+                };
+
+                let mut all_results: Vec<Value> = Vec::new();
+                let mut total_hp: f64 = 0.0;
+                let mut total_dur: f64 = 0.0;
+                let mut stops_walked: usize = 0;
+                let mut out_of_packs = false;
+                let mut packs_rem = Value::Null;
+                let mut dur_rem = Value::Null;
+                let mut last_pos = Value::Null;
+                let mut last_inv = Value::Null;
+                let mut remaining_oor: Vec<Value> = Vec::new();
+
+                for _ in 0..16 {
+                    if pending.is_empty() {
+                        break;
+                    }
+                    let mut b_args = Map::new();
+                    b_args.insert("action".into(), json!("repair_batch"));
+                    b_args.insert("agent_id".into(), json!(agent_id.clone()));
+                    b_args.insert("targets".into(), Value::Array(pending.clone()));
+                    if let Some(ref h) = hud_note {
+                        b_args.insert("hud".into(), json!(h));
+                    }
+                    let res = svc.snip("ai_agent", b_args, None).await?;
+                    total_hp += res.get("total_hp_repaired").and_then(Value::as_f64).unwrap_or(0.0);
+                    total_dur += res.get("durability_used").and_then(Value::as_f64).unwrap_or(0.0);
+                    if res.get("out_of_repair_packs").and_then(Value::as_bool) == Some(true)
+                        || res.get("reason").and_then(Value::as_str) == Some("missing_repair_pack")
+                    {
+                        out_of_packs = true;
+                    }
+                    if let Some(p) = res.get("repair_packs_remaining") {
+                        packs_rem = p.clone();
+                    }
+                    if let Some(d) = res.get("repair_durability_remaining") {
+                        dur_rem = d.clone();
+                    }
+                    if let Some(arr) = res.get("results").and_then(Value::as_array) {
+                        all_results.extend(arr.iter().cloned());
+                    }
+                    if let Some(pos) = res.get("agent_position") {
+                        last_pos = pos.clone();
+                    }
+                    if let Some(inv) = res.get("inventory") {
+                        last_inv = inv.clone();
+                    }
+                    if out_of_packs {
+                        remaining_oor = res
+                            .get("out_of_reach")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        break;
+                    }
+
+                    let oor = res
+                        .get("out_of_reach")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    if oor.is_empty() || !auto_walk {
+                        remaining_oor = oor;
+                        break;
+                    }
+                    let next_x = oor[0].get("x").and_then(Value::as_f64);
+                    let next_y = oor[0].get("y").and_then(Value::as_f64);
+                    if let (Some(tx), Some(ty)) = (next_x, next_y) {
+                        stops_walked += 1;
+                        let wk = walk_loop(svc, &agent_id, tx, ty, 7.0, 18.0, hud_note.as_deref()).await?;
+                        if wk.get("timed_out").and_then(Value::as_bool) == Some(true)
+                            || wk.get("ok").and_then(Value::as_bool) == Some(false)
+                        {
+                            remaining_oor = oor;
+                            break;
+                        }
+                        pending = oor
+                            .into_iter()
+                            .filter_map(|item| item.get("spec").cloned())
+                            .collect();
+                    } else {
+                        remaining_oor = oor;
+                        break;
+                    }
+                }
+
+                let ok_final = !(out_of_packs && all_results.is_empty());
+                let mut out = json!({
+                    "ok": ok_final,
+                    "mode": if has_targets { "batch" } else { "area" },
+                    "repaired_count": all_results.len(),
+                    "total_hp_repaired": (total_hp * 10.0).round() / 10.0,
+                    "durability_used": (total_dur * 10.0).round() / 10.0,
+                    "stops_walked": stops_walked,
+                    "out_of_repair_packs": out_of_packs,
+                    "repair_packs_remaining": packs_rem,
+                    "repair_durability_remaining": dur_rem,
+                    "remaining_out_of_reach": remaining_oor.len(),
+                    "results": all_results,
+                    "agent_position": last_pos,
+                    "inventory": last_inv,
+                });
+                if !ok_final
+                    && let Some(obj) = out.as_object_mut()
+                {
+                    obj.insert("reason".into(), json!("missing_repair_pack"));
+                    obj.insert(
+                        "hint".into(),
+                        json!("No repair-pack in AI Engineer backpack; craft repair-pack (2 electronic-circuit + 2 iron-gear-wheel) first."),
+                    );
+                }
+                out
+            } else {
+                args.insert("action".into(), json!("repair"));
                 args.insert("agent_id".into(), json!(agent_id.clone()));
                 let mut res = svc.snip("ai_agent", args.clone(), None).await?;
                 if res.get("reason").and_then(Value::as_str) == Some("out_of_reach") && auto_walk {

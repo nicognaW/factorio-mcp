@@ -56,6 +56,21 @@ if jobs.mining then
     waiting_walk = mj.waiting_walk == true,
   }
 end
+local ainv = c.get_main_inventory()
+local inv_slots = nil
+local bp_warn = nil
+pcall(function()
+  if ainv and ainv.valid then
+    local total = #ainv
+    local free = ainv.count_empty_stacks()
+    local used = math.max(0, total - free)
+    local pct = (total > 0) and MCP.round((used / total) * 100, 1) or 0
+    inv_slots = { used = used, free = free, total = total, used_pct = pct }
+    if total > 0 and (free <= 10 or pct >= 85) then
+      bp_warn = (free <= 2) and "backpack_critical_full" or "backpack_almost_full"
+    end
+  end
+end)
 return {
   active = true,
   agent_id = agent_id,
@@ -72,7 +87,9 @@ return {
   mining_state = ms,
   crafting_queue_size = qsz,
   crafting_queue = MCP.arr(q),
-  inventory = MCP.contents(c.get_main_inventory()) or {},
+  inventory = MCP.contents(ainv) or {},
+  inventory_slots = inv_slots,
+  backpack_warning = bp_warn,
   active_jobs = jobs,
   hud = {
     state = hud.effective_state or hud.state or "idle",

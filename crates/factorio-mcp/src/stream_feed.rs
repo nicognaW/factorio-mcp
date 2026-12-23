@@ -436,6 +436,14 @@ fn narrate_start(tool: &str, args: &Map<String, Value>) -> (&'static str, String
             let cnt = args.get("targets").and_then(Value::as_array).map_or(1, Vec::len);
             ("AI 配置", format!("AI 工程师正在原地配置 {cnt} 个己方建筑（限格/配方/过滤/分流优先级）..."))
         }
+        "ai_repair" => {
+            if let Some(r) = args.get("radius").and_then(Value::as_f64) {
+                ("AI 维修", format!("AI 工程师正在消耗维修包巡检修复周围 {r:.0} 格内受损设施..."))
+            } else {
+                let cnt = args.get("targets").and_then(Value::as_array).map_or(1, Vec::len);
+                ("AI 维修", format!("AI 工程师正在消耗背包维修包修复 {cnt} 处受损己方建筑..."))
+            }
+        }
         "ai_transfer" => {
             if args.get("radius").is_some() || args.get("targets").is_some() {
                 ("AI 扫排装卸", "AI 工程师正在顺路批量收取成品并补给沿途缺煤设备...".into())

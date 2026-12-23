@@ -97,10 +97,10 @@ pub fn specs() -> Vec<ToolSpec> {
                     "area": area_prop(),
                     "name": { "description": "entity prototype name(s)" },
                     "type": { "description": "entity type(s), e.g. assembling-machine, inserter, resource" },
-                    "force": force_prop(),
+                    "force": { "type": "string", "description": "force filter (e.g. 'player', 'enemy', 'neutral'). In fair-play mode, 'enemy' and 'neutral' are supported and strictly gated by charted/visible fog-of-war (force='enemy' automatically includes enemy units/spawners/worms)." },
                     "limit": { "type": "integer", "default": 200, "description": "max entities returned" },
                     "details": { "type": "boolean", "default": false, "description": "add recipe/status/amount/health per entity" },
-                    "include_enemies": { "type": "boolean", "default": false, "description": "include biters/spawners/worms when no name/type filter is set" },
+                    "include_enemies": { "type": "boolean", "default": false, "description": "include visible/charted biters, spawners, and worms when no name/type filter is set" },
                     "include_obstacles": { "type": "boolean", "default": false, "description": "include natural obstacles (trees, rocks/simple-entity, cliffs) when no name/type filter is set" },
                     "count_total": { "type": "boolean", "default": false, "description": "count full-surface total even when truncated (slower on huge maps)" }
                 }),

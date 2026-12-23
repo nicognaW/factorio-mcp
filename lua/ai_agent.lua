@@ -62,7 +62,11 @@ local function record_fair_play_trigger(c, kind, name, count, stream_fx)
                 tech.researched = true
                 unlocked[#unlocked + 1] = tname
                 if stream_fx then
-                  MCP.fx_banner(c.force, "[AI] 触发解锁科技: " .. MCP.cn_name(tname), { r = 0.35, g = 0.95, b = 0.65, a = 0.96 }, 420)
+                  local btxt = "[AI] 触发解锁科技: " .. MCP.cn_name(tname)
+                  pcall(function()
+                    if tech.localised_name then btxt = { "", "[AI] 触发解锁科技: ", tech.localised_name } end
+                  end)
+                  MCP.fx_banner(c.force, btxt, { r = 0.35, g = 0.95, b = 0.65, a = 0.96 }, 420)
                 end
               end
             end
@@ -152,6 +156,20 @@ local function agent_info(rec)
   pcall(function() rd = c.reach_distance end)
   local hp, max_hp = 250, 250
   pcall(function() hp = MCP.round(c.health, 1); max_hp = c.max_health end)
+  local ainv = c.get_main_inventory()
+  local inv_slots, bp_warn = nil, nil
+  pcall(function()
+    if ainv and ainv.valid then
+      local total = #ainv
+      local free = ainv.count_empty_stacks()
+      local used = math.max(0, total - free)
+      local pct = (total > 0) and MCP.round((used / total) * 100, 1) or 0
+      inv_slots = { used = used, free = free, total = total, used_pct = pct }
+      if total > 0 and (free <= 10 or pct >= 85) then
+        bp_warn = (free <= 2) and "backpack_critical_full" or "backpack_almost_full"
+      end
+    end
+  end)
   return {
     agent_id = agent_id,
     name = rec.name or "AI 工程师",
@@ -168,6 +186,8 @@ local function agent_info(rec)
     crafting_queue_size = c.crafting_queue_size or 0,
     crafting_queue = crafting_snapshot(c),
     inventory = inv_snapshot(c),
+    inventory_slots = inv_slots,
+    backpack_warning = bp_warn,
     hud = hud_snapshot(rec),
     active_jobs = active_jobs_snapshot(rec.agent_id or agent_id, c),
   }
@@ -799,6 +819,137 @@ local function find_entity_by_unit_number(s, c, un)
   return nil
 end
 
+-- Fair-play charted enemy proximity check (never leaks unexplored fog-of-war).
+local function find_nearby_charted_enemy(surface, force, x, y, radius)
+  local best = nil
+  local best_d = radius + 0.001
+  pcall(function()
+    local enemies = surface.find_entities_filtered({
+      position = { x, y },
+      radius = radius,
+      force = "enemy",
+      type = { "unit-spawner", "turret", "unit" },
+    })
+    for _, en in ipairs(enemies) do
+      if en.valid and MCP.can_see(surface, force, en) then
+        local dx, dy = en.position.x - x, en.position.y - y
+        local d = math.sqrt(dx * dx + dy * dy)
+        if d < best_d then
+          best_d = d
+          best = {
+            name = en.name,
+            type = en.type,
+            position = MCP.P(en.position),
+            distance = MCP.round(d, 1),
+          }
+        end
+      end
+    end
+  end)
+  return best
+end
+
+-- Inspect colliding entities / water tiles around the character when walking gets stuck (e.g. pipe wall corner).
+local function scan_walk_blockers(surface, c, tx, ty)
+  local blockers = {}
+  local seen = {}
+  pcall(function()
+    local cp = c.position
+    local dx, dy = (tx or cp.x) - cp.x, (ty or cp.y) - cp.y
+    local dlen = math.sqrt(dx * dx + dy * dy)
+    local ux, uy = 0, 0
+    if dlen > 0.01 then ux, uy = dx / dlen, dy / dlen end
+    local probe_x, probe_y = cp.x + ux * 0.9, cp.y + uy * 0.9
+    local hits = surface.find_entities_filtered({
+      position = { probe_x, probe_y },
+      radius = 2.4,
+    })
+    local scored = {}
+    for _, e in ipairs(hits) do
+      if e.valid and e ~= c then
+        local t = e.type
+        if t ~= "resource" and t ~= "corpse" and t ~= "item-entity" and t ~= "particle-source"
+          and t ~= "transport-belt" and t ~= "underground-belt" and t ~= "splitter"
+          and t ~= "entity-ghost" and t ~= "tile-ghost" and t ~= "highlight-box"
+        then
+          local dist_p = math.sqrt((e.position.x - probe_x)^2 + (e.position.y - probe_y)^2)
+          local dist_c = math.sqrt((e.position.x - cp.x)^2 + (e.position.y - cp.y)^2)
+          if dist_c <= 3.0 then
+            scored[#scored + 1] = { e = e, d = dist_p }
+          end
+        end
+      end
+    end
+    table.sort(scored, function(a, b) return a.d < b.d end)
+    for _, it in ipairs(scored) do
+      if #blockers >= 6 then break end
+      local e = it.e
+      local key = e.unit_number or (e.name .. ":" .. tostring(MCP.round(e.position.x, 1)) .. "," .. tostring(MCP.round(e.position.y, 1)))
+      if not seen[key] then
+        seen[key] = true
+        blockers[#blockers + 1] = {
+          name = e.name,
+          type = e.type,
+          unit_number = e.unit_number,
+          position = MCP.P(e.position),
+          distance = MCP.round(math.sqrt((e.position.x - cp.x)^2 + (e.position.y - cp.y)^2), 2),
+        }
+      end
+    end
+    -- Also check if water tile lies directly ahead
+    if dlen > 0.01 then
+      local tile = surface.get_tile(math.floor(cp.x + ux * 1.2), math.floor(cp.y + uy * 1.2))
+      if tile and tile.valid and tile.collides_with and tile.collides_with("player") then
+        blockers[#blockers + 1] = {
+          name = tile.name,
+          type = "tile",
+          position = { x = math.floor(cp.x + ux * 1.2), y = math.floor(cp.y + uy * 1.2) },
+          distance = 1.2,
+        }
+      end
+    end
+  end)
+  return blockers
+end
+
+-- Check whether an item is currently queued in the character's hand-crafting queue.
+local function find_crafting_queue_match(c, item_name)
+  local match = nil
+  pcall(function()
+    local q = c.crafting_queue or {}
+    local recipes = c.force.recipes
+    for idx, qi in ipairs(q) do
+      if qi.recipe == item_name then
+        match = { index = idx, recipe = qi.recipe, count = qi.count or 1 }
+        break
+      end
+      local fr = recipes and recipes[qi.recipe]
+      if fr and fr.products then
+        for _, prod in pairs(fr.products) do
+          if prod.type == "item" and prod.name == item_name then
+            match = { index = idx, recipe = qi.recipe, count = qi.count or 1 }
+            break
+          end
+        end
+        if match then break end
+      end
+    end
+  end)
+  return match
+end
+
+local function point_to_seg_dist(px, py, ax, ay, bx, by)
+  local abx, aby = bx - ax, by - ay
+  local l2 = abx * abx + aby * aby
+  if l2 <= 1e-9 then
+    return math.sqrt((px - ax)^2 + (py - ay)^2)
+  end
+  local t = ((px - ax) * abx + (py - ay) * aby) / l2
+  if t < 0 then t = 0 elseif t > 1 then t = 1 end
+  local cx, cy = ax + t * abx, ay + t * aby
+  return math.sqrt((px - cx)^2 + (py - cy)^2)
+end
+
 local function find_mine_target(s, c, tx, ty, req_name, exact_radius)
   local r = tonumber(exact_radius) or 1.5
   if r < 0.1 then r = 0.1 elseif r > 4.0 then r = 4.0 end
@@ -849,10 +1000,10 @@ __factorio_mcp_tick_fn = function(ev)
         if rec then clear_path_fx(rec) end
         walks[aid] = nil
       elseif job.active then
-        if ev.tick >= (job.expire_tick or (ev.tick + 1)) then
+        local function abort_walk(reason)
           c.walking_state = { walking = false }
           job.active = false
-          job.timed_out = true
+          job.aborted_reason = reason
           clear_path_fx(rec)
           if rec.hud then
             if rec.hud.state == "working" then rec.hud.state = "thinking" end
@@ -861,6 +1012,16 @@ __factorio_mcp_tick_fn = function(ev)
             rec.hud.icon = nil
           end
           update_hud_render(rec, ev.tick)
+        end
+
+        local cur_hp = nil
+        pcall(function() cur_hp = c.health end)
+        if job.abort_on_damage ~= false and cur_hp and job.start_hp and cur_hp < (job.start_hp - 0.5) then
+          job.damage_taken = MCP.round(job.start_hp - cur_hp, 1)
+          abort_walk("took_damage")
+        elseif ev.tick >= (job.expire_tick or (ev.tick + 1)) then
+          job.timed_out = true
+          abort_walk("timed_out")
         else
           local p = c.position
           -- Check direct arrival at final destination every single tick (60 Hz -> zero overshoot!)
@@ -880,29 +1041,55 @@ __factorio_mcp_tick_fn = function(ev)
             end
             update_hud_render(rec, ev.tick)
           else
-            -- Advance through native waypoints cleanly & trim passed path segments
-            local wps = job.waypoints
-            local prev_idx = job.wp_idx or 1
-            local idx = prev_idx
-            while wps and idx < #wps do
-              local wp = wps[idx]
-              local wdx, wdy = wp.x - p.x, wp.y - p.y
-              if (wdx * wdx + wdy * wdy) <= 1.44 then
-                idx = idx + 1
-              else
-                break
+            -- Off-course excursion brake (every 15 ticks): prevents wandering hundreds of tiles into nests
+            local aborted = false
+            if ev.tick % 15 == 0 and job.max_excursion and job.max_excursion > 0 and job.sx and job.sy then
+              local exc = point_to_seg_dist(p.x, p.y, job.sx, job.sy, job.tx, job.ty)
+              if exc > job.max_excursion then
+                job.excursion = MCP.round(exc, 2)
+                abort_walk("off_course_brake")
+                aborted = true
               end
             end
-            job.wp_idx = idx
-            local tgt = (wps and wps[idx]) or { x = job.tx, y = job.ty }
-            if idx ~= prev_idx then
-              trim_path_fx(rec, idx, tgt)
+            -- Background stuck watchdog (every 30 ticks): catches pipe-corner / solid-wall traps
+            if not aborted and ev.tick % 30 == 0 then
+              if not job.anchor_x then
+                job.anchor_x, job.anchor_y, job.anchor_tick = p.x, p.y, ev.tick
+              else
+                local ad = math.sqrt((p.x - job.anchor_x)^2 + (p.y - job.anchor_y)^2)
+                if ad >= 0.85 then
+                  job.anchor_x, job.anchor_y, job.anchor_tick = p.x, p.y, ev.tick
+                elseif (ev.tick - (job.anchor_tick or ev.tick)) >= (job.stuck_timeout_ticks or 330) then
+                  abort_walk("stuck_blocked")
+                  aborted = true
+                end
+              end
             end
-            local dx, dy = tgt.x - p.x, tgt.y - p.y
-            local dir = dir_8way(dx, dy, job.steer_offset or 0)
-            c.walking_state = { walking = true, direction = dir }
-            if ev.tick % 30 == 0 then
-              chart_around_agent(c)
+            if not aborted then
+              -- Advance through native waypoints cleanly & trim passed path segments
+              local wps = job.waypoints
+              local prev_idx = job.wp_idx or 1
+              local idx = prev_idx
+              while wps and idx < #wps do
+                local wp = wps[idx]
+                local wdx, wdy = wp.x - p.x, wp.y - p.y
+                if (wdx * wdx + wdy * wdy) <= 1.44 then
+                  idx = idx + 1
+                else
+                  break
+                end
+              end
+              job.wp_idx = idx
+              local tgt = (wps and wps[idx]) or { x = job.tx, y = job.ty }
+              if idx ~= prev_idx then
+                trim_path_fx(rec, idx, tgt)
+              end
+              local dx, dy = tgt.x - p.x, tgt.y - p.y
+              local dir = dir_8way(dx, dy, job.steer_offset or 0)
+              c.walking_state = { walking = true, direction = dir }
+              if ev.tick % 30 == 0 then
+                chart_around_agent(c)
+              end
             end
           end
         end
@@ -1154,14 +1341,81 @@ if action == "spawn" then
   local surface = MCP.surface(args)
   local force = MCP.force(args)
   local pl = MCP.player(args, true)
+  local explicit_pos = false
   local target_pos = args.position
-  if not target_pos and args.x ~= nil and args.y ~= nil then
+  if target_pos then
+    explicit_pos = true
+  elseif args.x ~= nil and args.y ~= nil then
     target_pos = { x = tonumber(args.x), y = tonumber(args.y) }
+    explicit_pos = true
   end
-  if not target_pos and pl and pl.valid and pl.surface.index == surface.index then
-    target_pos = { x = pl.position.x + 2, y = pl.position.y }
+
+  local force_spawn = { x = 0, y = 0 }
+  pcall(function()
+    local fs = force.get_spawn_position(surface)
+    if fs then force_spawn = { x = fs.x, y = fs.y } end
+  end)
+
+  local spawn_safety_note = nil
+  if not explicit_pos then
+    -- Only default near the human player when they have an actual physical character body (NEVER Remote View camera
+    -- hovering over a biter nest where the AI just died!) and no charted enemies are nearby.
+    local use_player_pos = false
+    if pl and pl.valid and pl.surface.index == surface.index then
+      local is_body = false
+      pcall(function() is_body = (pl.controller_type == defines.controllers.character) and (pl.character ~= nil) end)
+      if is_body then
+        local cand_x, cand_y = pl.position.x + 2, pl.position.y
+        if not find_nearby_charted_enemy(surface, force, cand_x, cand_y, 35) then
+          target_pos = { x = cand_x, y = cand_y }
+          use_player_pos = true
+        else
+          spawn_safety_note = "player_pos_near_enemies_fell_back_to_base_spawn"
+        end
+      end
+    end
+    if not use_player_pos then
+      target_pos = force_spawn
+      -- Verify default base spawn itself is safe from charted enemies; if not, search expanding ring
+      if find_nearby_charted_enemy(surface, force, target_pos.x, target_pos.y, 32) then
+        local found_safe = nil
+        for _, rad in ipairs({ 20, 36, 52 }) do
+          for a = 0, 7 do
+            local ang = a * (math.pi / 4)
+            local cx = target_pos.x + math.cos(ang) * rad
+            local cy = target_pos.y + math.sin(ang) * rad
+            if MCP.is_charted(surface, force, cx, cy)
+              and not find_nearby_charted_enemy(surface, force, cx, cy, 32)
+            then
+              local sp = surface.find_non_colliding_position("character", { cx, cy }, 10, 0.5)
+              if sp then
+                found_safe = sp
+                break
+              end
+            end
+          end
+          if found_safe then break end
+        end
+        if found_safe then
+          target_pos = { x = found_safe.x, y = found_safe.y }
+          spawn_safety_note = "shifted_away_from_enemies"
+        end
+      end
+    end
+  elseif args.allow_unsafe ~= true then
+    local near_en = find_nearby_charted_enemy(surface, force, target_pos.x or target_pos[1], target_pos.y or target_pos[2], 24)
+    if near_en then
+      return {
+        ok = false,
+        spawned = false,
+        reason = "unsafe_enemy_proximity",
+        requested_position = MCP.P(target_pos),
+        nearest_enemy = near_en,
+        safe_spawn_position = MCP.P(force_spawn),
+        hint = "Requested spawn is within 24 tiles of charted enemies; omit coordinates for safe base spawn or pass allow_unsafe=true to override.",
+      }
+    end
   end
-  if not target_pos then target_pos = { x = 0, y = 0 } end
 
   local safe_pos = surface.find_non_colliding_position("character", target_pos, 24, 0.5)
   if not safe_pos then MCP.err("no free space to spawn AI Engineer near requested position") end
@@ -1193,6 +1447,7 @@ if action == "spawn" then
   local out = agent_info(rec)
   out.spawned = true
   out.handed_over = handed_over
+  out.spawn_safety_note = spawn_safety_note
   return out
 end
 
@@ -1461,13 +1716,30 @@ if action == "walk_start" then
 
   local wps = args.waypoints
   if type(wps) ~= "table" or #wps == 0 then wps = { { x = tx, y = ty } } end
+  local start_hp = nil
+  pcall(function() start_hp = c.health end)
+  local max_exc = tonumber(args.max_excursion)
+  if max_exc == nil then
+    max_exc = math.max(45.0, dist * 2.5 + 35.0)
+  end
+  local stuck_ticks = math.max(150, math.floor((tonumber(args.stuck_timeout_secs) or 5.5) * 60))
   storage.__factorio_mcp_walks = storage.__factorio_mcp_walks or {}
   storage.__factorio_mcp_walks[agent_id] = {
     active = true,
     arrived = false,
     timed_out = false,
+    aborted_reason = nil,
+    sx = p.x,
+    sy = p.y,
     tx = tx,
     ty = ty,
+    start_hp = start_hp,
+    abort_on_damage = (args.abort_on_damage ~= false),
+    max_excursion = max_exc,
+    anchor_x = p.x,
+    anchor_y = p.y,
+    anchor_tick = game.tick,
+    stuck_timeout_ticks = stuck_ticks,
     stop_dist = stop_dist,
     waypoints = wps,
     wp_idx = 1,
@@ -1514,16 +1786,46 @@ if action == "walk_poll" then
     return { active = false, arrived = true, position = MCP.P(p), distance = MCP.round(dist, 2), path_visible = false }
   end
   if not job.active then
+    local ab_reason = job.aborted_reason
+    local dmg_taken = job.damage_taken
+    local start_hp = job.start_hp
+    local exc = job.excursion
+    local jtx, jty = job.tx, job.ty
+    local timed_out = job.timed_out == true
     walks[agent_id] = nil
     clear_path_fx(rec)
     set_hud(rec, { state = "thinking", clear_icon = true })
-    return { active = false, arrived = false, timed_out = job.timed_out == true, position = MCP.P(p), distance = MCP.round(dist, 2), path_visible = false }
+    local cur_hp = nil
+    pcall(function() cur_hp = MCP.round(c.health, 1) end)
+    local blockers = nil
+    if ab_reason == "stuck_blocked" then
+      local bl = scan_walk_blockers(c.surface, c, jtx, jty)
+      if #bl > 0 then blockers = MCP.arr(bl) end
+    end
+    return {
+      active = false,
+      arrived = false,
+      timed_out = timed_out,
+      aborted_reason = ab_reason,
+      damage_taken = dmg_taken,
+      health = cur_hp,
+      start_health = start_hp and MCP.round(start_hp, 1) or nil,
+      excursion = exc,
+      blocking_entities = blockers,
+      position = MCP.P(p),
+      distance = MCP.round(dist, 2),
+      path_visible = false,
+    }
   end
+  local cur_hp = nil
+  pcall(function() cur_hp = MCP.round(c.health, 1) end)
   return {
     active = true,
     arrived = false,
     position = MCP.P(p),
     distance = MCP.round(dist, 2),
+    health = cur_hp,
+    start_health = job.start_hp and MCP.round(job.start_hp, 1) or nil,
     wp_idx = job.wp_idx,
     path_visible = rec.path_tether ~= nil and rec.path_tether.valid == true,
   }
@@ -1566,13 +1868,21 @@ end
 
 if action == "walk_stop" then
   local rec = get_record()
+  local prev_job = storage.__factorio_mcp_walks and storage.__factorio_mcp_walks[agent_id] or nil
   if storage.__factorio_mcp_walks then storage.__factorio_mcp_walks[agent_id] = nil end
   if not rec then return { ok = true } end
   local c = rec.entity
   c.walking_state = { walking = false }
   clear_path_fx(rec)
   set_hud(rec, { state = "thinking", clear_icon = true })
-  return { ok = true, position = MCP.P(c.position), path_visible = false }
+  local blockers = nil
+  if args.inspect_blockers == true then
+    local btx = tonumber(args.x) or (prev_job and prev_job.tx) or c.position.x
+    local bty = tonumber(args.y) or (prev_job and prev_job.ty) or c.position.y
+    local bl = scan_walk_blockers(c.surface, c, btx, bty)
+    if #bl > 0 then blockers = MCP.arr(bl) end
+  end
+  return { ok = true, position = MCP.P(c.position), path_visible = false, blocking_entities = blockers }
 end
 
 -- ==================== JOB STATUS / CANCEL (MULTITASKING) ====================
@@ -2095,35 +2405,68 @@ if action == "place" then
   local replace_existing = (ent.replace_existing == true) or (args.replace_existing == true)
   local replaced_list = {}
   local mine_failed = false
+  local foreign_blocker_name = nil
 
   local can_m = surface.can_place_entity({ name = name, position = { x, y }, direction = dir, force = force, build_check_type = defines.build_check_type.manual })
   local can_s = surface.can_place_entity({ name = name, position = { x, y }, direction = dir, force = force, build_check_type = defines.build_check_type.script })
   if not (can_m and can_s) and replace_existing and have >= chosen_count then
     -- Fair-play own-force replacement (e.g. transport-belt -> splitter / underground-belt / fast-belt):
+    -- Uses Factorio's exact build-grid snapped footprint so 2x1 splitters over live belts never miss or clip neighbors.
     -- ONLY picks up minable own-force entities within footprint via native character.mine_entity (100% item conservation).
     -- Never touches neutral rocks/trees or enemy entities.
     local bb = proto.collision_box
-    local hw = bb and ((bb.right_bottom.x - bb.left_top.x) * 0.5) or 0.45
-    local hh = bb and ((bb.right_bottom.y - bb.left_top.y) * 0.5) or 0.45
-    if dir == defines.direction.east or dir == defines.direction.west then
-      hw, hh = hh, hw
+    local ltx = bb and bb.left_top.x or -0.45
+    local lty = bb and bb.left_top.y or -0.45
+    local rbx = bb and bb.right_bottom.x or 0.45
+    local rby = bb and bb.right_bottom.y or 0.45
+    if dir == defines.direction.east then
+      ltx, lty, rbx, rby = -rby, ltx, -lty, rbx
+    elseif dir == defines.direction.south then
+      ltx, lty, rbx, rby = -rbx, -rby, -ltx, -lty
+    elseif dir == defines.direction.west then
+      ltx, lty, rbx, rby = lty, -rbx, rby, -ltx
     end
-    local rx = math.max(0.15, hw - 0.05)
-    local ry = math.max(0.15, hh - 0.05)
-    local hits = surface.find_entities_filtered({ area = { { x - rx, y - ry }, { x + rx, y + ry } } })
+    local tw = proto.tile_width or math.max(1, math.ceil(rbx - ltx))
+    local th = proto.tile_height or math.max(1, math.ceil(rby - lty))
+    if dir == defines.direction.east or dir == defines.direction.west then
+      tw, th = th, tw
+    end
+    local sx = (tw % 2 == 1) and (math.floor(x) + 0.5) or math.floor(x + 0.5)
+    local sy = (th % 2 == 1) and (math.floor(y) + 0.5) or math.floor(y + 0.5)
+    local tx1, ty1, tx2, ty2 = sx + ltx + 0.02, sy + lty + 0.02, sx + rbx - 0.02, sy + rby - 0.02
+    if tx1 >= tx2 then tx1, tx2 = sx - 0.15, sx + 0.15 end
+    if ty1 >= ty2 then ty1, ty2 = sy - 0.15, sy + 0.15 end
+
+    local skip_types = {
+      resource = true, corpse = true, ["character-corpse"] = true, ["item-entity"] = true,
+      ["particle-source"] = true, ["smoke-with-trigger"] = true, ["highlight-box"] = true,
+      ["flying-text"] = true, ["speech-bubble"] = true, ["deconstructible-tile-proxy"] = true,
+      fire = true, sticker = true, projectile = true, stream = true, beam = true,
+      explosion = true, arrow = true,
+    }
+    local hits = surface.find_entities_filtered({ area = { { tx1, ty1 }, { tx2, ty2 } } })
     local to_mine = {}
+    local ghosts_to_clear = {}
     local foreign_blocker = false
     for _, e in pairs(hits) do
-      if e.valid and e.type ~= "resource" and e.type ~= "corpse" and e.type ~= "item-entity" and e.type ~= "particle-source" then
-        if e.force == force and e.type ~= "character" and e.prototype and e.prototype.mineable_properties and e.prototype.mineable_properties.minable then
+      if e.valid and e ~= c and not skip_types[e.type] then
+        if e.type == "entity-ghost" and e.force == force then
+          if e.ghost_name ~= name then
+            ghosts_to_clear[#ghosts_to_clear + 1] = e
+          end
+        elseif e.force == force and e.type ~= "character" and e.prototype and e.prototype.mineable_properties and e.prototype.mineable_properties.minable then
           to_mine[#to_mine + 1] = e
         else
           foreign_blocker = true
+          foreign_blocker_name = e.name
           break
         end
       end
     end
-    if not foreign_blocker and #to_mine > 0 and #to_mine <= 8 then
+    if not foreign_blocker and (#to_mine + #ghosts_to_clear) > 0 and #to_mine <= 8 then
+      for _, g in ipairs(ghosts_to_clear) do
+        if g.valid then pcall(function() g.destroy() end) end
+      end
       for _, old in ipairs(to_mine) do
         if old.valid then
           local oname = old.name
@@ -2321,6 +2664,8 @@ if action == "place" then
     local place_hint = nil
     if mine_failed then
       place_hint = "Existing entity could not be mined (backpack full?); use ai_configure to change chest bar, recipe, filters, or splitter priority in-place without mining."
+    elseif foreign_blocker_name then
+      place_hint = "replace_existing skipped because footprint contains non-own-force blocker '" .. tostring(foreign_blocker_name) .. "'; clear it first with ai_mine."
     elseif same_name_blocker then
       place_hint = "Same-name entity already exists here; use ai_configure to change chest bar, recipe, filters, or splitter priority in-place without mining, or ai_rotate to turn it."
     elseif minable_blocker then
@@ -2350,6 +2695,7 @@ if action == "place" then
   end
 
   if have < chosen_count then
+    local cq = find_crafting_queue_match(c, chosen_item)
     return {
       ok = false,
       reason = "missing_item",
@@ -2358,6 +2704,10 @@ if action == "place" then
       quality = quality,
       required = chosen_count,
       available = have,
+      in_crafting_queue = cq ~= nil or nil,
+      crafting_queue_index = cq and cq.index or nil,
+      crafting_queue_count = cq and cq.count or nil,
+      hint = cq and string.format("'%s' is currently in crafting_queue (slot #%d, count=%d); call ai_wait(until=['craft']) before placing.", chosen_item, cq.index, cq.count) or nil,
     }
   end
 
@@ -3713,7 +4063,11 @@ if action == "research" then
     })
   end
   if args._stream_fx then
-    MCP.fx_banner(force, "[AI] 开始研发科技: " .. MCP.cn_name(tech_name), { r = 0.35, g = 0.88, b = 1.0, a = 0.96 }, 420)
+    local btxt = "[AI] 开始研发科技: " .. MCP.cn_name(tech_name)
+    pcall(function()
+      if tech.localised_name then btxt = { "", "[AI] 开始研发科技: ", tech.localised_name } end
+    end)
+    MCP.fx_banner(force, btxt, { r = 0.35, g = 0.88, b = 1.0, a = 0.96 }, 420)
   end
   return {
     ok = true,
@@ -3791,6 +4145,400 @@ if action == "place_ghosts" then
     surface = surface.name,
     position = MCP.P(pos),
     note = "Ghosts only (zero free items). Construction bots or ai_place must supply real items to build them.",
+  }
+end
+
+-- ==================== REPAIR (FAIR-PLAY REPAIR-PACK CONSUMPTION) ====================
+local function is_repairable_entity(e, force)
+  if not e or not e.valid then return false end
+  if e.force ~= force then return false end
+  if e.type == "character" then return false end
+  local mh = e.max_health
+  if not mh or mh <= 0 or not e.health or e.health >= (mh - 0.01) then return false end
+  local not_rep = false
+  pcall(function()
+    if e.prototype and e.prototype.has_flag and e.prototype.has_flag("not-repairable") then
+      not_rep = true
+    end
+  end)
+  return not not_rep
+end
+
+local function count_repair_tools(ainv)
+  local packs, total_dur = 0, 0
+  if not ainv or not ainv.valid then return 0, 0 end
+  pcall(function()
+    for i = 1, #ainv do
+      local st = ainv[i]
+      if st and st.valid_for_read then
+        local ip = prototypes.item[st.name]
+        if ip and ip.type == "repair-tool" then
+          local cnt = st.count or 1
+          packs = packs + cnt
+          local max_d = 300
+          pcall(function() max_d = ip.get_durability(st.quality) or 300 end)
+          local cur_d = st.durability or max_d
+          total_dur = total_dur + cur_d + math.max(0, cnt - 1) * max_d
+        end
+      end
+    end
+  end)
+  return packs, MCP.round(total_dur, 1)
+end
+
+local function drain_repair_tools(ainv, need_hp)
+  local rem = need_hp
+  local total_drained = 0
+  if not ainv or not ainv.valid or rem <= 0 then return 0 end
+  for i = 1, #ainv do
+    if rem <= 0.001 then break end
+    local st = ainv[i]
+    if st and st.valid_for_read then
+      local ip = prototypes.item[st.name]
+      if ip and ip.type == "repair-tool" then
+        local ok_d, drained = pcall(function() return st.drain_durability(rem) end)
+        if ok_d and type(drained) == "number" and drained > 0 then
+          total_drained = total_drained + drained
+          rem = rem - drained
+        end
+      end
+    end
+  end
+  return total_drained
+end
+
+local function find_repair_target(s, force, cpos, un, x, y, req_name)
+  if un then
+    local near = s.find_entities_filtered({ force = force, position = cpos, radius = 64 })
+    for _, e in pairs(near) do
+      if e.valid and e.unit_number == un then return e end
+    end
+    for _, e in pairs(s.find_entities_filtered({ force = force })) do
+      if e.valid and e.unit_number == un then return e end
+    end
+    return nil
+  end
+  if x == nil or y == nil then return nil end
+  local tx, ty = tonumber(x), tonumber(y)
+  if tx == nil or ty == nil then return nil end
+  local hits = s.find_entities_filtered({ force = force, position = { tx, ty }, radius = 2.0 })
+  local best_dmg, best_dmg_d2 = nil, math.huge
+  local best_any, best_any_d2 = nil, math.huge
+  for _, e in pairs(hits) do
+    if e.valid and e.type ~= "character" and (not req_name or req_name == "" or e.name == req_name) then
+      local d2 = (e.position.x - tx)^2 + (e.position.y - ty)^2
+      if is_repairable_entity(e, force) then
+        if d2 < best_dmg_d2 then best_dmg = e; best_dmg_d2 = d2 end
+      else
+        if d2 < best_any_d2 then best_any = e; best_any_d2 = d2 end
+      end
+    end
+  end
+  return best_dmg or best_any
+end
+
+if action == "repair_plan" then
+  local rec, c = require_agent()
+  local s = c.surface
+  local force = c.force
+  local radius = math.max(1, math.min(64, tonumber(args.radius) or 10))
+  local cx, cy = c.position.x, c.position.y
+  if args.position then
+    cx = tonumber(args.position.x or args.position[1]) or cx
+    cy = tonumber(args.position.y or args.position[2]) or cy
+  elseif args.x ~= nil and args.y ~= nil then
+    cx = tonumber(args.x) or cx
+    cy = tonumber(args.y) or cy
+  end
+  local max_targets = math.max(1, math.min(32, math.floor(tonumber(args.limit) or 24)))
+  local req_name = args.name
+  local ents = s.find_entities_filtered({
+    force = force,
+    area = { { cx - radius, cy - radius }, { cx + radius, cy + radius } },
+  })
+  local cands = {}
+  for _, e in ipairs(ents) do
+    if is_repairable_entity(e, force)
+      and (not req_name or req_name == "" or e.name == req_name)
+      and MCP.is_charted(s, force, e.position.x, e.position.y)
+    then
+      local d2 = (e.position.x - cx)^2 + (e.position.y - cy)^2
+      if d2 <= (radius + 0.5)^2 then
+        cands[#cands + 1] = {
+          unit_number = e.unit_number,
+          name = e.name,
+          x = MCP.round(e.position.x, 2),
+          y = MCP.round(e.position.y, 2),
+          health = MCP.round(e.health, 1),
+          max_health = e.max_health,
+        }
+      end
+    end
+  end
+  local ordered = {}
+  local cur_x, cur_y = c.position.x, c.position.y
+  local used = {}
+  while #ordered < math.min(#cands, max_targets) do
+    local best_i, best_d2 = nil, math.huge
+    for i = 1, #cands do
+      if not used[i] then
+        local d2 = (cands[i].x - cur_x)^2 + (cands[i].y - cur_y)^2
+        if d2 < best_d2 then best_d2 = d2; best_i = i end
+      end
+    end
+    if not best_i then break end
+    used[best_i] = true
+    ordered[#ordered + 1] = cands[best_i]
+    cur_x, cur_y = cands[best_i].x, cands[best_i].y
+  end
+  local packs, dur = count_repair_tools(c.get_main_inventory())
+  return {
+    ok = true,
+    count = #ordered,
+    targets = MCP.arr(ordered),
+    repair_packs = packs,
+    repair_durability = dur,
+    agent_position = MCP.P(c.position),
+  }
+end
+
+if action == "repair" then
+  local rec, c = require_agent()
+  local s = c.surface
+  local force = c.force
+  local tx, ty = args.x, args.y
+  if (tx == nil or ty == nil) and type(args.position) == "table" then
+    tx = args.position.x or args.position[1]
+    ty = args.position.y or args.position[2]
+  end
+  local target = find_repair_target(s, force, c.position, tonumber(args.unit_number), tx, ty, args.name)
+  if not target or not target.valid then
+    return { ok = false, reason = "target_entity_not_found" }
+  end
+  if target.force ~= force then
+    return { ok = false, reason = "not_own_force" }
+  end
+  if target.type == "character" then
+    return { ok = false, reason = "cannot_repair_character" }
+  end
+  if not target.max_health or target.max_health <= 0 then
+    return { ok = false, reason = "not_repairable", name = target.name }
+  end
+  if target.health >= target.max_health - 0.01 then
+    return {
+      ok = true,
+      already_full_health = true,
+      repaired = false,
+      entity = { name = target.name, unit_number = target.unit_number, position = MCP.P(target.position) },
+      health = MCP.round(target.health, 1),
+      max_health = target.max_health,
+    }
+  end
+  if not is_repairable_entity(target, force) then
+    return { ok = false, reason = "not_repairable", name = target.name }
+  end
+
+  local rd = 10
+  pcall(function() rd = c.reach_distance end)
+  local ent_rad = 0.5
+  pcall(function()
+    local bb = target.bounding_box
+    if bb then
+      local ew = bb.right_bottom.x - bb.left_top.x
+      local eh = bb.right_bottom.y - bb.left_top.y
+      ent_rad = math.sqrt(ew * ew + eh * eh) * 0.5
+    end
+  end)
+  local dist = math.sqrt((target.position.x - c.position.x)^2 + (target.position.y - c.position.y)^2)
+  if dist > rd + ent_rad + 0.5 then
+    return {
+      ok = false,
+      reason = "out_of_reach",
+      target_position = MCP.P(target.position),
+      agent_position = MCP.P(c.position),
+      distance = MCP.round(dist, 2),
+      reach_distance = MCP.round(rd, 2),
+    }
+  end
+
+  local ainv = c.get_main_inventory()
+  local packs_before, dur_before = count_repair_tools(ainv)
+  if packs_before <= 0 or dur_before <= 0 then
+    local cq = find_crafting_queue_match(c, "repair-pack")
+    return {
+      ok = false,
+      reason = "missing_repair_pack",
+      in_crafting_queue = cq ~= nil or nil,
+      crafting_queue_index = cq and cq.index or nil,
+      hint = cq
+        and string.format("repair-pack is queued for hand-crafting (slot #%d); wait with ai_wait(until=['craft']) before repairing.", cq.index)
+        or "No repair-pack in AI Engineer backpack; craft repair-pack (2 electronic-circuit + 2 iron-gear-wheel) or obtain one first.",
+    }
+  end
+
+  local hp_before = target.health
+  local need_hp = target.max_health - hp_before
+  local drained = drain_repair_tools(ainv, need_hp)
+  if drained <= 0 then
+    return { ok = false, reason = "repair_drain_failed" }
+  end
+  local new_hp = math.min(target.max_health, hp_before + drained)
+  target.health = new_hp
+  local hp_repaired = MCP.round(new_hp - hp_before, 1)
+  local partial = (new_hp < target.max_health - 0.01)
+  local packs_after, dur_after = count_repair_tools(ainv)
+
+  ensure_tick_pilot()
+  local cn = MCP.cn_name(target.name)
+  set_hud(rec, {
+    state = "working",
+    text = args.hud,
+    auto_text = "维修 " .. cn,
+    icon = "item/repair-pack",
+    hold_secs = 2.0,
+  })
+  if args._stream_fx then
+    MCP.fx_entity(s, force, target, "[AI] 维修: " .. cn, { r = 0.28, g = 0.96, b = 0.52, a = 0.96 }, 210)
+  end
+
+  return {
+    ok = true,
+    repaired = true,
+    partial = partial or nil,
+    entity = { name = target.name, unit_number = target.unit_number, position = MCP.P(target.position) },
+    hp_before = MCP.round(hp_before, 1),
+    hp_after = MCP.round(new_hp, 1),
+    max_health = target.max_health,
+    hp_repaired = hp_repaired,
+    durability_used = MCP.round(drained, 1),
+    repair_packs_remaining = packs_after,
+    repair_durability_remaining = dur_after,
+    agent_position = MCP.P(c.position),
+    inventory = inv_snapshot(c),
+  }
+end
+
+if action == "repair_batch" then
+  local rec, c = require_agent()
+  local s = c.surface
+  local force = c.force
+  local ainv = c.get_main_inventory()
+  local rd = 10
+  pcall(function() rd = c.reach_distance end)
+  local list = args.targets
+  if type(list) ~= "table" or #list == 0 then MCP.err("repair_batch requires targets array") end
+
+  local done_list, out_of_reach_list, missing_list, fx_targets = {}, {}, {}, {}
+  local total_hp = 0
+  local total_dur = 0
+  local out_of_packs = false
+
+  for _, spec in ipairs(list) do
+    local target = find_repair_target(s, force, c.position, tonumber(spec.unit_number), spec.x, spec.y, spec.name)
+    if not target or not target.valid then
+      missing_list[#missing_list + 1] = { unit_number = spec.unit_number, x = spec.x, y = spec.y }
+    elseif not is_repairable_entity(target, force) then
+      -- Already full health or non-repairable; skip silently
+    else
+      local ent_rad = 0.5
+      pcall(function()
+        local bb = target.bounding_box
+        if bb then
+          local ew = bb.right_bottom.x - bb.left_top.x
+          local eh = bb.right_bottom.y - bb.left_top.y
+          ent_rad = math.sqrt(ew * ew + eh * eh) * 0.5
+        end
+      end)
+      local dist = math.sqrt((target.position.x - c.position.x)^2 + (target.position.y - c.position.y)^2)
+      if dist > rd + ent_rad + 0.5 then
+        out_of_reach_list[#out_of_reach_list + 1] = {
+          unit_number = target.unit_number,
+          name = target.name,
+          x = MCP.round(target.position.x, 2),
+          y = MCP.round(target.position.y, 2),
+          distance = MCP.round(dist, 2),
+          spec = spec,
+        }
+      else
+        local hp_before = target.health
+        local need_hp = target.max_health - hp_before
+        local drained = drain_repair_tools(ainv, need_hp)
+        if drained <= 0 then
+          out_of_packs = true
+          break
+        end
+        local new_hp = math.min(target.max_health, hp_before + drained)
+        target.health = new_hp
+        local healed = new_hp - hp_before
+        total_hp = total_hp + healed
+        total_dur = total_dur + drained
+        done_list[#done_list + 1] = {
+          unit_number = target.unit_number,
+          name = target.name,
+          position = MCP.P(target.position),
+          hp_before = MCP.round(hp_before, 1),
+          hp_after = MCP.round(new_hp, 1),
+          max_health = target.max_health,
+          hp_repaired = MCP.round(healed, 1),
+          partial = (new_hp < target.max_health - 0.01) or nil,
+        }
+        if args._stream_fx then fx_targets[#fx_targets + 1] = target end
+        if new_hp < target.max_health - 0.01 then
+          out_of_packs = true
+          break
+        end
+      end
+    end
+  end
+
+  if args._stream_fx and #fx_targets > 0 then
+    local col = { r = 0.28, g = 0.96, b = 0.52, a = 0.94 }
+    if #fx_targets == 1 then
+      MCP.fx_entity(s, force, fx_targets[1], "[AI] 维修: " .. MCP.cn_name(fx_targets[1].name), col, 180)
+    else
+      local minx, miny, maxx, maxy = nil, nil, nil, nil
+      for i = 1, #fx_targets do
+        local t = fx_targets[i]
+        if t and t.valid then
+          if i <= 12 then MCP.fx_entity(s, force, t, "", col, 180) end
+          local p = t.position
+          if not minx or p.x < minx then minx = p.x end
+          if not miny or p.y < miny then miny = p.y end
+          if not maxx or p.x > maxx then maxx = p.x end
+          if not maxy or p.y > maxy then maxy = p.y end
+        end
+      end
+      if minx then
+        MCP.fx_area(s, force, { { minx - 1.2, miny - 1.2 }, { maxx + 1.2, maxy + 1.2 } }, string.format("[AI] 批量维修 ×%d", #fx_targets), col, 240)
+      end
+    end
+  end
+
+  ensure_tick_pilot()
+  if #done_list > 0 then
+    set_hud(rec, {
+      state = "working",
+      text = args.hud,
+      auto_text = string.format("维修 %d 台受损设施", #done_list),
+      icon = "item/repair-pack",
+      hold_secs = 2.0,
+    })
+  end
+  local packs_after, dur_after = count_repair_tools(ainv)
+  return {
+    ok = not (out_of_packs and #done_list == 0),
+    reason = (out_of_packs and #done_list == 0) and "missing_repair_pack" or nil,
+    repaired_count = #done_list,
+    total_hp_repaired = MCP.round(total_hp, 1),
+    durability_used = MCP.round(total_dur, 1),
+    out_of_repair_packs = out_of_packs or nil,
+    repair_packs_remaining = packs_after,
+    repair_durability_remaining = dur_after,
+    results = MCP.arr(done_list),
+    out_of_reach = MCP.arr(out_of_reach_list),
+    not_found = (#missing_list > 0) and MCP.arr(missing_list) or nil,
+    agent_position = MCP.P(c.position),
+    inventory = inv_snapshot(c),
   }
 end
 

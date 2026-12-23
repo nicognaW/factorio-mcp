@@ -1,5 +1,7 @@
 -- find_entities: filtered entity search in an area (or whole surface)
 local surface = MCP.surface(args)
+local viewer_force = MCP.force(args)
+local fair = args._fair_play == true
 local filter = {}
 local area = MCP.area(args, nil)
 if area then filter.area = area end
@@ -12,7 +14,40 @@ if args.name then
   end
 end
 if args.type then filter.type = args.type end
-if args.force then filter.force = MCP.force(args) end
+
+local query_enemy = false
+local query_neutral = false
+if args.force ~= nil then
+  local function resolve_one(fname)
+    if type(fname) ~= "string" then return nil end
+    local f = game.forces[fname]
+    if not f then MCP.err("unknown force: " .. fname) end
+    if fair then
+      -- Fair-play: allow own force, neutral, and hostile enemy forces (still gated by MCP.can_see fog-of-war/visibility).
+      -- Never allow spying on unrelated non-hostile player forces.
+      if f == viewer_force or f.name == "enemy" or f.name == "neutral" or viewer_force.is_enemy(f) then
+        if f.name == "enemy" or viewer_force.is_enemy(f) then query_enemy = true end
+        if f.name == "neutral" then query_neutral = true end
+        return f
+      end
+      return viewer_force
+    end
+    if f.name == "enemy" or viewer_force.is_enemy(f) then query_enemy = true end
+    if f.name == "neutral" then query_neutral = true end
+    return f
+  end
+  if type(args.force) == "table" then
+    local flist = {}
+    for _, fn in ipairs(args.force) do
+      local rf = resolve_one(fn)
+      if rf then flist[#flist + 1] = rf end
+    end
+    if #flist > 0 then filter.force = flist end
+  else
+    filter.force = resolve_one(args.force)
+  end
+end
+
 if args.ghost_name then filter.ghost_name = args.ghost_name end
 if args.exclude_resources ~= false and not args.type and not args.name and not args.ghost_name then
   -- build a positive type list instead of filter.invert = true (invert negates
@@ -28,12 +63,12 @@ if args.exclude_resources ~= false and not args.type and not args.name and not a
     asteroid = true, ["asteroid-chunk"] = true, plant = true, segment = true,
     ["temporary-container"] = true,
   }
-  if args.include_obstacles then
+  if args.include_obstacles or query_neutral then
     exclude.tree = nil
     exclude["simple-entity"] = nil
     exclude.cliff = nil
   end
-  if not args.include_enemies then
+  if not (args.include_enemies or query_enemy) then
     exclude.unit = true
     exclude["unit-spawner"] = true
     exclude.turret = true
@@ -50,8 +85,7 @@ if args.exclude_resources ~= false and not args.type and not args.name and not a
   end
   filter.type = types
 end
-local force = MCP.force(args)
-local fair = args._fair_play == true
+local force = viewer_force
 if args._stream_fx and area then
   local lt, rb = area.left_top or area[1], area.right_bottom or area[2]
   local w = math.abs((rb.x or rb[1]) - (lt.x or lt[1]))

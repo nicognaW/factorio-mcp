@@ -180,6 +180,7 @@ for _, e in pairs(s.find_entities_filtered(dmg_flt)) do
     if #damaged < max_samples then
       damaged[#damaged + 1] = {
         name = e.name,
+        unit_number = e.unit_number,
         position = MCP.P(e.position),
         health = MCP.round(e.health, 1),
         max_health = mh,

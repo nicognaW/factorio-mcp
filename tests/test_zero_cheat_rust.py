@@ -90,7 +90,7 @@ async def test_zero_cheat_tool_surface_and_guards(tmp_path):
         tool_list = (await client.list_tools()).tools
         assert tool_list[0].name == "code_mode", f"expected code_mode first, got {tool_list[0].name}"
         tools = {t.name for t in tool_list}
-        assert len(tools) == 69, f"expected 69 fair-play tools, got {len(tools)}: {sorted(tools)}"
+        assert len(tools) == 70, f"expected 70 fair-play tools, got {len(tools)}: {sorted(tools)}"
         assert {
             "factory_snapshot",
             "find_build_site",
@@ -107,6 +107,7 @@ async def test_zero_cheat_tool_surface_and_guards(tmp_path):
             "ai_place",
             "ai_rotate",
             "ai_configure",
+            "ai_repair",
             "ai_transfer",
             "ai_pickup",
             "ai_research",
@@ -615,7 +616,7 @@ async def test_strict_code_mode_enforces_script_batching(tmp_path):
         assert tool_list[0].name == "code_mode"
         tools = {t.name for t in tool_list}
         assert len(tools) == 60, f"expected 60 tools in strict-code-mode, got {len(tools)}"
-        for hidden in ("ai_walk_to", "ai_mine", "ai_craft", "ai_place", "ai_rotate", "ai_configure", "ai_transfer", "ai_pickup", "place_from_inventory"):
+        for hidden in ("ai_walk_to", "ai_mine", "ai_craft", "ai_place", "ai_rotate", "ai_configure", "ai_repair", "ai_transfer", "ai_pickup", "place_from_inventory"):
             assert hidden not in tools
         assert {"code_mode", "factory_snapshot", "find_build_site", "craft_plan", "ai_spawn", "ai_status", "ai_hud"} <= tools
 
@@ -1070,7 +1071,7 @@ async def test_v075_ai_configure_and_power_island_warnings(tmp_path):
                     '/silent-command local s = game.surfaces[1] '
                     'local base = s.find_non_colliding_position("rocket-silo", {95, 95}, 60, 1) '
                     'local bx, by = math.floor(base.x) + 0.5, math.floor(base.y) + 0.5 '
-                    'local bp = s.find_non_colliding_position("small-electric-pole", {bx - 16, by - 12}, 20, 1) '
+                    'local bp = s.find_non_colliding_position("small-electric-pole", {bx + 16, by + 12}, 20, 1) '
                     'local tp = s.find_non_colliding_position("gun-turret", {bx + 1, by + 2}, 12, 1) '
                     'rcon.print(helpers.table_to_json({bx=bx, by=by, bare_x=math.floor(bp.x)+0.5, bare_y=math.floor(bp.y)+0.5, tur_x=math.floor(tp.x), tur_y=math.floor(tp.y)}))'
                 )
@@ -1237,7 +1238,7 @@ async def test_v075_ai_configure_and_power_island_warnings(tmp_path):
             assert "grid_hint" in p_isl, f"expected grid_hint in summary: {p_isl}"
 
             p_bare = await s.call("ai_place", agent_id="test_v075", name="small-electric-pole", x=bare_x, y=bare_y, auto_walk=True)
-            assert p_bare["placed_count"] == 1
+            assert p_bare["placed_count"] == 1, f"bare pole place failed: {p_bare}"
             bare_u = p_bare["placed"][0]["entity"]["unit_number"]
             bare_pos = p_bare["placed"][0]["entity"]["position"]
             placed_units.append(bare_u)
@@ -1847,6 +1848,281 @@ async def test_v077_place_blockers_hud_clear_and_transfer_validation(tmp_path):
             if cleanup_lua:
                 _raw_rcon_exec(f"/silent-command {cleanup_lua}")
             await s.call("ai_spawn", agent_id="test_v077", dismiss=True)
+
+
+@pytest.mark.anyio
+async def test_v078_ai_repair_fair_play_and_safety_guards(tmp_path):
+    """Live server verification of v0.7.8 features & P0 safety fixes:
+    1) ai_repair fair-play repair consuming real repair-pack durability (single, area via code_mode, zero free heal),
+    2) ai_place reports in_crafting_queue when missing item is actively queued for hand-crafting,
+    3) ai_status exposes inventory_slots metrics,
+    4) ai_spawn rejects spawning right next to charted enemy spawners unless allow_unsafe=True,
+    5) ai_walk_to stuck-on-pipe watchdog aborts cleanly with blocking_entities instead of hanging.
+    """
+    import time
+    from mcp import Client
+
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        s = Session(client)
+        rcon_units: list[int] = []
+        enemy_units: list[int] = []
+        try:
+            sp = await s.call("ai_spawn", agent_id="test_v078", name="TestRepair", handover_from_player=False)
+            assert sp.get("spawned") or sp.get("already_existed")
+
+            # Verify inventory_slots on ai_status
+            st0 = await s.call("ai_status", agent_id="test_v078")
+            slots = st0.get("inventory_slots") or {}
+            assert slots.get("total", 0) > 0 and "free" in slots and "used_pct" in slots, f"missing inventory_slots: {st0}"
+
+            # 1) Create two damaged own stone-furnaces within reach; test zero-cheat refusal without repair-pack
+            setup = json.loads(
+                _raw_rcon_exec(
+                    '/silent-command local rec = storage.__factorio_mcp_agents["test_v078"] '
+                    'local c = rec.entity local s = c.surface '
+                    'local base = s.find_non_colliding_position("assembling-machine-1", {c.position.x + 4, c.position.y}, 24, 1) '
+                    'local bx, by = math.floor(base.x) + 0.5, math.floor(base.y) + 0.5 '
+                    'local f1 = s.create_entity{name="stone-furnace", position={bx, by}, force="player"} '
+                    'local f2 = s.create_entity{name="stone-furnace", position={bx + 2, by}, force="player"} '
+                    'f1.health = 100 f2.health = 50 '
+                    'rcon.print(helpers.table_to_json({f1=f1.unit_number, f2=f2.unit_number, bx=bx, by=by}))'
+                )
+            )
+            rcon_units.extend([setup["f1"], setup["f2"]])
+
+            # factory_health_check damaged samples include unit_number for direct ai_repair piping
+            hlth = await s.call(
+                "factory_health_check",
+                area={"left_top": {"x": setup["bx"] - 4, "y": setup["by"] - 4}, "right_bottom": {"x": setup["bx"] + 6, "y": setup["by"] + 4}},
+                sample_limit=10,
+            )
+            dmg_units = {d.get("unit_number") for d in (hlth.get("damaged", {}).get("samples") or [])}
+            assert setup["f1"] in dmg_units and setup["f2"] in dmg_units, f"damaged samples missing unit_number: {hlth.get('damaged')}"
+
+            # Without repair-pack -> must refuse cleanly (zero free healing!)
+            rep_no_pack = await s.call("ai_repair", agent_id="test_v078", unit_number=setup["f1"])
+            assert rep_no_pack.get("ok") is False and rep_no_pack.get("reason") == "missing_repair_pack", (
+                f"expected missing_repair_pack refusal: {rep_no_pack}"
+            )
+
+            # Give 1 real repair-pack (300 durability) -> single target repairs f1 (+100 HP, 200 dur left)
+            _raw_rcon_exec(
+                '/silent-command local c = storage.__factorio_mcp_agents["test_v078"].entity '
+                'c.get_main_inventory().insert({name="repair-pack", count=1}) '
+                'c.get_main_inventory().insert({name="iron-plate", count=20})'
+            )
+            rep1 = await s.call("ai_repair", agent_id="test_v078", unit_number=setup["f1"])
+            assert rep1.get("ok") is True and rep1.get("repaired") is True, f"ai_repair single failed: {rep1}"
+            assert rep1.get("hp_after") == rep1.get("max_health"), f"f1 not full HP: {rep1}"
+            assert rep1.get("durability_used") == 100 and rep1.get("repair_durability_remaining") == 200, (
+                f"unexpected repair durability accounting: {rep1}"
+            )
+
+            # Area repair via code_mode repairs f2 (+150 HP, 50 dur left)
+            cm_rep = await s.call(
+                "code_mode",
+                title="v0.7.8 ai_repair_area test",
+                script='ai_repair_area(16, #{ agent_id: "test_v078" })',
+            )
+            assert cm_rep["ok"] is True and cm_rep["result"]["repaired_count"] >= 1, f"code_mode ai_repair_area failed: {cm_rep}"
+            assert cm_rep["result"]["repair_durability_remaining"] == 50, f"expected 50 dur left: {cm_rep}"
+
+            # 2) ai_place reports in_crafting_queue when missing item is queued for hand-crafting
+            free_cq = json.loads(
+                _raw_rcon_exec(
+                    '/silent-command local c = storage.__factorio_mcp_agents["test_v078"].entity '
+                    'local s = c.surface '
+                    'c.get_main_inventory().insert({name="iron-gear-wheel", count=10}) '
+                    'c.get_main_inventory().insert({name="electronic-circuit", count=10}) '
+                    'local p = s.find_non_colliding_position("assembling-machine-1", {c.position.x + 5, c.position.y + 4}, 10, 1) '
+                    'rcon.print(helpers.table_to_json({x=p.x, y=p.y}))'
+                )
+            )
+            await s.call("ai_craft", agent_id="test_v078", recipe="assembling-machine-1", count=2, wait=False)
+            p_cq = await s.call(
+                "ai_place",
+                agent_id="test_v078",
+                name="assembling-machine-1",
+                x=free_cq["x"],
+                y=free_cq["y"],
+                auto_walk=False,
+            )
+            assert p_cq["failed_count"] == 1
+            f_cq = p_cq["failed"][0]
+            assert f_cq.get("reason") == "missing_item" and f_cq.get("in_crafting_queue") is True, (
+                f"expected in_crafting_queue hint: {f_cq}"
+            )
+            await s.call("ai_cancel", agent_id="test_v078", jobs=["craft"])
+
+            # 3) ai_spawn enemy-proximity safety guard + find_entities(force="enemy") fair-play visibility
+            en_setup = json.loads(
+                _raw_rcon_exec(
+                    '/silent-command local rec = storage.__factorio_mcp_agents["test_v078"] '
+                    'local c = rec.entity local s = c.surface local f = game.forces["player"] '
+                    'local pos = s.find_non_colliding_position("biter-spawner", {c.position.x + 22, c.position.y}, 24, 1) '
+                    'f.chart(s, {{pos.x - 16, pos.y - 16}, {pos.x + 16, pos.y + 16}}) '
+                    'local spw = s.create_entity{name="biter-spawner", position=pos, force="enemy"} '
+                    'local bpos = s.find_non_colliding_position("small-biter", {pos.x - 2, pos.y}, 8, 0.5) '
+                    'local bit = s.create_entity{name="small-biter", position=bpos, force="enemy"} '
+                    'rcon.print(helpers.table_to_json({u=spw.unit_number, bu=bit.unit_number, x=spw.position.x, y=spw.position.y, bx=bit.position.x, by=bit.position.y}))'
+                )
+            )
+            enemy_units.extend([en_setup["u"], en_setup["bu"]])
+            await asyncio.sleep(0.15)
+            bad_sp = await s.call(
+                "ai_spawn",
+                agent_id="test_v078_unsafe",
+                position={"x": en_setup["x"] + 4.0, "y": en_setup["y"]},
+            )
+            assert bad_sp.get("ok") is False and bad_sp.get("reason") == "unsafe_enemy_proximity", (
+                f"ai_spawn should reject unsafe enemy proximity: {bad_sp}"
+            )
+            assert bad_sp.get("nearest_enemy") is not None
+
+            # 3b) find_entities(force="enemy") & force="enemy" + type="unit" MUST see visible enemies in fair-play mode,
+            #     while uncharted far coordinates MUST still return 0 (strict fog-of-war preserved!)
+            fe_en = await s.call(
+                "find_entities",
+                position={"x": en_setup["x"], "y": en_setup["y"]},
+                radius=12,
+                force="enemy",
+            )
+            fe_en_names = {e["name"] for e in fe_en["entities"]}
+            assert "biter-spawner" in fe_en_names and "small-biter" in fe_en_names, (
+                f"find_entities(force='enemy') missed visible enemies: {fe_en}"
+            )
+            fe_unit = await s.call(
+                "find_entities",
+                position={"x": en_setup["bx"], "y": en_setup["by"]},
+                radius=10,
+                force="enemy",
+                type="unit",
+            )
+            assert any(e.get("name") == "small-biter" for e in fe_unit["entities"]), (
+                f"find_entities(force='enemy', type='unit') missed visible biter: {fe_unit}"
+            )
+            fe_fog = await s.call(
+                "find_entities",
+                position={"x": 10000, "y": 10000},
+                radius=32,
+                force="enemy",
+            )
+            assert fe_fog["returned"] == 0, f"fog-of-war leaked enemies: {fe_fog}"
+
+            # Destroy test enemy entities before step 3c/4 so biters cannot interfere with splitter/pipe tests
+            _raw_rcon_exec(
+                f'/silent-command local s = game.surfaces[1] '
+                f'for _, e in pairs(s.find_entities_filtered{{force="enemy", position={{{en_setup["x"]}, {en_setup["y"]}}}, radius=30}}) '
+                'do if e.valid then e.destroy() end end'
+            )
+            enemy_units.clear()
+
+            # 3c) ai_place 2x1 splitter with replace_existing=True over a live belt carrying items using unsnapped coords
+            sp_setup = json.loads(
+                _raw_rcon_exec(
+                    '/silent-command local rec = storage.__factorio_mcp_agents["test_v078"] '
+                    'local c = rec.entity local s = c.surface '
+                    'local base = s.find_non_colliding_position("assembling-machine-1", {c.position.x - 4, c.position.y + 3}, 16, 1) '
+                    'local bx, by = math.floor(base.x), math.floor(base.y) + 0.5 '
+                    'local b_left = s.create_entity{name="transport-belt", position={bx - 0.5, by}, direction=defines.direction.north, force="player"} '
+                    'local b_keep = s.create_entity{name="transport-belt", position={bx + 1.5, by}, direction=defines.direction.north, force="player"} '
+                    'b_left.get_transport_line(1).insert_at(0.5, {name="iron-plate", count=1}) '
+                    'c.get_main_inventory().insert({name="splitter", count=1}) '
+                    'rcon.print(helpers.table_to_json({bx=bx, by=by, b_left=b_left.unit_number, b_keep=b_keep.unit_number}))'
+                )
+            )
+            rcon_units.extend([sp_setup["b_left"], sp_setup["b_keep"]])
+            inv_before_sp = (await s.call("ai_status", agent_id="test_v078"))["inventory"]
+            # Pass unsnapped x = bx + 0.4 (Factorio snaps 2x1 north splitter to x = bx, covering bx-0.5 and bx+0.5!)
+            p_sp = await s.call(
+                "ai_place",
+                agent_id="test_v078",
+                name="splitter",
+                x=sp_setup["bx"] + 0.4,
+                y=sp_setup["by"],
+                direction="north",
+                replace_existing=True,
+                auto_walk=True,
+            )
+            assert p_sp["placed_count"] == 1, f"splitter replace_existing over live belt failed: {p_sp}"
+            rcon_units.append(p_sp["placed"][0]["entity"]["unit_number"])
+            assert any(r["name"] == "transport-belt" for r in (p_sp["placed"][0].get("replaced") or [])), (
+                f"expected replaced transport-belt: {p_sp}"
+            )
+            inv_after_sp = (await s.call("ai_status", agent_id="test_v078"))["inventory"]
+            assert inv_after_sp.get("transport-belt", 0) == inv_before_sp.get("transport-belt", 0) + 1, (
+                f"replaced belt not conserved: before={inv_before_sp}, after={inv_after_sp}"
+            )
+            assert inv_after_sp.get("iron-plate", 0) >= inv_before_sp.get("iron-plate", 0) + 1, (
+                f"live belt iron-plate not conserved: before={inv_before_sp}, after={inv_after_sp}"
+            )
+            # Neighbor belt at bx + 1.5 MUST remain untouched!
+            fe_keep = await s.call(
+                "find_entities",
+                position={"x": sp_setup["bx"] + 1.5, "y": sp_setup["by"]},
+                radius=0.6,
+                name="transport-belt",
+            )
+            assert any(e.get("unit_number") == sp_setup["b_keep"] for e in fe_keep["entities"]), (
+                f"neighbor belt outside splitter footprint was wrongly removed: {fe_keep}"
+            )
+
+            # 4) ai_walk_to stuck-on-pipe watchdog aborts cleanly with blocking_entities instead of hanging
+            pipe_ring = json.loads(
+                _raw_rcon_exec(
+                    '/silent-command local rec = storage.__factorio_mcp_agents["test_v078"] '
+                    'local c = rec.entity local s = c.surface '
+                    'local cx, cy = math.floor(c.position.x) + 0.5, math.floor(c.position.y) + 0.5 '
+                    'c.teleport({cx, cy}) '
+                    'local ids = {} '
+                    'for dx = -1, 1 do for dy = -1, 1 do '
+                    '  if not (dx == 0 and dy == 0) then '
+                    '    local e = s.create_entity{name="pipe", position={cx + dx, cy + dy}, force="player"} '
+                    '    if e and e.valid then ids[#ids+1] = e.unit_number end '
+                    '  end '
+                    'end end '
+                    'rcon.print(helpers.table_to_json({cx=cx, cy=cy, ids=ids}))'
+                )
+            )
+            rcon_units.extend(pipe_ring["ids"])
+            t0 = time.monotonic()
+            wk_stuck = await s.call(
+                "ai_walk_to",
+                agent_id="test_v078",
+                x=pipe_ring["cx"] + 8.0,
+                y=pipe_ring["cy"],
+                timeout_secs=25.0,
+            )
+            elapsed = time.monotonic() - t0
+            assert elapsed < 15.0, f"stuck-on-pipe walk took too long ({elapsed:.1f}s): {wk_stuck}"
+            assert wk_stuck.get("ok") is False and wk_stuck.get("reason") == "stuck_blocked", (
+                f"expected stuck_blocked abort: {wk_stuck}"
+            )
+            assert any(b.get("name") == "pipe" for b in (wk_stuck.get("blocking_entities") or [])), (
+                f"expected pipe in blocking_entities: {wk_stuck}"
+            )
+            assert "pipe" in (wk_stuck.get("hint") or "").lower(), f"expected pipe hint: {wk_stuck}"
+        finally:
+            if rcon_units:
+                id_set = ",".join(f"[{u}]=true" for u in rcon_units)
+                _raw_rcon_exec(
+                    f'/silent-command local kill = {{{id_set}}} '
+                    'for _, e in pairs(game.surfaces[1].find_entities_filtered{force="player"}) '
+                    'do if e.valid and e.unit_number and kill[e.unit_number] then e.destroy() end end'
+                )
+            if enemy_units:
+                id_set = ",".join(f"[{u}]=true" for u in enemy_units)
+                ex, ey = en_setup["x"], en_setup["y"]
+                _raw_rcon_exec(
+                    f'/silent-command local s = game.surfaces[1] local kill = {{{id_set}}} '
+                    'for _, e in pairs(s.find_entities_filtered{force="enemy"}) '
+                    'do if e.valid and e.unit_number and kill[e.unit_number] then e.destroy() end end '
+                    f'for _, e in pairs(s.find_entities_filtered{{force="enemy", type="unit", position={{{ex}, {ey}}}, radius=20}}) '
+                    'do if e.valid then e.destroy() end end'
+                )
+            await s.call("ai_spawn", agent_id="test_v078", dismiss=True)
+            await s.call("ai_spawn", agent_id="test_v078_unsafe", dismiss=True)
+
 
 
 
