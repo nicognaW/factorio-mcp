@@ -219,9 +219,9 @@ wheels = [
 ]
 
 [[package]]
-name = "factorio-mcp"
-version = "0.1.0"
-source = { editable = "." }
+name = "factorio-mcp-tests"
+version = "0.5.1"
+source = { virtual = "." }
 dependencies = [
     { name = "mcp" },
 ]

@@ -66,8 +66,8 @@ pub fn specs() -> Vec<ToolSpec> {
             name: "ai_walk_to",
             title: "Walk AI Engineer to coordinates",
             category: ToolCategory::Agent,
-            description: "Physically walk the AI Engineer to (x, y) using Factorio's real `walking_state` physics \
-                          (zero teleporting; respects walking speed, terrain, and collisions with automatic obstacle steering).",
+            description: "Physically walk the AI Engineer to (x, y) using Factorio's native C++ pathfinder (`surface.request_path`) \
+                          plus real `walking_state` physics (zero teleporting; routes smoothly around lakes, cliffs, forests & buildings).",
             input_schema: json!({
                 "type": "object",
                 "required": ["x", "y"],
@@ -245,6 +245,64 @@ pub fn specs() -> Vec<ToolSpec> {
     ]
 }
 
+async fn request_native_path(
+    svc: &FactorioService,
+    agent_id: &str,
+    tx: f64,
+    ty: f64,
+    radius: f64,
+) -> Option<Vec<(f64, f64)>> {
+    let mut req_args = Map::new();
+    req_args.insert("action".into(), json!("path_request"));
+    req_args.insert("agent_id".into(), json!(agent_id));
+    req_args.insert("x".into(), json!(tx));
+    req_args.insert("y".into(), json!(ty));
+    req_args.insert("radius".into(), json!(radius));
+
+    let req = svc.snip("ai_agent", req_args, None).await.ok()?;
+    let req_id = req.get("request_id").and_then(Value::as_u64)?;
+
+    for _ in 0..20 {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let mut poll_args = Map::new();
+        poll_args.insert("action".into(), json!("path_poll"));
+        poll_args.insert("agent_id".into(), json!(agent_id));
+        poll_args.insert("request_id".into(), json!(req_id));
+        let poll = svc.snip("ai_agent", poll_args, None).await.ok()?;
+        if poll.get("done").and_then(Value::as_bool) == Some(true) {
+            if poll.get("found").and_then(Value::as_bool) == Some(true) {
+                let pts: Vec<(f64, f64)> = poll
+                    .get("waypoints")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|p| Some((p.get("x")?.as_f64()?, p.get("y")?.as_f64()?)))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !pts.is_empty() {
+                    return Some(pts);
+                }
+            }
+            return None;
+        }
+    }
+    None
+}
+
+fn point_to_segment_dist(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    let abx = bx - ax;
+    let aby = by - ay;
+    let len2 = abx * abx + aby * aby;
+    if len2 <= 1e-9 {
+        return ((px - ax).powi(2) + (py - ay).powi(2)).sqrt();
+    }
+    let t = (((px - ax) * abx + (py - ay) * aby) / len2).clamp(0.0, 1.0);
+    let cx = ax + t * abx;
+    let cy = ay + t * aby;
+    ((px - cx).powi(2) + (py - cy).powi(2)).sqrt()
+}
+
 async fn walk_loop(
     svc: &FactorioService,
     agent_id: &str,
@@ -253,71 +311,174 @@ async fn walk_loop(
     stop_dist: f64,
     timeout_secs: f64,
 ) -> Result<Value> {
-    let deadline = Instant::now() + Duration::from_secs_f64(timeout_secs.clamp(1.0, 60.0));
-    let steer_pattern: [i64; 7] = [0, 2, -2, 4, -4, 6, -6];
+    let clamped_timeout = timeout_secs.clamp(1.0, 60.0);
+    let deadline = Instant::now() + Duration::from_secs_f64(clamped_timeout);
+
+    // 1. Ask Factorio's native C++ pathfinder (`surface.request_path`) for collision-free waypoints
+    let mut waypoints = request_native_path(svc, agent_id, tx, ty, stop_dist.max(1.2))
+        .await
+        .unwrap_or_default();
+    let used_native = !waypoints.is_empty();
+    let total_waypoints = waypoints.len();
+    if waypoints.is_empty() {
+        waypoints.push((tx, ty));
+    }
+
+    let wp_json: Vec<Value> = waypoints
+        .iter()
+        .map(|(x, y)| json!({ "x": x, "y": y }))
+        .collect();
+
+    // 2. Start 60-Hz in-game waypoint pilot (stops on the exact tick dist <= stop_dist -> ZERO overshoot!)
+    let mut start_args = Map::new();
+    start_args.insert("action".into(), json!("walk_start"));
+    start_args.insert("agent_id".into(), json!(agent_id));
+    start_args.insert("x".into(), json!(tx));
+    start_args.insert("y".into(), json!(ty));
+    start_args.insert("stop_distance".into(), json!(stop_dist));
+    start_args.insert("timeout_secs".into(), json!(clamped_timeout));
+    start_args.insert("waypoints".into(), Value::Array(wp_json));
+    start_args.insert("show_marker".into(), json!(true));
+
+    let mut res = svc.snip("ai_agent", start_args, None).await?;
+    if res.get("arrived").and_then(Value::as_bool) == Some(true) {
+        if let Some(obj) = res.as_object_mut() {
+            obj.insert("native_pathfinder".into(), json!(used_native));
+            obj.insert("waypoints".into(), json!(total_waypoints));
+        }
+        return Ok(res);
+    }
+
+    // 3. Poll progress + one-sided wall-following / native replan if a dynamic obstacle blocks the route,
+    //    plus segment closest-approach & adaptive sleep defense-in-depth (fixes #1 comment #8000576474).
+    let steer_pattern: [i64; 7] = [0, 2, 4, 6, -2, -4, -6];
     let mut steer_idx: usize = 0;
     let mut steer_hold: usize = 0;
     let mut stuck_ticks: usize = 0;
-    let mut prev_pos: Option<(f64, f64)> = None;
-    let mut first = true;
-    let mut last_res = json!({ "arrived": false });
+    let mut replans: usize = 0;
+    let mut best_dist = f64::MAX;
+    let mut prev_pos: Option<(f64, f64)> = res
+        .pointer("/position/x")
+        .and_then(Value::as_f64)
+        .zip(res.pointer("/position/y").and_then(Value::as_f64));
+    let mut last_res = res;
 
     loop {
-        let mut call_args = Map::new();
-        call_args.insert("action".into(), json!("walk_step"));
-        call_args.insert("agent_id".into(), json!(agent_id));
-        call_args.insert("x".into(), json!(tx));
-        call_args.insert("y".into(), json!(ty));
-        call_args.insert("stop_distance".into(), json!(stop_dist));
-        call_args.insert("steer_offset".into(), json!(steer_pattern[steer_idx]));
-        if first {
-            call_args.insert("show_marker".into(), json!(true));
-            first = false;
+        let t_poll = Instant::now();
+        let mut poll_args = Map::new();
+        poll_args.insert("action".into(), json!("walk_poll"));
+        poll_args.insert("agent_id".into(), json!(agent_id));
+        if steer_idx > 0 {
+            poll_args.insert("steer_offset".into(), json!(steer_pattern[steer_idx]));
         }
-        let res = svc.snip("ai_agent", call_args, None).await?;
-        let arrived = res.get("arrived").and_then(Value::as_bool).unwrap_or(false);
-        last_res = res.clone();
+        let mut poll = svc.snip("ai_agent", poll_args, None).await?;
+        let rcon_ms = t_poll.elapsed().as_millis() as f64;
+
+        let arrived = poll.get("arrived").and_then(Value::as_bool).unwrap_or(false);
+        let active = poll.get("active").and_then(Value::as_bool).unwrap_or(false);
         if arrived {
-            return Ok(res);
+            if let Some(obj) = poll.as_object_mut() {
+                obj.insert("native_pathfinder".into(), json!(used_native));
+                obj.insert("waypoints".into(), json!(total_waypoints));
+            }
+            return Ok(poll);
         }
 
-        if let (Some(px), Some(py)) = (
-            res.pointer("/position/x").and_then(Value::as_f64),
-            res.pointer("/position/y").and_then(Value::as_f64),
-        ) {
-            if let Some((ox, oy)) = prev_pos {
-                let moved = ((px - ox).powi(2) + (py - oy).powi(2)).sqrt();
-                if moved < 0.14 {
-                    stuck_ticks += 1;
-                    if stuck_ticks >= 2 {
-                        steer_idx = (steer_idx + 1) % steer_pattern.len();
-                        steer_hold = 3;
-                        stuck_ticks = 0;
-                    }
-                } else {
+        let cur_pos = poll
+            .pointer("/position/x")
+            .and_then(Value::as_f64)
+            .zip(poll.pointer("/position/y").and_then(Value::as_f64));
+        let cur_dist = poll
+            .get("distance")
+            .and_then(Value::as_f64)
+            .unwrap_or(f64::MAX);
+
+        if let (Some((ox, oy)), Some((px, py))) = (prev_pos, cur_pos) {
+            // Segment closest-approach guard: if character crossed within stop_dist between polls, stop immediately
+            let seg_dist = point_to_segment_dist(tx, ty, ox, oy, px, py);
+            if seg_dist <= stop_dist.max(1.2) {
+                let mut stop_args = Map::new();
+                stop_args.insert("action".into(), json!("walk_stop"));
+                stop_args.insert("agent_id".into(), json!(agent_id));
+                let _ = svc.snip("ai_agent", stop_args, None).await;
+                return Ok(json!({
+                    "arrived": true,
+                    "position": { "x": px, "y": py },
+                    "distance": (seg_dist * 100.0).round() / 100.0,
+                    "native_pathfinder": used_native,
+                    "waypoints": total_waypoints,
+                }));
+            }
+
+            let moved = ((px - ox).powi(2) + (py - oy).powi(2)).sqrt();
+            if cur_dist + 1.5 < best_dist {
+                best_dist = cur_dist;
+                if steer_idx > 0 && steer_hold == 0 {
+                    steer_idx = 0;
+                }
+            }
+            if moved < 0.14 {
+                stuck_ticks += 1;
+                if stuck_ticks >= 2 && replans < 2 {
+                    replans += 1;
                     stuck_ticks = 0;
-                    if steer_hold > 0 {
-                        steer_hold -= 1;
-                        if steer_hold == 0 {
-                            steer_idx = 0;
-                        }
+                    if let Some(fresh) = request_native_path(svc, agent_id, tx, ty, stop_dist.max(1.2)).await {
+                        let fw: Vec<Value> = fresh.iter().map(|(x, y)| json!({ "x": x, "y": y })).collect();
+                        let rem_secs = deadline.saturating_duration_since(Instant::now()).as_secs_f64().max(1.0);
+                        let mut re_args = Map::new();
+                        re_args.insert("action".into(), json!("walk_start"));
+                        re_args.insert("agent_id".into(), json!(agent_id));
+                        re_args.insert("x".into(), json!(tx));
+                        re_args.insert("y".into(), json!(ty));
+                        re_args.insert("stop_distance".into(), json!(stop_dist));
+                        re_args.insert("timeout_secs".into(), json!(rem_secs));
+                        re_args.insert("waypoints".into(), Value::Array(fw));
+                        let _ = svc.snip("ai_agent", re_args, None).await;
+                        steer_idx = 0;
+                        steer_hold = 0;
+                        prev_pos = cur_pos;
+                        continue;
+                    }
+                }
+                if stuck_ticks >= 2 {
+                    steer_idx = (steer_idx + 1) % steer_pattern.len();
+                    steer_hold = 6;
+                    stuck_ticks = 0;
+                }
+            } else {
+                stuck_ticks = 0;
+                if steer_hold > 0 {
+                    steer_hold -= 1;
+                    if steer_hold == 0 {
+                        steer_idx = 0;
                     }
                 }
             }
-            prev_pos = Some((px, py));
         }
+        prev_pos = cur_pos;
+        last_res = poll;
 
-        if Instant::now() >= deadline {
+        if !active || Instant::now() >= deadline {
             let mut stop_args = Map::new();
             stop_args.insert("action".into(), json!("walk_stop"));
             stop_args.insert("agent_id".into(), json!(agent_id));
             let _ = svc.snip("ai_agent", stop_args, None).await;
             if let Some(obj) = last_res.as_object_mut() {
                 obj.insert("timed_out".into(), json!(true));
+                obj.insert("native_pathfinder".into(), json!(used_native));
+                obj.insert("waypoints".into(), json!(total_waypoints));
             }
             return Ok(last_res);
         }
-        tokio::time::sleep(Duration::from_millis(160)).await;
+
+        // Adaptive sleep: short cadence when close to target, calm 180ms poll when far (60-Hz pilot steers in-game)
+        let sleep_ms = if cur_dist < stop_dist + 5.0 {
+            let eta_ms = ((cur_dist - stop_dist).max(0.0) / 9.0) * 1000.0;
+            (eta_ms - rcon_ms * 0.5).clamp(30.0, 90.0) as u64
+        } else {
+            180
+        };
+        tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
     }
 }
 

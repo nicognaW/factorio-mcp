@@ -233,6 +233,7 @@ if action == "dismiss" then
   destroy_fx(rec)
   c.destroy()
   storage.__factorio_mcp_agents[agent_id] = nil
+  if storage.__factorio_mcp_walks then storage.__factorio_mcp_walks[agent_id] = nil end
   return { ok = true, dismissed = true, agent_id = agent_id, returned_to_player = returned }
 end
 
@@ -245,6 +246,245 @@ if action == "status" then
   local info = agent_info(rec)
   info.active = true
   return info
+end
+
+-- ==================== NATIVE FACTORIO PATHFINDER + 60-HZ WAYPOINT PILOT ====================
+local function ensure_tick_pilot()
+  if __factorio_mcp_tick_hooked then return end
+  __factorio_mcp_tick_hooked = true
+  local prev = script.get_event_handler(defines.events.on_tick)
+  script.on_event(defines.events.on_tick, function(ev)
+    if prev then pcall(prev, ev) end
+    local walks = storage and storage.__factorio_mcp_walks
+    if not walks or not next(walks) then return end
+    for aid, job in pairs(walks) do
+      local agents = storage.__factorio_mcp_agents
+      local rec = agents and agents[aid]
+      local c = rec and rec.entity
+      if not c or not c.valid then
+        walks[aid] = nil
+      elseif job.active then
+        if ev.tick >= (job.expire_tick or (ev.tick + 1)) then
+          c.walking_state = { walking = false }
+          job.active = false
+          job.timed_out = true
+        else
+          local p = c.position
+          -- Check direct arrival at final destination every single tick (60 Hz -> zero overshoot!)
+          local fdx, fdy = job.tx - p.x, job.ty - p.y
+          local fdist = math.sqrt(fdx * fdx + fdy * fdy)
+          if fdist <= job.stop_dist then
+            c.walking_state = { walking = false }
+            job.active = false
+            job.arrived = true
+            job.final_dist = fdist
+          else
+            -- Advance through native waypoints cleanly
+            local wps = job.waypoints
+            local idx = job.wp_idx or 1
+            while wps and idx < #wps do
+              local wp = wps[idx]
+              local wdx, wdy = wp.x - p.x, wp.y - p.y
+              if (wdx * wdx + wdy * wdy) <= 1.44 then
+                idx = idx + 1
+              else
+                break
+              end
+            end
+            job.wp_idx = idx
+            local tgt = (wps and wps[idx]) or { x = job.tx, y = job.ty }
+            local dx, dy = tgt.x - p.x, tgt.y - p.y
+            local dir = dir_8way(dx, dy, job.steer_offset or 0)
+            c.walking_state = { walking = true, direction = dir }
+            if ev.tick % 30 == 0 then
+              chart_around_agent(c)
+            end
+          end
+        end
+      end
+    end
+  end)
+end
+
+if action == "path_request" then
+  local rec, c = require_agent()
+  local tx, ty = tonumber(args.x), tonumber(args.y)
+  if tx == nil or ty == nil then MCP.err("path_request requires numeric x and y") end
+  local rad = math.max(1.0, tonumber(args.radius) or 1.5)
+
+  storage.__factorio_mcp_paths = storage.__factorio_mcp_paths or {}
+  if not __factorio_mcp_path_hooked then
+    __factorio_mcp_path_hooked = true
+    local prev = script.get_event_handler(defines.events.on_script_path_request_finished)
+    script.on_event(defines.events.on_script_path_request_finished, function(ev)
+      if prev then pcall(prev, ev) end
+      local tbl = storage.__factorio_mcp_paths
+      if not tbl or not tbl[ev.id] then return end
+      local pts = {}
+      if ev.path then
+        local last_x, last_y = nil, nil
+        for i = 1, #ev.path do
+          local p = ev.path[i].position
+          if i == #ev.path or not last_x or ((p.x - last_x)^2 + (p.y - last_y)^2 >= 2.25) then
+            pts[#pts + 1] = { x = MCP.round(p.x, 2), y = MCP.round(p.y, 2) }
+            last_x, last_y = p.x, p.y
+          end
+        end
+      end
+      tbl[ev.id] = {
+        done = true,
+        found = ev.path ~= nil and #pts > 0,
+        try_again_later = ev.try_again_later == true,
+        waypoints = pts,
+      }
+    end)
+  end
+
+  local proto = c.prototype
+  local req_id = c.surface.request_path({
+    bounding_box = proto.collision_box,
+    collision_mask = proto.collision_mask,
+    start = c.position,
+    goal = { tx, ty },
+    force = c.force,
+    radius = rad,
+    entity_to_ignore = c,
+    pathfind_flags = {
+      allow_destroy_friendly_entities = false,
+      allow_paths_through_own_entities = false,
+      cache = true,
+      low_priority = false,
+    },
+  })
+  storage.__factorio_mcp_paths[req_id] = { done = false }
+  return { ok = true, request_id = req_id, start = MCP.P(c.position), goal = { x = tx, y = ty } }
+end
+
+if action == "path_poll" then
+  local rec, c = require_agent()
+  local req_id = tonumber(args.request_id)
+  if not req_id then MCP.err("path_poll requires request_id") end
+  local tbl = storage.__factorio_mcp_paths or {}
+  local st = tbl[req_id]
+  if not st then return { done = true, found = false, waypoints = MCP.arr({}) } end
+  if not st.done then return { done = false } end
+  tbl[req_id] = nil
+  local wps = st.waypoints or {}
+  -- Draw subtle native planned path preview in-game for livestream clarity (zero fill!)
+  if st.found and #wps >= 2 and args._stream_fx and rendering then
+    pcall(function()
+      local pcol = { r = 0.25 * 0.75, g = 0.9 * 0.75, b = 1.0 * 0.75, a = 0.75 }
+      local step = math.max(1, math.floor(#wps / 40))
+      local prev_p = c.position
+      for i = 1, #wps, step do
+        local cur = wps[i]
+        rendering.draw_line({
+          color = pcol,
+          width = 2.5,
+          from = prev_p,
+          to = { cur.x, cur.y },
+          surface = c.surface,
+          forces = { c.force },
+          time_to_live = 420,
+        })
+        prev_p = { cur.x, cur.y }
+      end
+      local last = wps[#wps]
+      if prev_p[1] ~= last.x or prev_p[2] ~= last.y then
+        rendering.draw_line({
+          color = pcol,
+          width = 2.5,
+          from = prev_p,
+          to = { last.x, last.y },
+          surface = c.surface,
+          forces = { c.force },
+          time_to_live = 420,
+        })
+      end
+    end)
+  end
+  return {
+    done = true,
+    found = st.found == true,
+    try_again_later = st.try_again_later == true,
+    waypoints = MCP.arr(wps),
+  }
+end
+
+if action == "walk_start" then
+  local rec, c = require_agent()
+  local tx, ty = tonumber(args.x), tonumber(args.y)
+  if tx == nil or ty == nil then MCP.err("walk_start requires numeric x and y") end
+  local stop_dist = math.max(0.4, tonumber(args.stop_distance) or 1.5)
+  local max_ticks = math.max(60, math.floor((tonumber(args.timeout_secs) or 20) * 60))
+  ensure_tick_pilot()
+  chart_around_agent(c)
+  c.mining_state = { mining = false }
+
+  local p = c.position
+  local dist = math.sqrt((tx - p.x)^2 + (ty - p.y)^2)
+  if dist <= stop_dist then
+    c.walking_state = { walking = false }
+    if storage.__factorio_mcp_walks then storage.__factorio_mcp_walks[agent_id] = nil end
+    return { arrived = true, position = MCP.P(p), distance = MCP.round(dist, 2) }
+  end
+
+  local wps = args.waypoints
+  if type(wps) ~= "table" or #wps == 0 then wps = { { x = tx, y = ty } } end
+  storage.__factorio_mcp_walks = storage.__factorio_mcp_walks or {}
+  storage.__factorio_mcp_walks[agent_id] = {
+    active = true,
+    arrived = false,
+    timed_out = false,
+    tx = tx,
+    ty = ty,
+    stop_dist = stop_dist,
+    waypoints = wps,
+    wp_idx = 1,
+    steer_offset = tonumber(args.steer_offset) or 0,
+    expire_tick = game.tick + max_ticks,
+  }
+  if args.show_marker and args._stream_fx then
+    MCP.fx_area(
+      c.surface,
+      c.force,
+      { { tx - 1, ty - 1 }, { tx + 1, ty + 1 } },
+      "[" .. (rec.name or "AI") .. "] 前往目标",
+      { r = 0.25, g = 0.9, b = 1.0, a = 0.95 },
+      360
+    )
+  end
+  return { arrived = false, position = MCP.P(p), distance = MCP.round(dist, 2), waypoints = #wps }
+end
+
+if action == "walk_poll" then
+  local _, c = require_agent()
+  local walks = storage.__factorio_mcp_walks or {}
+  local job = walks[agent_id]
+  local p = c.position
+  if not job then
+    return { active = false, arrived = false, position = MCP.P(p) }
+  end
+  if args.steer_offset ~= nil then
+    job.steer_offset = tonumber(args.steer_offset) or 0
+  end
+  local dist = math.sqrt((job.tx - p.x)^2 + (job.ty - p.y)^2)
+  if job.arrived or dist <= job.stop_dist then
+    c.walking_state = { walking = false }
+    walks[agent_id] = nil
+    return { active = false, arrived = true, position = MCP.P(p), distance = MCP.round(dist, 2) }
+  end
+  if not job.active then
+    walks[agent_id] = nil
+    return { active = false, arrived = false, timed_out = job.timed_out == true, position = MCP.P(p), distance = MCP.round(dist, 2) }
+  end
+  return {
+    active = true,
+    arrived = false,
+    position = MCP.P(p),
+    distance = MCP.round(dist, 2),
+    wp_idx = job.wp_idx,
+  }
 end
 
 -- ==================== WALK ====================
@@ -284,6 +524,7 @@ end
 
 if action == "walk_stop" then
   local rec = get_record()
+  if storage.__factorio_mcp_walks then storage.__factorio_mcp_walks[agent_id] = nil end
   if not rec then return { ok = true } end
   local c = rec.entity
   c.walking_state = { walking = false }

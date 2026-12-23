@@ -3,7 +3,14 @@ local surface = MCP.surface(args)
 local filter = {}
 local area = MCP.area(args, nil)
 if area then filter.area = area end
-if args.name then filter.name = args.name end
+if args.name then
+  if type(args.name) == "string" and not prototypes.entity[args.name] and not args.type then
+    -- Agents frequently pass entity type (e.g. name="tree" or "furnace") instead of prototype name
+    filter.type = args.name
+  else
+    filter.name = args.name
+  end
+end
 if args.type then filter.type = args.type end
 if args.force then filter.force = MCP.force(args) end
 if args.ghost_name then filter.ghost_name = args.ghost_name end

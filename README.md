@@ -91,7 +91,7 @@
 
 **Windows 10 / 11 Portable (Recommended)**
 
-Download `factorio-mcp-0.6.1-win10-x64.zip` from [GitHub Releases](https://github.com/nicognaW/factorio-mcp/releases), extract anywhere, and double-click `factorio-mcp-gui.exe`. No Python, Node.js, or runtime DLLs required.
+Download `factorio-mcp-0.6.2-win10-x64.zip` from [GitHub Releases](https://github.com/nicognaW/factorio-mcp/releases), extract anywhere, and double-click `factorio-mcp-gui.exe`. No Python, Node.js, or runtime DLLs required.
 
 **Build from Source (macOS / Linux / Windows)**
 

@@ -338,10 +338,21 @@ async def test_ai_engineer_companion_live_walk_mine_craft_and_guards(tmp_path):
             st = await s.call("ai_status", agent_id="test_ai")
             assert st["active"] is True
 
-            # 2. Physical walking via walking_state (zero teleporting!)
-            wk = await s.call("ai_walk_to", agent_id="test_ai", x=6, y=0, stop_distance=1.8, timeout_secs=10)
+            # 2. Physical walking via Factorio native pathfinder + 60-Hz tick pilot (zero teleporting & zero overshoot!)
+            wk = await s.call("ai_walk_to", agent_id="test_ai", x=12, y=4, stop_distance=1.5, timeout_secs=12)
             assert wk["arrived"] is True
-            assert abs(wk["position"]["x"] - 6.0) <= 2.5
+            assert wk.get("native_pathfinder") is True
+            assert abs(wk["position"]["x"] - 12.0) <= 2.0 and abs(wk["position"]["y"] - 4.0) <= 2.0
+            # Short 2.5-tile micro-step regression test (Issue #1 overshoot oscillation bug)
+            wk2 = await s.call(
+                "ai_walk_to",
+                agent_id="test_ai",
+                x=wk["position"]["x"] + 2.5,
+                y=wk["position"]["y"],
+                stop_distance=1.2,
+                timeout_secs=6,
+            )
+            assert wk2["arrived"] is True and not wk2.get("timed_out")
 
             # 3. Real hand-mining from a charted resource patch (or nearby tree if seed has no ore within 24 tiles)
             res = await s.call("find_resources", position={"x": 0, "y": 0}, radius=80)
