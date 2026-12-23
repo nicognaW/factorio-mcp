@@ -15,9 +15,10 @@ mod theme;
 mod views;
 
 use factorio_mcp::config::AppConfig;
+use factorio_mcp::stream_feed::{StreamEvent, StreamPhase};
 use factorio_mcp::tools::LogEvent;
 use rune::AppSpec;
-use state::{AppState, NavPage, ThemePref, spawn_worker};
+use state::{AppState, NavPage, ThemePref, sample_blueprint_string, spawn_worker};
 
 fn demo_connected(s: &mut AppState) {
     s.config.rcon_host = "127.0.0.1".into();
@@ -64,6 +65,88 @@ const SCENES: &[(&str, fn(&mut AppState))] = &[
         s.onboarding_step = 4;
         s.onboarding_try_title = "读取工厂状态 (factorio_status)".into();
         s.onboarding_try_output = "{\n  \"game_version\": \"2.1.28\",\n  \"mods\": { \"base\": \"2.1.28\", \"helmod\": \"2.4.3\" },\n  \"play_time\": \"1h25m\",\n  \"surfaces\": [{ \"name\": \"nauvis\", \"planet\": \"nauvis\" }]\n}".into();
+    }),
+    ("stream", |s| {
+        demo_connected(s);
+        s.page = NavPage::Stream;
+        s.config.stream_pacing_ms = 600;
+        s.ingest_stream_event(StreamEvent {
+            id: 1,
+            timestamp: "22:18:02".into(),
+            phase: StreamPhase::Finished,
+            source: "stdio".into(),
+            tool: "factory_health_check".into(),
+            category: "工厂体检".into(),
+            narration: "工厂体检完成：运行 24 台，停机 3 台，受损 0 处".into(),
+            duration_ms: 11,
+            visual_kind: Some("health".into()),
+            visual_text: None,
+            blueprint_string: None,
+            metrics: vec![],
+        });
+        s.ingest_stream_event(StreamEvent {
+            id: 2,
+            timestamp: "22:18:05".into(),
+            phase: StreamPhase::Finished,
+            source: "stdio".into(),
+            tool: "render_map".into(),
+            category: "地图侦察".into(),
+            narration: "已完成 nauvis 战术地图绘制（16×16 格）".into(),
+            duration_ms: 9,
+            visual_kind: Some("ascii_map".into()),
+            visual_text: None,
+            blueprint_string: None,
+            metrics: vec![],
+        });
+        s.ingest_stream_event(StreamEvent {
+            id: 3,
+            timestamp: "22:18:09".into(),
+            phase: StreamPhase::Finished,
+            source: "stdio".into(),
+            tool: "blueprint_create".into(),
+            category: "蓝图设计".into(),
+            narration: "蓝图「齿轮示范单元」已就绪（8 个实体）· 请点击复制并在游戏中 Ctrl+V 导入".into(),
+            duration_ms: 6,
+            visual_kind: Some("blueprint".into()),
+            visual_text: Some(
+                "origin(top-left) = (0,0), size 5x5; '.' empty, ',' tile\nv.B..\nvAAA.\n<AAA<\n.AAA^\n....^\nlegend:\n  A = assembling-machine-2\n  ^>v< = belt/inserter facing\n  B = medium-electric-pole"
+                    .into(),
+            ),
+            blueprint_string: Some(sample_blueprint_string()),
+            metrics: vec![
+                ("名称".into(), "齿轮示范单元".into()),
+                ("实体数".into(), "8".into()),
+                ("尺寸".into(), "5×5".into()),
+                ("耗时".into(), "6 ms".into()),
+            ],
+        });
+    }),
+    ("stream-obs", |s| {
+        demo_connected(s);
+        s.page = NavPage::Stream;
+        s.obs_compact_mode = true;
+        s.sidebar.set_open(false);
+        s.ingest_stream_event(StreamEvent {
+            id: 10,
+            timestamp: "22:19:12".into(),
+            phase: StreamPhase::Started,
+            source: "stdio".into(),
+            tool: "render_map".into(),
+            category: "地图侦察".into(),
+            narration: "正在侦察 (0, 0) 周围 16 格已探索区域并绘制战术图...".into(),
+            duration_ms: 0,
+            visual_kind: Some("ascii_map".into()),
+            visual_text: Some(
+                "origin(top-left) = (-6,-6), size 12x12\n............\n..iii.......\n..iiAAA>v...\n....AAA.v...\n....AAA.v...\n....^<<<v...\n\n图例：A = assembling-machine-2 | i = iron-ore | ^>v< = 传送带/机械臂"
+                    .into(),
+            ),
+            blueprint_string: None,
+            metrics: vec![
+                ("表面".into(), "nauvis".into()),
+                ("区域尺寸".into(), "12×12".into()),
+                ("迷雾保护".into(), "已开启".into()),
+            ],
+        });
     }),
     ("config", |s| {
         demo_connected(s);

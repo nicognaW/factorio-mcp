@@ -12,6 +12,7 @@ use factorio_mcp::config::{
 };
 use factorio_mcp::library::{Entry as LibraryEntry, Library};
 use factorio_mcp::mcp::{HttpServerHandle, spawn_http_server};
+use factorio_mcp::stream_feed::{self, StreamEvent, StreamPhase};
 use factorio_mcp::tools::{FactorioService, LogEvent, ToolCategory, ToolSpec};
 use rune::{AppHandle, TextEdit};
 use rune_kit::PaneState;
@@ -50,6 +51,7 @@ pub fn sample_blueprint_string() -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavPage {
     Onboarding,
+    Stream,
     Config,
     Debugger,
     Blueprint,
@@ -104,6 +106,7 @@ pub enum WorkerCmd {
     CaptureBlueprintAroundSpawn {
         cfg: AppConfig,
     },
+    RunStreamDemo(AppConfig),
 }
 
 pub struct AppState {
@@ -164,6 +167,15 @@ pub struct AppState {
     pub http_addr: Option<String>,
     pub http_error: Option<String>,
     pub logs: VecDeque<LogEvent>,
+
+    // Livestream Stage (live process telemetry + OBS mode)
+    pub obs_compact_mode: bool,
+    pub stream_demo_busy: bool,
+    pub stream_current: Option<StreamEvent>,
+    pub stream_visual_kind: Option<String>,
+    pub stream_visual_text: String,
+    pub stream_latest_blueprint: Option<String>,
+    pub stream_history: VecDeque<StreamEvent>,
 
     // Toast notification
     pub toast: Option<ToastMsg>,
@@ -249,6 +261,13 @@ impl AppState {
             http_addr: None,
             http_error: None,
             logs: VecDeque::with_capacity(200),
+            obs_compact_mode: false,
+            stream_demo_busy: false,
+            stream_current: None,
+            stream_visual_kind: None,
+            stream_visual_text: String::new(),
+            stream_latest_blueprint: None,
+            stream_history: VecDeque::with_capacity(120),
             toast: None,
             toast_seq: 0,
             config,
@@ -627,6 +646,33 @@ impl AppState {
         self.logs.push_front(ev);
     }
 
+    pub fn ingest_stream_event(&mut self, ev: StreamEvent) {
+        if let Some(ref vt) = ev.visual_text
+            && !vt.is_empty()
+        {
+            self.stream_visual_text = vt.clone();
+            self.stream_visual_kind = ev.visual_kind.clone();
+        }
+        if let Some(ref bp_str) = ev.blueprint_string {
+            self.stream_latest_blueprint = Some(bp_str.clone());
+        }
+        if ev.phase != StreamPhase::Started {
+            if self.stream_history.len() >= 120 {
+                self.stream_history.pop_back();
+            }
+            self.stream_history.push_front(ev.clone());
+        }
+        self.stream_current = Some(ev);
+    }
+
+    pub fn run_stream_demo(&mut self) {
+        self.sync_config_from_edits();
+        self.stream_demo_busy = true;
+        if let Some(tx) = &self.worker {
+            let _ = tx.send(WorkerCmd::RunStreamDemo(self.config.clone()));
+        }
+    }
+
     pub fn onboarding_checks_count(&self) -> usize {
         let mut n = 0;
         if !self.config.rcon_password.trim().is_empty() {
@@ -670,6 +716,25 @@ pub fn spawn_worker(handle: AppHandle<AppState>) -> mpsc::UnboundedSender<Worker
 
             rt.block_on(async move {
                 let mut http_handle: Option<HttpServerHandle> = None;
+
+                // Watch live-events.jsonl so external stdio clients (Claude Desktop / Cursor)
+                // automatically drive the Rune GUI Stream Stage in real time!
+                let h_feed = handle.clone();
+                tokio::spawn(async move {
+                    let mut offset = stream_feed::current_feed_end_offset();
+                    let mut tick = tokio::time::interval(std::time::Duration::from_millis(180));
+                    loop {
+                        tick.tick().await;
+                        let new_events = stream_feed::read_events_since(&mut offset);
+                        if !new_events.is_empty() {
+                            h_feed.update(move |s, _| {
+                                for ev in new_events {
+                                    s.ingest_stream_event(ev);
+                                }
+                            });
+                        }
+                    }
+                });
 
                 while let Some(cmd) = rx.recv().await {
                     match cmd {
@@ -962,6 +1027,71 @@ pub fn spawn_worker(handle: AppHandle<AppState>) -> mpsc::UnboundedSender<Worker
                                             s.notify("从游戏捕获蓝图失败", Some(e.to_string()), true);
                                         }
                                     }
+                                });
+                            });
+                        }
+                        WorkerCmd::RunStreamDemo(mut cfg) => {
+                            let h = handle.clone();
+                            tokio::spawn(async move {
+                                if cfg.stream_pacing_ms < 500 {
+                                    cfg.stream_pacing_ms = 650;
+                                }
+                                let svc = FactorioService::from_config(&cfg);
+                                let has_rcon = !cfg.rcon_password.trim().is_empty();
+                                let steps: Vec<(&str, Value)> = if has_rcon {
+                                    vec![
+                                        ("factorio_status", json!({})),
+                                        ("factory_health_check", json!({ "sample_limit": 8 })),
+                                        ("render_map", json!({ "position": { "x": 0, "y": 0 }, "radius": 10 })),
+                                        (
+                                            "blueprint_create",
+                                            json!({
+                                                "label": "直播演练 · 齿轮单元",
+                                                "entities": [
+                                                    {"name": "assembling-machine-2", "x": 1, "y": 1, "recipe": "iron-gear-wheel"},
+                                                    {"name": "fast-inserter", "x": 0, "y": 2, "direction": "west"},
+                                                    {"name": "fast-inserter", "x": 4, "y": 2, "direction": "west"},
+                                                    {"name": "transport-belt", "x": 0, "y": 0, "direction": "south"},
+                                                    {"name": "transport-belt", "x": 0, "y": 1, "direction": "south"},
+                                                    {"name": "transport-belt", "x": 4, "y": 3, "direction": "north"},
+                                                    {"name": "transport-belt", "x": 4, "y": 4, "direction": "north"},
+                                                    {"name": "medium-electric-pole", "x": 2, "y": 0}
+                                                ]
+                                            }),
+                                        ),
+                                    ]
+                                } else {
+                                    vec![
+                                        (
+                                            "blueprint_create",
+                                            json!({
+                                                "label": "离线演练 · 齿轮单元",
+                                                "entities": [
+                                                    {"name": "assembling-machine-2", "x": 1, "y": 1, "recipe": "iron-gear-wheel"},
+                                                    {"name": "fast-inserter", "x": 0, "y": 2, "direction": "west"},
+                                                    {"name": "fast-inserter", "x": 4, "y": 2, "direction": "west"},
+                                                    {"name": "transport-belt", "x": 0, "y": 0, "direction": "south"},
+                                                    {"name": "transport-belt", "x": 0, "y": 1, "direction": "south"},
+                                                    {"name": "transport-belt", "x": 4, "y": 3, "direction": "north"},
+                                                    {"name": "transport-belt", "x": 4, "y": 4, "direction": "north"},
+                                                    {"name": "medium-electric-pole", "x": 2, "y": 0}
+                                                ]
+                                            }),
+                                        ),
+                                        (
+                                            "blueprint_decode",
+                                            json!({ "blueprint_string": sample_blueprint_string(), "ascii": true }),
+                                        ),
+                                    ]
+                                };
+                                for (tool, args) in steps {
+                                    let _ = svc.call_tool("stream-demo", tool, args).await;
+                                    tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+                                }
+                                svc.close().await;
+                                h.update(|s, _| {
+                                    s.stream_demo_busy = false;
+                                    s.notify("直播演练流程完成", None, false);
                                 });
                             });
                         }

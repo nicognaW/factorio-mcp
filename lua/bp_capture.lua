@@ -21,6 +21,9 @@ if args._fair_play then
     MCP.err("target area is completely unexplored (fog of war); explore it first")
   end
 end
+if args._stream_fx then
+  MCP.fx_area(surface, force, area, "[AI] 捕获蓝图区域", { r = 0.28, g = 0.65, b = 1.0, a = 0.95 }, 270)
+end
 local inv = game.create_inventory(1)
 local ok, res = pcall(function()
   local st = inv[1]

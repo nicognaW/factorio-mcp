@@ -20,6 +20,7 @@ use crate::error::{Error, Result};
 use crate::library::Library;
 use crate::rcon::RconClient;
 use crate::runtime::Factorio;
+use crate::stream_feed::{self, StreamEvent};
 
 pub const INSTRUCTIONS: &str = "\
 Factorio MCP server (Zero-Cheat / Fair-Play edition).
@@ -130,11 +131,14 @@ pub struct FactorioService {
     pub port: u16,
     pub password: Option<String>,
     pub read_only: bool,
+    pub stream_in_game_fx: bool,
+    pub stream_pacing_ms: u64,
     pub script_output: PathBuf,
     pub rcon: Arc<RconClient>,
     pub game: Factorio,
     pub library: Library,
     pub events: broadcast::Sender<LogEvent>,
+    pub stream_events: broadcast::Sender<StreamEvent>,
     specs: Vec<ToolSpec>,
 }
 
@@ -160,6 +164,7 @@ impl FactorioService {
         let library = Library::new(library_root);
         let script_output = script_output.unwrap_or_else(crate::config::default_script_output);
         let (events, _) = broadcast::channel(256);
+        let (stream_events, _) = broadcast::channel(256);
         let mut specs = Vec::with_capacity(50);
         specs.extend(map::specs());
         specs.extend(blueprint::specs());
@@ -170,13 +175,22 @@ impl FactorioService {
             port,
             password: pass_clean,
             read_only,
+            stream_in_game_fx: true,
+            stream_pacing_ms: 0,
             script_output,
             rcon,
             game,
             library,
             events,
+            stream_events,
             specs,
         }
+    }
+
+    pub fn with_stream_options(mut self, in_game_fx: bool, pacing_ms: u64) -> Self {
+        self.stream_in_game_fx = in_game_fx;
+        self.stream_pacing_ms = pacing_ms;
+        self
     }
 
     pub fn from_config(cfg: &AppConfig) -> Self {
@@ -203,6 +217,7 @@ impl FactorioService {
             so,
             cfg.rcon_timeout_secs,
         )
+        .with_stream_options(cfg.stream_in_game_fx, cfg.stream_pacing_ms)
     }
 
     pub fn subscribe_logs(&self) -> broadcast::Receiver<LogEvent> {
@@ -253,6 +268,9 @@ impl FactorioService {
             .collect();
         // Always enforce fair-play fog-of-war and own-force boundaries inside Lua snippets.
         clean.insert("_fair_play".into(), json!(true));
+        if self.stream_in_game_fx {
+            clean.insert("_stream_fx".into(), json!(true));
+        }
         self.need_game()?
             .snippet(name, Value::Object(clean), mod_name, None)
             .await
@@ -314,18 +332,32 @@ impl FactorioService {
             Value::Null => Map::new(),
             _ => return Err(Error::Tool("tool arguments must be a JSON object".into())),
         };
+        let emit_feed = source != "gui-probe" && source != "cli";
+        if emit_feed {
+            let start_ev = stream_feed::build_start_event(source, name, &map);
+            let _ = self.stream_events.send(start_ev.clone());
+            stream_feed::append_event(&start_ev);
+        }
+        if self.stream_pacing_ms > 0 && emit_feed {
+            tokio::time::sleep(Duration::from_millis(self.stream_pacing_ms)).await;
+        }
         let t0 = Instant::now();
         let res = match spec.category {
-            ToolCategory::Meta | ToolCategory::Map => map::dispatch(self, name, map).await,
+            ToolCategory::Meta | ToolCategory::Map => map::dispatch(self, name, map.clone()).await,
             ToolCategory::Blueprint | ToolCategory::Library => {
-                blueprint::dispatch(self, name, map).await
+                blueprint::dispatch(self, name, map.clone()).await
             }
             ToolCategory::Mods | ToolCategory::Control => {
-                mods_control::dispatch(self, name, map).await
+                mods_control::dispatch(self, name, map.clone()).await
             }
-            ToolCategory::Helmod => helmod::dispatch(self, name, map).await,
+            ToolCategory::Helmod => helmod::dispatch(self, name, map.clone()).await,
         };
         let ms = t0.elapsed().as_millis() as u64;
+        if emit_feed {
+            let fin_ev = stream_feed::build_finish_event(source, name, &map, ms, &res);
+            let _ = self.stream_events.send(fin_ev.clone());
+            stream_feed::append_event(&fin_ev);
+        }
         match &res {
             Ok(out) => {
                 let preview: String = out

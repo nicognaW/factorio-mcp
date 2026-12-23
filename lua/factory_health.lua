@@ -28,6 +28,7 @@ local total_machines = #ents
 local working = 0
 local issues_by_status = {}
 local samples_by_status = {}
+local fx_marks = 0
 
 for _, e in pairs(ents) do
   local st = e.status
@@ -36,6 +37,10 @@ for _, e in pairs(ents) do
   else
     local sname = status_names[st] or tostring(st)
     issues_by_status[sname] = (issues_by_status[sname] or 0) + 1
+    if args._stream_fx and fx_marks < 10 then
+      fx_marks = fx_marks + 1
+      MCP.fx_entity(s, f, e, "[AI] " .. sname, { r = 1.0, g = 0.62, b = 0.12, a = 0.95 }, 420)
+    end
     local arr = samples_by_status[sname]
     if not arr then arr = {}; samples_by_status[sname] = arr end
     if #arr < max_samples then
@@ -140,6 +145,13 @@ for k, count in pairs(issues_by_status) do
   }
 end
 table.sort(status_summary, function(a, b) return a.count > b.count end)
+
+if args._stream_fx then
+  if area then
+    MCP.fx_area(s, f, area, "[AI] 工厂健康体检", { r = 0.95, g = 0.65, b = 0.15, a = 0.9 }, 300)
+  end
+  MCP.fx_banner(f, string.format("[AI] 体检完成：运行 %d / 停机 %d / 受损 %d", working, total_machines - working, damaged_total), { r = 0.95, g = 0.72, b = 0.2, a = 0.95 }, 300)
+end
 
 return {
   surface = s.name,

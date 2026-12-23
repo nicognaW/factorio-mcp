@@ -25,6 +25,10 @@ pub struct AppConfig {
     pub factorio_config_ini: String,
     pub onboarding_completed: bool,
     pub dark_mode: Option<bool>,
+    /// Enable in-game pure-cosmetic LuaRendering scan boxes & highlights (zero-cheat).
+    pub stream_in_game_fx: bool,
+    /// Human-like visual pacing delay per AI step in milliseconds (0 = instant, 600 = stream smooth, 1200 = slow narration).
+    pub stream_pacing_ms: u64,
 }
 
 impl Default for AppConfig {
@@ -53,6 +57,13 @@ impl Default for AppConfig {
             factorio_config_ini: detected_ini,
             onboarding_completed: false,
             dark_mode: None,
+            stream_in_game_fx: std::env::var("FACTORIO_MCP_STREAM_FX")
+                .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
+                .unwrap_or(true),
+            stream_pacing_ms: std::env::var("FACTORIO_MCP_STREAM_PACING_MS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0),
         }
     }
 }

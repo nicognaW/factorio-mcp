@@ -2,6 +2,12 @@
 
 use rune::Icon;
 
+pub static BROADCAST: Icon = Icon {
+    name: "fm-broadcast",
+    view: 16.0,
+    body: r#"<circle cx="8" cy="8" r="1.6" fill="currentColor"/><path d="M5.2 5.2a4 4 0 0 0 0 5.6M10.8 5.2a4 4 0 0 1 0 5.6M3.1 3.1a7 7 0 0 0 0 9.8M12.9 3.1a7 7 0 0 1 0 9.8" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" fill="none"/>"#,
+};
+
 pub static COMPASS: Icon = Icon {
     name: "fm-compass",
     view: 16.0,

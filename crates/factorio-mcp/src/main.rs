@@ -100,15 +100,18 @@ async fn main() {
     });
     let timeout = cli.timeout.unwrap_or(saved.rcon_timeout_secs);
 
-    let svc = Arc::new(FactorioService::new(
-        host,
-        port,
-        password,
-        read_only,
-        library,
-        script_output,
-        timeout,
-    ));
+    let svc = Arc::new(
+        FactorioService::new(
+            host,
+            port,
+            password,
+            read_only,
+            library,
+            script_output,
+            timeout,
+        )
+        .with_stream_options(saved.stream_in_game_fx, saved.stream_pacing_ms),
+    );
 
     if cli.test_rcon {
         match svc.call_tool("cli", "factorio_status", serde_json::json!({})).await {

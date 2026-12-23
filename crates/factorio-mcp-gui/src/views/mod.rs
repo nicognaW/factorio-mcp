@@ -5,6 +5,7 @@ pub mod config_view;
 pub mod debugger;
 pub mod logs_view;
 pub mod onboarding;
+pub mod stream_view;
 
 use rune::{Color, Cx, El, ScrollSpec, TextStyle, col, el, icon, row, text};
 use rune_kit::{
@@ -171,7 +172,7 @@ fn build_sidebar(s: &AppState, k: &Kit, dark: bool) -> El {
         .label("主导航")
         .header(brand)
         .section(
-            SidebarSection::new("入门")
+            SidebarSection::new("入门与直播")
                 .key("sec-start")
                 .row(
                     SidebarRow::new("新手引导")
@@ -181,6 +182,15 @@ fn build_sidebar(s: &AppState, k: &Kit, dark: bool) -> El {
                         .on_select(|st: &mut AppState, _| st.page = NavPage::Onboarding)
                         .build(k)
                         .key("nav-onboarding"),
+                )
+                .row(
+                    SidebarRow::new("直播演出看板")
+                        .icon(&icons::BROADCAST)
+                        .badge("OBS")
+                        .selected(s.page == NavPage::Stream)
+                        .on_select(|st: &mut AppState, _| st.page = NavPage::Stream)
+                        .build(k)
+                        .key("nav-stream"),
                 ),
         )
         .section(
@@ -234,6 +244,7 @@ fn build_sidebar(s: &AppState, k: &Kit, dark: bool) -> El {
 fn build_toolbar(s: &AppState, k: &Kit, _dark: bool) -> Toolbar {
     let title = match s.page {
         NavPage::Onboarding => format!("新手引导 · 第 {} / 5 步", s.onboarding_step + 1),
+        NavPage::Stream => "直播演出看板 · 实时 AI 操作过程 (OBS)".to_owned(),
         NavPage::Config => "连接配置与 AI 客户端接入".to_owned(),
         NavPage::Debugger => format!("MCP 工具调试器（{} 个零作弊工具）", s.tool_specs.len()),
         NavPage::Blueprint => "离线蓝图解码、ASCII 预览与本地蓝图库".to_owned(),
@@ -271,6 +282,7 @@ fn build_toolbar(s: &AppState, k: &Kit, _dark: bool) -> Toolbar {
 fn build_main_pane(s: &AppState, k: &Kit) -> El {
     let content = match s.page {
         NavPage::Onboarding => onboarding::view(s, k),
+        NavPage::Stream => stream_view::view(s, k),
         NavPage::Config => config_view::view(s, k),
         NavPage::Debugger => debugger::view(s, k),
         NavPage::Blueprint => blueprint_view::view(s, k),

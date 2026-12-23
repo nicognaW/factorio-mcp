@@ -4,6 +4,9 @@ local surface = MCP.surface(args)
 local force = MCP.force(args)
 local fair = args._fair_play == true
 local area = MCP.area(args, args.radius or 64)
+if args._stream_fx then
+  MCP.fx_area(surface, force, area, "[AI] 矿脉勘探", { r = 0.2, g = 0.85, b = 0.95, a = 0.9 }, 240)
+end
 local filter = { area = area, type = "resource" }
 if args.name then filter.name = args.name end
 local ents = surface.find_entities_filtered(filter)

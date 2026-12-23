@@ -9,8 +9,10 @@ pub mod lua_embed;
 pub mod mcp;
 pub mod rcon;
 pub mod runtime;
+pub mod stream_feed;
 pub mod tools;
 
 pub use config::AppConfig;
 pub use error::{Error, Result};
+pub use stream_feed::{StreamEvent, StreamPhase};
 pub use tools::{FactorioService, LogEvent, ToolCategory, ToolOutput, ToolSpec};

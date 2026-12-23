@@ -111,16 +111,17 @@ Generic `mcp.json` (Claude Desktop, Cursor, ...):
 ## Desktop GUI (Rune)
 
 Built with [Rune](https://github.com/anomalyco/rune) (`factorio-mcp-gui`):
+- **Livestream Stage (`直播演出看板` + OBS Compact Mode)**: real-time step-by-step AI process narration, human-like pacing (`0ms` / `600ms` / `1200ms`), automatic live sync from external `stdio` AI clients (Claude Desktop / Cursor), live ASCII map / blueprint / factory health visual stage with one-click copy blueprint string, plus pure-cosmetic in-game `LuaRendering` scan boxes & target reticles (zero gameplay impact!).
 - **5-step beginner onboarding wizard** with automatic Factorio `config.ini` detection & one-click backup/write, live RCON + Helmod diagnostic check, one-click Claude Desktop / Cursor config installation, and interactive first-run trials.
 - **Interactive 47-tool zero-cheat debugger**, **offline blueprint decoder & ASCII previewer** with live logistic BOM shortage check, and an embedded **Streamable HTTP MCP server** with live call logs.
 
-| Onboarding & Diagnostics | 47-Tool Zero-Cheat Debugger |
+| Livestream Stage (OBS Ready) | 47-Tool Zero-Cheat Debugger |
 |---|---|
-| ![Onboarding](docs/screenshots/onboarding-verify.png) | ![Debugger](docs/screenshots/debugger.png) |
+| ![Stream Stage](docs/screenshots/stream-stage.png) | ![Debugger](docs/screenshots/debugger.png) |
 
 ### Windows 10/11 Portable Build
 
-Download `factorio-mcp-0.3.0-win10-x64.zip` from [GitHub Releases](https://github.com/nicognaW/factorio-mcp/releases), extract anywhere, and double-click `factorio-mcp-gui.exe` (no Python, Node.js, or external DLLs required).
+Download `factorio-mcp-0.4.0-win10-x64.zip` from [GitHub Releases](https://github.com/nicognaW/factorio-mcp/releases), extract anywhere, and double-click `factorio-mcp-gui.exe` (no Python, Node.js, or external DLLs required).
 
 ## Tools (47 Zero-Cheat Tools)
 

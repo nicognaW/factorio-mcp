@@ -40,6 +40,9 @@ if args.exclude_resources ~= false and not args.type and not args.name and not a
 end
 local force = MCP.force(args)
 local fair = args._fair_play == true
+if args._stream_fx and area then
+  MCP.fx_area(surface, force, area, "[AI] 实体检索", { r = 0.35, g = 0.8, b = 0.95, a = 0.85 }, 180)
+end
 local limit = args.limit or 200
 if not fair then
   -- fetch limit+1 so we know if truncated without always doing a full-surface count
