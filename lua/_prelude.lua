@@ -285,6 +285,7 @@ end
 
 -- Pure-cosmetic in-game livestream visual FX (LuaRendering overlays with auto-fade TTL).
 -- Strictly visual: zero gameplay impact, zero items, zero world modification.
+-- Uses sleek hollow corner brackets only (never filled tint rects that wash out the screen).
 function MCP.fx_area(surface, force, area, label, color, ttl)
   if not area or not surface or not rendering then return end
   pcall(function()
@@ -292,35 +293,42 @@ function MCP.fx_area(surface, force, area, label, color, ttl)
     local rb = area.right_bottom or area[2]
     local x1, y1 = lt.x or lt[1], lt.y or lt[2]
     local x2, y2 = rb.x or rb[1], rb.y or rb[2]
-    local col = color or { r = 0.95, g = 0.62, b = 0.15, a = 0.9 }
-    local life = ttl or 210
-    rendering.draw_rectangle({
-      color = col,
-      width = 3,
-      filled = false,
-      left_top = { x1, y1 },
-      right_bottom = { x2, y2 },
-      surface = surface,
-      forces = force and { force } or nil,
-      time_to_live = life,
-    })
-    rendering.draw_rectangle({
-      color = { r = col.r, g = col.g, b = col.b, a = 0.08 },
-      filled = true,
-      left_top = { x1, y1 },
-      right_bottom = { x2, y2 },
-      surface = surface,
-      forces = force and { force } or nil,
-      time_to_live = life,
-    })
+    local c0 = color or { r = 0.95, g = 0.65, b = 0.18, a = 0.85 }
+    local a = c0.a or 0.85
+    -- Factorio LuaRendering expects premultiplied alpha
+    local col = { r = (c0.r or 0.95) * a, g = (c0.g or 0.65) * a, b = (c0.b or 0.18) * a, a = a }
+    local life = ttl or 180
+    local w, h = math.abs(x2 - x1), math.abs(y2 - y1)
+    local arm = math.max(1.5, math.min(6.0, math.min(w, h) * 0.22))
+    local forces = force and { force } or nil
+    local function seg(ax, ay, bx, by)
+      rendering.draw_line({
+        color = col,
+        width = 2.5,
+        from = { ax, ay },
+        to = { bx, by },
+        surface = surface,
+        forces = forces,
+        time_to_live = life,
+      })
+    end
+    -- 4 clean tactical corner brackets (no full-screen tint)
+    seg(x1, y1, x1 + arm, y1)
+    seg(x1, y1, x1, y1 + arm)
+    seg(x2, y1, x2 - arm, y1)
+    seg(x2, y1, x2, y1 + arm)
+    seg(x1, y2, x1 + arm, y2)
+    seg(x1, y2, x1, y2 - arm)
+    seg(x2, y2, x2 - arm, y2)
+    seg(x2, y2, x2, y2 - arm)
     if label and label ~= "" then
       rendering.draw_text({
         text = label,
         surface = surface,
         target = { x1 + 0.5, y1 - 0.8 },
         color = col,
-        scale = 1.4,
-        forces = force and { force } or nil,
+        scale = 1.25,
+        forces = forces,
         time_to_live = life,
       })
     end
@@ -330,8 +338,10 @@ end
 function MCP.fx_entity(surface, force, e, label, color, ttl)
   if not e or not e.valid or not surface or not rendering then return end
   pcall(function()
-    local col = color or { r = 0.25, g = 0.85, b = 0.95, a = 0.95 }
-    local life = ttl or 240
+    local c0 = color or { r = 0.95, g = 0.68, b = 0.2, a = 0.9 }
+    local a = c0.a or 0.9
+    local col = { r = (c0.r or 0.95) * a, g = (c0.g or 0.68) * a, b = (c0.b or 0.2) * a, a = a }
+    local life = ttl or 210
     local bb = e.bounding_box
     local rad = 1.2
     if bb then
@@ -342,7 +352,7 @@ function MCP.fx_entity(surface, force, e, label, color, ttl)
     rendering.draw_circle({
       color = col,
       radius = rad,
-      width = 3,
+      width = 2.5,
       filled = false,
       target = e,
       surface = surface,
@@ -355,7 +365,7 @@ function MCP.fx_entity(surface, force, e, label, color, ttl)
         surface = surface,
         target = { entity = e, offset = { 0, -(rad + 0.6) } },
         color = col,
-        scale = 1.25,
+        scale = 1.2,
         alignment = "center",
         forces = force and { force } or nil,
         time_to_live = life,
@@ -367,8 +377,10 @@ end
 function MCP.fx_banner(force, label, color, ttl)
   if not label or label == "" or not rendering then return end
   pcall(function()
-    local col = color or { r = 0.95, g = 0.68, b = 0.2, a = 0.95 }
-    local life = ttl or 240
+    local c0 = color or { r = 0.95, g = 0.68, b = 0.2, a = 0.9 }
+    local a = c0.a or 0.9
+    local col = { r = (c0.r or 0.95) * a, g = (c0.g or 0.68) * a, b = (c0.b or 0.2) * a, a = a }
+    local life = ttl or 210
     for _, pl in pairs(game.connected_players) do
       if not force or pl.force == force then
         local target = pl.character and { entity = pl.character, offset = { 0, -2.6 } } or { pl.position.x, pl.position.y - 2.6 }
@@ -377,7 +389,7 @@ function MCP.fx_banner(force, label, color, ttl)
           surface = pl.surface,
           target = target,
           color = col,
-          scale = 1.45,
+          scale = 1.35,
           alignment = "center",
           players = { pl },
           time_to_live = life,
