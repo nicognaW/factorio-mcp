@@ -1161,6 +1161,16 @@ pub async fn dispatch(
                 let mut stop_args = Map::new();
                 stop_args.insert("action".into(), json!("mine_stop"));
                 stop_args.insert("agent_id".into(), json!(agent_id));
+                stop_args.insert("single_entity".into(), json!(single_entity));
+                if let Some(un) = target_unit_number {
+                    stop_args.insert("unit_number".into(), json!(un));
+                }
+                if let Some(x) = tx {
+                    stop_args.insert("x".into(), json!(x));
+                }
+                if let Some(y) = ty {
+                    stop_args.insert("y".into(), json!(y));
+                }
                 if let Some(ref tn) = target_name {
                     stop_args.insert("target_name".into(), json!(tn));
                     stop_args.insert("gained".into(), json!(gained_est));
@@ -1178,16 +1188,29 @@ pub async fn dispatch(
                         }
                     }
                 }
-                json!({
+                let total_gained = sum_inventory_counts(&final_inv) - before_total;
+                let target_removed = stopped.get("target_removed").and_then(Value::as_bool);
+                let mut out = json!({
                     "ok": true,
                     "target": target_name,
                     "target_unit_number": target_unit_number,
                     "single_entity": single_entity,
+                    "target_removed": target_removed,
                     "gained": delta,
-                    "total_gained": sum_inventory_counts(&final_inv) - before_total,
+                    "total_gained": total_gained,
                     "position": stopped.get("position"),
                     "inventory": final_inv,
-                })
+                });
+                if target_removed == Some(true)
+                    && total_gained == 0
+                    && let Some(obj) = out.as_object_mut()
+                {
+                    obj.insert(
+                        "note".into(),
+                        json!("Target entity was removed (yielded 0 items, e.g. crash-site wreck or remnant)."),
+                    );
+                }
+                out
             }
         }
         "ai_wait" => {
@@ -1646,6 +1669,34 @@ pub async fn dispatch(
                             "note": "No damaged own-force entities found in radius.",
                         })));
                     }
+                    // Fail fast before walking if AI Engineer has 0 repair packs (and surface recipe_locked/required_tech!)
+                    if plan.get("repair_packs").and_then(Value::as_u64).unwrap_or(0) == 0 {
+                        let mut early = json!({
+                            "ok": false,
+                            "mode": "area",
+                            "reason": "missing_repair_pack",
+                            "repaired_count": 0,
+                            "damaged_in_radius": planned.len(),
+                            "total_hp_repaired": 0.0,
+                            "durability_used": 0.0,
+                            "stops_walked": 0,
+                            "out_of_repair_packs": true,
+                            "repair_packs_remaining": 0,
+                            "repair_durability_remaining": 0,
+                            "results": [],
+                            "agent_position": plan.get("agent_position").cloned().unwrap_or(Value::Null),
+                            "inventory": plan.get("inventory").cloned().unwrap_or(Value::Null),
+                            "hint": plan.get("hint").cloned().unwrap_or_else(|| json!("No repair-pack in AI Engineer backpack; craft repair-pack first.")),
+                        });
+                        if let Some(obj) = early.as_object_mut() {
+                            for k in ["recipe_locked", "required_tech", "prerequisites_met", "missing_prerequisites", "in_crafting_queue", "crafting_queue_index"] {
+                                if let Some(v) = plan.get(k).filter(|v| !v.is_null()) {
+                                    obj.insert(k.into(), v.clone());
+                                }
+                            }
+                        }
+                        return Ok(ToolOutput::Json(early));
+                    }
                     planned
                         .into_iter()
                         .map(|t| {
@@ -1673,6 +1724,7 @@ pub async fn dispatch(
                 let mut dur_rem = Value::Null;
                 let mut last_pos = Value::Null;
                 let mut last_inv = Value::Null;
+                let mut pack_diag_src: Option<Value> = None;
                 let mut remaining_oor: Vec<Value> = Vec::new();
 
                 for _ in 0..16 {
@@ -1693,6 +1745,7 @@ pub async fn dispatch(
                         || res.get("reason").and_then(Value::as_str) == Some("missing_repair_pack")
                     {
                         out_of_packs = true;
+                        pack_diag_src = Some(res.clone());
                     }
                     if let Some(p) = res.get("repair_packs_remaining") {
                         packs_rem = p.clone();
@@ -1768,10 +1821,23 @@ pub async fn dispatch(
                     && let Some(obj) = out.as_object_mut()
                 {
                     obj.insert("reason".into(), json!("missing_repair_pack"));
-                    obj.insert(
-                        "hint".into(),
-                        json!("No repair-pack in AI Engineer backpack; craft repair-pack (2 electronic-circuit + 2 iron-gear-wheel) first."),
-                    );
+                    let mut has_hint = false;
+                    if let Some(ref diag) = pack_diag_src {
+                        for k in ["recipe_locked", "required_tech", "prerequisites_met", "missing_prerequisites", "in_crafting_queue", "crafting_queue_index", "hint"] {
+                            if let Some(v) = diag.get(k).filter(|v| !v.is_null()) {
+                                obj.insert(k.into(), v.clone());
+                                if k == "hint" {
+                                    has_hint = true;
+                                }
+                            }
+                        }
+                    }
+                    if !has_hint {
+                        obj.insert(
+                            "hint".into(),
+                            json!("No repair-pack in AI Engineer backpack; craft repair-pack (2 electronic-circuit + 2 iron-gear-wheel) first."),
+                        );
+                    }
                 }
                 out
             } else {

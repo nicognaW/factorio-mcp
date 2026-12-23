@@ -210,10 +210,58 @@ local function utf8_truncate(s, max_chars)
   return s
 end
 
+local _STAGE_WORD_CN = {
+  turret = "炮塔", turrets = "炮塔",
+  furnace = "熔炉", furnaces = "熔炉", smelter = "冶炼", smelt = "冶炼",
+  inserter = "机械臂", inserters = "机械臂",
+  pole = "电线杆", poles = "电线杆", power = "电站",
+  belt = "传送带", belts = "传送带",
+  splitter = "分流器", splitters = "分流器",
+  underground = "地下带",
+  plate = "金属板", plates = "金属板",
+  iron = "铁", copper = "铜", steel = "钢", coal = "煤", stone = "石", wood = "木材",
+  ammo = "弹药", mag = "弹匣", magazine = "弹匣",
+  boiler = "锅炉", steam = "电站", engine = "蒸汽机", solar = "太阳能",
+  miner = "采矿机", miners = "采矿机", drill = "采矿机", drills = "采矿机",
+  lab = "实验室", labs = "实验室", sci = "科研", science = "科研",
+  mall = "商场", gear = "齿轮", circuit = "电路",
+  feed = "送料", trunk = "主干", bus = "总线",
+  pipe = "管道", pipes = "管道", pump = "水泵",
+  wall = "石墙", walls = "石墙",
+  oil = "石油", refinery = "炼油", chem = "化工",
+  radar = "雷达", repair = "维修",
+  wreck = "残骸", wrecks = "残骸", clear = "清理",
+  boot = "启动", bootstrap = "备料",
+  defense = "防线", def = "防线",
+}
+
+local function humanize_stage_id(tok)
+  local body = tok:match("^[A-Z]%d*[a-z]?_(.+)$")
+  if not body or body == "" then return tok end
+  local parts = {}
+  local seen = {}
+  for w in body:gmatch("[^_]+") do
+    local lw = string.lower(w)
+    if not lw:match("^%d+$") then
+      local cn = _STAGE_WORD_CN[lw]
+      if cn and not seen[cn] then
+        seen[cn] = true
+        parts[#parts + 1] = cn
+      end
+    end
+  end
+  if #parts == 0 then return "阶段施工" end
+  local joined = table.concat(parts, "")
+  if #parts == 1 then return "施工: " .. joined end
+  return joined
+end
+
 local function sanitize_hud_text(raw)
   if type(raw) ~= "string" then return "" end
   local s = raw:gsub("[%c\r\n]+", " "):gsub("[%[%]]", ""):gsub("^%s+", ""):gsub("%s+$", "")
   if s == "" then return "" end
+  -- Humanize leaked daemon stage IDs such as `I6e_turrets`, `E2a_furnaces`, `E2e_plate_belt`, `M_feed_2_trunk`
+  s = s:gsub("%f[%w][A-Z]%d*[a-z]?_[%w_]+%f[%W]", humanize_stage_id)
   s = MCP.localize_cn(s)
   return utf8_truncate(s, 28)
 end
@@ -658,17 +706,31 @@ local function set_hud(rec, opts)
   if not rec or not rec.entity or not rec.entity.valid then return nil end
   local hud = ensure_hud_state(rec)
   local now = game.tick
+  local is_action_call = (opts.auto_text ~= nil) or (opts.action_scoped == true)
   if opts.clear == true then
     hud.text = ""
     hud.text_expire_tick = 0
+    hud.text_is_action = false
   end
   if opts.text ~= nil then
     local clean = sanitize_hud_text(opts.text)
     if clean ~= "" then
       hud.text = clean
-      local ttl = math.max(5, math.min(300, tonumber(opts.ttl_secs) or 90))
-      hud.text_expire_tick = now + math.floor(ttl * 60)
+      if is_action_call then
+        hud.text_is_action = true
+        local ttl = math.max(4, math.min(60, (tonumber(opts.hold_secs) or 3) + 2))
+        hud.text_expire_tick = now + math.floor(ttl * 60)
+      else
+        hud.text_is_action = false
+        local ttl = math.max(5, math.min(300, tonumber(opts.ttl_secs) or 90))
+        hud.text_expire_tick = now + math.floor(ttl * 60)
+      end
     end
+  elseif hud.text_is_action and (is_action_call or opts.clear_action_text == true or ((opts.state == "thinking" or opts.state == "idle") and opts.clear_icon == true)) then
+    -- Clear previous action-scoped caption when that action finishes or a new action begins without an explicit `hud` param
+    hud.text = ""
+    hud.text_expire_tick = 0
+    hud.text_is_action = false
   end
   if opts.auto_text ~= nil then
     hud.auto_text = sanitize_hud_text(opts.auto_text)
@@ -804,6 +866,55 @@ local function is_single_building(e, c)
     return t ~= "resource" and t ~= "tree" and t ~= "simple-entity"
   end
   return false
+end
+
+local function is_zero_yield_entity(e)
+  if not e or not e.valid then return false end
+  if e.type == "resource" then return false end
+  local zero = false
+  pcall(function()
+    local mp = e.prototype and e.prototype.mineable_properties
+    if mp and mp.minable then
+      local prods = mp.products
+      if not prods or #prods == 0 then
+        zero = true
+      end
+    end
+  end)
+  return zero
+end
+
+-- Fair-play tech-tree lookup: find which technology unlocks a locked recipe on the player's own force.
+local function find_unlock_tech(force, recipe_name)
+  if not force or type(recipe_name) ~= "string" or recipe_name == "" then return nil end
+  local found = nil
+  pcall(function()
+    for tname, tech in pairs(force.technologies or {}) do
+      local proto = tech.prototype
+      local effs = proto and proto.effects
+      if effs then
+        for _, ef in pairs(effs) do
+          if ef.type == "unlock-recipe" and ef.recipe == recipe_name then
+            local missing_pre = {}
+            for pname, pre in pairs(tech.prerequisites or {}) do
+              if not pre.researched then
+                missing_pre[#missing_pre + 1] = pname
+              end
+            end
+            table.sort(missing_pre)
+            found = {
+              tech = tname,
+              researched = tech.researched == true,
+              prerequisites_met = (#missing_pre == 0),
+              missing_prerequisites = (#missing_pre > 0) and MCP.arr(missing_pre) or nil,
+            }
+            return
+          end
+        end
+      end
+    end
+  end)
+  return found
 end
 
 local function find_entity_by_unit_number(s, c, un)
@@ -986,6 +1097,16 @@ local function find_mine_target(s, c, tx, ty, req_name, exact_radius)
   return best
 end
 
+local function find_exact_entity(s, c, un, tx, ty, req_name)
+  if un ~= nil then
+    return find_entity_by_unit_number(s, c, un)
+  end
+  if tx ~= nil and ty ~= nil then
+    return find_mine_target(s, c, tx, ty, req_name, 0.35)
+  end
+  return nil
+end
+
 -- ==================== NATIVE FACTORIO PATHFINDER + 60-HZ WAYPOINT PILOT + LIVE HUD + BG JOBS ====================
 __factorio_mcp_tick_fn = function(ev)
   local agents = storage and storage.__factorio_mcp_agents
@@ -1010,6 +1131,11 @@ __factorio_mcp_tick_fn = function(ev)
             rec.hud.auto_text = ""
             rec.hud.busy_until_tick = 0
             rec.hud.icon = nil
+            if rec.hud.text_is_action then
+              rec.hud.text = ""
+              rec.hud.text_expire_tick = 0
+              rec.hud.text_is_action = false
+            end
           end
           update_hud_render(rec, ev.tick)
         end
@@ -1038,6 +1164,11 @@ __factorio_mcp_tick_fn = function(ev)
               rec.hud.auto_text = ""
               rec.hud.busy_until_tick = 0
               rec.hud.icon = nil
+              if rec.hud.text_is_action then
+                rec.hud.text = ""
+                rec.hud.text_expire_tick = 0
+                rec.hud.text_is_action = false
+              end
             end
             update_hud_render(rec, ev.tick)
           else
@@ -1137,11 +1268,9 @@ __factorio_mcp_tick_fn = function(ev)
               if not still_mining then
                 local picked = nil
                 if mjob.single_entity then
-                  if mjob.target_unit_number then
-                    picked = find_entity_by_unit_number(c.surface, c, mjob.target_unit_number)
-                  end
+                  picked = find_exact_entity(c.surface, c, mjob.target_unit_number, mjob.tx, mjob.ty, mjob.target_name)
                   if not picked then
-                    -- Target building was mined: stop immediately without touching neighbors!
+                    -- Target entity was mined: stop immediately without touching neighbors!
                     c.mining_state = { mining = false }
                     mjob.active = false
                     mjob.completed = true
@@ -1710,7 +1839,7 @@ if action == "walk_start" then
     c.walking_state = { walking = false }
     clear_path_fx(rec)
     if storage.__factorio_mcp_walks then storage.__factorio_mcp_walks[agent_id] = nil end
-    set_hud(rec, { state = "thinking", text = args.hud, clear_icon = true })
+    set_hud(rec, { state = "thinking", text = args.hud, action_scoped = true, hold_secs = 2.0, clear_icon = true })
     return { arrived = true, position = MCP.P(p), distance = MCP.round(dist, 2), hud = hud_snapshot(rec) }
   end
 
@@ -2002,7 +2131,7 @@ if action == "mine_bg" then
       reach_distance = MCP.round(rd, 2),
     }
   end
-  local single_entity = (args.unit_number ~= nil) or exact or (is_single_building(target, c) and args._count_explicit ~= true)
+  local single_entity = (args.unit_number ~= nil) or exact or ((is_single_building(target, c) or is_zero_yield_entity(target)) and args._count_explicit ~= true)
   local target_count = single_entity and 1 or math.max(1, math.min(50, math.floor(tonumber(args.count) or 5)))
   local max_ticks = math.max(120, math.floor((tonumber(args.timeout_secs) or 25) * 60))
   storage.__factorio_mcp_mines = storage.__factorio_mcp_mines or {}
@@ -2109,7 +2238,7 @@ if action == "mine_start" then
       reach_distance = MCP.round(rd, 2),
     }
   end
-  local single_entity = (args.unit_number ~= nil) or exact or (is_single_building(target, c) and args._count_explicit ~= true)
+  local single_entity = (args.unit_number ~= nil) or exact or ((is_single_building(target, c) or is_zero_yield_entity(target)) and args._count_explicit ~= true)
   c.walking_state = { walking = false }
   clear_path_fx(rec)
   c.selected = target
@@ -2144,9 +2273,10 @@ if action == "mine_poll" then
   pcall(function() still_mining = c.mining_state.mining end)
   if args.single_entity == true then
     local un = tonumber(args.unit_number)
-    local same = un and find_entity_by_unit_number(c.surface, c, un) or nil
+    local tx, ty = tonumber(args.x), tonumber(args.y)
+    local same = find_exact_entity(c.surface, c, un, tx, ty, args.target_name)
     if not same or not same.valid then
-      -- Target building has been mined! Stop immediately so we never touch neighboring belts/buildings.
+      -- Target entity has been mined! Stop immediately so we never touch neighboring belts/buildings.
       c.mining_state = { mining = false }
       still_mining = false
       single_done = true
@@ -2181,8 +2311,19 @@ if action == "mine_stop" then
   if type(args.target_name) == "string" and tonumber(args.gained) and tonumber(args.gained) > 0 then
     record_fair_play_trigger(c, "mine", args.target_name, tonumber(args.gained), args._stream_fx == true)
   end
+  local target_removed = nil
+  if args.single_entity == true or args.unit_number ~= nil or (args.x ~= nil and args.y ~= nil) then
+    local still = find_exact_entity(c.surface, c, tonumber(args.unit_number), tonumber(args.x), tonumber(args.y), args.target_name)
+    target_removed = (still == nil)
+  end
   set_hud(rec, { state = "thinking", clear_icon = true })
-  return { ok = true, position = MCP.P(c.position), inventory = inv_snapshot(c), active_jobs = active_jobs_snapshot(agent_id, c) }
+  return {
+    ok = true,
+    target_removed = target_removed,
+    position = MCP.P(c.position),
+    inventory = inv_snapshot(c),
+    active_jobs = active_jobs_snapshot(agent_id, c),
+  }
 end
 
 -- ==================== CRAFT ====================
@@ -2194,7 +2335,21 @@ if action == "craft" then
   if type(recipe) ~= "string" or recipe == "" then MCP.err("recipe name is required") end
   local fr = c.force.recipes[recipe]
   if not fr then return { ok = false, reason = "unknown_recipe", recipe = recipe } end
-  if not fr.enabled then return { ok = false, reason = "recipe_locked", recipe = recipe } end
+  if not fr.enabled then
+    local ul = find_unlock_tech(c.force, recipe)
+    local hint = (ul and ul.tech)
+      and string.format("Recipe '%s' is locked; research technology '%s' first (ai_research(technology='%s')).", recipe, ul.tech, ul.tech)
+      or string.format("Recipe '%s' is not yet unlocked on your force.", recipe)
+    return {
+      ok = false,
+      reason = "recipe_locked",
+      recipe = recipe,
+      required_tech = ul and ul.tech or nil,
+      prerequisites_met = ul and ul.prerequisites_met or nil,
+      missing_prerequisites = ul and ul.missing_prerequisites or nil,
+      hint = hint,
+    }
+  end
   local crafted = 0
   local ok_c, err_c = pcall(function()
     crafted = c.begin_crafting({ count = count, recipe = recipe })
@@ -4237,6 +4392,31 @@ local function find_repair_target(s, force, cpos, un, x, y, req_name)
   return best_dmg or best_any
 end
 
+local function missing_repair_pack_info(c)
+  local cq = find_crafting_queue_match(c, "repair-pack")
+  local rp = c.force and c.force.recipes and c.force.recipes["repair-pack"]
+  local recipe_locked = (rp ~= nil and rp.enabled == false)
+  local ul = recipe_locked and find_unlock_tech(c.force, "repair-pack") or nil
+  local hint
+  if cq then
+    hint = string.format("repair-pack is queued for hand-crafting (slot #%d); wait with ai_wait(until=['craft']) before repairing.", cq.index)
+  elseif recipe_locked then
+    local tname = (ul and ul.tech) or "repair-pack"
+    hint = string.format("No repair-pack in backpack AND recipe 'repair-pack' is still locked in Factorio 2.x; research technology '%s' first (ai_research(technology='%s')) before crafting repair packs.", tname, tname)
+  else
+    hint = "No repair-pack in AI Engineer backpack; craft repair-pack (2 electronic-circuit + 2 iron-gear-wheel) or obtain one first."
+  end
+  return {
+    recipe_locked = recipe_locked or nil,
+    required_tech = ul and ul.tech or nil,
+    prerequisites_met = ul and ul.prerequisites_met or nil,
+    missing_prerequisites = ul and ul.missing_prerequisites or nil,
+    in_crafting_queue = cq ~= nil or nil,
+    crafting_queue_index = cq and cq.index or nil,
+    hint = hint,
+  }
+end
+
 if action == "repair_plan" then
   local rec, c = require_agent()
   local s = c.surface
@@ -4292,13 +4472,22 @@ if action == "repair_plan" then
     cur_x, cur_y = cands[best_i].x, cands[best_i].y
   end
   local packs, dur = count_repair_tools(c.get_main_inventory())
+  local pack_diag = (packs <= 0 or dur <= 0) and missing_repair_pack_info(c) or nil
   return {
     ok = true,
     count = #ordered,
     targets = MCP.arr(ordered),
     repair_packs = packs,
     repair_durability = dur,
+    recipe_locked = pack_diag and pack_diag.recipe_locked or nil,
+    required_tech = pack_diag and pack_diag.required_tech or nil,
+    prerequisites_met = pack_diag and pack_diag.prerequisites_met or nil,
+    missing_prerequisites = pack_diag and pack_diag.missing_prerequisites or nil,
+    in_crafting_queue = pack_diag and pack_diag.in_crafting_queue or nil,
+    crafting_queue_index = pack_diag and pack_diag.crafting_queue_index or nil,
+    hint = pack_diag and pack_diag.hint or nil,
     agent_position = MCP.P(c.position),
+    inventory = (packs <= 0 or dur <= 0) and inv_snapshot(c) or nil,
   }
 end
 
@@ -4338,6 +4527,23 @@ if action == "repair" then
     return { ok = false, reason = "not_repairable", name = target.name }
   end
 
+  local ainv = c.get_main_inventory()
+  local packs_before, dur_before = count_repair_tools(ainv)
+  if packs_before <= 0 or dur_before <= 0 then
+    local info = missing_repair_pack_info(c)
+    return {
+      ok = false,
+      reason = "missing_repair_pack",
+      recipe_locked = info.recipe_locked,
+      required_tech = info.required_tech,
+      prerequisites_met = info.prerequisites_met,
+      missing_prerequisites = info.missing_prerequisites,
+      in_crafting_queue = info.in_crafting_queue,
+      crafting_queue_index = info.crafting_queue_index,
+      hint = info.hint,
+    }
+  end
+
   local rd = 10
   pcall(function() rd = c.reach_distance end)
   local ent_rad = 0.5
@@ -4358,21 +4564,6 @@ if action == "repair" then
       agent_position = MCP.P(c.position),
       distance = MCP.round(dist, 2),
       reach_distance = MCP.round(rd, 2),
-    }
-  end
-
-  local ainv = c.get_main_inventory()
-  local packs_before, dur_before = count_repair_tools(ainv)
-  if packs_before <= 0 or dur_before <= 0 then
-    local cq = find_crafting_queue_match(c, "repair-pack")
-    return {
-      ok = false,
-      reason = "missing_repair_pack",
-      in_crafting_queue = cq ~= nil or nil,
-      crafting_queue_index = cq and cq.index or nil,
-      hint = cq
-        and string.format("repair-pack is queued for hand-crafting (slot #%d); wait with ai_wait(until=['craft']) before repairing.", cq.index)
-        or "No repair-pack in AI Engineer backpack; craft repair-pack (2 electronic-circuit + 2 iron-gear-wheel) or obtain one first.",
     }
   end
 
@@ -4427,6 +4618,32 @@ if action == "repair_batch" then
   pcall(function() rd = c.reach_distance end)
   local list = args.targets
   if type(list) ~= "table" or #list == 0 then MCP.err("repair_batch requires targets array") end
+
+  local packs_before, dur_before = count_repair_tools(ainv)
+  if packs_before <= 0 or dur_before <= 0 then
+    local info = missing_repair_pack_info(c)
+    return {
+      ok = false,
+      reason = "missing_repair_pack",
+      recipe_locked = info.recipe_locked,
+      required_tech = info.required_tech,
+      prerequisites_met = info.prerequisites_met,
+      missing_prerequisites = info.missing_prerequisites,
+      in_crafting_queue = info.in_crafting_queue,
+      crafting_queue_index = info.crafting_queue_index,
+      hint = info.hint,
+      repaired_count = 0,
+      total_hp_repaired = 0,
+      durability_used = 0,
+      out_of_repair_packs = true,
+      repair_packs_remaining = 0,
+      repair_durability_remaining = 0,
+      results = MCP.arr({}),
+      out_of_reach = MCP.arr({}),
+      agent_position = MCP.P(c.position),
+      inventory = inv_snapshot(c),
+    }
+  end
 
   local done_list, out_of_reach_list, missing_list, fx_targets = {}, {}, {}, {}
   local total_hp = 0

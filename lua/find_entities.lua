@@ -5,21 +5,24 @@ local fair = args._fair_play == true
 local filter = {}
 local area = MCP.area(args, nil)
 if area then filter.area = area end
-if args.name then
-  if type(args.name) == "string" and not prototypes.entity[args.name] and not args.type then
+local has_name = args.name ~= nil and args.name ~= ""
+local has_type = args.type ~= nil and args.type ~= ""
+local has_ghost = args.ghost_name ~= nil and args.ghost_name ~= ""
+if has_name then
+  if type(args.name) == "string" and not prototypes.entity[args.name] and not has_type then
     -- Agents frequently pass entity type (e.g. name="tree" or "furnace") instead of prototype name
     filter.type = args.name
   else
     filter.name = args.name
   end
 end
-if args.type then filter.type = args.type end
+if has_type then filter.type = args.type end
 
 local query_enemy = false
 local query_neutral = false
-if args.force ~= nil then
+if args.force ~= nil and args.force ~= "" then
   local function resolve_one(fname)
-    if type(fname) ~= "string" then return nil end
+    if type(fname) ~= "string" or fname == "" then return nil end
     local f = game.forces[fname]
     if not f then MCP.err("unknown force: " .. fname) end
     if fair then
@@ -48,8 +51,8 @@ if args.force ~= nil then
   end
 end
 
-if args.ghost_name then filter.ghost_name = args.ghost_name end
-if args.exclude_resources ~= false and not args.type and not args.name and not args.ghost_name then
+if has_ghost then filter.ghost_name = args.ghost_name end
+if args.exclude_resources ~= false and not has_type and not has_name and not has_ghost then
   -- build a positive type list instead of filter.invert = true (invert negates
   -- force AND type together, which would return neutral trees/ores/enemies!)
   local exclude = {

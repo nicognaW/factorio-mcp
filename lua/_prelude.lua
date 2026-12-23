@@ -723,8 +723,10 @@ function MCP.fx_banner(force, label, color, ttl)
       if not force or pl.force == force then
         if store then _fx_destroy_list(store[pl.index]) end
         local objs = {}
-        -- Place well above the AI Engineer nametag (-2.85..-3.55) & adjacent building labels,
-        -- and anchor to pl.character or /follow-ai's pl.centered_on so it glides smoothly with camera!
+        -- Place high above the central work area & AI Engineer nametag (-2.85..-3.55) so it avoids
+        -- covering nearby machines, anchored to pl.character or /follow-ai's pl.centered_on.
+        local banner_y = -9.2
+        local banner_scale = 1.06
         local anchor_ent = pl.character
         if not anchor_ent then
           pcall(function()
@@ -732,22 +734,22 @@ function MCP.fx_banner(force, label, color, ttl)
           end)
         end
         local target = anchor_ent
-          and { entity = anchor_ent, offset = { 0, -6.2 } }
-          or { pl.position.x, pl.position.y - 6.2 }
+          and { entity = anchor_ent, offset = { 0, banner_y } }
+          or { pl.position.x, pl.position.y + banner_y }
         -- High-contrast 4-way dark outline halo behind banner text so it stays legible over any factory tile
-        local halo = { r = 0, g = 0, b = 0, a = 0.88 }
-        local offs = { { -0.09, -0.07 }, { 0.09, -0.07 }, { -0.09, 0.09 }, { 0.09, 0.09 } }
+        local halo = { r = 0, g = 0, b = 0, a = 0.86 }
+        local offs = { { -0.07, -0.06 }, { 0.07, -0.06 }, { -0.07, 0.07 }, { 0.07, 0.07 } }
         for i = 1, #offs do
           local dx, dy = offs[i][1], offs[i][2]
           local ht = anchor_ent
-            and { entity = anchor_ent, offset = { dx, -6.2 + dy } }
-            or { pl.position.x + dx, pl.position.y - 6.2 + dy }
+            and { entity = anchor_ent, offset = { dx, banner_y + dy } }
+            or { pl.position.x + dx, pl.position.y + banner_y + dy }
           objs[#objs + 1] = rendering.draw_text({
             text = label,
             surface = pl.surface,
             target = ht,
             color = halo,
-            scale = 1.22,
+            scale = banner_scale,
             alignment = "center",
             vertical_alignment = "bottom",
             players = { pl },
@@ -759,7 +761,7 @@ function MCP.fx_banner(force, label, color, ttl)
           surface = pl.surface,
           target = target,
           color = col,
-          scale = 1.22,
+          scale = banner_scale,
           alignment = "center",
           vertical_alignment = "bottom",
           players = { pl },

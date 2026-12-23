@@ -579,7 +579,7 @@ if args._stream_fx then
   else
     banner_txt = string.format("[AI] 体检：运行 %d / 停机 0%s", working, extra_tail)
   end
-  MCP.fx_banner(f, banner_txt, { r = 1.0, g = 0.78, b = 0.22, a = 0.96 }, 240)
+  MCP.fx_banner(f, banner_txt, { r = 1.0, g = 0.78, b = 0.22, a = 0.96 }, 150)
 end
 
 return {

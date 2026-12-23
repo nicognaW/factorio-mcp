@@ -547,11 +547,13 @@ impl FactorioService {
                 "tool '{name}' is hidden in --strict-code-mode: batch physical actions inside a `code_mode` Rhai script (e.g. ai_walk_async, ai_craft_async, ai_mine, ai_place_batch, ai_rotate, ai_configure, ai_repair, ai_sweep, ai_pickup, ai_wait) instead of stepping one tool per turn."
             )));
         }
-        let map = match args {
+        let mut map = match args {
             Value::Object(m) => m,
             Value::Null => Map::new(),
             _ => return Err(Error::Tool("tool arguments must be a JSON object".into())),
         };
+        // Ignore explicit JSON `null` optional arguments (e.g. Python wrappers passing `type=None`).
+        map.retain(|_, v| !v.is_null());
 
         // In-process cache for repeated queries:
         // - 30s TTL for static prototype/recipe lookups (`recipe_info`, `search_prototypes`)

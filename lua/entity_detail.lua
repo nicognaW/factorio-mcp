@@ -53,7 +53,18 @@ else
   end
   e = best or found[1]
 end
-if not e or not e.valid then MCP.err("entity not found") end
+if not e or not e.valid then
+  if args.allow_missing == true then
+    local pos = args.position or (args.x ~= nil and args.y ~= nil and { x = args.x, y = args.y } or nil)
+    return {
+      found = false,
+      unit_number = args.unit_number,
+      name = args.name,
+      position = pos and MCP.P(pos) or nil,
+    }
+  end
+  MCP.err("entity not found")
+end
 if args._fair_play then
   local f = MCP.force(args)
   if not MCP.can_see(e.surface, f, e) then
@@ -61,7 +72,7 @@ if args._fair_play then
   end
 end
 if args._stream_fx then
-  MCP.fx_entity(e.surface, MCP.force(args), e, "[AI] 检查: " .. MCP.cn_name(e.name), { r = 0.35, g = 0.9, b = 1.0, a = 0.96 }, 420)
+  MCP.fx_entity(e.surface, MCP.force(args), e, "[AI] 检查: " .. MCP.cn_name(e.name), { r = 0.35, g = 0.9, b = 1.0, a = 0.96 }, 150)
 end
 local r = { name = e.name, type = e.type, position = MCP.P(e.position), surface = e.surface.name }
 local function try(k, f) local ok, v = pcall(f) if ok and v ~= nil then r[k] = v end end

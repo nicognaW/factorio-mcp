@@ -1918,14 +1918,19 @@ async def test_v078_ai_repair_fair_play_and_safety_guards(tmp_path):
                 f"unexpected repair durability accounting: {rep1}"
             )
 
-            # Area repair via code_mode repairs f2 (+150 HP, 50 dur left)
+            # Area repair via code_mode repairs f2 (+150 HP, 50 dur left; filter by name to ignore ambient server damage)
             cm_rep = await s.call(
                 "code_mode",
                 title="v0.7.8 ai_repair_area test",
-                script='ai_repair_area(16, #{ agent_id: "test_v078" })',
+                script='ai_repair_area(16, #{ agent_id: "test_v078", name: "stone-furnace" })',
             )
             assert cm_rep["ok"] is True and cm_rep["result"]["repaired_count"] >= 1, f"code_mode ai_repair_area failed: {cm_rep}"
-            assert cm_rep["result"]["repair_durability_remaining"] == 50, f"expected 50 dur left: {cm_rep}"
+            assert cm_rep["result"]["repair_durability_remaining"] == 200 - cm_rep["result"]["durability_used"], (
+                f"durability accounting mismatch: {cm_rep}"
+            )
+            assert any(r.get("unit_number") == setup["f2"] and r.get("hp_repaired") == 150 for r in cm_rep["result"]["results"]), (
+                f"f2 not repaired by +150 HP: {cm_rep}"
+            )
 
             # 2) ai_place reports in_crafting_queue when missing item is queued for hand-crafting
             free_cq = json.loads(
@@ -2122,6 +2127,213 @@ async def test_v078_ai_repair_fair_play_and_safety_guards(tmp_path):
                 )
             await s.call("ai_spawn", agent_id="test_v078", dismiss=True)
             await s.call("ai_spawn", agent_id="test_v078_unsafe", dismiss=True)
+
+
+@pytest.mark.anyio
+async def test_v079_repair_locked_hud_cleanup_and_mine_removal(tmp_path):
+    """Live server verification of v0.7.9 fixes:
+    1) ai_craft on a locked recipe returns required_tech & hint,
+    2) ai_repair (single & area) fails fast (stops_walked == 0) with recipe_locked + required_tech when 0 packs & repair-pack locked,
+    3) Action-scoped `hud` text clears after action finishes or is superseded, while raw stage IDs are humanized to Chinese,
+    4) ai_mine(exact=True) on a non-unit_number entity (tree / wreck / rock) completes mining cleanly and returns target_removed=True,
+    5) inspect_entity(..., allow_missing=True) returns {found: False} instead of raising an error on empty coordinates.
+    """
+    from mcp import Client
+
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        s = Session(client)
+        rcon_units: list[int] = []
+        saved_rp_enabled: bool | None = None
+        saved_rp_tech: bool | None = None
+        rock_cleanup_pos: tuple[float, float] | None = None
+        try:
+            sp = await s.call("ai_spawn", agent_id="test_v079", name="测试v079", handover_from_player=False)
+            assert sp.get("spawned") or sp.get("already_existed")
+
+            # 1) Save & temporarily lock `repair-pack` recipe to test Factorio 2.x locked-recipe diagnosis
+            rp_state = json.loads(
+                _raw_rcon_exec(
+                    '/silent-command local f = game.forces["player"] '
+                    'local r = f.recipes["repair-pack"] local t = f.technologies["repair-pack"] '
+                    'local prev_r = r and r.enabled or nil local prev_t = t and t.researched or nil '
+                    'if r then r.enabled = false end '
+                    'if t then t.researched = false end '
+                    'rcon.print(helpers.table_to_json({prev_r=prev_r, prev_t=prev_t, has_r=(r~=nil), has_t=(t~=nil)}))'
+                )
+            )
+            saved_rp_enabled = rp_state.get("prev_r")
+            saved_rp_tech = rp_state.get("prev_t")
+
+            # 1a) ai_craft reports required_tech when recipe is locked
+            if rp_state.get("has_r"):
+                cr_locked = await s.call("ai_craft", agent_id="test_v079", recipe="repair-pack", count=1, wait=False)
+                assert cr_locked.get("ok") is False and cr_locked.get("reason") == "recipe_locked", f"unexpected: {cr_locked}"
+                if rp_state.get("has_t"):
+                    assert cr_locked.get("required_tech") == "repair-pack", f"missing required_tech: {cr_locked}"
+
+            # 2) Spawn a damaged stone-furnace FAR (>16 tiles) from agent; ai_repair (area & single) MUST fail fast without walking!
+            dmg = json.loads(
+                _raw_rcon_exec(
+                    '/silent-command local c = storage.__factorio_mcp_agents["test_v079"].entity '
+                    'local s = c.surface '
+                    'local pos = s.find_non_colliding_position("stone-furnace", {c.position.x + 18, c.position.y}, 24, 1) '
+                    'local e = s.create_entity{name="stone-furnace", position=pos, force="player"} '
+                    'e.health = 80 '
+                    'rcon.print(helpers.table_to_json({u=e.unit_number, x=e.position.x, y=e.position.y, ax=c.position.x, ay=c.position.y}))'
+                )
+            )
+            rcon_units.append(dmg["u"])
+
+            rep_area = await s.call("ai_repair", agent_id="test_v079", radius=32, auto_walk=True)
+            assert rep_area.get("ok") is False and rep_area.get("reason") == "missing_repair_pack", f"unexpected: {rep_area}"
+            assert rep_area.get("stops_walked") == 0, f"ai_repair area wasted walks with 0 packs: {rep_area}"
+            assert rep_area.get("recipe_locked") is True, f"expected recipe_locked in area repair: {rep_area}"
+            if rp_state.get("has_t"):
+                assert rep_area.get("required_tech") == "repair-pack", f"expected required_tech: {rep_area}"
+            # Agent must not have walked toward the far damaged furnace
+            st_after_rep = await s.call("ai_status", agent_id="test_v079")
+            assert abs(st_after_rep["position"]["x"] - dmg["ax"]) < 1.0, f"agent walked despite 0 packs: {st_after_rep}"
+
+            rep_single = await s.call("ai_repair", agent_id="test_v079", unit_number=dmg["u"], auto_walk=True)
+            assert rep_single.get("ok") is False and rep_single.get("reason") == "missing_repair_pack", f"unexpected: {rep_single}"
+            assert rep_single.get("recipe_locked") is True, f"expected recipe_locked in single repair: {rep_single}"
+
+            # 3) Micro-HUD: stage ID humanization + action-scoped HUD cleanup on walk completion
+            h_stage = await s.call("ai_hud", agent_id="test_v079", state="thinking", text="I6e_turrets")
+            assert "I6e_turrets" not in h_stage["hud"]["text"] and "炮塔" in h_stage["hud"]["text"], f"stage ID leaked: {h_stage}"
+            h_stage2 = await s.call("ai_hud", agent_id="test_v079", state="working", text="E2e_plate_belt")
+            assert "E2e_plate_belt" not in h_stage2["hud"]["text"] and "传送带" in h_stage2["hud"]["text"], f"stage ID leaked: {h_stage2}"
+            await s.call("ai_hud", agent_id="test_v079", clear=True)
+
+            # Action-scoped hud passed to ai_walk_to must clear cleanly upon arrival (never linger for 90s!)
+            wk = await s.call(
+                "ai_walk_to",
+                agent_id="test_v079",
+                x=dmg["ax"] + 2.5,
+                y=dmg["ay"],
+                stop_distance=1.2,
+                timeout_secs=8,
+                hud="修理受损设施",
+            )
+            assert wk.get("arrived") is True
+            st_hud = await s.call("ai_status", agent_id="test_v079")
+            assert st_hud["hud"]["text"] == "", f"action-scoped HUD lingered after arrival: {st_hud['hud']}"
+            assert "修理受损设施" not in (st_hud["hud"].get("rendered") or ""), f"stale HUD rendered: {st_hud['hud']}"
+
+            # 4a) Zero-yield crash-site wreck (auto single_entity via is_zero_yield_entity + target_removed=True + clear note)
+            wreck_setup = json.loads(
+                _raw_rcon_exec(
+                    '/silent-command local c = storage.__factorio_mcp_agents["test_v079"].entity '
+                    'local s = c.surface '
+                    'local wname = prototypes.entity["crash-site-spaceship-wreck-small-1"] and "crash-site-spaceship-wreck-small-1" or nil '
+                    'local wout = nil '
+                    'if wname then '
+                    '  local wp = s.find_non_colliding_position(wname, {c.position.x + 2, c.position.y + 2}, 10, 0.5) '
+                    '  local we = s.create_entity{name=wname, position=wp, force="neutral"} '
+                    '  wout = {name=wname, x=we.position.x, y=we.position.y} '
+                    'end '
+                    'local tname = nil '
+                    'for _, cand in ipairs({"tree-01", "tree-02", "big-rock", "huge-rock"}) do '
+                    '  if prototypes.entity[cand] then tname = cand break end '
+                    'end '
+                    'local tp = s.find_non_colliding_position(tname, {c.position.x - 2, c.position.y + 2}, 12, 0.5) '
+                    'local te = s.create_entity{name=tname, position=tp, force="neutral"} '
+                    'rcon.print(helpers.table_to_json({wreck=wout, non_unit={name=tname, x=te.position.x, y=te.position.y, has_unit=(te.unit_number~=nil)}}))'
+                )
+            )
+            nu = wreck_setup["non_unit"]
+            rock_cleanup_pos = (float(nu["x"]), float(nu["y"]))
+            assert nu["has_unit"] is False, f"expected non-unit_number entity for test: {nu}"
+
+            if wreck_setup.get("wreck"):
+                wk_ent = wreck_setup["wreck"]
+                mn_w = await s.call(
+                    "ai_mine",
+                    agent_id="test_v079",
+                    x=wk_ent["x"],
+                    y=wk_ent["y"],
+                    name=wk_ent["name"],
+                    auto_walk=True,
+                    timeout_secs=15,
+                )
+                assert mn_w.get("ok") is True, f"ai_mine wreck failed: {mn_w}"
+                assert mn_w.get("single_entity") is True, f"zero-yield wreck should auto-enable single_entity: {mn_w}"
+                assert mn_w.get("target_removed") is True, f"wreck was not removed: {mn_w}"
+                assert mn_w.get("total_gained") == 0 and "0 items" in (mn_w.get("note") or ""), f"expected zero-loot note: {mn_w}"
+
+            # 4b) ai_mine(exact=True) on an entity WITHOUT unit_number (tree/rock) must NOT abort on first poll
+            mn = await s.call(
+                "ai_mine",
+                agent_id="test_v079",
+                x=nu["x"],
+                y=nu["y"],
+                name=nu["name"],
+                exact=True,
+                auto_walk=True,
+                timeout_secs=15,
+            )
+            assert mn.get("ok") is True, f"ai_mine exact failed: {mn}"
+            assert mn.get("target_removed") is True, f"non-unit_number entity was NOT actually mined/removed: {mn}"
+            assert mn.get("total_gained", 0) >= 1, f"expected mined drop from tree/rock: {mn}"
+
+            # 5) inspect_entity(..., allow_missing=True) cleanly returns found=False on empty coordinates
+            miss = await s.call(
+                "inspect_entity",
+                x=nu["x"],
+                y=nu["y"],
+                name=nu["name"],
+                allow_missing=True,
+            )
+            assert miss.get("found") is False, f"expected found=False for removed entity: {miss}"
+
+            # 6) Explicit JSON null (`None`) and empty-string optional args are gracefully ignored
+            fe_null = await s.call(
+                "find_entities",
+                x=nu["x"],
+                y=nu["y"],
+                radius=12,
+                type=None,
+                name=None,
+                ghost_name=None,
+                force=None,
+                limit=10,
+            )
+            assert "entities" in fe_null, f"find_entities failed with null optional args: {fe_null}"
+            fe_empty = await s.call(
+                "find_entities",
+                x=nu["x"],
+                y=nu["y"],
+                radius=12,
+                type="",
+                name="",
+                ghost_name="",
+                force="",
+                limit=10,
+            )
+            assert "entities" in fe_empty, f"find_entities failed with empty-string optional args: {fe_empty}"
+        finally:
+            restore = ""
+            if saved_rp_enabled is not None:
+                restore += f'if game.forces["player"].recipes["repair-pack"] then game.forces["player"].recipes["repair-pack"].enabled = {"true" if saved_rp_enabled else "false"} end '
+            if saved_rp_tech is not None:
+                restore += f'if game.forces["player"].technologies["repair-pack"] then game.forces["player"].technologies["repair-pack"].researched = {"true" if saved_rp_tech else "false"} end '
+            if rcon_units:
+                id_set = ",".join(f"[{u}]=true" for u in rcon_units)
+                restore += (
+                    f'local kill = {{{id_set}}} '
+                    'for _, e in pairs(game.surfaces[1].find_entities_filtered{force="player"}) '
+                    'do if e.valid and e.unit_number and kill[e.unit_number] then e.destroy() end end '
+                )
+            if rock_cleanup_pos is not None:
+                rx, ry = rock_cleanup_pos
+                restore += (
+                    f'for _, e in pairs(game.surfaces[1].find_entities_filtered{{position={{{rx}, {ry}}}, radius=1.5, force="neutral"}}) '
+                    'do if e.valid then e.destroy() end end '
+                )
+            if restore:
+                _raw_rcon_exec(f"/silent-command {restore}")
+            await s.call("ai_spawn", agent_id="test_v079", dismiss=True)
+
 
 
 

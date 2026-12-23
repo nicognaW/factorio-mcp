@@ -145,6 +145,7 @@ pub fn specs() -> Vec<ToolSpec> {
                     "y": { "type": "number", "description": "entity y coordinate (pair with x)" },
                     "position": { "type": "object", "description": "alternative to x, y: {x, y}" },
                     "name": { "type": "string", "description": "prototype name to disambiguate at a position" },
+                    "allow_missing": { "type": "boolean", "default": false, "description": "when true, return {found: false} instead of raising an error if no entity exists at the requested coordinates/unit_number" },
                     "surface": surface_prop()
                 }),
                 &[],
