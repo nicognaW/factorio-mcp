@@ -1353,10 +1353,73 @@ if action == "path_poll" then
   if not st.done then return { done = false } end
   tbl[req_id] = nil
   local wps = st.waypoints or {}
+  local sx, sy = c.position.x, c.position.y
+  local last_wp = wps[#wps]
+  local tx = tonumber(args.x) or (last_wp and last_wp.x) or sx
+  local ty = tonumber(args.y) or (last_wp and last_wp.y) or sy
+  local straight_dist = math.sqrt((tx - sx)^2 + (ty - sy)^2)
+  local path_len = 0
+  local farthest_wp = nil
+  local max_excursion = -1
+  local px, py = sx, sy
+  local mx, my = (sx + tx) * 0.5, (sy + ty) * 0.5
+  for _, wp in ipairs(wps) do
+    local dx, dy = wp.x - px, wp.y - py
+    path_len = path_len + math.sqrt(dx * dx + dy * dy)
+    px, py = wp.x, wp.y
+    local exc = math.sqrt((wp.x - mx)^2 + (wp.y - my)^2)
+    if exc > max_excursion then
+      max_excursion = exc
+      farthest_wp = wp
+    end
+  end
+  local enemy_warn = nil
+  pcall(function()
+    if #wps > 0 then
+      local minx, maxx, miny, maxy = sx, sx, sy, sy
+      for _, wp in ipairs(wps) do
+        if wp.x < minx then minx = wp.x end
+        if wp.x > maxx then maxx = wp.x end
+        if wp.y < miny then miny = wp.y end
+        if wp.y > maxy then maxy = wp.y end
+      end
+      local enemies = c.surface.find_entities_filtered({
+        area = { { minx - 50, miny - 50 }, { maxx + 50, maxy + 50 } },
+        force = "enemy",
+        type = { "unit-spawner", "turret" },
+      })
+      local best_d = 45.0
+      for _, en in ipairs(enemies) do
+        if en.valid and MCP.is_charted(c.surface, c.force, en.position.x, en.position.y) then
+          local ex, ey = en.position.x, en.position.y
+          local ds = math.sqrt((ex - sx)^2 + (ey - sy)^2)
+          local dg = math.sqrt((ex - tx)^2 + (ey - ty)^2)
+          if ds > 50.0 and dg > 50.0 then
+            for _, wp in ipairs(wps) do
+              local dw = math.sqrt((ex - wp.x)^2 + (ey - wp.y)^2)
+              if dw < best_d then
+                best_d = dw
+                enemy_warn = {
+                  name = en.name,
+                  position = MCP.P(en.position),
+                  min_distance = MCP.round(dw, 1),
+                  waypoint = { x = wp.x, y = wp.y },
+                }
+              end
+            end
+          end
+        end
+      end
+    end
+  end)
   return {
     done = true,
     found = st.found == true,
     try_again_later = st.try_again_later == true,
+    straight_distance = MCP.round(straight_dist, 2),
+    path_length = MCP.round(path_len, 2),
+    farthest_waypoint = farthest_wp,
+    enemy_warning = enemy_warn,
     waypoints = MCP.arr(wps),
   }
 end
@@ -2177,6 +2240,10 @@ if action == "place" then
         minable_blocker = b
       end
     end
+    local tile_diag = MCP.diagnose_placement_failure(surface, force, proto, x, y, dir, blocked_by, true)
+    if not near_free and tile_diag and tile_diag.valid_shore_candidates and type(tile_diag.valid_shore_candidates) == "table" and tile_diag.valid_shore_candidates[1] then
+      near_free = tile_diag.valid_shore_candidates[1].position
+    end
     local place_hint = nil
     if mine_failed then
       place_hint = "Existing entity could not be mined (backpack full?); use ai_configure to change chest bar, recipe, filters, or splitter priority in-place without mining."
@@ -2184,15 +2251,20 @@ if action == "place" then
       place_hint = "Same-name entity already exists here; use ai_configure to change chest bar, recipe, filters, or splitter priority in-place without mining, or ai_rotate to turn it."
     elseif minable_blocker then
       place_hint = "Blocked by own-force minable entity (" .. tostring(minable_blocker.name) .. "); pass replace_existing=true or remove it with ai_mine(unit_number=" .. tostring(minable_blocker.unit_number or "") .. ")."
+    elseif tile_diag and tile_diag.hint then
+      place_hint = tile_diag.hint
     end
     return {
       ok = false,
       reason = "placement_blocked",
+      failure_detail = tile_diag and tile_diag.failure_detail or nil,
+      tile = tile_diag and tile_diag.tile or nil,
       name = name,
       position = { x = x, y = y },
       blocked_by = (#blocked_by > 0) and MCP.arr(blocked_by) or nil,
       blocked_by_self = only_self or nil,
       sidestep_position = sidestep_pos,
+      valid_shore_candidates = tile_diag and tile_diag.valid_shore_candidates or nil,
       nearest_free_position = near_free,
       replaced = (#replaced_list > 0) and MCP.arr(replaced_list) or nil,
       mine_failed = mine_failed or nil,
@@ -2282,6 +2354,22 @@ if action == "place" then
     end)
   elseif created.type == "loader" or created.type == "loader-1x1" then
     pcall(function() ent_out.loader_type = created.loader_type end)
+  elseif created.type == "inserter" then
+    pcall(function()
+      local ins_info = MCP.inspect_inserter_targets(surface, force, created)
+      if ins_info then
+        ent_out.pickup_position = ins_info.pickup_position
+        ent_out.drop_position = ins_info.drop_position
+        ent_out.pickup_target = ins_info.pickup_target
+        ent_out.drop_target = ins_info.drop_target
+        if ins_info.issue then
+          ent_out.inserter_warning = ins_info.issue
+          if ins_info.nearby_unreached_pickup then
+            ent_out.nearby_unreached_pickup = ins_info.nearby_unreached_pickup
+          end
+        end
+      end
+    end)
   end
   pcall(function()
     local function grid_has_power_source(pole_ent, net_id)
@@ -3126,11 +3214,49 @@ local function do_single_transfer(c, ainv, target, spec)
     end
   end
 
+  -- Fair-play inserter hand clearing: take held_stack directly into AI backpack within reach (100% item conservation)
+  if target.type == "inserter" and (spec.take_all == true or item_filter or type(spec.take) == "table") then
+    pcall(function()
+      local hs = target.held_stack
+      if hs and hs.valid_for_read then
+        local hname = hs.name
+        local hcount = hs.count or 1
+        local hqual = (hs.quality and hs.quality.name) or "normal"
+        local want_n = 0
+        if spec.take_all == true or (item_filter and item_filter[hname]) then
+          want_n = hcount
+        elseif type(spec.take) == "table" and spec.take[hname] ~= nil then
+          want_n = math.min(hcount, math.max(0, math.floor(tonumber(spec.take[hname]) or 0)))
+        end
+        if want_n > 0 then
+          local ins = ainv.insert({ name = hname, count = want_n, quality = hqual })
+          if ins > 0 then
+            if ins >= hcount then
+              hs.clear()
+            else
+              hs.count = hcount - ins
+            end
+            take_done[hname] = (take_done[hname] or 0) + ins
+          end
+          if ins < want_n then backpack_full = true end
+        end
+      end
+    end)
+  end
+
   local remaining = {}
   for _, tinv in ipairs(out_invs) do
     for _, it in pairs(tinv.get_contents()) do
       remaining[it.name] = (remaining[it.name] or 0) + it.count
     end
+  end
+  if target.type == "inserter" then
+    pcall(function()
+      local hs = target.held_stack
+      if hs and hs.valid_for_read then
+        remaining[hs.name] = (remaining[hs.name] or 0) + (hs.count or 1)
+      end
+    end)
   end
   return put_done, take_done, remaining, backpack_full
 end
@@ -3301,7 +3427,7 @@ if action == "transfer_batch" then
   if args._stream_fx and #fx_targets > 0 then
     local col = { r = 0.35, g = 0.9, b = 1.0, a = 0.92 }
     if #fx_targets == 1 then
-      MCP.fx_entity(s, c.force, fx_targets[1], "[AI] 装卸物料", col, 240)
+      MCP.fx_entity(s, c.force, fx_targets[1], "[AI] 装卸物料", col, 120)
     else
       local minx, miny, maxx, maxy = nil, nil, nil, nil
       for i = 1, #fx_targets do
@@ -3410,7 +3536,7 @@ if action == "transfer" then
     hold_secs = 2.0,
   })
   if args._stream_fx then
-    MCP.fx_entity(s, c.force, target, "[AI] 装卸物料", { r = 0.35, g = 0.9, b = 1.0, a = 0.95 }, 240)
+    MCP.fx_entity(s, c.force, target, "[AI] 装卸物料", { r = 0.35, g = 0.9, b = 1.0, a = 0.95 }, 120)
   end
   return {
     ok = true,

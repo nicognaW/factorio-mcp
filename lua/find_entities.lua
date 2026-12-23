@@ -116,6 +116,20 @@ for i = 1, n do
         end
       end)
     end
+    if e.type == "inserter" then
+      pcall(function()
+        local hs = e.held_stack
+        if hs and hs.valid_for_read then
+          r.held_stack = { name = hs.name, count = hs.count }
+        end
+      end)
+    end
+    if e.type == "transport-belt" or e.type == "underground-belt" or e.type == "splitter" or e.type == "loader" or e.type == "loader-1x1" then
+      local tl = MCP.read_transport_lines(e)
+      if tl and tl.total_items and next(tl.total_items) then
+        r.belt_items = tl.total_items
+      end
+    end
     r.status = MCP.status_name(e)
     if e.type == "resource" then pcall(function() r.amount = e.amount end) end
     pcall(function() if e.backer_name then r.backer_name = e.backer_name end end)

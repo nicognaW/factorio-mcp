@@ -99,6 +99,24 @@ try("drop_position", function() return MCP.P(e.drop_position) end)
 try("pickup_position", function() return MCP.P(e.pickup_position) end)
 try("drop_target", function() if e.drop_target then return MCP.S(e.drop_target) end end)
 try("pickup_target", function() if e.pickup_target then return MCP.S(e.pickup_target) end end)
+try("held_stack", function()
+  if e.type == "inserter" then
+    local hs = e.held_stack
+    if hs and hs.valid_for_read then
+      local out = { name = hs.name, count = hs.count }
+      if hs.quality and hs.quality.name ~= "normal" then out.quality = hs.quality.name end
+      return out
+    end
+  end
+end)
+try("inserter_jam", function()
+  if e.type == "inserter" then
+    return MCP.inspect_inserter_jam(e)
+  end
+end)
+try("transport_lines", function()
+  return MCP.read_transport_lines(e)
+end)
 try("splitter", function()
   if e.type == "splitter" then
     local sf = e.splitter_filter

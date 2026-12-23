@@ -29,6 +29,8 @@ local working = 0
 local issues_by_status = {}
 local samples_by_status = {}
 local unpowered_by_net = {}
+local contaminated_belts = {}
+local seen_contam_belt = {}
 local fx_stalled = {}
 local fx_x1, fx_y1, fx_x2, fx_y2 = nil, nil, nil, nil
 
@@ -115,6 +117,29 @@ for _, e in pairs(ents) do
           if c and next(c) then out_items = c end
         end
       end)
+      local starved_diag = nil
+      if sname == "item_ingredient_shortage" or sname == "no_ingredients" then
+        starved_diag = MCP.diagnose_starved_machine(s, f, e)
+        if starved_diag and starved_diag.contaminated_belts then
+          for _, cb in ipairs(starved_diag.contaminated_belts) do
+            local key = cb.belt_unit_number or (tostring(cb.belt_position.x) .. "," .. tostring(cb.belt_position.y))
+            if not seen_contam_belt[key] and #contaminated_belts < max_samples then
+              seen_contam_belt[key] = true
+              contaminated_belts[#contaminated_belts + 1] = {
+                machine = e.name,
+                machine_unit_number = e.unit_number,
+                machine_position = MCP.P(e.position),
+                recipe = rec,
+                missing_ingredients = starved_diag.missing_ingredients,
+                belt_name = cb.belt_name,
+                belt_unit_number = cb.belt_unit_number,
+                belt_position = cb.belt_position,
+                unexpected_items = cb.unexpected_items,
+              }
+            end
+          end
+        end
+      end
       arr[#arr + 1] = {
         name = e.name,
         unit_number = e.unit_number,
@@ -124,6 +149,9 @@ for _, e in pairs(ents) do
         output_items = out_items,
         fluids = fluids,
         fluid_diagnosis = fluid_diag,
+        missing_ingredients = starved_diag and starved_diag.missing_ingredients or nil,
+        input_belt_items = starved_diag and starved_diag.input_belt_items or nil,
+        contaminated_belts = starved_diag and starved_diag.contaminated_belts or nil,
       }
     end
   end
@@ -280,6 +308,67 @@ for _, pole in pairs(poles) do
   end
 end
 
+-- 6. Dangling / misaligned inserters & jammed inserters (held_stack rejected by drop_target recipe/lab)
+local dangling_total = 0
+local dangling_missing_pickup = 0
+local dangling_missing_drop = 0
+local dangling_samples = {}
+local jammed_total = 0
+local jammed_samples = {}
+pcall(function()
+  local ins_flt = { force = f, type = "inserter" }
+  if area then ins_flt.area = area end
+  local inserters = s.find_entities_filtered(ins_flt)
+  for _, ins in ipairs(inserters) do
+    local info = MCP.inspect_inserter_targets(s, f, ins)
+    if info and info.issue then
+      dangling_total = dangling_total + 1
+      if info.missing_pickup then dangling_missing_pickup = dangling_missing_pickup + 1 end
+      if info.missing_drop then dangling_missing_drop = dangling_missing_drop + 1 end
+      if #dangling_samples < max_samples then
+        dangling_samples[#dangling_samples + 1] = {
+          unit_number = ins.unit_number,
+          name = ins.name,
+          position = MCP.P(ins.position),
+          direction = MCP.dir(ins.direction),
+          issue = info.issue,
+          pickup_position = info.pickup_position,
+          drop_position = info.drop_position,
+          pickup_target = info.pickup_target,
+          drop_target = info.drop_target,
+          nearby_unreached_pickup = info.nearby_unreached_pickup,
+        }
+      end
+      if args._stream_fx and #fx_stalled < 128 then
+        local p = ins.position
+        fx_stalled[#fx_stalled + 1] = { e = ins, status = "dangling_inserter", cn = "悬空机械臂", x = p.x, y = p.y }
+      end
+    end
+    local jam = MCP.inspect_inserter_jam(ins)
+    if jam then
+      jammed_total = jammed_total + 1
+      if #jammed_samples < max_samples then
+        jammed_samples[#jammed_samples + 1] = {
+          unit_number = ins.unit_number,
+          name = ins.name,
+          position = MCP.P(ins.position),
+          held_item = jam.held_item,
+          held_count = jam.held_count,
+          drop_target = jam.drop_target,
+          drop_target_unit_number = jam.drop_target_unit_number,
+          target_recipe = jam.target_recipe,
+          expected_items = jam.expected_items,
+          hint = jam.hint,
+        }
+      end
+      if args._stream_fx and #fx_stalled < 128 then
+        local p = ins.position
+        fx_stalled[#fx_stalled + 1] = { e = ins, status = "jammed_inserter", cn = "机械臂卡料", x = p.x, y = p.y }
+      end
+    end
+  end
+end)
+
 local status_summary = {}
 for k, count in pairs(issues_by_status) do
   status_summary[#status_summary + 1] = {
@@ -300,6 +389,8 @@ if args._stream_fx then
     low_power = 95,
     no_input_fluid = 90,
     fluid_ingredient_shortage = 88,
+    dangling_inserter = 88,
+    jammed_inserter = 88,
     missing_science_packs = 85,
     no_research_in_progress = 80,
     no_fuel = 75,
@@ -382,11 +473,56 @@ if args._stream_fx then
   end
   local stalled_total = total_machines - working
   local banner_txt
+  local extra_tail = ""
+  if dangling_total > 0 then
+    extra_tail = extra_tail .. string.format(" / 悬空臂 %d", dangling_total)
+  end
+  if jammed_total > 0 then
+    extra_tail = extra_tail .. string.format(" / 卡料臂 %d", jammed_total)
+  end
+  if damaged_total > 0 then
+    extra_tail = extra_tail .. string.format(" / 受损 %d", damaged_total)
+  end
   if stalled_total > 0 and #status_summary > 0 then
+    -- Guarantee highest-priority critical outage (power/fluid/science) is never buried in "其它 N"
+    local top_rows = {}
+    local picked = {}
+    local top_k = math.min(#status_summary, 3)
+    for i = 1, top_k do
+      top_rows[#top_rows + 1] = status_summary[i]
+      picked[status_summary[i].status] = true
+    end
+    if #status_summary > 3 then
+      local best_crit = nil
+      local best_prio = 0
+      for i = 4, #status_summary do
+        local row = status_summary[i]
+        local p = STATUS_PRIORITY[row.status] or 0
+        if p >= 80 and p > best_prio then
+          best_prio = p
+          best_crit = row
+        end
+      end
+      if best_crit then
+        -- Replace the lowest-priority slot among top_rows (preferring passive full_output/waiting)
+        local rep_idx = 3
+        local rep_prio = STATUS_PRIORITY[top_rows[3].status] or 50
+        for i = 1, 3 do
+          local p = STATUS_PRIORITY[top_rows[i].status] or 50
+          if p < rep_prio then
+            rep_prio = p
+            rep_idx = i
+          end
+        end
+        if rep_prio < best_prio then
+          top_rows[rep_idx] = best_crit
+        end
+      end
+    end
     local parts = {}
     local shown_sum = 0
-    for i = 1, math.min(#status_summary, 3) do
-      local row = status_summary[i]
+    for i = 1, #top_rows do
+      local row = top_rows[i]
       shown_sum = shown_sum + row.count
       parts[#parts + 1] = (STATUS_CN[row.status] or row.status) .. " " .. tostring(row.count)
     end
@@ -394,12 +530,11 @@ if args._stream_fx then
     if rest > 0 then
       parts[#parts + 1] = "其它 " .. tostring(rest)
     end
-    local tail = (damaged_total > 0) and string.format(" / 受损 %d", damaged_total) or ""
-    banner_txt = string.format("[AI] 体检：运行 %d / 停机 %d（%s）%s", working, stalled_total, table.concat(parts, " · "), tail)
+    banner_txt = string.format("[AI] 体检：运行 %d / 停机 %d（%s）%s", working, stalled_total, table.concat(parts, " · "), extra_tail)
   else
-    banner_txt = string.format("[AI] 体检：运行 %d / 停机 0 / 受损 %d", working, damaged_total)
+    banner_txt = string.format("[AI] 体检：运行 %d / 停机 0 / 受损 %d%s", working, damaged_total, (dangling_total > 0) and string.format(" / 悬空臂 %d", dangling_total) or "")
   end
-  MCP.fx_banner(f, banner_txt, { r = 1.0, g = 0.78, b = 0.22, a = 0.96 }, 300)
+  MCP.fx_banner(f, banner_txt, { r = 1.0, g = 0.78, b = 0.22, a = 0.96 }, 240)
 end
 
 return {
@@ -418,4 +553,18 @@ return {
   },
   stalled_trains = MCP.arr(train_issues),
   power_warnings = MCP.arr(power_warnings),
+  dangling_inserters = {
+    total = dangling_total,
+    missing_pickup = dangling_missing_pickup,
+    missing_drop = dangling_missing_drop,
+    samples = MCP.arr(dangling_samples),
+  },
+  jammed_inserters = {
+    total = jammed_total,
+    samples = MCP.arr(jammed_samples),
+  },
+  contaminated_belts = {
+    total = #contaminated_belts,
+    samples = MCP.arr(contaminated_belts),
+  },
 }

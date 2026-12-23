@@ -116,13 +116,21 @@ if mode == "check" then
           local p = surface.find_non_colliding_position(name, { x, y }, 10, 0.5)
           if p and (not fair or MCP.is_charted(surface, force, p.x, p.y)) then nf = MCP.P(p) end
         end)
+        local tile_diag = MCP.diagnose_placement_failure(surface, force, proto, x, y, dir, blocked_by, fair)
+        if not nf and tile_diag and tile_diag.valid_shore_candidates and type(tile_diag.valid_shore_candidates) == "table" and tile_diag.valid_shore_candidates[1] then
+          nf = tile_diag.valid_shore_candidates[1].position
+        end
         results[#results + 1] = {
           index = idx - 1,
           ok = false,
           reason = "placement_blocked",
+          failure_detail = tile_diag and tile_diag.failure_detail or nil,
+          tile = tile_diag and tile_diag.tile or nil,
           name = name,
           position = { x = x, y = y },
           blocked_by = (#blocked_by > 0) and MCP.arr(blocked_by) or nil,
+          valid_shore_candidates = tile_diag and tile_diag.valid_shore_candidates or nil,
+          hint = tile_diag and tile_diag.hint or nil,
           nearest_free_position = nf,
         }
       end

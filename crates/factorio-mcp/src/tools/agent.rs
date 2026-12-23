@@ -123,6 +123,8 @@ pub fn specs() -> Vec<ToolSpec> {
                     "y": { "type": "number" },
                     "stop_distance": { "type": "number", "default": 1.5, "description": "Arrival threshold in tiles." },
                     "timeout_secs": { "type": "number", "default": 20.0, "description": "Max walk time in seconds (1..60)." },
+                    "max_detour_ratio": { "type": "number", "default": 4.0, "description": "Safety cap rejecting runaway pathfinder detours exceeding max(120, straight_dist * ratio + 60) tiles (0 disables)." },
+                    "avoid_enemy_detour": { "type": "boolean", "default": true, "description": "Reject detours that route within 45 tiles of charted enemy spawners/worms when neither start nor goal is near them." },
                     "wait": { "type": "boolean", "default": true, "description": "Wait for arrival (true) or return immediately while walking in the background at 60Hz (false) for multitasking." },
                     "hud": { "type": "string", "description": "Optional short overhead HUD caption describing next step." },
                     "agent_id": { "type": "string", "default": "ai" }
@@ -329,8 +331,8 @@ pub fn specs() -> Vec<ToolSpec> {
             name: "ai_transfer",
             title: "AI Engineer load/unload/sweep entity items",
             category: ToolCategory::Agent,
-            description: "Transfer real items between the AI Engineer's backpack and friendly machines/furnaces/chests \
-                          within real reach_distance (strictly uses `get_output_inventory()`, NEVER steals fuel from furnaces!). \
+            description: "Transfer real items between the AI Engineer's backpack and friendly machines/furnaces/chests/inserters \
+                          within real reach_distance (strictly uses `get_output_inventory()`, NEVER steals fuel from furnaces! Also supports clearing a jammed inserter's `held_stack` via `take_all=true` or `take={...}`). \
                           Supports 3 fair-play modes:\n\
                           1. Single target (`unit_number` or `x, y`): put fuel/ingredients and/or take outputs.\n\
                           2. Batch sweep (`targets: [...]`, up to 32): sweep multiple machines with minimal walking (covers all machines within 10-tile reach per stop!).\n\
@@ -490,13 +492,54 @@ pub fn specs() -> Vec<ToolSpec> {
     ]
 }
 
+struct NativePath {
+    waypoints: Vec<(f64, f64)>,
+    straight_distance: f64,
+    path_length: f64,
+    farthest_waypoint: Option<Value>,
+    enemy_warning: Option<Value>,
+}
+
+impl NativePath {
+    fn safety_rejection(&self, max_detour_ratio: f64, avoid_enemy_detour: bool) -> Option<Value> {
+        if avoid_enemy_detour && let Some(ref ew) = self.enemy_warning {
+            return Some(json!({
+                "ok": false,
+                "arrived": false,
+                "reason": "unsafe_enemy_detour",
+                "straight_distance": self.straight_distance,
+                "path_length": self.path_length,
+                "enemy_warning": ew,
+                "farthest_waypoint": self.farthest_waypoint,
+                "hint": "Native pathfinder detoured near a charted enemy nest/worm; walk via shorter ~25-tile intermediate waypoints or pass avoid_enemy_detour=false to override.",
+            }));
+        }
+        if max_detour_ratio > 0.0 {
+            let max_allowed = (self.straight_distance * max_detour_ratio + 60.0).max(120.0);
+            if self.path_length > max_allowed {
+                return Some(json!({
+                    "ok": false,
+                    "arrived": false,
+                    "reason": "detour_too_long",
+                    "straight_distance": self.straight_distance,
+                    "path_length": self.path_length,
+                    "max_allowed_length": (max_allowed * 100.0).round() / 100.0,
+                    "farthest_waypoint": self.farthest_waypoint,
+                    "hint": "Native pathfinder planned an excessively long detour; walk via shorter ~25-tile intermediate waypoints around obstacles or pass max_detour_ratio=0 to override.",
+                }));
+            }
+        }
+        None
+    }
+}
+
 async fn request_native_path(
     svc: &FactorioService,
     agent_id: &str,
     tx: f64,
     ty: f64,
     radius: f64,
-) -> Option<Vec<(f64, f64)>> {
+) -> Option<NativePath> {
     let mut req_args = Map::new();
     req_args.insert("action".into(), json!("path_request"));
     req_args.insert("agent_id".into(), json!(agent_id));
@@ -513,6 +556,8 @@ async fn request_native_path(
         poll_args.insert("action".into(), json!("path_poll"));
         poll_args.insert("agent_id".into(), json!(agent_id));
         poll_args.insert("request_id".into(), json!(req_id));
+        poll_args.insert("x".into(), json!(tx));
+        poll_args.insert("y".into(), json!(ty));
         let poll = svc.snip("ai_agent", poll_args, None).await.ok()?;
         if poll.get("done").and_then(Value::as_bool) == Some(true) {
             if poll.get("found").and_then(Value::as_bool) == Some(true) {
@@ -526,7 +571,13 @@ async fn request_native_path(
                     })
                     .unwrap_or_default();
                 if !pts.is_empty() {
-                    return Some(pts);
+                    return Some(NativePath {
+                        waypoints: pts,
+                        straight_distance: poll.get("straight_distance").and_then(Value::as_f64).unwrap_or(0.0),
+                        path_length: poll.get("path_length").and_then(Value::as_f64).unwrap_or(0.0),
+                        farthest_waypoint: poll.get("farthest_waypoint").cloned(),
+                        enemy_warning: poll.get("enemy_warning").filter(|v| !v.is_null()).cloned(),
+                    });
                 }
             }
             return None;
@@ -557,13 +608,32 @@ async fn walk_loop(
     timeout_secs: f64,
     hud_note: Option<&str>,
 ) -> Result<Value> {
+    walk_loop_opts(svc, agent_id, tx, ty, stop_dist, timeout_secs, hud_note, 4.0, true).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn walk_loop_opts(
+    svc: &FactorioService,
+    agent_id: &str,
+    tx: f64,
+    ty: f64,
+    stop_dist: f64,
+    timeout_secs: f64,
+    hud_note: Option<&str>,
+    max_detour_ratio: f64,
+    avoid_enemy_detour: bool,
+) -> Result<Value> {
     let clamped_timeout = timeout_secs.clamp(1.0, 60.0);
     let deadline = Instant::now() + Duration::from_secs_f64(clamped_timeout);
 
     // 1. Ask Factorio's native C++ pathfinder (`surface.request_path`) for collision-free waypoints
-    let mut waypoints = request_native_path(svc, agent_id, tx, ty, stop_dist.max(1.2))
-        .await
-        .unwrap_or_default();
+    let native_path = request_native_path(svc, agent_id, tx, ty, stop_dist.max(1.2)).await;
+    if let Some(ref np) = native_path
+        && let Some(rej) = np.safety_rejection(max_detour_ratio, avoid_enemy_detour)
+    {
+        return Ok(rej);
+    }
+    let mut waypoints = native_path.map(|np| np.waypoints).unwrap_or_default();
     let used_native = !waypoints.is_empty();
     let total_waypoints = waypoints.len();
     if waypoints.is_empty() {
@@ -671,7 +741,14 @@ async fn walk_loop(
                     replans += 1;
                     stuck_ticks = 0;
                     if let Some(fresh) = request_native_path(svc, agent_id, tx, ty, stop_dist.max(1.2)).await {
-                        let fw: Vec<Value> = fresh.iter().map(|(x, y)| json!({ "x": x, "y": y })).collect();
+                        if let Some(rej) = fresh.safety_rejection(max_detour_ratio, avoid_enemy_detour) {
+                            let mut stop_args = Map::new();
+                            stop_args.insert("action".into(), json!("walk_stop"));
+                            stop_args.insert("agent_id".into(), json!(agent_id));
+                            let _ = svc.snip("ai_agent", stop_args, None).await;
+                            return Ok(rej);
+                        }
+                        let fw: Vec<Value> = fresh.waypoints.iter().map(|(x, y)| json!({ "x": x, "y": y })).collect();
                         let rem_secs = deadline.saturating_duration_since(Instant::now()).as_secs_f64().max(1.0);
                         let mut re_args = Map::new();
                         re_args.insert("action".into(), json!("walk_start"));
@@ -789,14 +866,20 @@ pub async fn dispatch(
                 .ok_or_else(|| Error::Tool("ai_walk_to requires numeric y".into()))?;
             let stop_dist = f64_or(&args, "stop_distance", 1.5).max(0.4);
             let timeout = f64_or(&args, "timeout_secs", 20.0).clamp(1.0, 60.0);
+            let max_detour_ratio = f64_or(&args, "max_detour_ratio", 4.0);
+            let avoid_enemy_detour = bool_or(&args, "avoid_enemy_detour", true);
             let wait = bool_or(&args, "wait", true);
             let hud_note = str_opt(&args, "hud").map(ToOwned::to_owned);
             svc.ai_agent_active.store(true, Ordering::Relaxed);
             if !wait {
                 // Non-blocking background walk: request native A* path, launch 60-Hz in-game pilot, return immediately!
-                let mut waypoints = request_native_path(svc, &agent_id, tx, ty, stop_dist.max(1.2))
-                    .await
-                    .unwrap_or_default();
+                let native_path = request_native_path(svc, &agent_id, tx, ty, stop_dist.max(1.2)).await;
+                if let Some(ref np) = native_path
+                    && let Some(rej) = np.safety_rejection(max_detour_ratio, avoid_enemy_detour)
+                {
+                    return Ok(ToolOutput::Json(rej));
+                }
+                let mut waypoints = native_path.map(|np| np.waypoints).unwrap_or_default();
                 let used_native = !waypoints.is_empty();
                 let total_waypoints = waypoints.len();
                 if waypoints.is_empty() {
@@ -824,7 +907,7 @@ pub async fn dispatch(
                 }
                 res
             } else {
-                walk_loop(svc, &agent_id, tx, ty, stop_dist, timeout, hud_note.as_deref()).await?
+                walk_loop_opts(svc, &agent_id, tx, ty, stop_dist, timeout, hud_note.as_deref(), max_detour_ratio, avoid_enemy_detour).await?
             }
         }
         "ai_mine" => {
@@ -852,9 +935,12 @@ pub async fn dispatch(
                         args.get("x").and_then(Value::as_f64),
                         args.get("y").and_then(Value::as_f64),
                     )
-                    && let Some(wps) = request_native_path(svc, &agent_id, tx, ty, 2.0).await
+                    && let Some(np) = request_native_path(svc, &agent_id, tx, ty, 2.0).await
                 {
-                    let wp_json: Vec<Value> = wps.iter().map(|(x, y)| json!({ "x": x, "y": y })).collect();
+                    if let Some(rej) = np.safety_rejection(4.0, true) {
+                        return Ok(ToolOutput::Json(rej));
+                    }
+                    let wp_json: Vec<Value> = np.waypoints.iter().map(|(x, y)| json!({ "x": x, "y": y })).collect();
                     bg_args.insert("waypoints".into(), Value::Array(wp_json));
                 }
                 svc.snip("ai_agent", bg_args, None).await?
@@ -1124,6 +1210,7 @@ pub async fn dispatch(
             let mut consumed: BTreeMap<String, u64> = BTreeMap::new();
             let mut unpowered_count: usize = 0;
             let mut unpowered_island_nets: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+            let mut dangling_inserter_count: usize = 0;
 
             let hud_note = str_opt(&args, "hud").map(ToOwned::to_owned);
             for (idx, ent) in entities.iter().enumerate() {
@@ -1174,6 +1261,9 @@ pub async fn dispatch(
                     {
                         unpowered_island_nets.insert(nid);
                     }
+                    if res.pointer("/entity/inserter_warning").and_then(Value::as_str).is_some() {
+                        dangling_inserter_count += 1;
+                    }
                     placed.push(res);
                     if step_delay_ms > 0 && idx + 1 < entities.len() {
                         tokio::time::sleep(Duration::from_millis(step_delay_ms)).await;
@@ -1217,6 +1307,17 @@ pub async fn dispatch(
                     "grid_hint".into(),
                     json!(format!(
                         "Placed entity/entities sit on unpowered island grid(s) {nets:?} with no generators/power; connect poles to your main power grid."
+                    )),
+                );
+            }
+            if dangling_inserter_count > 0
+                && let Some(obj) = summary.as_object_mut()
+            {
+                obj.insert("dangling_inserter_count".into(), json!(dangling_inserter_count));
+                obj.insert(
+                    "inserter_hint".into(),
+                    json!(format!(
+                        "{dangling_inserter_count} placed inserter(s) have no pickup or drop target (pointing at empty ground); verify 1-tile alignment or place the adjacent belt/machine next."
                     )),
                 );
             }

@@ -1257,7 +1257,16 @@ async def test_v075_ai_configure_and_power_island_warnings(tmp_path):
 
             snap = await s.call("factory_snapshot")
             epow = snap["economy"]["power"]
-            assert epow.get("unpowered_islands", 0) >= 1 and epow["min_satisfaction"] == 0.0, f"snapshot power missed unpowered island: {epow}"
+            island_ids = {n["network_id"] for n in (epow.get("unpowered_island_networks") or [])}
+            assert epow.get("unpowered_islands", 0) >= 1 and isl_ent["electric_network_id"] in island_ids, (
+                f"snapshot power missed unpowered island: {epow}"
+            )
+            if epow.get("active_networks", 0) > 0:
+                assert epow["min_satisfaction"] == epow.get("active_min_satisfaction"), (
+                    f"unlinked island should not override active min_satisfaction: {epow}"
+                )
+            else:
+                assert epow["min_satisfaction"] == 0.0, f"expected 0.0 when zero active grids exist: {epow}"
         finally:
             all_kill = placed_units + extra_units
             if all_kill:
@@ -1268,4 +1277,260 @@ async def test_v075_ai_configure_and_power_island_warnings(tmp_path):
                     "do if e.valid and e.unit_number and kill[e.unit_number] then e.destroy() end end"
                 )
             await s.call("ai_spawn", agent_id="test_v075", dismiss=True)
+
+
+@pytest.mark.anyio
+async def test_v076_active_power_satisfaction_dangling_inserters_and_shore_diag(tmp_path):
+    """Regression test for v0.7.6 live fixes:
+    1) factory_snapshot.economy.power.min_satisfaction excludes unlinked 0/0 pole islands
+       when an active grid exists (Issue #1 FRICTION: prevents false TOTAL BLACKOUT alerts),
+       while still reporting unpowered_islands & unpowered_island_networks; power_networks
+       also exposes active_network_count / active_min_satisfaction / is_unlinked_island.
+    2) ai_place, factory_health_check, and factory_snapshot detect dangling / 1-tile-off
+       inserters (including nearby_unreached_pickup gap_tiles=1) without flagging aligned ones.
+    3) offshore-pump placement failures on invalid shore tiles return failure_detail='invalid_shore_tile',
+       tile name, valid_shore_candidates (within 8 tiles), and actionable hint in both ai_place
+       and find_build_site(mode='check').
+    """
+    from mcp import Client
+
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        s = Session(client)
+        spawned_units: list[int] = []
+        rcon_units: list[int] = []
+        try:
+            await s.call("ai_spawn", agent_id="test_v076", name="测试v076", position={"x": 0, "y": 0})
+
+            # 1) Active powered grid (solar-panel + pole + radar) + separate unpowered island (pole + assembler)
+            # Ensure daytime on surface so solar-panel actively produces power during this check
+            setup_grid = json.loads(
+                _raw_rcon_exec(
+                    '/silent-command local s = game.surfaces[1] '
+                    'local prev_freeze = s.freeze_daytime local prev_dt = s.daytime '
+                    's.daytime = 0.0 s.freeze_daytime = true '
+                    'local p1 = s.find_non_colliding_position("small-electric-pole", {120, 120}, 40, 1) '
+                    'local pole1 = s.create_entity{name="small-electric-pole", position=p1, force="player"} '
+                    'local sp_pos = s.find_non_colliding_position("solar-panel", {p1.x + 2.5, p1.y}, 6, 0.5) '
+                    'local sol1 = s.create_entity{name="solar-panel", position=sp_pos, force="player"} '
+                    'local sp2_pos = s.find_non_colliding_position("solar-panel", {p1.x - 2.5, p1.y}, 6, 0.5) '
+                    'local sol2 = s.create_entity{name="solar-panel", position=sp2_pos, force="player"} '
+                    'local a1_pos = s.find_non_colliding_position("assembling-machine-1", {p1.x, p1.y + 3}, 6, 0.5) '
+                    'local asm1 = s.create_entity{name="assembling-machine-1", position=a1_pos, force="player", recipe="iron-gear-wheel"} '
+                    'local p2 = s.find_non_colliding_position("small-electric-pole", {p1.x + 40, p1.y}, 20, 1) '
+                    'local pole2 = s.create_entity{name="small-electric-pole", position=p2, force="player"} '
+                    'local a2_pos = s.find_non_colliding_position("assembling-machine-1", {p2.x + 2.5, p2.y}, 6, 0.5) '
+                    'local asm2 = s.create_entity{name="assembling-machine-1", position=a2_pos, force="player", recipe="iron-gear-wheel"} '
+                    'local units = {} '
+                    'for _, e in ipairs({pole1, sol1, sol2, asm1, pole2, asm2}) do if e and e.valid then units[#units+1] = e.unit_number end end '
+                    'rcon.print(helpers.table_to_json({units=units, net1=pole1.electric_network_id, net2=pole2.electric_network_id, prev_freeze=prev_freeze, prev_dt=prev_dt}))'
+                )
+            )
+            rcon_units.extend(setup_grid["units"])
+            await asyncio.sleep(0.35)
+
+            snap_pw = await s.call("factory_snapshot")
+            epow = snap_pw["economy"]["power"]
+            assert epow.get("active_networks", 0) >= 1, f"expected active grid: {epow}"
+            assert epow.get("unpowered_islands", 0) >= 1, f"expected unpowered island: {epow}"
+            assert epow["min_satisfaction"] > 0.0, (
+                f"BUG: unlinked 0/0 island dragged active min_satisfaction to 0.0! {epow}"
+            )
+            assert epow.get("active_min_satisfaction") == epow["min_satisfaction"], f"mismatch active_min_satisfaction: {epow}"
+            island_ids = {n["network_id"] for n in (epow.get("unpowered_island_networks") or [])}
+            assert setup_grid["net2"] in island_ids, f"missing island net {setup_grid['net2']}: {epow}"
+
+            pnets = await s.call("power_networks")
+            assert pnets.get("active_network_count", 0) >= 1, f"expected active_network_count >= 1: {pnets}"
+            assert pnets.get("unlinked_island_count", 0) >= 1, f"expected unlinked_island_count >= 1: {pnets}"
+            assert (pnets.get("active_min_satisfaction") or 0) > 0.0, f"expected positive active_min_satisfaction: {pnets}"
+            by_nid = {n["network_id"]: n for n in pnets["networks"]}
+            assert by_nid[setup_grid["net2"]].get("is_unlinked_island") is True
+
+            # 2) Dangling / 1-tile-off inserter detection in ai_place, factory_health_check, and factory_snapshot
+            setup_ins = json.loads(
+                _raw_rcon_exec(
+                    '/silent-command local rec = storage.__factorio_mcp_agents["test_v076"] '
+                    'local c = rec.entity local s = c.surface '
+                    'local b = s.find_non_colliding_position("assembling-machine-1", {c.position.x + 8, c.position.y + 8}, 20, 1) '
+                    'local bx, by = math.floor(b.x), math.floor(b.y) '
+                    'local inv = c.get_main_inventory() '
+                    'inv.insert{name="stone-furnace", count=1} '
+                    'inv.insert{name="transport-belt", count=2} '
+                    'inv.insert{name="inserter", count=2} '
+                    'inv.insert{name="offshore-pump", count=1} '
+                    'rcon.print(helpers.table_to_json({bx=bx, by=by}))'
+                )
+            )
+            bx, by = setup_ins["bx"], setup_ins["by"]
+
+            # Place 2x2 furnace at (bx, by) occupying [bx-1..bx+1, by-1..by+1] and belt at (bx-0.5, by+2.5)
+            p_setup = await s.call(
+                "ai_place",
+                agent_id="test_v076",
+                entities=[
+                    {"name": "stone-furnace", "x": bx, "y": by},
+                    {"name": "transport-belt", "x": bx - 0.5, "y": by + 2.5, "direction": "east"},
+                    {"name": "transport-belt", "x": bx + 0.5, "y": by + 3.5, "direction": "east"},
+                ],
+                auto_walk=True,
+            )
+            assert p_setup["placed_count"] == 3, f"furnace/belt setup failed: {p_setup}"
+            spawned_units.extend(p["entity"]["unit_number"] for p in p_setup["placed"])
+
+            # Place aligned inserter at (bx-0.5, by+1.5) facing north (picks from furnace at by+0.5, drops to belt at by+2.5)
+            # AND 1-tile-too-far-south inserter at (bx+0.5, by+2.5) facing north (picks empty tile by+1.5, drops to belt at by+3.5)
+            p_ins = await s.call(
+                "ai_place",
+                agent_id="test_v076",
+                entities=[
+                    {"name": "inserter", "x": bx - 0.5, "y": by + 1.5, "direction": "north"},
+                    {"name": "inserter", "x": bx + 0.5, "y": by + 2.5, "direction": "north"},
+                ],
+                auto_walk=True,
+            )
+            assert p_ins["placed_count"] == 2, f"inserters place failed: {p_ins}"
+            ok_ins = p_ins["placed"][0]["entity"]
+            bad_ins = p_ins["placed"][1]["entity"]
+            spawned_units.extend([ok_ins["unit_number"], bad_ins["unit_number"]])
+
+            assert ok_ins.get("inserter_warning") is None, f"aligned inserter falsely flagged: {ok_ins}"
+            assert ok_ins.get("pickup_target") == "stone-furnace" and ok_ins.get("drop_target") == "transport-belt", f"wrong targets: {ok_ins}"
+
+            assert bad_ins.get("inserter_warning") == "no_pickup_target", f"dangling inserter not flagged: {bad_ins}"
+            assert bad_ins.get("drop_target") == "transport-belt", f"expected drop_target belt: {bad_ins}"
+            assert (bad_ins.get("nearby_unreached_pickup") or {}).get("name") == "stone-furnace", (
+                f"expected 1-tile-away stone-furnace hint: {bad_ins}"
+            )
+            assert p_ins.get("dangling_inserter_count") == 1 and "inserter_hint" in p_ins, f"missing batch inserter_hint: {p_ins}"
+
+            health = await s.call("factory_health_check", sample_limit=20)
+            dang = health.get("dangling_inserters") or {}
+            assert dang.get("total", 0) >= 1 and dang.get("missing_pickup", 0) >= 1, f"health missed dangling inserter: {dang}"
+            dang_units = {d["unit_number"]: d for d in (dang.get("samples") or [])}
+            assert bad_ins["unit_number"] in dang_units, f"bad inserter not in samples: {dang}"
+            assert ok_ins["unit_number"] not in dang_units, f"aligned inserter falsely in samples: {dang}"
+            assert (dang_units[bad_ins["unit_number"]].get("nearby_unreached_pickup") or {}).get("gap_tiles") == 1
+
+            snap_ins = await s.call("factory_snapshot")
+            assert (snap_ins["factory"].get("dangling_inserters_count") or 0) >= 1
+            assert any("dangling inserter" in h for h in snap_ins["hints"]), f"missing dangling hint: {snap_ins['hints']}"
+
+            # 3) offshore-pump invalid shoreline diagnostics in find_build_site(mode='check') AND ai_place
+            shore_sites = await s.call("find_build_site", mode="offshore_pump", radius=160, limit=1)
+            if shore_sites.get("count", 0) > 0:
+                sp = shore_sites["sites"][0]["pump"]
+                # Offset 2 tiles inland (direction points toward land) so it's guaranteed invalid shore within 8 tiles of valid shore!
+                dir_off = {"north": (0, -2), "south": (0, 2), "east": (2, 0), "west": (-2, 0)}
+                odx, ody = dir_off.get(sp["direction"], (2, 0))
+                bad_px, bad_py = sp["x"] + odx, sp["y"] + ody
+
+                chk = await s.call(
+                    "find_build_site",
+                    mode="check",
+                    entities=[{"name": "offshore-pump", "x": bad_px, "y": bad_py, "direction": sp["direction"]}],
+                )
+                r0 = chk["results"][0]
+                assert r0["ok"] is False and r0.get("failure_detail") == "invalid_shore_tile", f"check missed shore diag: {r0}"
+                assert r0.get("tile"), f"expected tile name: {r0}"
+                assert len(r0.get("valid_shore_candidates") or []) >= 1, f"expected valid_shore_candidates: {r0}"
+                assert "valid_shore_candidates" in (r0.get("hint") or ""), f"expected shore hint: {r0}"
+
+                # Same diagnostic directly in ai_place (move agent near the bad spot first via auto_walk)
+                p_pump = await s.call(
+                    "ai_place",
+                    agent_id="test_v076",
+                    name="offshore-pump",
+                    x=bad_px,
+                    y=bad_py,
+                    direction=sp["direction"],
+                    auto_walk=True,
+                )
+                assert p_pump["failed_count"] == 1
+                pf0 = p_pump["failed"][0]
+                assert pf0.get("failure_detail") == "invalid_shore_tile", f"ai_place missed shore diag: {pf0}"
+                assert len(pf0.get("valid_shore_candidates") or []) >= 1, f"ai_place missed valid_shore_candidates: {pf0}"
+                assert "valid_shore_candidates" in (pf0.get("hint") or ""), f"ai_place missed shore hint: {pf0}"
+
+            # 4) Belt transport_lines, belt contamination diagnosis, jammed inserter detection & fair-play hand clearing
+            setup_jam = json.loads(
+                _raw_rcon_exec(
+                    '/silent-command local rec = storage.__factorio_mcp_agents["test_v076"] '
+                    'local c = rec.entity local s = c.surface '
+                    'local base = s.find_non_colliding_position("assembling-machine-1", {c.position.x + 5, c.position.y}, 24, 1) '
+                    'local jx, jy = math.floor(base.x) + 0.5, math.floor(base.y) + 0.5 '
+                    'local asm = s.create_entity{name="assembling-machine-1", position={jx, jy}, force="player", recipe="automation-science-pack"} '
+                    'local pole = s.create_entity{name="small-electric-pole", position={jx - 2, jy}, force="player"} '
+                    'local sol = s.create_entity{name="solar-panel", position={jx - 4.5, jy}, force="player"} '
+                    'local ins = s.create_entity{name="inserter", position={jx + 2, jy}, direction=defines.direction.east, force="player"} '
+                    'local belt = s.create_entity{name="transport-belt", position={jx + 3, jy}, direction=defines.direction.south, force="player"} '
+                    'belt.get_transport_line(1).insert_at_back({name="copper-ore", count=1}) '
+                    'belt.get_transport_line(2).insert_at_back({name="copper-ore", count=1}) '
+                    'ins.held_stack.set_stack({name="iron-plate", count=1}) '
+                    'rcon.print(helpers.table_to_json({asm=asm.unit_number, ins=ins.unit_number, belt=belt.unit_number, pole=pole.unit_number, sol=sol.unit_number, jx=jx, jy=jy}))'
+                )
+            )
+            rcon_units.extend([setup_jam["asm"], setup_jam["ins"], setup_jam["belt"], setup_jam["pole"], setup_jam["sol"]])
+            await asyncio.sleep(0.3)
+
+            # 4a) inspect_entity reports belt transport_lines AND inserter held_stack + inserter_jam
+            det_belt = await s.call("inspect_entity", unit_number=setup_jam["belt"])
+            tl = det_belt.get("transport_lines") or {}
+            assert (tl.get("total_items") or {}).get("copper-ore", 0) >= 2, f"inspect_entity missed belt items: {det_belt}"
+
+            fe_belt = await s.call(
+                "find_entities",
+                name="transport-belt",
+                position={"x": setup_jam["jx"] + 3, "y": setup_jam["jy"]},
+                radius=2,
+                details=True,
+            )
+            assert any((e.get("belt_items") or {}).get("copper-ore", 0) >= 2 for e in fe_belt["entities"]), (
+                f"find_entities(details=true) missed belt_items: {fe_belt}"
+            )
+
+            det_ins = await s.call("inspect_entity", unit_number=setup_jam["ins"])
+            assert (det_ins.get("held_stack") or {}).get("name") == "iron-plate", f"inspect_entity missed held_stack: {det_ins}"
+            assert (det_ins.get("inserter_jam") or {}).get("target_recipe") == "automation-science-pack", (
+                f"inspect_entity missed inserter_jam: {det_ins}"
+            )
+
+            # 4b) factory_health_check detects jammed_inserters AND contaminated_belts; factory_snapshot hints jammed count
+            h_jam = await s.call(
+                "factory_health_check",
+                area={"left_top": {"x": setup_jam["jx"] - 6, "y": setup_jam["jy"] - 6}, "right_bottom": {"x": setup_jam["jx"] + 6, "y": setup_jam["jy"] + 6}},
+                sample_limit=20,
+            )
+            assert (h_jam.get("jammed_inserters") or {}).get("total", 0) >= 1, f"health missed jammed_inserters: {h_jam}"
+            jam_units = {j["unit_number"]: j for j in (h_jam["jammed_inserters"].get("samples") or [])}
+            assert setup_jam["ins"] in jam_units and jam_units[setup_jam["ins"]]["held_item"] == "iron-plate"
+            assert (h_jam.get("contaminated_belts") or {}).get("total", 0) >= 1, f"health missed contaminated_belts: {h_jam}"
+            cb_units = {cb["belt_unit_number"]: cb for cb in (h_jam["contaminated_belts"].get("samples") or [])}
+            assert setup_jam["belt"] in cb_units and "copper-ore" in (cb_units[setup_jam["belt"]].get("unexpected_items") or {})
+
+            snap_jam = await s.call("factory_snapshot")
+            assert (snap_jam["factory"].get("jammed_inserters_count") or 0) >= 1, f"snapshot missed jammed_inserters_count: {snap_jam}"
+            assert any("jammed holding wrong item" in h for h in snap_jam["hints"]), f"snapshot missed jam hint: {snap_jam['hints']}"
+
+            # 4c) Fair-play clearing of jammed inserter hand via ai_transfer (100% item conservation into backpack!)
+            inv_before = (await s.call("ai_status", agent_id="test_v076"))["inventory"].get("iron-plate", 0)
+            tr_clr = await s.call("ai_transfer", agent_id="test_v076", unit_number=setup_jam["ins"], take_all=True, auto_walk=True)
+            assert tr_clr.get("ok") is True, f"ai_transfer clear hand failed: {tr_clr}"
+            assert (tr_clr.get("taken") or {}).get("iron-plate") == 1, f"expected 1 iron-plate taken from hand: {tr_clr}"
+            inv_after = (await s.call("ai_status", agent_id="test_v076"))["inventory"].get("iron-plate", 0)
+            assert inv_after == inv_before + 1, f"iron-plate not conserved in backpack: {inv_before} -> {inv_after}"
+            det_ins_after = await s.call("inspect_entity", unit_number=setup_jam["ins"])
+            assert det_ins_after.get("held_stack") is None and det_ins_after.get("inserter_jam") is None, (
+                f"inserter hand not cleared: {det_ins_after}"
+            )
+        finally:
+            all_kill = spawned_units + rcon_units
+            if all_kill:
+                id_set = ",".join(f"[{u}]=true" for u in all_kill)
+                _raw_rcon_exec(
+                    f"/silent-command local s = game.surfaces[1] s.freeze_daytime = false "
+                    f"local kill = {{{id_set}}} "
+                    "for _, e in pairs(s.find_entities_filtered{force='player'}) "
+                    "do if e.valid and e.unit_number and kill[e.unit_number] then e.destroy() end end"
+                )
+            await s.call("ai_spawn", agent_id="test_v076", dismiss=True)
 

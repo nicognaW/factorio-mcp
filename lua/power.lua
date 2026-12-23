@@ -54,6 +54,7 @@ local function summarize_stats(st, net_obj, id, sample_pole, is_global)
     sample_pole = sample_pole,
     production_watts = MCP.round(ptot, 0),
     consumption_watts = MCP.round(ctot, 0),
+    is_unlinked_island = (not is_global and ptot == 0 and ctot == 0) or nil,
     producers = MCP.arr(prod),
     consumers = MCP.arr(cons),
     storage = (#stor > 0) and stor or nil,
@@ -132,6 +133,26 @@ table.sort(nets, function(a, b)
   return (a.network_id or 0) < (b.network_id or 0)
 end)
 local total_nets = #nets
+local active_nets = 0
+local unlinked_islands = 0
+local active_min_sat = nil
+for i = 1, total_nets do
+  local n = nets[i]
+  if n.is_unlinked_island then
+    unlinked_islands = unlinked_islands + 1
+  else
+    active_nets = active_nets + 1
+    if (n.consumption_watts or 0) > 0 then
+      local sat = n.last_tick and n.last_tick.consumption_satisfaction
+      if sat == nil then
+        sat = math.min(1.0, (n.production_watts or 0) / n.consumption_watts)
+      end
+      if active_min_sat == nil or sat < active_min_sat then
+        active_min_sat = MCP.round(sat, 3)
+      end
+    end
+  end
+end
 local out = nets
 if total_nets > net_limit then
   out = {}
@@ -142,6 +163,9 @@ return {
   force = force.name,
   window = args.precision or "one_minute",
   network_count = total_nets,
+  active_network_count = active_nets,
+  active_min_satisfaction = active_min_sat,
+  unlinked_island_count = (unlinked_islands > 0) and unlinked_islands or nil,
   truncated = total_nets > #out or nil,
   networks = MCP.arr(out),
 }

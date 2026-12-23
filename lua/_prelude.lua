@@ -707,7 +707,7 @@ function MCP.fx_banner(force, label, color, ttl)
   if not label or label == "" or not rendering then return end
   pcall(function()
     local col = _premul(color, 1.0, 0.78, 0.24, 0.96)
-    local life = ttl or 300 -- 5 seconds at 60 UPS
+    local life = ttl or 240 -- 4 seconds at 60 UPS
     local store = storage and (storage.__factorio_mcp_fx_banners or {}) or nil
     if storage then storage.__factorio_mcp_fx_banners = store end
     for _, pl in pairs(game.connected_players) do
@@ -723,16 +723,16 @@ function MCP.fx_banner(force, label, color, ttl)
           end)
         end
         local target = anchor_ent
-          and { entity = anchor_ent, offset = { 0, -5.6 } }
-          or { pl.position.x, pl.position.y - 5.6 }
+          and { entity = anchor_ent, offset = { 0, -6.2 } }
+          or { pl.position.x, pl.position.y - 6.2 }
         -- High-contrast 4-way dark outline halo behind banner text so it stays legible over any factory tile
         local halo = { r = 0, g = 0, b = 0, a = 0.88 }
         local offs = { { -0.09, -0.07 }, { 0.09, -0.07 }, { -0.09, 0.09 }, { 0.09, 0.09 } }
         for i = 1, #offs do
           local dx, dy = offs[i][1], offs[i][2]
           local ht = anchor_ent
-            and { entity = anchor_ent, offset = { dx, -5.6 + dy } }
-            or { pl.position.x + dx, pl.position.y - 5.6 + dy }
+            and { entity = anchor_ent, offset = { dx, -6.2 + dy } }
+            or { pl.position.x + dx, pl.position.y - 6.2 + dy }
           objs[#objs + 1] = rendering.draw_text({
             text = label,
             surface = pl.surface,
@@ -927,4 +927,392 @@ function MCP.recipe_categories(p)
   end)
   if not ok or #out == 0 then pcall(function() out = { p.category } end) end
   return out
+end
+
+-- Inserter pickup/drop target inspector (Factorio 2.0 + 2.1 safe, works even on creation tick
+-- before the engine binds pickup_target/drop_target, and ignores rails/ghosts awaiting build).
+local _INSERTER_BELT_TYPES = {
+  ["transport-belt"] = true, ["underground-belt"] = true, ["splitter"] = true,
+  ["loader"] = true, ["loader-1x1"] = true, ["linked-belt"] = true, ["lane-splitter"] = true,
+}
+local _INSERTER_RAIL_TYPES = {
+  ["straight-rail"] = true, ["curved-rail-a"] = true, ["curved-rail-b"] = true,
+  ["half-diagonal-rail"] = true, ["legacy-straight-rail"] = true, ["legacy-curved-rail"] = true,
+  ["elevated-straight-rail"] = true, ["elevated-curved-rail-a"] = true, ["elevated-curved-rail-b"] = true,
+  ["elevated-half-diagonal-rail"] = true,
+}
+local function _is_inserter_endpoint(e, ins)
+  if not e or not e.valid or e == ins then return false end
+  local t = e.type
+  if t == "character" or t == "inserter" or t == "corpse" or t == "entity-ghost" or t == "tile-ghost" or t == "item-entity" then
+    return false
+  end
+  if _INSERTER_BELT_TYPES[t] or _INSERTER_RAIL_TYPES[t] then return true end
+  for _, idx in ipairs({ 1, 2, 3, 4, 6 }) do
+    local ok, inv = pcall(function() return e.get_inventory(idx) end)
+    if ok and inv and inv.valid then return true end
+  end
+  return false
+end
+
+function MCP.inspect_inserter_targets(surface, force, ins)
+  if not ins or not ins.valid or ins.type ~= "inserter" then return nil end
+  local out = nil
+  pcall(function()
+    local ppos = ins.pickup_position
+    local dpos = ins.drop_position
+    local function resolve_side(direct_ent, pos)
+      if direct_ent and direct_ent.valid then
+        return direct_ent.name, nil
+      end
+      if not pos then return nil, nil end
+      local hits = surface.find_entities_filtered({ position = pos, force = force })
+      local ghost_name = nil
+      for _, h in ipairs(hits) do
+        if h.valid then
+          if _is_inserter_endpoint(h, ins) then
+            return h.name, nil
+          elseif h.type == "entity-ghost" and not ghost_name then
+            ghost_name = h.ghost_name
+          end
+        end
+      end
+      return nil, ghost_name
+    end
+
+    local p_tgt, p_ghost = resolve_side(ins.pickup_target, ppos)
+    local d_tgt, d_ghost = resolve_side(ins.drop_target, dpos)
+    local miss_p = (p_tgt == nil and p_ghost == nil)
+    local miss_d = (d_tgt == nil and d_ghost == nil)
+    local issue = nil
+    if miss_p and miss_d then
+      issue = "no_pickup_or_drop_target"
+    elseif miss_p then
+      issue = "no_pickup_target"
+    elseif miss_d then
+      issue = "no_drop_target"
+    end
+
+    local nearby_unreached = nil
+    if miss_p and ppos then
+      local ipos = ins.position
+      local dx, dy = ppos.x - ipos.x, ppos.y - ipos.y
+      local len = math.sqrt(dx * dx + dy * dy)
+      if len > 0.1 then
+        local step_x = ppos.x + (dx / len)
+        local step_y = ppos.y + (dy / len)
+        local hits2 = surface.find_entities_filtered({ position = { step_x, step_y }, force = force })
+        for _, h in ipairs(hits2) do
+          if _is_inserter_endpoint(h, ins) then
+            nearby_unreached = { name = h.name, position = P(h.position), gap_tiles = 1 }
+            break
+          end
+        end
+      end
+    end
+
+    out = {
+      pickup_position = P(ppos),
+      drop_position = P(dpos),
+      pickup_target = p_tgt,
+      drop_target = d_tgt,
+      pickup_ghost = p_ghost,
+      drop_ghost = d_ghost,
+      missing_pickup = miss_p,
+      missing_drop = miss_d,
+      issue = issue,
+      nearby_unreached_pickup = nearby_unreached,
+    }
+  end)
+  return out
+end
+
+-- Read transport belt / underground-belt / splitter / loader lane contents (Factorio 2.0/2.1).
+function MCP.read_transport_lines(e)
+  if not e or not e.valid then return nil end
+  local res = nil
+  pcall(function()
+    local max_tl = e.get_max_transport_line_index()
+    if max_tl and max_tl > 0 then
+      local lines = {}
+      local summary = {}
+      for i = 1, max_tl do
+        local tl = e.get_transport_line(i)
+        if tl and tl.valid then
+          local c = MCP.contents(tl)
+          if c and next(c) then
+            lines[tostring(i)] = c
+            for k, v in pairs(c) do
+              summary[k] = (summary[k] or 0) + v
+            end
+          end
+        end
+      end
+      res = {
+        line_count = max_tl,
+        total_items = summary,
+        lines = lines,
+      }
+    end
+  end)
+  return res
+end
+
+-- Detect an inserter jammed holding an item rejected by its drop_target's active recipe or lab inputs.
+function MCP.inspect_inserter_jam(ins)
+  if not ins or not ins.valid or ins.type ~= "inserter" then return nil end
+  local out = nil
+  pcall(function()
+    local hs = ins.held_stack
+    if not hs or not hs.valid_for_read then return end
+    local dt = ins.drop_target
+    if not dt or not dt.valid or dt.force ~= ins.force then return end
+    local held_name = hs.name
+    local held_count = hs.count or 1
+
+    local is_valid_fuel = false
+    if dt.burner then
+      pcall(function()
+        local ip = prototypes.item[held_name]
+        if ip and (ip.fuel_value or 0) > 0 then is_valid_fuel = true end
+      end)
+    end
+    if is_valid_fuel then return end
+
+    if dt.type == "assembling-machine" or dt.type == "rocket-silo" then
+      local rec = dt.get_recipe()
+      if not rec or not rec.ingredients then return end
+      local accepted = {}
+      local expected = {}
+      for _, ing in pairs(rec.ingredients) do
+        if (ing.type or "item") == "item" and ing.name then
+          accepted[ing.name] = true
+          expected[#expected + 1] = ing.name
+        end
+      end
+      if #expected > 0 and not accepted[held_name] then
+        out = {
+          held_item = held_name,
+          held_count = held_count,
+          drop_target = dt.name,
+          drop_target_unit_number = dt.unit_number,
+          drop_target_position = P(dt.position),
+          target_recipe = rec.name,
+          expected_items = MCP.arr(expected),
+          hint = "Clear jammed inserter hand with ai_transfer(unit_number=" .. tostring(ins.unit_number) .. ", take_all=true)",
+        }
+      end
+    elseif dt.type == "lab" then
+      local accepted = {}
+      local expected = {}
+      pcall(function()
+        for _, nm in pairs(dt.prototype.lab_inputs or {}) do
+          accepted[nm] = true
+          expected[#expected + 1] = nm
+        end
+      end)
+      if #expected > 0 and not accepted[held_name] then
+        out = {
+          held_item = held_name,
+          held_count = held_count,
+          drop_target = dt.name,
+          drop_target_unit_number = dt.unit_number,
+          drop_target_position = P(dt.position),
+          expected_items = MCP.arr(expected),
+          hint = "Clear jammed inserter hand with ai_transfer(unit_number=" .. tostring(ins.unit_number) .. ", take_all=true)",
+        }
+      end
+    end
+  end)
+  return out
+end
+
+-- Diagnose a starved assembling-machine: list missing item ingredients and inspect belts feeding its input inserters
+-- to catch belt contamination (e.g. raw copper-ore clogging a copper-plate input belt).
+function MCP.diagnose_starved_machine(surface, force, e)
+  if not surface or not force or not e or not e.valid then return nil end
+  if e.type ~= "assembling-machine" and e.type ~= "rocket-silo" then return nil end
+  local out = nil
+  pcall(function()
+    local rec = e.get_recipe()
+    if not rec or not rec.ingredients then return end
+    local accepted = {}
+    local missing = {}
+    local in_inv = nil
+    pcall(function()
+      if defines.inventory.crafter_input then
+        in_inv = e.get_inventory(defines.inventory.crafter_input)
+      elseif defines.inventory.assembling_machine_input then
+        in_inv = e.get_inventory(defines.inventory.assembling_machine_input)
+      end
+    end)
+    for _, ing in pairs(rec.ingredients) do
+      if (ing.type or "item") == "item" and ing.name then
+        accepted[ing.name] = true
+        local cur = 0
+        if in_inv and in_inv.valid then cur = in_inv.get_item_count(ing.name) end
+        if cur < (ing.amount or 1) then
+          missing[#missing + 1] = ing.name
+        end
+      end
+    end
+    if #missing == 0 then return end
+
+    local bb = e.bounding_box
+    local belt_items = {}
+    local contam = {}
+    if bb then
+      local ins_list = surface.find_entities_filtered({
+        force = force,
+        type = "inserter",
+        area = {
+          { bb.left_top.x - 2.5, bb.left_top.y - 2.5 },
+          { bb.right_bottom.x + 2.5, bb.right_bottom.y + 2.5 },
+        },
+      })
+      for _, ins in ipairs(ins_list) do
+        if ins.valid and ins.drop_target == e then
+          local pt = ins.pickup_target
+          if pt and pt.valid and _INSERTER_BELT_TYPES[pt.type] then
+            local tl = MCP.read_transport_lines(pt)
+            if tl and tl.total_items and next(tl.total_items) then
+              local unexpected = {}
+              local has_needed = false
+              for iname, cnt in pairs(tl.total_items) do
+                belt_items[iname] = (belt_items[iname] or 0) + cnt
+                if accepted[iname] then
+                  has_needed = true
+                else
+                  local is_fuel = false
+                  if e.burner then
+                    local ip = prototypes.item[iname]
+                    if ip and (ip.fuel_value or 0) > 0 then is_fuel = true end
+                  end
+                  if not is_fuel then
+                    unexpected[iname] = cnt
+                  end
+                end
+              end
+              if not has_needed and next(unexpected) then
+                contam[#contam + 1] = {
+                  belt_name = pt.name,
+                  belt_unit_number = pt.unit_number,
+                  belt_position = P(pt.position),
+                  unexpected_items = unexpected,
+                }
+              end
+            end
+          end
+        end
+      end
+    end
+
+    out = {
+      missing_ingredients = MCP.arr(missing),
+      input_belt_items = next(belt_items) and belt_items or nil,
+      contaminated_belts = (#contam > 0) and MCP.arr(contam) or nil,
+    }
+  end)
+  return out
+end
+
+-- Diagnose non-entity placement failures (offshore-pump shoreline, drill off-ore, unbuildable tile)
+-- Strictly fair-play: only inspects charted tiles when fair=true.
+function MCP.diagnose_placement_failure(surface, force, proto, x, y, dir, blocked_by, fair)
+  if not proto or (blocked_by and #blocked_by > 0) then return nil end
+  local diag = {}
+  pcall(function()
+    local tx, ty = math.floor(x), math.floor(y)
+    local tile = surface.get_tile(tx, ty)
+    local tname = (tile and tile.valid) and tile.name or nil
+    if tname then diag.tile = tname end
+
+    if proto.type == "offshore-pump" then
+      diag.failure_detail = "invalid_shore_tile"
+      local wnames = {}
+      for _, wn in ipairs({ "water", "deepwater", "water-shallow", "water-mud", "water-green", "deepwater-green" }) do
+        if prototypes.tile[wn] then wnames[#wnames + 1] = wn end
+      end
+      local cands = {}
+      if #wnames > 0 then
+        local wtiles = surface.find_tiles_filtered({
+          area = { { tx - 9, ty - 9 }, { tx + 9, ty + 9 } },
+          name = wnames,
+        })
+        local tested = {}
+        local try_dirs = { defines.direction.north, defines.direction.east, defines.direction.south, defines.direction.west }
+        local offs = { { 0, 0 }, { 0, -1 }, { 1, 0 }, { 0, 1 }, { -1, 0 } }
+        for i = 1, #wtiles do
+          local wp = wtiles[i].position
+          for _, off in ipairs(offs) do
+            local cx, cy = wp.x + off[1], wp.y + off[2]
+            local key = cx .. "," .. cy
+            if not tested[key] then
+              tested[key] = true
+              local px, py = cx + 0.5, cy + 0.5
+              local dist2 = (px - x) * (px - x) + (py - y) * (py - y)
+              if dist2 <= 81 and (not fair or MCP.is_charted(surface, force, px, py)) then
+                for _, d in ipairs(try_dirs) do
+                  if surface.can_place_entity({
+                    name = proto.name,
+                    position = { px, py },
+                    direction = d,
+                    force = force,
+                    build_check_type = defines.build_check_type.manual,
+                  }) then
+                    cands[#cands + 1] = {
+                      position = { x = px, y = py },
+                      direction = MCP.dir(d),
+                      distance = round(math.sqrt(dist2), 2),
+                      _d2 = dist2,
+                    }
+                    break
+                  end
+                end
+              end
+            end
+          end
+        end
+        table.sort(cands, function(a, b) return a._d2 < b._d2 end)
+      end
+      local top = {}
+      for i = 1, math.min(#cands, 5) do
+        local c = cands[i]
+        c._d2 = nil
+        top[i] = c
+      end
+      if #top > 0 then
+        diag.valid_shore_candidates = MCP.arr(top)
+        local c0 = top[1]
+        diag.hint = string.format(
+          "Invalid shoreline tile/direction for %s (tile='%s'). Nearest valid shore candidate: x=%.1f, y=%.1f, direction='%s' (dist=%.1f); see valid_shore_candidates or call find_build_site(mode='offshore_pump').",
+          proto.name, tostring(tname or "unknown"), c0.position.x, c0.position.y, tostring(c0.direction), c0.distance
+        )
+      else
+        diag.hint = string.format(
+          "Invalid shoreline tile for %s (tile='%s') and no valid shore within 8 tiles. Call find_build_site(mode='offshore_pump', position={x=%.1f, y=%.1f}).",
+          proto.name, tostring(tname or "unknown"), x, y
+        )
+      end
+    elseif proto.type == "mining-drill" then
+      local mrad = 0.99
+      pcall(function()
+        local r = proto.get_mining_drill_radius()
+        if type(r) == "number" and r > 0 then mrad = r end
+      end)
+      local ores = surface.find_entities_filtered({
+        area = { { x - mrad, y - mrad }, { x + mrad, y + mrad } },
+        type = "resource",
+      })
+      if #ores == 0 then
+        diag.failure_detail = "no_minable_resource_under_drill"
+        diag.hint = "No minable resource under drill footprint; call find_build_site(mode='mining_drill', resource=...) for valid drill coordinates."
+      end
+    elseif tname and (tname:find("water") or tname:find("lava") or tname:find("oil%-ocean") or tname:find("out%-of%-map") or tname:find("empty%-space")) then
+      diag.failure_detail = "unbuildable_tile"
+      diag.hint = string.format("Tile '%s' at (%.1f, %.1f) cannot hold '%s'.", tname, x, y, proto.name)
+    end
+  end)
+  if next(diag) == nil then return nil end
+  return diag
 end

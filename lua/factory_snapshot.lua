@@ -187,7 +187,8 @@ pcall(function()
   for i = 1, math.min(#list, 12) do top_items[i] = list[i] end
 end)
 
-local power_summary = { networks = 0, gen_kw = 0, cons_kw = 0, min_satisfaction = 1.0, unpowered_islands = 0 }
+local power_summary = { networks = 0, active_networks = 0, gen_kw = 0, cons_kw = 0, min_satisfaction = 1.0 }
+local unpowered_island_list = {}
 pcall(function()
   local unpowered_by_net = {}
   local mlist = surface.find_entities_filtered({
@@ -204,6 +205,8 @@ pcall(function()
   local poles = surface.find_entities_filtered({ force = force, type = "electric-pole" })
   local seen_sub = {}
   local seen_pole = {}
+  local active_min_sat = nil
+  local has_active_gen = false
   for _, pole in ipairs(poles) do
     local nid = pole.electric_network_id
     if nid then
@@ -275,16 +278,60 @@ pcall(function()
           end)
         end
         if c_w > 0 then
+          power_summary.active_networks = power_summary.active_networks + 1
+          has_active_gen = has_active_gen or (g > 0)
           local sat = (rt_sat ~= nil) and rt_sat or (g < c_w and (g / c_w) or 1.0)
-          if sat < power_summary.min_satisfaction then power_summary.min_satisfaction = MCP.round(sat, 2) end
-        elseif g == 0 and stalled_on_net > 0 then
-          power_summary.unpowered_islands = power_summary.unpowered_islands + 1
-          power_summary.min_satisfaction = 0.0
+          if active_min_sat == nil or sat < active_min_sat then
+            active_min_sat = MCP.round(sat, 2)
+          end
+        elseif g > 0 then
+          power_summary.active_networks = power_summary.active_networks + 1
+          has_active_gen = true
+        elseif stalled_on_net > 0 then
+          unpowered_island_list[#unpowered_island_list + 1] = {
+            network_id = nid,
+            position = MCP.P(pole.position),
+            stalled_consumers = stalled_on_net,
+          }
         end
       end
     end
   end
-  if power_summary.unpowered_islands == 0 then power_summary.unpowered_islands = nil end
+  if #unpowered_island_list > 0 then
+    power_summary.unpowered_islands = #unpowered_island_list
+    power_summary.unpowered_island_networks = MCP.arr(unpowered_island_list)
+  end
+  -- Exclude unlinked 0/0 pole islands from min_satisfaction when at least one active grid exists
+  -- (prevents false 'TOTAL POWER BLACKOUT' alerts when main grid is healthy!).
+  if active_min_sat ~= nil then
+    power_summary.active_min_satisfaction = active_min_sat
+    power_summary.min_satisfaction = active_min_sat
+  elseif has_active_gen then
+    power_summary.active_min_satisfaction = 1.0
+    power_summary.min_satisfaction = 1.0
+  elseif #unpowered_island_list > 0 then
+    power_summary.min_satisfaction = 0.0
+  else
+    power_summary.min_satisfaction = 1.0
+  end
+end)
+
+-- 3b. Dangling / misaligned & jammed inserters check
+local dangling_inserters_count = 0
+local dangling_missing_pickup = 0
+local jammed_inserters_count = 0
+pcall(function()
+  local inserters = surface.find_entities_filtered({ force = force, type = "inserter" })
+  for _, ins in ipairs(inserters) do
+    local info = MCP.inspect_inserter_targets(surface, force, ins)
+    if info and info.issue then
+      dangling_inserters_count = dangling_inserters_count + 1
+      if info.missing_pickup then dangling_missing_pickup = dangling_missing_pickup + 1 end
+    end
+    if MCP.inspect_inserter_jam(ins) then
+      jammed_inserters_count = jammed_inserters_count + 1
+    end
+  end
 end)
 
 -- 4. Research summary + next 8 available technologies (with Factorio 2.1 research_trigger!)
@@ -436,6 +483,26 @@ if (issues_by_status["no_input_fluid"] or 0) > 0 then
     )
   end
 end
+if #unpowered_island_list > 0 then
+  hints[#hints + 1] = string.format(
+    "%d unpowered island grid(s) with stalled machines (active grid satisfaction %.0f%%) -> link island poles to main power grid (see economy.power.unpowered_island_networks)",
+    #unpowered_island_list,
+    (power_summary.min_satisfaction or 0) * 100
+  )
+end
+if dangling_inserters_count > 0 then
+  hints[#hints + 1] = string.format(
+    "%d dangling inserter(s) have no pickup/drop target (%d missing pickup) -> check 1-tile alignment via factory_health_check().dangling_inserters",
+    dangling_inserters_count,
+    dangling_missing_pickup
+  )
+end
+if jammed_inserters_count > 0 then
+  hints[#hints + 1] = string.format(
+    "%d inserter(s) jammed holding wrong item for target recipe -> clear hand with ai_transfer(unit_number=..., take_all=true) (see factory_health_check().jammed_inserters)",
+    jammed_inserters_count
+  )
+end
 if (issues_by_status["full_output"] or 0) > 0 or (issues_by_status["waiting_for_space_in_destination"] or 0) > 0 then
   hints[#hints + 1] = "output backed up -> run ai_transfer(radius=32, take_all=true) to sweep finished products"
 end
@@ -449,6 +516,8 @@ return {
     machines_total = #machines,
     machines_working = working,
     stalled_count = #stalled_all,
+    dangling_inserters_count = (dangling_inserters_count > 0) and dangling_inserters_count or nil,
+    jammed_inserters_count = (jammed_inserters_count > 0) and jammed_inserters_count or nil,
     entity_counts = entity_counts,
     issues_by_status = issues_by_status,
     actionable_stalled = MCP.arr(actionable),
