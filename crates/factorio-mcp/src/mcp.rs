@@ -15,6 +15,10 @@ use uuid::Uuid;
 use crate::error::{Error, Result};
 use crate::tools::{FactorioService, INSTRUCTIONS};
 
+const SKILL_GUIDE_MD: &str = include_str!("../../../skills/factorio-autonomous-engineer/SKILL.md");
+const CODE_MODE_SDK_MD: &str =
+    include_str!("../../../skills/factorio-autonomous-engineer/references/code-mode-sdk.md");
+
 const SUPPORTED_PROTOCOLS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 
 fn jsonrpc_ok(id: Value, result: Value) -> Value {
@@ -71,7 +75,8 @@ pub async fn handle_rpc_message(
                     "protocolVersion": version,
                     "capabilities": {
                         "tools": { "listChanged": false },
-                        "prompts": { "listChanged": false }
+                        "prompts": { "listChanged": false },
+                        "resources": { "listChanged": false }
                     },
                     "serverInfo": {
                         "name": "factorio",
@@ -140,7 +145,55 @@ pub async fn handle_rpc_message(
                 Err(e) => jsonrpc_err(id, -32602, e.to_string()),
             }
         }
-        "resources/list" => jsonrpc_ok(id, json!({ "resources": [] })),
+        "resources/list" => jsonrpc_ok(
+            id,
+            json!({
+                "resources": [
+                    {
+                        "uri": "factorio://guide/autonomous-engineer",
+                        "name": "factorio-autonomous-engineer",
+                        "title": "Factorio Autonomous Engineer Playbook (SKILL.md)",
+                        "description": "Complete fair-play operational playbook for AI agents: AI Engineer Companion (ai_*), code_mode Rhai recipes, inserter orientation rules, and phase-by-phase progression without pixel/keyboard hacks.",
+                        "mimeType": "text/markdown"
+                    },
+                    {
+                        "uri": "factorio://guide/code-mode-sdk",
+                        "name": "code-mode-sdk",
+                        "title": "code_mode Sandboxed Rhai SDK Reference",
+                        "description": "Quick reference of every Rhai SDK function and syntax rule inside code_mode.",
+                        "mimeType": "text/markdown"
+                    }
+                ]
+            }),
+        ),
+        "resources/read" => {
+            let Some(uri) = params.get("uri").and_then(Value::as_str) else {
+                return Some(jsonrpc_err(id, -32602, "Missing resource uri"));
+            };
+            match uri {
+                "factorio://guide/autonomous-engineer" => jsonrpc_ok(
+                    id,
+                    json!({
+                        "contents": [{
+                            "uri": uri,
+                            "mimeType": "text/markdown",
+                            "text": SKILL_GUIDE_MD
+                        }]
+                    }),
+                ),
+                "factorio://guide/code-mode-sdk" => jsonrpc_ok(
+                    id,
+                    json!({
+                        "contents": [{
+                            "uri": uri,
+                            "mimeType": "text/markdown",
+                            "text": CODE_MODE_SDK_MD
+                        }]
+                    }),
+                ),
+                other => jsonrpc_err(id, -32602, format!("Unknown resource URI: {other}")),
+            }
+        }
         "resources/templates/list" => jsonrpc_ok(id, json!({ "resourceTemplates": [] })),
         other => jsonrpc_err(id, -32601, format!("Method not found: {other}")),
     };

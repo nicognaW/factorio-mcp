@@ -54,6 +54,9 @@ Strict Zero-Cheat Rules:
   fair-play action control (`ai_*` + `code_mode`).
 - Use `code_mode` to orchestrate multi-step scouting, math, planning, and
   `place_from_inventory` / `ai_*` actions in a single sandboxed SDK script turn.
+- Read MCP resource `factorio://guide/autonomous-engineer` (and
+  `factorio://guide/code-mode-sdk`) or invoke prompt `autonomous_playthrough`
+  before starting an autonomous session.
 - Blueprints MUST still be output as exchange strings ('0...') via
   blueprint_create / blueprint_encode / blueprint_transform.
 
@@ -462,17 +465,19 @@ impl FactorioService {
             _ => return Err(Error::Tool("tool arguments must be a JSON object".into())),
         };
 
-        // Short-TTL (30s) in-process cache for repeated static prototype/recipe queries.
-        // Avoids 100+ redundant RCON round-trips & pacing delays during AI planning bursts.
-        let cache_key = if matches!(name, "recipe_info" | "search_prototypes") {
-            Some(format!("{name}:{}", Value::Object(map.clone())))
-        } else {
-            None
+        // In-process cache for repeated queries:
+        // - 30s TTL for static prototype/recipe lookups (`recipe_info`, `search_prototypes`)
+        // - 2s TTL for high-frequency concurrent polling (`research_status`, `count_entities`)
+        let cache_ttl_secs: Option<u64> = match name {
+            "recipe_info" | "search_prototypes" => Some(30),
+            "research_status" | "count_entities" => Some(2),
+            _ => None,
         };
-        if let Some(ref ck) = cache_key
+        let cache_key = cache_ttl_secs.map(|_| format!("{name}:{}", Value::Object(map.clone())));
+        if let (Some(ck), Some(ttl)) = (cache_key.as_ref(), cache_ttl_secs)
             && let Ok(guard) = self.static_cache.read()
             && let Some((ts, cached_val)) = guard.get(ck)
-            && ts.elapsed() < Duration::from_secs(30)
+            && ts.elapsed() < Duration::from_secs(ttl)
         {
             self.emit_log(source, name, 0, true, "[cache hit]".into());
             return Ok(ToolOutput::Json(cached_val.clone()));
@@ -485,7 +490,30 @@ impl FactorioService {
             stream_feed::append_event(&start_ev);
         }
         if self.stream_pacing_ms > 0 && emit_feed {
-            tokio::time::sleep(Duration::from_millis(self.stream_pacing_ms)).await;
+            let pace_ms = if matches!(
+                name,
+                "factorio_status"
+                    | "list_players"
+                    | "list_surfaces"
+                    | "alerts"
+                    | "research_status"
+                    | "count_entities"
+                    | "power_networks"
+                    | "production_stats"
+                    | "trains"
+                    | "logistic_networks"
+                    | "search_prototypes"
+                    | "recipe_info"
+                    | "ai_status"
+                    | "lookup_locale"
+            ) {
+                self.stream_pacing_ms.min(120)
+            } else {
+                self.stream_pacing_ms
+            };
+            if pace_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(pace_ms)).await;
+            }
         }
         let t0 = Instant::now();
         let res = match spec.category {
@@ -510,6 +538,12 @@ impl FactorioService {
 
         // Update cached_mods, cached_game_version, and static_cache on success
         if let Ok(ToolOutput::Json(ref val)) = res {
+            if spec.write
+                && let Ok(mut guard) = self.static_cache.write()
+            {
+                // Invalidate short-lived state caches whenever a write tool mutates world/research
+                guard.retain(|k, _| k.starts_with("recipe_info:") || k.starts_with("search_prototypes:"));
+            }
             if let Some(ref ck) = cache_key
                 && let Ok(mut guard) = self.static_cache.write()
             {
@@ -561,6 +595,15 @@ impl FactorioService {
     pub fn prompts_list() -> Value {
         json!([
             {
+                "name": "autonomous_playthrough",
+                "title": "Autonomous AI Engineer Playthrough (Spectator Mode)",
+                "description": "Start a full fair-play autonomous playthrough using the independent AI Engineer Companion (ai_*) and code_mode while the human player spectates.",
+                "arguments": [
+                    { "name": "goal", "description": "target milestone (e.g. 'automate red+green science' or 'launch rocket')", "required": false },
+                    { "name": "constraints", "description": "optional challenge rules (e.g. 'Logistic Network Embargo: no blue/purple/green chests')", "required": false }
+                ]
+            },
+            {
                 "name": "factory_overview",
                 "title": "Factory overview",
                 "description": "Survey the factory: status, production, power, research and bottlenecks.",
@@ -603,6 +646,23 @@ impl FactorioService {
                 .unwrap_or_else(|| default.to_owned())
         };
         let (desc, text) = match name {
+            "autonomous_playthrough" => {
+                let goal = str_arg("goal", "progress cleanly from crash site to automated science and rocket launch");
+                let constraints = str_arg("constraints", "strict fair play, zero cheats, human player purely spectating");
+                (
+                    "Start a full fair-play autonomous playthrough using the AI Engineer Companion (ai_*) and code_mode.",
+                    format!(
+                        "You are the autonomous Factorio AI Engineer. Goal: {goal}. Constraints: {constraints}.\n\n\
+                         First read MCP resource `factorio://guide/autonomous-engineer` (and `factorio://guide/code-mode-sdk`).\n\
+                         Operating rules:\n\
+                         1. NEVER write pixel-scraping/screenshot-analysis scripts or OS keyboard/mouse automation. Use native MCP tools (`ai_*`) and `code_mode` only.\n\
+                         2. Spawn your AI Engineer character via `ai_spawn(handover_from_player=true)` if not active, and scout nearby resources in ONE `code_mode` call.\n\
+                         3. Batch multi-step actions (mine -> craft -> place -> refuel -> research) inside `code_mode` Rhai scripts (`#{{}}` maps, `tool(...)` not `call(...)`, `say(...)` for livestream narration).\n\
+                         4. Remember Factorio 2.x inserter `direction` points toward the PICKUP side (opposite of item flow).\n\
+                         5. Avoid polling loops: check `factory_health_check` between milestones, refuel `no_fuel` machines via `ai_transfer`, and queue legal research with `ai_research`."
+                    ),
+                )
+            }
             "factory_overview" => {
                 let surface = str_arg("surface", "nauvis");
                 (

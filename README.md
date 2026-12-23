@@ -91,7 +91,7 @@
 
 **Windows 10 / 11 Portable (Recommended)**
 
-Download `factorio-mcp-0.6.0-win10-x64.zip` from [GitHub Releases](https://github.com/nicognaW/factorio-mcp/releases), extract anywhere, and double-click `factorio-mcp-gui.exe`. No Python, Node.js, or runtime DLLs required.
+Download `factorio-mcp-0.6.1-win10-x64.zip` from [GitHub Releases](https://github.com/nicognaW/factorio-mcp/releases), extract anywhere, and double-click `factorio-mcp-gui.exe`. No Python, Node.js, or runtime DLLs required.
 
 **Build from Source (macOS / Linux / Windows)**
 
@@ -193,7 +193,23 @@ claude mcp add factorio \
 - *"In Helmod, plan 2 blue circuits/sec using Assembling Machine 3 with 4 Productivity Module 3s, treat plates as inputs, and summarize machine counts and total power."*
 - *"List my in-game blueprint library and export the 'Rail World' book to my local library."*
 
-Built-in MCP workflow prompts: `factory_overview`, `helmod_plan(product, rate, inputs)`, and `blueprint_design(description, near_x, near_y)`.
+Built-in MCP workflow prompts: `autonomous_playthrough(goal, constraints)`, `factory_overview`, `helmod_plan(product, rate, inputs)`, and `blueprint_design(description, near_x, near_y)`.
+
+---
+
+## Agent Skill & Playbook
+
+To teach AI agents (Claude Code, Cursor, Codex, OpenCode, Pi, etc.) the exact fair-play workflow — using `ai_*` + `code_mode`, avoiding pixel-scraping/OS keyboard hacks, and getting Factorio 2.x inserter orientation right on the first try — this repository ships a ready-to-install Agent Skill:
+
+- **Skill path**: [`skills/factorio-autonomous-engineer/SKILL.md`](skills/factorio-autonomous-engineer/SKILL.md) (plus [`code-mode-sdk.md`](skills/factorio-autonomous-engineer/references/code-mode-sdk.md))
+- **Built-in MCP Resources (zero install)**: `factorio://guide/autonomous-engineer` and `factorio://guide/code-mode-sdk`
+- **Built-in MCP Prompt**: `autonomous_playthrough`
+
+```bash
+# Install the Skill into Claude Code / Codex / OpenCode
+cp -r skills/factorio-autonomous-engineer ~/.claude/skills/
+# Or copy into your workspace's .agents/skills/ or .cursor/skills/
+```
 
 ---
 

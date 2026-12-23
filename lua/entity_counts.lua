@@ -34,20 +34,22 @@ if not area and not args.name and not args.type and (args.surface == "all" or ns
     end
   end
 else
-  local surface = MCP.surface(args)
-  surface_label = surface.name
+  local surfaces = (args.surface == "all") and game.surfaces or { MCP.surface(args) }
+  surface_label = (args.surface == "all") and "all" or MCP.surface(args).name
   local filter = { force = force }
   if area then filter.area = area end
   if args.type then filter.type = args.type end
   if args.name then filter.name = args.name end
-  local ents = surface.find_entities_filtered(filter)
-  for i = 1, #ents do
-    local e = ents[i]
-    local et = e.type
-    local n = (et == "entity-ghost") and ("ghost:" .. e.ghost_name) or e.name
-    counts[n] = (counts[n] or 0) + 1
-    types[et] = (types[et] or 0) + 1
-    total = total + 1
+  for _, surface in pairs(surfaces) do
+    local ents = surface.find_entities_filtered(filter)
+    for i = 1, #ents do
+      local e = ents[i]
+      local et = e.type
+      local n = (et == "entity-ghost") and ("ghost:" .. e.ghost_name) or e.name
+      counts[n] = (counts[n] or 0) + 1
+      types[et] = (types[et] or 0) + 1
+      total = total + 1
+    end
   end
 end
 

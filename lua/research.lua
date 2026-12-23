@@ -7,7 +7,21 @@ local function ing(t)
 end
 if args.technology then
   local t = force.technologies[args.technology]
-  if not t then MCP.err("unknown technology " .. args.technology) end
+  if not t then
+    local unlockers = {}
+    for tname, tech in pairs(force.technologies) do
+      for _, eff in pairs(tech.prototype.effects or {}) do
+        if eff.type == "unlock-recipe" and eff.recipe == args.technology then
+          unlockers[#unlockers + 1] = tname
+        end
+      end
+    end
+    if #unlockers > 0 then
+      table.sort(unlockers)
+      MCP.err("unknown technology '" .. args.technology .. "' (it is a recipe unlocked by technology: " .. table.concat(unlockers, ", ") .. ")")
+    end
+    MCP.err("unknown technology '" .. args.technology .. "' (use research_status without arguments to list available technologies, or recipe_info for recipes)")
+  end
   local pre, suc, eff = {}, {}, {}
   for n, p in pairs(t.prerequisites) do pre[#pre + 1] = { name = n, researched = p.researched } end
   for n, _ in pairs(t.successors) do suc[#suc + 1] = n end

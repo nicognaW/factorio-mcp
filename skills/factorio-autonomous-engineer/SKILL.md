@@ -1,0 +1,128 @@
+---
+name: factorio-autonomous-engineer
+description: Operational playbook for AI agents playing or assisting Factorio 2.x (vanilla & Space Age) through `factorio-mcp`. Teaches fair-play autonomous gameplay via the AI Engineer Companion (`ai_*`), single-turn `code_mode` Rhai scripts, zero-cheat blueprint/Helmod workflows, and how to avoid pixel-scraping, keyboard/mouse hacks, and inserter orientation bugs.
+---
+
+# Factorio Autonomous Engineer Playbook (`factorio-mcp`)
+
+Use this skill whenever you are connected to `factorio-mcp` to diagnose a factory, design blueprints, plan Helmod production lines, or autonomously play Factorio 2.x while the human player spectates.
+
+---
+
+## 1. Golden Rules (Read First)
+
+1. **NEVER write screenshot/pixel-analysis or OS keyboard/mouse scripts** (`/dev/uinput`, `xdotool`, `pyautogui`, `SendInput`, PIL pixel parsers). You already have full native structured perception (`render_map`, `find_resources`, `find_entities`, `factory_health_check`, `ai_status`) and fair-play physical character control (`ai_*` + `code_mode`).
+2. **Batch work with `code_mode` instead of 15 separate turns.** Combine scouting, coordinate math, loops, live livestream narration (`say("...")`), crafting, placing, and refueling into ONE sandboxed Rhai script call.
+3. **Never spam polling tools.** Do not call `research_status`, `recipe_info`, `list_players`, or `count_entities` in tight loops:
+   - Use `recipe_info(recipes=[...])` to fetch up to 32 recipes in one call.
+   - Read state once per phase, execute a concrete build/mine/craft step, then re-check.
+4. **Respect Strict Fair-Play Constraints:**
+   - Zero free items: `ai_place` and `place_from_inventory` deduct real items from real backpacks.
+   - Zero teleporting: `ai_walk_to` physically walks using Factorio's `walking_state`.
+   - Zero fog-of-war peeking: explore organically by walking the AI Engineer or checking charted areas.
+   - If the player requested achievements such as **Logistic Network Embargo**, NEVER research `logistic-system` and NEVER craft/place `requester-chest`, `active-provider-chest`, or `buffer-chest` (only `passive-provider-chest` & `storage-chest` are allowed).
+
+---
+
+## 2. Critical Factorio 2.x Geometry & Orientation Rules
+
+- **Coordinate system**: `+X` = East, `-X` = West, `+Y` = South, `-Y` = North.
+- **Cardinal directions** (16-way enum): `north = 0`, `east = 4`, `south = 8`, `west = 12`. Non-rail entities MUST use cardinal `0 / 4 / 8 / 12` only (diagonals are rejected).
+- **CRITICAL — Inserter Direction Pitfall**:
+  In Factorio 2.x, an inserter's `direction` points toward its **PICKUP** side (**opposite** of item movement!):
+
+  | Desired Item Flow | `direction` String | `direction` Int |
+  | :--- | :--- | ---: |
+  | Pick from **West** → Drop **East** | `"west"` | `12` |
+  | Pick from **East** → Drop **West** | `"east"` | `4` |
+  | Pick from **North** → Drop **South** | `"north"` | `0` |
+  | Pick from **South** → Drop **North** | `"south"` | `8` |
+
+- **Belt / Mining Drill Direction**: points toward the **output / travel** side (normal intuition: belt moving East = `"east"` / `4`).
+
+---
+
+## 3. Recommended Spectator-Mode Workflow (Crash Site → Rocket)
+
+### Step 0 — Spawn Your AI Engineer & Survey Once
+
+At the start of a spectator playthrough, spawn your independent AI Engineer character (`ai_spawn`). If the human player is purely spectating and wants to hand over starting items (burner drill, stone furnace, iron plates), pass `handover_from_player: true`:
+
+```rhai
+// Single code_mode call to bootstrap and survey starting ores!
+say("AI 工程师就位，开始勘察出生点周围矿脉...");
+let me = ai_spawn(#{ name: "AI 工程师", handover_from_player: true });
+let ores = find_resources(#{ position: me.position, radius: 96 });
+let status_now = status();
+#{
+  agent: me,
+  version: status_now.game_version,
+  mods: status_now.mods,
+  ore_patches: ores.patches
+}
+```
+
+> **Rhai Syntax Reminders (`code_mode`)**:
+> - Map/object literals MUST start with `#`: `#{ x: 1, y: 2 }` (NOT `{ x: 1, y: 2 }`).
+> - To invoke any arbitrary MCP tool by name, use `tool("tool_name", #{ ... })` — **never** `call(...)` (`call` is a Rhai reserved keyword).
+> - Call `say("中文或英文解说")` before major actions so the Rune GUI Livestream Stage narrates your plan to viewers in real time.
+
+### Phase 1 — Self-Fueling Burner Loop (Coal + Iron + Stone)
+
+1. Walk to the nearest **coal** patch and **stone** patch (`ai_mine` auto-walks into reach).
+2. Place 2 `burner-mining-drill`s facing each other on coal (a self-fueling coal loop!) and feed 1 coal into one drill via `ai_transfer(unit_number, #{ put: #{ coal: 2 } })`.
+3. Place `burner-mining-drill` → `stone-furnace` directly face-to-face on **iron-ore** and **copper-ore**, then fuel both with `ai_transfer`!
+4. Whenever `factory_health_check` shows `no_fuel`, refuel those `unit_number`s with `ai_transfer` instead of idling.
+
+```rhai
+// Example: mine stone, hand-craft a stone furnace, place it, and load coal + iron ore
+say("采集石矿并手搓石炉...");
+let res = find_resources(#{ name: "stone", radius: 80 });
+let p = res.patches[0].center;
+ai_mine(p.x, p.y, 5);
+ai_craft("stone-furnace", 1);
+let me = ai_status();
+let placed = ai_place("stone-furnace", me.position.x + 2.0, me.position.y);
+if placed.placed_count == 1 {
+  let u = placed.placed[0].entity.unit_number;
+  ai_transfer(u, #{ put: #{ coal: 5, "iron-ore": 10 } });
+}
+placed
+```
+
+### Phase 2 — Steam Power, Labs & Red/Green Science
+
+1. Scout water (`render_map`) for an `offshore-pump` → `boiler` → 2× `steam-engine` + `small-electric-pole` power plant.
+2. Fuel boilers (`ai_transfer` or belt from electric coal drills).
+3. Place `lab`s, load `automation-science-pack`, and start research with `ai_research("automation")` (followed by `"logistics"`, `"logistic-science-pack"`, `"steel-processing"`).
+4. Always verify prerequisites via `research_status` before calling `ai_research`.
+
+### Phase 3 — Scaling with Helmod, Blueprints & Ghosts
+
+1. **Plan ratios first**: If Helmod is installed (check `status().mods`), use `helmod_create_model` + `helmod_build_chain` + `helmod_get_model` to calculate exact machine counts and power.
+2. **Design reusable layouts**: Use `blueprint_create(position_mode="tile", check_overlap=true)` and inspect the layout.
+3. **Check materials**: Run `blueprint_bom_compare` against live logistic storage before scaling.
+4. **Place ghosts for bots (or build from backpack)**:
+   - Early game (no bots): use `ai_place` (or `place_from_inventory` when assisting the human player).
+   - Mid/late game (construction bots unlocked): stamp layouts as ghosts with `ai_place_ghosts(bp_str, x, y)` so construction bots build them from real logistic chests!
+   - When the human player asks for a blueprint to paste manually, ALWAYS output the `0...` exchange string cleanly.
+
+### Phase 4 — Space Age 2.1 Progression Notes
+
+- When `space-age` is active in `status().mods`:
+  - `rocket-silo` only requires Red + Green + Blue science (50 `rocket-part`s; each part = `1 processing-unit + 1 low-density-structure + 1 rocket-fuel`).
+  - Rocket launches use `space-platform-starter-pack` (satellite is removed in Space Age).
+
+---
+
+## 4. Health & Recovery Loop
+
+Run `factory_health_check` periodically (once every few minutes, NOT every second):
+- `no_fuel` → walk & refuel with `ai_transfer` (or route a coal belt).
+- `no_ingredients` → trace upstream with `production_stats` and expand smelting/mining.
+- `output_full` → collect via `ai_transfer(unit, #{ take_all: true })` or expand downstream consumption.
+- `power_warnings` → check `power_networks` and expand boilers/steam/solar.
+- `out_of_reach` → `ai_mine` / `ai_place` / `ai_transfer` have `auto_walk: true` by default, or call `ai_walk_to(x, y)` directly.
+- `missing_item` → `ai_mine` raw resources and `ai_craft` (or `ai_transfer` from chests/furnaces).
+
+See `references/code-mode-sdk.md` (or MCP resource `factorio://guide/code-mode-sdk`) for the complete `code_mode` function reference.

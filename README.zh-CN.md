@@ -93,7 +93,7 @@
 
 **Windows 10 / 11 便携版（推荐）**
 
-前往 [GitHub Releases](https://github.com/nicognaW/factorio-mcp/releases) 下载 `factorio-mcp-0.6.0-win10-x64.zip`，解压到任意目录后双击 `factorio-mcp-gui.exe` 即可启动（无需安装 Python、Node.js 或额外运行库）。
+前往 [GitHub Releases](https://github.com/nicognaW/factorio-mcp/releases) 下载 `factorio-mcp-0.6.1-win10-x64.zip`，解压到任意目录后双击 `factorio-mcp-gui.exe` 即可启动（无需安装 Python、Node.js 或额外运行库）。
 
 **从源码编译（macOS / Linux / Windows）**
 
@@ -195,7 +195,23 @@ claude mcp add factorio \
 - *「在 Helmod 里规划每秒 2 个蓝板，板材作为输入，全部换成 3 级组装机加 4 个 3 级产能插件，汇总一下需要多少台机器和总功耗。」*
 - *「列出我游戏里的蓝图库，把『铁路世界』蓝图集导出到本地蓝图库保存。」*
 
-内置 MCP 提示词模板：`factory_overview`、`helmod_plan(product, rate, inputs)`、`blueprint_design(description, near_x, near_y)`。
+内置 MCP 提示词模板：`autonomous_playthrough(goal, constraints)`、`factory_overview`、`helmod_plan(product, rate, inputs)`、`blueprint_design(description, near_x, near_y)`。
+
+---
+
+## 配套 Agent Skill 操作手册
+
+为了让各类 AI Agent（Claude Code、Cursor、Codex、OpenCode、Pi 等）开箱即懂预期玩法——优先用 `ai_*` 与 `code_mode`、禁止抠像素或模拟键鼠、一次摆对机械臂朝向、避免无效轮询——本仓库自带标准 Agent Skill（Windows 便携包内也已同步打包）：
+
+- **Skill 文件**：[`skills/factorio-autonomous-engineer/SKILL.md`](skills/factorio-autonomous-engineer/SKILL.md)（附 [`code-mode-sdk.md`](skills/factorio-autonomous-engineer/references/code-mode-sdk.md)）
+- **内置 MCP 资源（免安装直读）**：`factorio://guide/autonomous-engineer` 与 `factorio://guide/code-mode-sdk`
+- **内置 MCP 提示词**：`autonomous_playthrough`
+
+```bash
+# 安装到 Claude Code / Codex / OpenCode 的 skills 目录
+cp -r skills/factorio-autonomous-engineer ~/.claude/skills/
+# 或复制到当前项目的 .agents/skills/ / .cursor/skills/
+```
 
 ---
 

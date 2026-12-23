@@ -121,6 +121,16 @@ async def test_zero_cheat_tool_surface_and_guards(tmp_path):
         hm_st = await s.call("read_mod_storage", mod="helmod", keys_only=True)
         assert "keys" in hm_st
 
+        # Built-in Agent Skill MCP resources & autonomous_playthrough prompt are exposed
+        res_list = await client.list_resources()
+        uris = {str(r.uri) for r in res_list.resources}
+        assert "factorio://guide/autonomous-engineer" in uris
+        assert "factorio://guide/code-mode-sdk" in uris
+        guide = await client.read_resource("factorio://guide/autonomous-engineer")
+        assert "factorio-autonomous-engineer" in guide.contents[0].text
+        pr = await client.get_prompt("autonomous_playthrough", {"goal": "automate red science"})
+        assert "ai_spawn" in pr.messages[0].content.text
+
 
 @pytest.mark.anyio
 async def test_fog_of_war_blocks_uncharted_peeking(tmp_path):
