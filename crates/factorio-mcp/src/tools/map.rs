@@ -326,13 +326,15 @@ pub fn specs() -> Vec<ToolSpec> {
             name: "recipe_info",
             title: "Recipe info (single or batch)",
             category: ToolCategory::Map,
-            description: "Recipe details (ingredients, products, probabilities, catalyst/temperature, compatible machines, unlocking tech) and item usage (produced_by / used_by). Supports batch queries via `recipes: [...]` and `items: [...]` (up to 32 per call) and is cached for 30s.",
+            description: "Recipe details (ingredients, products, probabilities, catalyst/temperature, compatible machines, unlocking tech) and item usage (produced_by / used_by). Supports batch queries via `recipes: [...]` and `items: [...]` (up to 32 per call; also accepts `name` / `names` aliases) and is cached for 30s.",
             input_schema: obj_schema(
                 json!({
                     "recipe": { "type": "string", "description": "single recipe name" },
                     "recipes": { "type": "array", "items": { "type": "string" }, "maxItems": 32, "description": "batch list of recipe names (preferred over many single calls)" },
                     "item": { "type": "string", "description": "single item/fluid name: which recipes produce / consume it" },
                     "items": { "type": "array", "items": { "type": "string" }, "maxItems": 32, "description": "batch list of item/fluid names" },
+                    "name": { "type": "string", "description": "alias: lookup by recipe or item name" },
+                    "names": { "type": "array", "items": { "type": "string" }, "maxItems": 32, "description": "alias: batch lookup by recipe or item names" },
                     "force": force_prop(),
                     "limit": { "type": "integer", "default": 30 }
                 }),
@@ -596,6 +598,45 @@ pub async fn dispatch(
             svc.snip("prototypes", args, None).await?
         }
         "recipe_info" => {
+            // Normalize common LLM parameter aliases (name / recipe_name / names / item_name,
+            // or string passed to recipes/items, or array passed to recipe/item) so calls don't
+            // fail unnecessarily on minor schema slips.
+            if let Some(Value::Array(arr)) = args.get("recipe").cloned() {
+                args.remove("recipe");
+                args.entry("recipes").or_insert(Value::Array(arr));
+            }
+            if let Some(Value::String(s)) = args.get("recipes").cloned() {
+                args.remove("recipes");
+                args.entry("recipe").or_insert(Value::String(s));
+            }
+            if let Some(Value::Array(arr)) = args.get("item").cloned() {
+                args.remove("item");
+                args.entry("items").or_insert(Value::Array(arr));
+            }
+            if let Some(Value::String(s)) = args.get("items").cloned() {
+                args.remove("items");
+                args.entry("item").or_insert(Value::String(s));
+            }
+            if let Some(rn) = str_opt(&args, "recipe_name").map(ToOwned::to_owned) {
+                args.entry("recipe").or_insert(Value::String(rn));
+            }
+            if let Some(inm) = str_opt(&args, "item_name").map(ToOwned::to_owned) {
+                args.entry("item").or_insert(Value::String(inm));
+            }
+            if let Some(nm) = str_opt(&args, "name")
+                .or_else(|| str_opt(&args, "query"))
+                .map(ToOwned::to_owned)
+            {
+                if !nm.is_empty() {
+                    args.entry("lookup").or_insert(Value::String(nm));
+                }
+            }
+            if let Some(Value::Array(arr)) = args.get("names").cloned() {
+                if !arr.is_empty() {
+                    args.entry("lookups").or_insert(Value::Array(arr));
+                }
+            }
+
             let has_r = str_opt(&args, "recipe").is_some_and(|s| !s.is_empty());
             let has_rs = args
                 .get("recipes")
@@ -606,8 +647,15 @@ pub async fn dispatch(
                 .get("items")
                 .and_then(Value::as_array)
                 .is_some_and(|a| !a.is_empty());
-            if !has_r && !has_rs && !has_i && !has_is {
-                return Err(Error::Tool("give recipe/recipes and/or item/items".into()));
+            let has_l = str_opt(&args, "lookup").is_some_and(|s| !s.is_empty());
+            let has_ls = args
+                .get("lookups")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty());
+            if !has_r && !has_rs && !has_i && !has_is && !has_l && !has_ls {
+                return Err(Error::Tool(
+                    "give recipe (e.g. {\"recipe\": \"iron-gear-wheel\"}), recipes (array), item, or items".into(),
+                ));
             }
             args.entry("limit").or_insert_with(|| json!(30));
             svc.snip("recipe_info", args, None).await?

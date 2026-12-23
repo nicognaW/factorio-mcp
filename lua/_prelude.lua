@@ -360,6 +360,73 @@ local function _fx_label(surface, forces, players, target, label, col, scale, li
   end
 end
 
+local _CN_NAMES = {
+  -- Resources & zones
+  ["iron-ore"] = "铁矿", ["copper-ore"] = "铜矿", ["coal"] = "煤矿", ["stone"] = "石矿",
+  ["uranium-ore"] = "铀矿", ["crude-oil"] = "原油", ["water"] = "水", ["steam"] = "蒸汽",
+  ["wood"] = "木材", ["copper"] = "铜矿", ["iron"] = "铁矿",
+  -- Plates & intermediates
+  ["iron-plate"] = "铁板", ["copper-plate"] = "铜板", ["steel-plate"] = "钢板", ["stone-brick"] = "石砖",
+  ["iron-gear-wheel"] = "铁齿轮", ["copper-cable"] = "铜线", ["electronic-circuit"] = "绿电路",
+  ["advanced-circuit"] = "红电路", ["processing-unit"] = "蓝电路", ["engine-unit"] = "内燃机",
+  ["pipe"] = "管道", ["pipe-to-ground"] = "地下管道", ["plastic-bar"] = "塑料", ["sulfur"] = "硫磺",
+  -- Logistics
+  ["transport-belt"] = "传送带", ["fast-transport-belt"] = "高速传送带", ["express-transport-belt"] = "极速传送带",
+  ["underground-belt"] = "地下传送带", ["fast-underground-belt"] = "高速地下带", ["express-underground-belt"] = "极速地下带",
+  ["splitter"] = "分流器", ["fast-splitter"] = "高速分流器", ["express-splitter"] = "极速分流器",
+  ["burner-inserter"] = "热能机械臂", ["inserter"] = "电力机械臂", ["long-handed-inserter"] = "加长机械臂",
+  ["fast-inserter"] = "高速机械臂", ["bulk-inserter"] = "集装机械臂",
+  ["wooden-chest"] = "木箱", ["iron-chest"] = "铁箱", ["steel-chest"] = "钢箱",
+  ["small-electric-pole"] = "小型电线杆", ["medium-electric-pole"] = "中型电线杆",
+  ["big-electric-pole"] = "大型电线杆", ["substation"] = "广域配电站",
+  -- Production & power
+  ["stone-furnace"] = "石炉", ["steel-furnace"] = "钢炉", ["electric-furnace"] = "电炉",
+  ["burner-mining-drill"] = "热能采矿机", ["electric-mining-drill"] = "电力采矿机",
+  ["assembling-machine-1"] = "组装机1型", ["assembling-machine-2"] = "组装机2型", ["assembling-machine-3"] = "组装机3型",
+  ["offshore-pump"] = "海岸水泵", ["boiler"] = "锅炉", ["steam-engine"] = "蒸汽机",
+  ["solar-panel"] = "太阳能板", ["accumulator"] = "蓄电器", ["lab"] = "研究中心",
+  ["oil-refinery"] = "炼油厂", ["chemical-plant"] = "化工厂", ["pumpjack"] = "抽油机", ["storage-tank"] = "储液罐",
+  -- Military & science
+  ["gun-turret"] = "机枪炮塔", ["laser-turret"] = "激光炮塔", ["stone-wall"] = "石墙", ["gate"] = "闸门",
+  ["radar"] = "雷达", ["firearm-magazine"] = "常规弹匣", ["piercing-rounds-magazine"] = "穿甲弹匣",
+  ["automation-science-pack"] = "红瓶", ["logistic-science-pack"] = "绿瓶",
+  ["military-science-pack"] = "灰瓶", ["chemical-science-pack"] = "蓝瓶",
+  ["production-science-pack"] = "紫瓶", ["utility-science-pack"] = "黄瓶", ["space-science-pack"] = "白瓶",
+  -- Common technologies
+  ["automation"] = "自动化", ["automation-2"] = "自动化2", ["logistics"] = "物流学", ["logistics-2"] = "物流学2",
+  ["steel-processing"] = "炼钢技术", ["military"] = "军工学", ["military-2"] = "军工学2",
+  ["gun-turret-tech"] = "机枪炮塔", ["fast-inserter-tech"] = "高速机械臂",
+  ["advanced-material-processing"] = "高等冶炼处理", ["engine"] = "内燃机", ["fluid-handling"] = "流体处理",
+  ["oil-processing"] = "原油处理", ["plastics"] = "塑料", ["electronics"] = "电子学",
+  ["steam-power"] = "蒸汽发电", ["solar-energy"] = "太阳能", ["electric-energy-distribution-1"] = "输电技术1",
+}
+
+function MCP.cn_name(raw)
+  if type(raw) ~= "string" or raw == "" then return tostring(raw or "") end
+  local hit = _CN_NAMES[raw]
+  if hit then return hit end
+  local low = string.lower(raw)
+  if _CN_NAMES[low] then return _CN_NAMES[low] end
+  if low:find("^tree%-") or low == "tree" then return "树木" end
+  if low:find("rock") then return low:find("huge") and "巨石" or "岩石" end
+  if low:find("^cliff") then return "悬崖" end
+  return raw
+end
+
+function MCP.localize_cn(text)
+  if type(text) ~= "string" or text == "" then return "" end
+  local out = text:gsub("([%a][%w_%-]*)", function(tok)
+    local low = string.lower(tok)
+    if _CN_NAMES[low] then return _CN_NAMES[low] end
+    if low:find("^tree%-") then return "树木" end
+    if low == "big-rock" or low == "huge-rock" or low == "big-sand-rock" then
+      return low:find("huge") and "巨石" or "岩石"
+    end
+    return tok
+  end)
+  return out
+end
+
 function MCP.fx_area(surface, force, area, label, color, ttl)
   if not area or not surface or not rendering then return end
   pcall(function()
@@ -368,23 +435,25 @@ function MCP.fx_area(surface, force, area, label, color, ttl)
     local x1, y1 = lt.x or lt[1], lt.y or lt[2]
     local x2, y2 = rb.x or rb[1], rb.y or rb[2]
     local w, h = math.abs(x2 - x1), math.abs(y2 - y1)
-    local col = _premul(color, 1.0, 0.72, 0.18, 0.95)
-    local shadow = { r = 0, g = 0, b = 0, a = 0.78 }
-    local life = ttl or 600 -- 10 seconds at 60 UPS
-    local arm = math.max(1.2, math.min(8.0, math.min(w, h) * 0.25))
+    local col = _premul(color, 1.0, 0.72, 0.18, 0.92)
+    local shadow = { r = 0, g = 0, b = 0, a = 0.70 }
+    local life = ttl or 240 -- 4 seconds default so scan boxes never linger across frames
+    local arm = math.max(1.0, math.min(5.0, math.min(w, h) * 0.22))
     local forces = force and { force } or nil
     local objs = {}
 
     if storage and label and label ~= "" then
+      local slot = label:gsub(" ×%d+$", ""):gsub(" %(%d+%)$", "")
       storage.__factorio_mcp_fx_areas = storage.__factorio_mcp_fx_areas or {}
-      _fx_destroy_list(storage.__factorio_mcp_fx_areas[label])
-      storage.__factorio_mcp_fx_areas[label] = objs
+      _fx_destroy_list(storage.__factorio_mcp_fx_areas[slot])
+      storage.__factorio_mcp_fx_areas[slot] = objs
     end
 
-    -- Subtle properly-premultiplied 14% tint ONLY on localized boxes (<= 48x48 tiles);
-    -- never fills large/full-screen areas so the screen never washes out.
-    if w <= 48 and h <= 48 then
-      local fa = 0.14
+    local is_compact = (w <= 32 and h <= 32)
+    -- Subtle ground-layer tint ONLY on compact localized boxes (<= 32x32 tiles)
+    -- so scan frames sit underneath machines & HUD text and never slice through labels.
+    if is_compact then
+      local fa = 0.08
       local tint = {
         r = ((color and color.r) or 1.0) * fa,
         g = ((color and color.g) or 0.72) * fa,
@@ -394,6 +463,29 @@ function MCP.fx_area(surface, force, area, label, color, ttl)
       objs[#objs + 1] = rendering.draw_rectangle({
         color = tint,
         filled = true,
+        draw_on_ground = true,
+        left_top = { x1, y1 },
+        right_bottom = { x2, y2 },
+        surface = surface,
+        forces = forces,
+        time_to_live = life,
+      })
+      objs[#objs + 1] = rendering.draw_rectangle({
+        color = shadow,
+        width = 4.5,
+        filled = false,
+        draw_on_ground = true,
+        left_top = { x1, y1 },
+        right_bottom = { x2, y2 },
+        surface = surface,
+        forces = forces,
+        time_to_live = life,
+      })
+      objs[#objs + 1] = rendering.draw_rectangle({
+        color = col,
+        width = 2.4,
+        filled = false,
+        draw_on_ground = true,
         left_top = { x1, y1 },
         right_bottom = { x2, y2 },
         surface = surface,
@@ -402,36 +494,14 @@ function MCP.fx_area(surface, force, area, label, color, ttl)
       })
     end
 
-    -- Crisp perimeter frame with dark backing outline
-    objs[#objs + 1] = rendering.draw_rectangle({
-      color = shadow,
-      width = 7,
-      filled = false,
-      left_top = { x1, y1 },
-      right_bottom = { x2, y2 },
-      surface = surface,
-      forces = forces,
-      time_to_live = life,
-    })
-    objs[#objs + 1] = rendering.draw_rectangle({
-      color = col,
-      width = 4,
-      filled = false,
-      left_top = { x1, y1 },
-      right_bottom = { x2, y2 },
-      surface = surface,
-      forces = forces,
-      time_to_live = life,
-    })
-
-    -- Reinforced tactical corner brackets
+    -- Reinforced tactical corner brackets on ground layer (large boxes show corners only!)
     local function corner(ax, ay, bx, by)
       objs[#objs + 1] = rendering.draw_line({
-        color = shadow, width = 10, from = { ax, ay }, to = { bx, by },
+        color = shadow, width = 6.5, draw_on_ground = true, from = { ax, ay }, to = { bx, by },
         surface = surface, forces = forces, time_to_live = life,
       })
       objs[#objs + 1] = rendering.draw_line({
-        color = col, width = 6.5, from = { ax, ay }, to = { bx, by },
+        color = col, width = 3.8, draw_on_ground = true, from = { ax, ay }, to = { bx, by },
         surface = surface, forces = forces, time_to_live = life,
       })
     end
@@ -444,7 +514,9 @@ function MCP.fx_area(surface, force, area, label, color, ttl)
     corner(x2, y2, x2 - arm, y2)
     corner(x2, y2, x2, y2 - arm)
 
-    _fx_label(surface, forces, nil, { (x1 + x2) * 0.5, y1 - 1.1 }, label, col, 1.65, life, "center", "bottom", objs)
+    if is_compact then
+      _fx_label(surface, forces, nil, { (x1 + x2) * 0.5, y1 - 0.9 }, label, col, 1.35, life, "center", "bottom", objs)
+    end
   end)
 end
 
@@ -542,7 +614,7 @@ function MCP.fx_entity(surface, force, e, label, color, ttl, avoid_pts)
           local c = rec and rec.entity
           if c and c.valid and c.surface.index == surface.index then
             local cp = c.position
-            if math.abs(epos.x - cp.x) < 3.8 and top_label_y >= (cp.y - 4.2) and top_label_y <= (cp.y - 1.3) then
+            if math.abs(epos.x - cp.x) < 5.2 and top_label_y >= (cp.y - 6.8) and top_label_y <= (cp.y - 1.1) then
               flip_bottom = true
               break
             end
@@ -585,8 +657,8 @@ function MCP.fx_point_label(surface, force, group_key, pos, label, color, ttl, a
         local c = rec and rec.entity
         if c and c.valid and c.surface.index == surface.index then
           local cp = c.position
-          if math.abs(lx - cp.x) < 4.0 and ly >= (cp.y - 4.2) and ly <= (cp.y - 1.3) then
-            ly = cp.y + 1.4
+          if math.abs(lx - cp.x) < 5.4 and ly >= (cp.y - 6.8) and ly <= (cp.y - 1.1) then
+            ly = cp.y + 1.55
             valign = "top"
             break
           end
@@ -653,7 +725,37 @@ function MCP.fx_banner(force, label, color, ttl)
         local target = anchor_ent
           and { entity = anchor_ent, offset = { 0, -5.6 } }
           or { pl.position.x, pl.position.y - 5.6 }
-        _fx_label(pl.surface, nil, { pl }, target, label, col, 1.22, life, "center", "bottom", objs)
+        -- High-contrast 4-way dark outline halo behind banner text so it stays legible over any factory tile
+        local halo = { r = 0, g = 0, b = 0, a = 0.88 }
+        local offs = { { -0.09, -0.07 }, { 0.09, -0.07 }, { -0.09, 0.09 }, { 0.09, 0.09 } }
+        for i = 1, #offs do
+          local dx, dy = offs[i][1], offs[i][2]
+          local ht = anchor_ent
+            and { entity = anchor_ent, offset = { dx, -5.6 + dy } }
+            or { pl.position.x + dx, pl.position.y - 5.6 + dy }
+          objs[#objs + 1] = rendering.draw_text({
+            text = label,
+            surface = pl.surface,
+            target = ht,
+            color = halo,
+            scale = 1.22,
+            alignment = "center",
+            vertical_alignment = "bottom",
+            players = { pl },
+            time_to_live = life,
+          })
+        end
+        objs[#objs + 1] = rendering.draw_text({
+          text = label,
+          surface = pl.surface,
+          target = target,
+          color = col,
+          scale = 1.22,
+          alignment = "center",
+          vertical_alignment = "bottom",
+          players = { pl },
+          time_to_live = life,
+        })
         if store then store[pl.index] = objs end
       end
     end

@@ -326,6 +326,20 @@ elseif cr and (force.research_progress or 0) >= 0.85 and #qnames <= 1 and #next_
     cr.name, (force.research_progress or 0) * 100, next_avail[1].name
   )
 end
+if (issues_by_status["missing_science_packs"] or 0) > 0 and cr then
+  local packs = {}
+  pcall(function()
+    for _, ing in pairs(cr.research_unit_ingredients or {}) do
+      packs[#packs + 1] = ing.name
+    end
+  end)
+  hints[#hints + 1] = string.format(
+    "%d lab(s) stalled with missing_science_packs for '%s' (needs: %s) -> restock labs or belt science packs",
+    issues_by_status["missing_science_packs"],
+    cr.name,
+    (#packs > 0) and table.concat(packs, ", ") or "science packs"
+  )
+end
 if (issues_by_status["no_power"] or 0) > 0 then
   hints[#hints + 1] = string.format(
     "%d machine(s) stalled with no_power -> place electric poles connecting them to the main power grid (see actionable_stalled)",

@@ -67,7 +67,7 @@ for _, e in pairs(ents) do
     local arr = samples_by_status[sname]
     if not arr then arr = {}; samples_by_status[sname] = arr end
     local need_sample = (#arr < max_samples)
-    local need_fx = (args._stream_fx and #fx_stalled < 64)
+    local need_fx = (args._stream_fx and #fx_stalled < 128)
     local fluids, fluid_diag = nil, nil
     if need_sample or (need_fx and is_fluid_issue) then
       fluids, fluid_diag = MCP.read_fluids(s, f, e, is_fluid_issue)
@@ -84,7 +84,7 @@ for _, e in pairs(ents) do
         end
       end
       local p = e.position
-      fx_stalled[#fx_stalled + 1] = { e = e, cn = cn, x = p.x, y = p.y }
+      fx_stalled[#fx_stalled + 1] = { e = e, status = sname, cn = cn, x = p.x, y = p.y }
     end
     if need_sample then
       local rec = nil
@@ -214,6 +214,21 @@ if args._stream_fx then
   -- Cluster nearby identical-status stalled machines so dense blocks (e.g. 8 unpowered drills
   -- or 3 adjacent furnaces) emit ONE clean "[AI] 断电 ×8" label instead of overlapping text!
   MCP.fx_clear_group("health_clusters")
+  local STATUS_PRIORITY = {
+    no_power = 100,
+    low_power = 95,
+    no_input_fluid = 90,
+    fluid_ingredient_shortage = 88,
+    missing_science_packs = 85,
+    no_research_in_progress = 80,
+    no_fuel = 75,
+    no_ingredients = 70,
+    item_ingredient_shortage = 68,
+    no_minable_resources = 65,
+    no_recipe = 60,
+    waiting_for_space_in_destination = 20,
+    full_output = 20,
+  }
   local clusters = {}
   for i = 1, #fx_stalled do
     local it = fx_stalled[i]
@@ -238,6 +253,7 @@ if args._stream_fx then
     if not placed then
       clusters[#clusters + 1] = {
         cn = it.cn,
+        prio = STATUS_PRIORITY[it.status] or 50,
         members = { it.e },
         sum_x = it.x,
         sum_y = it.y,
@@ -248,11 +264,14 @@ if args._stream_fx then
       }
     end
   end
-  table.sort(clusters, function(a, b) return #a.members > #b.members end)
+  table.sort(clusters, function(a, b)
+    if a.prio ~= b.prio then return a.prio > b.prio end
+    return #a.members > #b.members
+  end)
 
   local avoid_pts = {}
-  local reticle_budget = 24
-  for i = 1, math.min(#clusters, 8) do
+  local reticle_budget = 28
+  for i = 1, math.min(#clusters, 12) do
     local cl = clusters[i]
     local n = #cl.members
     if n == 1 then
@@ -261,7 +280,7 @@ if args._stream_fx then
         MCP.fx_entity(s, f, cl.members[1], "[AI] " .. cl.cn, fx_col, 360, avoid_pts)
       end
     else
-      local draw_n = math.min(n, 8, reticle_budget)
+      local draw_n = math.min(n, 4, reticle_budget)
       for k = 1, draw_n do
         reticle_budget = reticle_budget - 1
         MCP.fx_entity(s, f, cl.members[k], "", fx_col, 360)
@@ -272,20 +291,27 @@ if args._stream_fx then
     end
   end
 
-  local fx_box = area
-  if not fx_box and fx_x1 then
-    fx_box = { { fx_x1 - 3, fx_y1 - 3 }, { fx_x2 + 3, fx_y2 + 3 } }
-  end
-  if fx_box then
-    MCP.fx_area(s, f, fx_box, "[AI] 工厂健康体检", { r = 1.0, g = 0.7, b = 0.18, a = 0.95 }, 360)
+  if area then
+    local lt, rb = area.left_top or area[1], area.right_bottom or area[2]
+    local bw = math.abs((rb.x or rb[1]) - (lt.x or lt[1]))
+    local bh = math.abs((rb.y or rb[2]) - (lt.y or lt[2]))
+    if bw <= 48 and bh <= 48 then
+      MCP.fx_area(s, f, area, "[AI] 工厂健康体检", { r = 1.0, g = 0.7, b = 0.18, a = 0.92 }, 240)
+    end
   end
   local stalled_total = total_machines - working
   local banner_txt
   if stalled_total > 0 and #status_summary > 0 then
     local parts = {}
+    local shown_sum = 0
     for i = 1, math.min(#status_summary, 3) do
       local row = status_summary[i]
+      shown_sum = shown_sum + row.count
       parts[#parts + 1] = (STATUS_CN[row.status] or row.status) .. " " .. tostring(row.count)
+    end
+    local rest = stalled_total - shown_sum
+    if rest > 0 then
+      parts[#parts + 1] = "其它 " .. tostring(rest)
     end
     local tail = (damaged_total > 0) and string.format(" / 受损 %d", damaged_total) or ""
     banner_txt = string.format("[AI] 体检：运行 %d / 停机 %d（%s）%s", working, stalled_total, table.concat(parts, " · "), tail)

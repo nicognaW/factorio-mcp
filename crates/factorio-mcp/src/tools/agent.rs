@@ -207,15 +207,18 @@ pub fn specs() -> Vec<ToolSpec> {
                                 "recipe": { "type": "string" },
                                 "quality": { "type": "string" },
                                 "bar": { "type": "integer" },
-                                "filters": { "type": "array", "items": { "type": "string" } }
+                                "filters": { "type": "array", "items": { "type": "string" } },
+                                "replace_existing": { "type": "boolean", "default": false, "description": "Fair-play own-force replacement: pick up blocking own-force minable entity (e.g. belt -> splitter/underground-belt) into backpack before placing." }
                             }
                         }
                     },
                     "name": { "type": "string", "description": "Single-entity shorthand." },
                     "x": { "type": "number" },
                     "y": { "type": "number" },
+                    "position": { "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" } }, "description": "Optional alternative to top-level x/y." },
                     "direction": {},
                     "recipe": { "type": "string" },
+                    "replace_existing": { "type": "boolean", "default": false, "description": "Fair-play own-force replacement (belt -> splitter / upgrade) into backpack before placing." },
                     "auto_walk": { "type": "boolean", "default": true },
                     "stop_on_error": { "type": "boolean", "default": false },
                     "hud": { "type": "string", "description": "Optional short overhead HUD caption." },
@@ -927,6 +930,32 @@ pub async fn dispatch(
             res
         }
         "ai_place" => {
+            let extract_xy = |obj: &Value| -> Option<(f64, f64)> {
+                if let (Some(x), Some(y)) = (
+                    obj.get("x").and_then(Value::as_f64),
+                    obj.get("y").and_then(Value::as_f64),
+                ) {
+                    return Some((x, y));
+                }
+                if let Some(pos) = obj.get("position") {
+                    if let (Some(x), Some(y)) = (
+                        pos.get("x").and_then(Value::as_f64),
+                        pos.get("y").and_then(Value::as_f64),
+                    ) {
+                        return Some((x, y));
+                    }
+                    if let Some(arr) = pos.as_array() {
+                        if let (Some(x), Some(y)) = (
+                            arr.first().and_then(Value::as_f64),
+                            arr.get(1).and_then(Value::as_f64),
+                        ) {
+                            return Some((x, y));
+                        }
+                    }
+                }
+                None
+            };
+
             let entities: Vec<Value> = if let Some(arr) = args.get("entities").and_then(Value::as_array) {
                 if arr.is_empty() {
                     return Err(Error::Tool("entities array cannot be empty".into()));
@@ -935,20 +964,23 @@ pub async fn dispatch(
                     return Err(Error::Tool(format!("maximum {MAX_BATCH_PLACE} entities per ai_place call")));
                 }
                 arr.clone()
-            } else if args.get("name").is_some() && args.get("x").is_some() && args.get("y").is_some() {
+            } else if args.get("name").is_some()
+                && ((args.get("x").is_some() && args.get("y").is_some()) || args.get("position").is_some())
+            {
                 let mut single = Map::new();
-                for k in ["name", "x", "y", "direction", "recipe", "quality", "bar", "filters"] {
+                for k in ["name", "x", "y", "position", "direction", "recipe", "quality", "bar", "filters", "replace_existing"] {
                     if let Some(v) = args.get(k) {
                         single.insert(k.into(), v.clone());
                     }
                 }
                 vec![Value::Object(single)]
             } else {
-                return Err(Error::Tool("provide `entities: [...]` or top-level `{name, x, y}`".into()));
+                return Err(Error::Tool("provide `entities: [...]` or top-level `{name, x, y}` (or `{name, position: {x, y}}`)".into()));
             };
 
             let auto_walk = bool_or(&args, "auto_walk", true);
             let stop_on_error = bool_or(&args, "stop_on_error", false);
+            let top_replace = bool_or(&args, "replace_existing", false);
             let step_delay_ms = if svc.stream_pacing_ms == 0 {
                 0
             } else {
@@ -965,16 +997,16 @@ pub async fn dispatch(
                 call_args.insert("action".into(), json!("place"));
                 call_args.insert("agent_id".into(), json!(agent_id.clone()));
                 call_args.insert("entity".into(), ent.clone());
+                if top_replace {
+                    call_args.insert("replace_existing".into(), json!(true));
+                }
                 if let Some(ref h) = hud_note {
                     call_args.insert("hud".into(), json!(h));
                 }
                 let mut res = svc.snip("ai_agent", call_args.clone(), None).await?;
 
                 if res.get("reason").and_then(Value::as_str) == Some("out_of_reach") && auto_walk {
-                    if let (Some(tx), Some(ty)) = (
-                        ent.get("x").and_then(Value::as_f64),
-                        ent.get("y").and_then(Value::as_f64),
-                    ) {
+                    if let Some((tx, ty)) = extract_xy(ent) {
                         let _ = walk_loop(svc, &agent_id, tx, ty, 5.5, 18.0, hud_note.as_deref()).await?;
                         res = svc.snip("ai_agent", call_args, None).await?;
                     }

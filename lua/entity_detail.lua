@@ -61,7 +61,7 @@ if args._fair_play then
   end
 end
 if args._stream_fx then
-  MCP.fx_entity(e.surface, MCP.force(args), e, "[AI] 检查: " .. e.name, { r = 0.35, g = 0.9, b = 1.0, a = 0.96 }, 720)
+  MCP.fx_entity(e.surface, MCP.force(args), e, "[AI] 检查: " .. MCP.cn_name(e.name), { r = 0.35, g = 0.9, b = 1.0, a = 0.96 }, 420)
 end
 local r = { name = e.name, type = e.type, position = MCP.P(e.position), surface = e.surface.name }
 local function try(k, f) local ok, v = pcall(f) if ok and v ~= nil then r[k] = v end end

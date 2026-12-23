@@ -48,7 +48,12 @@ end
 local force = MCP.force(args)
 local fair = args._fair_play == true
 if args._stream_fx and area then
-  MCP.fx_area(surface, force, area, "[AI] 实体检索", { r = 0.35, g = 0.85, b = 1.0, a = 0.95 }, 600)
+  local lt, rb = area.left_top or area[1], area.right_bottom or area[2]
+  local w = math.abs((rb.x or rb[1]) - (lt.x or lt[1]))
+  local h = math.abs((rb.y or rb[2]) - (lt.y or lt[2]))
+  if w <= 64 and h <= 64 then
+    MCP.fx_area(surface, force, area, "[AI] 实体检索", { r = 0.35, g = 0.85, b = 1.0, a = 0.92 }, 150)
+  end
 end
 local limit = args.limit or 200
 if not fair then

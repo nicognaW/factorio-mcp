@@ -257,7 +257,7 @@ pcall(function()
   })
 end)
 if args._stream_fx then
-  MCP.fx_entity(surface, force, created, "[AI] 放置: " .. name, { r = 0.25, g = 0.92, b = 0.55, a = 0.96 }, 480)
+  MCP.fx_entity(surface, force, created, "[AI] 放置: " .. MCP.cn_name(name), { r = 0.25, g = 0.92, b = 0.55, a = 0.96 }, 360)
 end
 
 local remaining = 0

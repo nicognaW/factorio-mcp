@@ -157,7 +157,12 @@ for n, grp in pairs(by_name) do
 end
 table.sort(list, function(a, b) return a.amount > b.amount end)
 if args._stream_fx then
-  MCP.fx_area(surface, force, area, "[AI] 矿脉勘探范围", { r = 0.35, g = 0.85, b = 1.0, a = 0.92 }, 600)
+  local lt, rb = area.left_top or area[1], area.right_bottom or area[2]
+  local aw = math.abs((rb.x or rb[1]) - (lt.x or lt[1]))
+  local ah = math.abs((rb.y or rb[2]) - (lt.y or lt[2]))
+  if aw <= 64 and ah <= 64 then
+    MCP.fx_area(surface, force, area, "[AI] 矿脉勘探范围", { r = 0.35, g = 0.85, b = 1.0, a = 0.90 }, 240)
+  end
   local function fmt_amt(v)
     if v >= 1000000 then return string.format("%.1fM", v / 1000000) end
     if v >= 1000 then return string.format("%.0fk", v / 1000) end
@@ -165,7 +170,7 @@ if args._stream_fx then
   end
   for i = 1, math.min(#list, 6) do
     local p = list[i]
-    MCP.fx_area(surface, force, p.area, string.format("[AI] %s (%s)", p.name, fmt_amt(p.amount)), { r = 1.0, g = 0.78, b = 0.22, a = 0.95 }, 720)
+    MCP.fx_area(surface, force, p.area, string.format("[AI] %s (%s)", MCP.cn_name(p.name), fmt_amt(p.amount)), { r = 1.0, g = 0.78, b = 0.22, a = 0.92 }, 360)
   end
 end
 local max = args.limit or 50

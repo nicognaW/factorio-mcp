@@ -134,4 +134,39 @@ if type(args.items) == "table" and #args.items > 0 then
   end
   r.items = ibatch
 end
+if type(args.lookup) == "string" and args.lookup ~= "" then
+  local res = inspect_recipe(args.lookup)
+  if res then
+    r.recipe = res.recipe
+    r.machines = res.machines
+    r.unlocked_by = res.unlocked_by
+  end
+  local ires = inspect_item(args.lookup)
+  if not res or (ires.produced_by_count or 0) > 0 or (ires.used_by_count or 0) > 0 then
+    r.item = ires
+  end
+  if not res and (ires.produced_by_count or 0) == 0 and (ires.used_by_count or 0) == 0 then
+    MCP.err("unknown recipe or item: " .. tostring(args.lookup))
+  end
+end
+if type(args.lookups) == "table" and #args.lookups > 0 then
+  local rbatch, ibatch, missing = {}, {}, {}
+  for i = 1, math.min(#args.lookups, 32) do
+    local nm = args.lookups[i]
+    local res = inspect_recipe(nm)
+    if res then
+      rbatch[nm] = res
+    else
+      local ires = inspect_item(nm)
+      if (ires.produced_by_count or 0) > 0 or (ires.used_by_count or 0) > 0 then
+        ibatch[nm] = ires
+      else
+        missing[#missing + 1] = nm
+      end
+    end
+  end
+  if next(rbatch) then r.recipes = rbatch end
+  if next(ibatch) then r.items = ibatch end
+  if #missing > 0 then r.unknown = MCP.arr(missing) end
+end
 return r

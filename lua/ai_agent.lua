@@ -62,7 +62,7 @@ local function record_fair_play_trigger(c, kind, name, count, stream_fx)
                 tech.researched = true
                 unlocked[#unlocked + 1] = tname
                 if stream_fx then
-                  MCP.fx_banner(c.force, "[AI] 触发解锁科技: " .. tname, { r = 0.35, g = 0.95, b = 0.65, a = 0.96 }, 420)
+                  MCP.fx_banner(c.force, "[AI] 触发解锁科技: " .. MCP.cn_name(tname), { r = 0.35, g = 0.95, b = 0.65, a = 0.96 }, 420)
                 end
               end
             end
@@ -194,6 +194,7 @@ local function sanitize_hud_text(raw)
   if type(raw) ~= "string" then return "" end
   local s = raw:gsub("[%c\r\n]+", " "):gsub("[%[%]]", ""):gsub("^%s+", ""):gsub("%s+$", "")
   if s == "" then return "" end
+  s = MCP.localize_cn(s)
   return utf8_truncate(s, 28)
 end
 
@@ -266,10 +267,11 @@ local function draw_path_fx(rec, wps, tx, ty, max_ticks)
 
   pcall(function()
     local first_wp = (wps and wps[1]) or { x = tx, y = ty }
-    -- Live tether from the AI Engineer's feet to the current active waypoint
+    -- Live tether on ground layer so northbound paths NEVER slice through overhead nametag/HUD/banner text
     rec.path_tether_back = rendering.draw_line({
       color = back_col,
       width = 4.5,
+      draw_on_ground = true,
       from = c,
       to = { first_wp.x, first_wp.y },
       surface = s,
@@ -279,6 +281,7 @@ local function draw_path_fx(rec, wps, tx, ty, max_ticks)
     rec.path_tether = rendering.draw_line({
       color = fore_col,
       width = 2.4,
+      draw_on_ground = true,
       from = c,
       to = { first_wp.x, first_wp.y },
       surface = s,
@@ -293,6 +296,7 @@ local function draw_path_fx(rec, wps, tx, ty, max_ticks)
         local b_obj = rendering.draw_line({
           color = back_col,
           width = 4.5,
+          draw_on_ground = true,
           from = { a_pt.x, a_pt.y },
           to = { b_pt.x, b_pt.y },
           surface = s,
@@ -302,6 +306,7 @@ local function draw_path_fx(rec, wps, tx, ty, max_ticks)
         local f_obj = rendering.draw_line({
           color = fore_col,
           width = 2.4,
+          draw_on_ground = true,
           from = { a_pt.x, a_pt.y },
           to = { b_pt.x, b_pt.y },
           surface = s,
@@ -314,6 +319,7 @@ local function draw_path_fx(rec, wps, tx, ty, max_ticks)
             color = dot_col,
             radius = 0.16,
             filled = true,
+            draw_on_ground = true,
             target = { a_pt.x, a_pt.y },
             surface = s,
             forces = { f },
@@ -324,12 +330,13 @@ local function draw_path_fx(rec, wps, tx, ty, max_ticks)
       end
     end
 
-    -- Persistent destination ring & crosshair (auto-cleared the instant arrival/stop occurs)
+    -- Persistent destination ring & crosshair (ground layer, auto-cleared on arrival/stop)
     rec.path_objs[#rec.path_objs + 1] = rendering.draw_circle({
       color = back_col,
       radius = 0.72,
       width = 4.5,
       filled = false,
+      draw_on_ground = true,
       target = { tx, ty },
       surface = s,
       forces = { f },
@@ -340,6 +347,7 @@ local function draw_path_fx(rec, wps, tx, ty, max_ticks)
       radius = 0.72,
       width = 2.2,
       filled = false,
+      draw_on_ground = true,
       target = { tx, ty },
       surface = s,
       forces = { f },
@@ -349,6 +357,7 @@ local function draw_path_fx(rec, wps, tx, ty, max_ticks)
       color = goal_col,
       radius = 0.18,
       filled = true,
+      draw_on_ground = true,
       target = { tx, ty },
       surface = s,
       forces = { f },
@@ -420,18 +429,19 @@ local function draw_place_fx(rec, surface, force, created, name)
   end
   rec.last_place_tick = now
 
+  local cn_name = MCP.cn_name(name)
   if is_linear or rapid_same then
     pcall(function()
       local bb = created.bounding_box
       local col = { r = 0.25 * 0.92, g = 0.95 * 0.92, b = 0.55 * 0.92, a = 0.92 }
       local shadow = { r = 0, g = 0, b = 0, a = 0.72 }
       rendering.draw_rectangle({
-        color = shadow, width = 3.6, filled = false,
+        color = shadow, width = 3.6, filled = false, draw_on_ground = true,
         left_top = bb.left_top, right_bottom = bb.right_bottom,
         surface = surface, forces = { force }, time_to_live = 120,
       })
       rendering.draw_rectangle({
-        color = col, width = 2.0, filled = false,
+        color = col, width = 2.0, filled = false, draw_on_ground = true,
         left_top = bb.left_top, right_bottom = bb.right_bottom,
         surface = surface, forces = { force }, time_to_live = 120,
       })
@@ -441,8 +451,8 @@ local function draw_place_fx(rec, surface, force, created, name)
       end
       local cnt = rec.last_place_count or 1
       local txt = (cnt > 1)
-        and string.format("[%s] 铺设 %s ×%d", rec.name or "AI", name, cnt)
-        or string.format("[%s] 放置 %s", rec.name or "AI", name)
+        and string.format("[%s] 铺设 %s ×%d", rec.name or "AI", cn_name, cnt)
+        or string.format("[%s] 放置 %s", rec.name or "AI", cn_name)
       rec.place_fx_label = rendering.draw_text({
         text = txt,
         surface = surface,
@@ -456,7 +466,7 @@ local function draw_place_fx(rec, surface, force, created, name)
       })
     end)
   else
-    MCP.fx_entity(surface, force, created, "[" .. (rec.name or "AI") .. "] 放置: " .. name, { r = 0.25, g = 0.92, b = 0.55, a = 0.96 }, 300)
+    MCP.fx_entity(surface, force, created, "[" .. (rec.name or "AI") .. "] 放置: " .. cn_name, { r = 0.25, g = 0.92, b = 0.55, a = 0.96 }, 300)
   end
 end
 
@@ -1660,15 +1670,16 @@ if action == "mine_start" then
   c.selected = target
   c.mining_state = { mining = true, position = target.position }
   ensure_tick_pilot()
+  local t_cn = MCP.cn_name(target.name)
   set_hud(rec, {
     state = "working",
     text = args.hud,
-    auto_text = "采集 " .. target.name,
+    auto_text = "采集 " .. t_cn,
     icon = "item/burner-mining-drill",
     hold_secs = 25,
   })
   if args._stream_fx then
-    MCP.fx_entity(s, c.force, target, "[" .. (rec.name or "AI") .. "] 采集中: " .. target.name, { r = 1.0, g = 0.78, b = 0.2, a = 0.95 }, 420)
+    MCP.fx_entity(s, c.force, target, "[" .. (rec.name or "AI") .. "] 采集中: " .. t_cn, { r = 1.0, g = 0.78, b = 0.2, a = 0.95 }, 300)
   end
   return {
     ok = true,
@@ -1777,7 +1788,7 @@ if action == "craft" then
   set_hud(rec, {
     state = "working",
     text = args.hud,
-    auto_text = "手搓 " .. recipe .. " ×" .. tostring(crafted),
+    auto_text = "手搓 " .. MCP.cn_name(recipe) .. " ×" .. tostring(crafted),
     icon = "item/iron-gear-wheel",
     hold_secs = 15,
   })
@@ -1801,7 +1812,11 @@ if action == "place" then
   if type(ent) ~= "table" then MCP.err("entity object is required") end
   local name = ent.name
   local x, y = tonumber(ent.x), tonumber(ent.y)
-  if type(name) ~= "string" or x == nil or y == nil then MCP.err("entity requires name, x, y") end
+  if (x == nil or y == nil) and type(ent.position) == "table" then
+    x = tonumber(ent.position.x or ent.position[1])
+    y = tonumber(ent.position.y or ent.position[2])
+  end
+  if type(name) ~= "string" or x == nil or y == nil then MCP.err("entity requires name, x, y (or position: {x, y})") end
 
   local proto = prototypes.entity[name]
   if not proto then return { ok = false, reason = "unknown_entity", name = name } end
@@ -1851,8 +1866,67 @@ if action == "place" then
     if not fr.enabled then return { ok = false, reason = "recipe_locked", recipe = recipe } end
   end
 
+  local quality = ent.quality or "normal"
+  local ainv = c.get_main_inventory()
+  local chosen_item, chosen_count, have = nil, 1, 0
+  for i = 1, #items_req do
+    local req = items_req[i]
+    local ic = req.count or 1
+    local h = ainv.get_item_count({ name = req.name, quality = quality })
+    if h >= ic then
+      chosen_item, chosen_count, have = req.name, ic, h
+      break
+    elseif chosen_item == nil then
+      chosen_item, chosen_count, have = req.name, ic, h
+    end
+  end
+
+  local replace_existing = (ent.replace_existing == true) or (args.replace_existing == true)
+  local replaced_list = {}
+
   local can_m = surface.can_place_entity({ name = name, position = { x, y }, direction = dir, force = force, build_check_type = defines.build_check_type.manual })
   local can_s = surface.can_place_entity({ name = name, position = { x, y }, direction = dir, force = force, build_check_type = defines.build_check_type.script })
+  if not (can_m and can_s) and replace_existing and have >= chosen_count then
+    -- Fair-play own-force replacement (e.g. transport-belt -> splitter / underground-belt / fast-belt):
+    -- ONLY picks up minable own-force entities within footprint via native character.mine_entity (100% item conservation).
+    -- Never touches neutral rocks/trees or enemy entities.
+    local bb = proto.collision_box
+    local hw = bb and ((bb.right_bottom.x - bb.left_top.x) * 0.5) or 0.45
+    local hh = bb and ((bb.right_bottom.y - bb.left_top.y) * 0.5) or 0.45
+    if dir == defines.direction.east or dir == defines.direction.west then
+      hw, hh = hh, hw
+    end
+    local rx = math.max(0.15, hw - 0.05)
+    local ry = math.max(0.15, hh - 0.05)
+    local hits = surface.find_entities_filtered({ area = { { x - rx, y - ry }, { x + rx, y + ry } } })
+    local to_mine = {}
+    local foreign_blocker = false
+    for _, e in pairs(hits) do
+      if e.valid and e.type ~= "resource" and e.type ~= "corpse" and e.type ~= "item-entity" and e.type ~= "particle-source" then
+        if e.force == force and e.type ~= "character" and e.prototype and e.prototype.mineable_properties and e.prototype.mineable_properties.minable then
+          to_mine[#to_mine + 1] = e
+        else
+          foreign_blocker = true
+          break
+        end
+      end
+    end
+    if not foreign_blocker and #to_mine > 0 and #to_mine <= 8 then
+      for _, old in ipairs(to_mine) do
+        if old.valid then
+          local oname = old.name
+          local opos = MCP.P(old.position)
+          local ok_m, mined = pcall(function() return c.mine_entity(old, false) end)
+          if ok_m and mined then
+            replaced_list[#replaced_list + 1] = { name = oname, position = opos }
+          end
+        end
+      end
+      can_m = surface.can_place_entity({ name = name, position = { x, y }, direction = dir, force = force, build_check_type = defines.build_check_type.manual })
+      can_s = surface.can_place_entity({ name = name, position = { x, y }, direction = dir, force = force, build_check_type = defines.build_check_type.script })
+    end
+  end
+
   if not (can_m and can_s) then
     local blocked_by = {}
     pcall(function()
@@ -1885,23 +1959,10 @@ if action == "place" then
       position = { x = x, y = y },
       blocked_by = (#blocked_by > 0) and MCP.arr(blocked_by) or nil,
       nearest_free_position = near_free,
+      replaced = (#replaced_list > 0) and MCP.arr(replaced_list) or nil,
     }
   end
 
-  local quality = ent.quality or "normal"
-  local ainv = c.get_main_inventory()
-  local chosen_item, chosen_count, have = nil, 1, 0
-  for i = 1, #items_req do
-    local req = items_req[i]
-    local ic = req.count or 1
-    local h = ainv.get_item_count({ name = req.name, quality = quality })
-    if h >= ic then
-      chosen_item, chosen_count, have = req.name, ic, h
-      break
-    elseif chosen_item == nil then
-      chosen_item, chosen_count, have = req.name, ic, h
-    end
-  end
   if have < chosen_count then
     return {
       ok = false,
@@ -1959,7 +2020,7 @@ if action == "place" then
   set_hud(rec, {
     state = "working",
     text = args.hud,
-    auto_text = "放置 " .. name,
+    auto_text = "放置 " .. MCP.cn_name(name),
     icon = "item/" .. chosen_item,
     hold_secs = 2.0,
   })
@@ -1976,6 +2037,7 @@ if action == "place" then
       recipe = applied_recipe,
     },
     consumed = { item = chosen_item, count = chosen_count, quality = quality },
+    replaced = (#replaced_list > 0) and MCP.arr(replaced_list) or nil,
     remaining_in_inventory = ainv.get_item_count({ name = chosen_item, quality = quality }),
     unlocked_technologies = (#unlocked > 0) and MCP.arr(unlocked) or nil,
     agent_position = MCP.P(c.position),
@@ -2445,7 +2507,7 @@ if action == "transfer" then
   set_hud(rec, {
     state = "working",
     text = args.hud,
-    auto_text = "装卸 " .. target.name,
+    auto_text = "装卸 " .. MCP.cn_name(target.name),
     icon = "item/iron-gear-wheel",
     hold_secs = 2.0,
   })
@@ -2523,13 +2585,13 @@ if action == "research" then
     set_hud(rec, {
       state = "working",
       text = args.hud,
-      auto_text = "研发 " .. tech_name,
+      auto_text = "研发 " .. MCP.cn_name(tech_name),
       icon = "item/lab",
       hold_secs = 2.5,
     })
   end
   if args._stream_fx then
-    MCP.fx_banner(force, "[AI] 开始研发科技: " .. tech_name, { r = 0.35, g = 0.88, b = 1.0, a = 0.96 }, 420)
+    MCP.fx_banner(force, "[AI] 开始研发科技: " .. MCP.cn_name(tech_name), { r = 0.35, g = 0.88, b = 1.0, a = 0.96 }, 420)
   end
   return {
     ok = true,

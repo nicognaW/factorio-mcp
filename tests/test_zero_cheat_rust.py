@@ -746,3 +746,104 @@ rcon.print(helpers.table_to_json({
                 "storage.__mcp_test_v072 = nil end"
             )
 
+
+@pytest.mark.anyio
+async def test_v073_hud_localization_aliases_and_replace_existing(tmp_path):
+    """Regression test for v0.7.3 live fixes:
+    1) recipe_info accepts common LLM parameter aliases (name, names, recipe_name, array recipe).
+    2) render_map oversized area cleanly errors with max radius hint and zero stray FX crash.
+    3) Micro-HUD localizes leaked English prototype/zone tokens (coal/iron/copper, gun-turret, tree-07).
+    4) ai_place accepts nested position:{x,y} and fair-play replace_existing=True (own-force pickup + item conservation).
+    """
+    from mcp import Client
+
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        s = Session(client)
+
+        # 1) recipe_info aliases (eliminates Issue #1 #1 error spike)
+        r_name = await s.call("recipe_info", name="iron-gear-wheel")
+        assert r_name["recipe"]["name"] == "iron-gear-wheel"
+        r_names = await s.call("recipe_info", names=["iron-gear-wheel", "iron-plate"])
+        assert "iron-gear-wheel" in r_names["recipes"]
+        assert "iron-plate" in r_names["recipes"]
+        r_arr = await s.call("recipe_info", recipe=["electronic-circuit"])
+        assert "electronic-circuit" in r_arr["recipes"]
+
+        # 2) render_map oversized area returns actionable radius guidance
+        rm_err = await s.call_error("render_map", position={"x": 0, "y": 0}, radius=120)
+        assert "radius <=" in rm_err
+
+        # 3) Micro-HUD localization + ai_place nested position & fair-play replace_existing
+        try:
+            await s.call("ai_spawn", agent_id="test_v073", name="测试AI", position={"x": 0, "y": 0})
+            h1 = await s.call("ai_hud", agent_id="test_v073", state="working", text="巡检 coal/iron/copper")
+            assert h1["hud"]["text"] == "巡检 煤矿/铁矿/铜矿", f"unexpected hud: {h1}"
+            h2 = await s.call("ai_hud", agent_id="test_v073", state="working", text="手搓 gun-turret ×4")
+            assert h2["hud"]["text"] == "手搓 机枪炮塔 ×4", f"unexpected hud: {h2}"
+            h3 = await s.call("ai_hud", agent_id="test_v073", state="working", text="清理 tree-07")
+            assert h3["hud"]["text"] == "清理 树木", f"unexpected hud: {h3}"
+
+            # Give test agent 2 transport-belts + 1 underground-belt in controlled test harness to test replace_existing
+            # (strictly test-only RCON setup; verifies zero-cheat item conservation in ai_place)
+            setup = json.loads(
+                _raw_rcon_exec(
+                    '/silent-command local rec = storage.__factorio_mcp_agents["test_v073"] '
+                    "local c = rec.entity local s = c.surface "
+                    'local p = s.find_non_colliding_position("transport-belt", {c.position.x + 2, c.position.y}, 8, 1) '
+                    'c.get_main_inventory().insert{name="transport-belt", count=1} '
+                    'c.get_main_inventory().insert{name="underground-belt", count=1} '
+                    "rcon.print(helpers.table_to_json({x=p.x, y=p.y}))"
+                )
+            )
+            tx, ty = setup["x"], setup["y"]
+
+            # Place belt using nested position: {x, y}
+            p1 = await s.call(
+                "ai_place",
+                agent_id="test_v073",
+                name="transport-belt",
+                position={"x": tx, "y": ty},
+                direction="east",
+                auto_walk=True,
+            )
+            assert p1["placed_count"] == 1, f"nested position place failed: {p1}"
+
+            # Without replace_existing, placing underground-belt at same tile is blocked
+            p_blocked = await s.call(
+                "ai_place",
+                agent_id="test_v073",
+                entities=[{"name": "underground-belt", "position": {"x": tx, "y": ty}, "direction": "east"}],
+                auto_walk=False,
+            )
+            assert p_blocked["placed_count"] == 0 and p_blocked["failed"][0]["reason"] == "placement_blocked"
+
+            # With replace_existing=True, AI Engineer fairly picks up the belt into its backpack & places underground-belt
+            p_rep = await s.call(
+                "ai_place",
+                agent_id="test_v073",
+                entities=[
+                    {
+                        "name": "underground-belt",
+                        "position": {"x": tx, "y": ty},
+                        "direction": "east",
+                        "replace_existing": True,
+                    }
+                ],
+                auto_walk=False,
+            )
+            assert p_rep["placed_count"] == 1, f"replace_existing failed: {p_rep}"
+            assert p_rep["placed"][0]["replaced"][0]["name"] == "transport-belt"
+            # Item conservation check: the replaced transport-belt MUST be back in the AI Engineer's backpack!
+            st_after = await s.call("ai_status", agent_id="test_v073")
+            assert st_after["inventory"].get("transport-belt", 0) == 1, f"belt not conserved in backpack: {st_after}"
+            assert st_after["inventory"].get("underground-belt", 0) == 0
+
+            # Clean up the placed test underground-belt
+            u = p_rep["placed"][0]["entity"]["unit_number"]
+            _raw_rcon_exec(
+                f"/silent-command for _, e in pairs(game.surfaces[1].find_entities_filtered{{force='player'}}) "
+                f"do if e.valid and e.unit_number == {u} then e.destroy() break end end"
+            )
+        finally:
+            await s.call("ai_spawn", agent_id="test_v073", dismiss=True)
+

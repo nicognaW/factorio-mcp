@@ -3,15 +3,18 @@ local surface = MCP.surface(args)
 local force = MCP.force(args)
 local fair = args._fair_play == true
 local area = MCP.area(args, args.radius or 16)
-if args._stream_fx then
-  MCP.fx_area(surface, force, area, "[AI] 地图侦察", { r = 1.0, g = 0.72, b = 0.18, a = 0.95 }, 600)
-end
 local x0, y0 = math.floor(area[1][1]), math.floor(area[1][2])
 local x1, y1 = math.ceil(area[2][1]), math.ceil(area[2][2])
 local w, h = x1 - x0, y1 - y0
 local maxc = args.max_cells or 10000
 if w <= 0 or h <= 0 then MCP.err("empty area") end
-if w * h > maxc then MCP.err(string.format("area %dx%d too large (max %d cells); use a smaller radius", w, h, maxc)) end
+if w * h > maxc then
+  local max_r = math.floor(math.sqrt(maxc) / 2)
+  MCP.err(string.format("area %dx%d too large (max %d cells); use radius <= %d (or smaller area)", w, h, maxc, max_r))
+end
+if args._stream_fx and w <= 64 and h <= 64 then
+  MCP.fx_area(surface, force, area, "[AI] 地图侦察", { r = 1.0, g = 0.72, b = 0.18, a = 0.92 }, 240)
+end
 local grid = {}
 local any_fog = false
 for y = 1, h do
