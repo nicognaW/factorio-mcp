@@ -428,6 +428,10 @@ fn narrate_start(tool: &str, args: &Map<String, Value>) -> (&'static str, String
             let cnt = args.get("entities").and_then(Value::as_array).map_or(1, Vec::len);
             ("AI 建造", format!("AI 工程师正在从自己背包取出并放置 {cnt} 个建筑..."))
         }
+        "ai_rotate" => {
+            let cnt = args.get("targets").and_then(Value::as_array).map_or(1, Vec::len);
+            ("AI 旋转", format!("AI 工程师正在按 R 调整 {cnt} 个己方建筑朝向..."))
+        }
         "ai_transfer" => {
             if args.get("radius").is_some() || args.get("targets").is_some() {
                 ("AI 扫排装卸", "AI 工程师正在顺路批量收取成品并补给沿途缺煤设备...".into())
@@ -741,6 +745,40 @@ fn narrate_success(tool: &str, out: &ToolOutput, duration_ms: u64) -> SuccessInf
                 None,
                 metrics,
             )
+        }
+        "ai_rotate" => {
+            let ename = v.pointer("/entity/name").and_then(Value::as_str).unwrap_or("建筑");
+            let after_dir = v.pointer("/entity/direction").and_then(Value::as_str).unwrap_or("-");
+            let btype = v.pointer("/entity/belt_to_ground_type").and_then(Value::as_str);
+            let cnt = v.get("rotated_count").and_then(Value::as_u64);
+            metrics.push(("耗时".into(), format!("{duration_ms} ms")));
+            if let Some(n) = cnt {
+                metrics.push(("已旋转".into(), format!("{n} 个")));
+                (
+                    format!("AI 工程师批量旋转了 {n} 个建筑"),
+                    Some("summary".into()),
+                    None,
+                    Some(VisualPayload::Summary {
+                        items: vec![("批量旋转".into(), format!("{n} 个"))],
+                    }),
+                    None,
+                    metrics,
+                )
+            } else {
+                metrics.push(("朝向".into(), after_dir.into()));
+                let mut items = vec![("建筑".into(), ename.into()), ("当前朝向".into(), after_dir.into())];
+                if let Some(bt) = btype {
+                    items.push(("地下带类型".into(), bt.into()));
+                }
+                (
+                    format!("AI 工程师已调整 {ename} 朝向为 {after_dir}"),
+                    Some("summary".into()),
+                    None,
+                    Some(VisualPayload::Summary { items }),
+                    None,
+                    metrics,
+                )
+            }
         }
         "place_from_inventory" => {
             let placed = v["placed_count"].as_u64().unwrap_or(0);

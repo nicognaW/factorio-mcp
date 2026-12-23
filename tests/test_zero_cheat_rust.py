@@ -89,7 +89,7 @@ async def test_zero_cheat_tool_surface_and_guards(tmp_path):
         tool_list = (await client.list_tools()).tools
         assert tool_list[0].name == "code_mode", f"expected code_mode first, got {tool_list[0].name}"
         tools = {t.name for t in tool_list}
-        assert len(tools) == 67, f"expected 67 fair-play tools, got {len(tools)}: {sorted(tools)}"
+        assert len(tools) == 68, f"expected 68 fair-play tools, got {len(tools)}: {sorted(tools)}"
         assert {
             "factory_snapshot",
             "find_build_site",
@@ -104,6 +104,7 @@ async def test_zero_cheat_tool_surface_and_guards(tmp_path):
             "ai_wait",
             "ai_cancel",
             "ai_place",
+            "ai_rotate",
             "ai_transfer",
             "ai_pickup",
             "ai_research",
@@ -612,7 +613,7 @@ async def test_strict_code_mode_enforces_script_batching(tmp_path):
         assert tool_list[0].name == "code_mode"
         tools = {t.name for t in tool_list}
         assert len(tools) == 60, f"expected 60 tools in strict-code-mode, got {len(tools)}"
-        for hidden in ("ai_walk_to", "ai_mine", "ai_craft", "ai_place", "ai_transfer", "ai_pickup", "place_from_inventory"):
+        for hidden in ("ai_walk_to", "ai_mine", "ai_craft", "ai_place", "ai_rotate", "ai_transfer", "ai_pickup", "place_from_inventory"):
             assert hidden not in tools
         assert {"code_mode", "factory_snapshot", "find_build_site", "craft_plan", "ai_spawn", "ai_status", "ai_hud"} <= tools
 
@@ -846,4 +847,201 @@ async def test_v073_hud_localization_aliases_and_replace_existing(tmp_path):
             )
         finally:
             await s.call("ai_spawn", agent_id="test_v073", dismiss=True)
+
+
+@pytest.mark.anyio
+async def test_v074_underground_type_ghost_inherit_rotate_and_sidestep(tmp_path):
+    """Regression test for v0.7.4 P0 zero-cheat fixes:
+    1) ai_place natively supports `type` ('input'|'output') + aliases for underground-belt and reports pairing.
+    2) ai_place over a same-tile blueprint ghost inherits `direction` and `type='output'` (no silent reset to input).
+    3) ai_rotate fairly rotates belts/inserters (CW/CCW/target direction) and flips underground belts via native R-key,
+       including via code_mode, and enforces own-force/reach guards.
+    4) ai_place auto-sidesteps cleanly when blocked solely by the AI Engineer's own character.
+    5) find_entities & render_map surface underground belt `type` and pairing; count_entities handles item names cleanly.
+    """
+    from mcp import Client
+
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        s = Session(client)
+
+        # 5b) count_entities with an item prototype (not an entity) returns 0 cleanly without Lua error
+        ce = await s.call("count_entities", name="firearm-magazine")
+        assert ce["total"] == 0 and "note" in ce
+
+        placed_units: list[int] = []
+        try:
+            # Find a clear area and spawn test agent with real test items in backpack
+            setup = json.loads(
+                _raw_rcon_exec(
+                    '/silent-command local s = game.surfaces[1] '
+                    'local base = s.find_non_colliding_position("assembling-machine-1", {95, 95}, 40, 1) '
+                    'local bx, by = math.floor(base.x) + 0.5, math.floor(base.y) + 0.5 '
+                    'rcon.print(helpers.table_to_json({bx=bx, by=by}))'
+                )
+            )
+            bx, by = setup["bx"], setup["by"]
+
+            await s.call("ai_spawn", agent_id="test_v074", name="测试AI", position={"x": bx, "y": by - 3.0})
+            _raw_rcon_exec(
+                '/silent-command local c = storage.__factorio_mcp_agents["test_v074"].entity '
+                'local inv = c.get_main_inventory() '
+                'inv.insert{name="underground-belt", count=4} '
+                'inv.insert{name="transport-belt", count=2} '
+                'inv.insert{name="wooden-chest", count=1} '
+                'inv.insert{name="inserter", count=2} '
+                'inv.insert{name="small-electric-pole", count=1} '
+                f'c.surface.create_entity{{name="entity-ghost", inner_name="underground-belt", position={{{bx + 3}, {by + 2}}}, direction=defines.direction.east, type="output", force="player"}} '
+            )
+
+            # 1) Place paired underground-belt input + output using explicit type & alias
+            p_pair = await s.call(
+                "ai_place",
+                agent_id="test_v074",
+                entities=[
+                    {"name": "underground-belt", "x": bx, "y": by, "direction": "east", "type": "input"},
+                    {"name": "underground-belt", "x": bx + 3, "y": by, "direction": "east", "underground_type": "output"},
+                ],
+                auto_walk=True,
+            )
+            assert p_pair["placed_count"] == 2, f"underground pair failed: {p_pair}"
+            e_in = p_pair["placed"][0]["entity"]
+            e_out = p_pair["placed"][1]["entity"]
+            placed_units.extend([e_in["unit_number"], e_out["unit_number"]])
+            assert e_in["belt_to_ground_type"] == "input" and e_in["direction"] == "east"
+            assert e_out["belt_to_ground_type"] == "output" and e_out["direction"] == "east"
+            assert e_out.get("underground_neighbour", {}).get("unit_number") == e_in["unit_number"]
+
+            # 5a) find_entities & render_map expose belt_to_ground_type and pairing!
+            fe = await s.call(
+                "find_entities",
+                name="underground-belt",
+                position={"x": bx + 1.5, "y": by},
+                radius=4,
+                details=True,
+            )
+            by_u = {e["unit_number"]: e for e in fe["entities"]}
+            assert by_u[e_out["unit_number"]]["belt_to_ground_type"] == "output"
+            assert by_u[e_out["unit_number"]]["underground_neighbour"]["unit_number"] == e_in["unit_number"]
+
+            rm = await s.call("render_map", position={"x": bx + 1.5, "y": by}, radius=5)
+            ug_list = {u["unit_number"]: u for u in rm.get("underground_belts", [])}
+            assert ug_list[e_out["unit_number"]]["type"] == "output"
+            assert ug_list[e_out["unit_number"]]["paired"] is True
+
+            # 2) Build over an `output` blueprint ghost WITHOUT specifying direction/type -> must inherit BOTH!
+            p_ghost = await s.call(
+                "ai_place",
+                agent_id="test_v074",
+                name="underground-belt",
+                x=bx + 3,
+                y=by + 2,
+                auto_walk=True,
+            )
+            assert p_ghost["placed_count"] == 1, f"ghost inherit place failed: {p_ghost}"
+            eg = p_ghost["placed"][0]["entity"]
+            placed_units.append(eg["unit_number"])
+            assert p_ghost["placed"][0].get("inherited_from_ghost") is True
+            assert eg["direction"] == "east" and eg["belt_to_ground_type"] == "output", f"ghost type lost: {p_ghost}"
+
+            # 3) ai_rotate: flip underground-belt pair (R key) + rotate transport-belt to target direction + code_mode
+            rot_ug = await s.call("ai_rotate", agent_id="test_v074", unit_number=e_out["unit_number"])
+            assert rot_ug["ok"] is True and rot_ug["rotated"] is True
+            assert rot_ug["entity"]["before_belt_to_ground_type"] == "output"
+            assert rot_ug["entity"]["belt_to_ground_type"] == "input"
+            assert rot_ug["entity"]["direction"] == "west"
+
+            p_belt = await s.call(
+                "ai_place",
+                agent_id="test_v074",
+                name="transport-belt",
+                x=bx,
+                y=by + 2,
+                direction="north",
+                auto_walk=True,
+            )
+            assert p_belt["placed_count"] == 1
+            bu = p_belt["placed"][0]["entity"]["unit_number"]
+            placed_units.append(bu)
+
+            # Rotate transport-belt north -> west using target direction
+            rot_b = await s.call("ai_rotate", agent_id="test_v074", unit_number=bu, direction="west")
+            assert rot_b["ok"] is True and rot_b["entity"]["direction"] == "west"
+
+            # Rotate transport-belt CCW (Shift+R): west -> south via code_mode `ai_rotate`
+            cm_rot = await s.call(
+                "code_mode",
+                title="v0.7.4 ai_rotate code_mode test",
+                script=f'ai_rotate({bu}, #{{ agent_id: "test_v074", reverse: true }})',
+            )
+            assert cm_rot["ok"] is True and cm_rot["result"]["entity"]["direction"] == "south"
+
+            # 4) Self-character sidestep: walk onto (bx + 1.5, by + 4.5), then place wooden-chest right on own feet!
+            await s.call("ai_walk_to", agent_id="test_v074", x=bx + 1.0, y=by + 4.0, stop_distance=0.4)
+            st_self = await s.call("ai_status", agent_id="test_v074")
+            cx, cy = st_self["position"]["x"], st_self["position"]["y"]
+            tx_self, ty_self = round(cx - 0.5) + 0.5, round(cy - 0.5) + 0.5
+            p_self = await s.call(
+                "ai_place",
+                agent_id="test_v074",
+                name="wooden-chest",
+                x=tx_self,
+                y=ty_self,
+                auto_walk=True,
+            )
+            assert p_self["placed_count"] == 1, f"self-sidestep place failed: {p_self}"
+            placed_units.append(p_self["placed"][0]["entity"]["unit_number"])
+
+            # 6) Electric pole coverage warning on ai_place: unpowered inserter -> powered=False + unpowered_count=1;
+            #    after placing a nearby pole, a second inserter reports powered=True with no unpowered_count.
+            p_unpow = await s.call(
+                "ai_place",
+                agent_id="test_v074",
+                name="inserter",
+                x=bx - 2,
+                y=by + 2,
+                direction="east",
+                auto_walk=True,
+            )
+            assert p_unpow["placed_count"] == 1, f"unpowered inserter place failed: {p_unpow}"
+            e_unpow = p_unpow["placed"][0]["entity"]
+            placed_units.append(e_unpow["unit_number"])
+            assert e_unpow.get("powered") is False, f"expected powered=False: {p_unpow}"
+            assert e_unpow.get("power_warning") == "no_electric_pole_coverage"
+            assert p_unpow.get("unpowered_count") == 1 and "power_hint" in p_unpow
+
+            p_pole = await s.call(
+                "ai_place",
+                agent_id="test_v074",
+                name="small-electric-pole",
+                x=bx - 2,
+                y=by + 1,
+                auto_walk=True,
+            )
+            assert p_pole["placed_count"] == 1, f"pole place failed: {p_pole}"
+            placed_units.append(p_pole["placed"][0]["entity"]["unit_number"])
+            assert "powered" not in p_pole["placed"][0]["entity"]
+
+            p_pow = await s.call(
+                "ai_place",
+                agent_id="test_v074",
+                name="inserter",
+                x=bx - 2,
+                y=by,
+                direction="east",
+                auto_walk=True,
+            )
+            assert p_pow["placed_count"] == 1, f"powered inserter place failed: {p_pow}"
+            e_pow = p_pow["placed"][0]["entity"]
+            placed_units.append(e_pow["unit_number"])
+            assert e_pow.get("powered") is True, f"expected powered=True near pole: {p_pow}"
+            assert "power_warning" not in e_pow and "unpowered_count" not in p_pow
+        finally:
+            if placed_units:
+                id_set = ",".join(f"[{u}]=true" for u in placed_units)
+                _raw_rcon_exec(
+                    f"/silent-command local kill = {{{id_set}}} "
+                    "for _, e in pairs(game.surfaces[1].find_entities_filtered{force='player'}) "
+                    "do if e.valid and e.unit_number and kill[e.unit_number] then e.destroy() end end"
+                )
+            await s.call("ai_spawn", agent_id="test_v074", dismiss=True)
 

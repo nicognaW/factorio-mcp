@@ -80,6 +80,7 @@ pub fn specs() -> Vec<ToolSpec> {
                     "surface": { "description": "surface name or index" },
                     "x": { "type": "number" },
                     "y": { "type": "number" },
+                    "position": { "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" } }, "description": "Optional alternative to top-level x/y." },
                     "zoom": { "type": "number", "default": 0.5 },
                     "width": { "type": "integer", "default": 1280 },
                     "height": { "type": "integer", "default": 720 },
@@ -145,7 +146,7 @@ pub async fn dispatch(
             );
             let wait_secs = f64_or(&args, "wait_seconds", 10.0).max(0.5);
             let mut m = Map::new();
-            for k in ["player", "surface", "x", "y"] {
+            for k in ["player", "surface", "x", "y", "position"] {
                 if let Some(v) = args.get(k).filter(|v| !v.is_null()) {
                     m.insert(k.into(), v.clone());
                 }

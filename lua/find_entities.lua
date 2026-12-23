@@ -90,9 +90,16 @@ for i = 1, n do
   local r = { name = e.name, type = e.type, position = MCP.P(e.position) }
   if e.unit_number then r.unit_number = e.unit_number end
   if e.supports_direction and e.direction ~= 0 then r.direction = MCP.dir(e.direction) end
+  if e.type == "underground-belt" then
+    pcall(function() r.belt_to_ground_type = e.belt_to_ground_type end)
+  elseif e.type == "entity-ghost" then
+    r.ghost_name = e.ghost_name
+    if e.ghost_type == "underground-belt" then
+      pcall(function() r.belt_to_ground_type = e.belt_to_ground_type end)
+    end
+  end
   if e.force and e.force.name ~= "player" then r.force = e.force.name end
   if e.quality and e.quality.name ~= "normal" then r.quality = e.quality.name end
-  if e.type == "entity-ghost" then r.ghost_name = e.ghost_name end
   if args.details then
     pcall(function()
       local rec, rq = e.get_recipe()
@@ -101,6 +108,14 @@ for i = 1, n do
         if rq and rq.name ~= "normal" then r.recipe_quality = rq.name end
       end
     end)
+    if e.type == "underground-belt" then
+      pcall(function()
+        local nb = e.underground_belt_neighbour
+        if nb and nb.valid then
+          r.underground_neighbour = { unit_number = nb.unit_number, position = MCP.P(nb.position) }
+        end
+      end)
+    end
     r.status = MCP.status_name(e)
     if e.type == "resource" then pcall(function() r.amount = e.amount end) end
     pcall(function() if e.backer_name then r.backer_name = e.backer_name end end)

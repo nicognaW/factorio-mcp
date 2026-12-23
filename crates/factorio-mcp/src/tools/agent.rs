@@ -188,7 +188,8 @@ pub fn specs() -> Vec<ToolSpec> {
             title: "AI Engineer place buildings from backpack",
             category: ToolCategory::Agent,
             description: "[Prefer `code_mode` (`ai_place_batch` + `ai_sweep`) for multi-step build routines!] Place 1–64 buildings directly from the AI Engineer's real backpack within its real build_distance. \
-                          If `auto_walk=true` (default), the AI Engineer physically walks into reach before placing far buildings. \
+                          If `auto_walk=true` (default), the AI Engineer physically walks into reach (and sidesteps if standing on the target tile) before placing. \
+                          Supports `type: \"input\" | \"output\"` for underground belts & loaders, and automatically inherits `direction` / `type` / unlocked `recipe` from a same-tile blueprint ghost when omitted. \
                           IMPORTANT — Inserter direction points toward the PICKUP side (opposite of item flow: pick West -> drop East = 'west'/12).",
             input_schema: json!({
                 "type": "object",
@@ -203,7 +204,10 @@ pub fn specs() -> Vec<ToolSpec> {
                                 "name": { "type": "string" },
                                 "x": { "type": "number" },
                                 "y": { "type": "number" },
+                                "position": { "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" } } },
                                 "direction": {},
+                                "type": { "type": "string", "enum": ["input", "output"], "description": "Underground belt / loader flow type ('input' or 'output'). Inherited from same-tile blueprint ghost if omitted." },
+                                "belt_to_ground_type": { "type": "string", "enum": ["input", "output"], "description": "Alias for `type` on underground-belt." },
                                 "recipe": { "type": "string" },
                                 "quality": { "type": "string" },
                                 "bar": { "type": "integer" },
@@ -217,6 +221,8 @@ pub fn specs() -> Vec<ToolSpec> {
                     "y": { "type": "number" },
                     "position": { "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" } }, "description": "Optional alternative to top-level x/y." },
                     "direction": {},
+                    "type": { "type": "string", "enum": ["input", "output"], "description": "Underground belt / loader flow type ('input' or 'output')." },
+                    "belt_to_ground_type": { "type": "string", "enum": ["input", "output"], "description": "Alias for `type`." },
                     "recipe": { "type": "string" },
                     "replace_existing": { "type": "boolean", "default": false, "description": "Fair-play own-force replacement (belt -> splitter / upgrade) into backpack before placing." },
                     "auto_walk": { "type": "boolean", "default": true },
@@ -228,7 +234,43 @@ pub fn specs() -> Vec<ToolSpec> {
             write: true,
             read_only_hint: false,
             destructive_hint: false,
-            example_args: r#"{"entities": [{"name": "stone-furnace", "x": 4, "y": 0}], "auto_walk": true}"#,
+            example_args: r#"{"entities": [{"name": "underground-belt", "x": 4, "y": 0, "direction": "east", "type": "output"}], "auto_walk": true}"#,
+        },
+        ToolSpec {
+            name: "ai_rotate",
+            title: "Rotate / flip own building in reach (R key)",
+            category: ToolCategory::Agent,
+            description: "Fair-play equivalent of pressing `R` or `Shift+R` on an own-force building within the AI Engineer's real `reach_distance` \
+                          (zero cheats: uses native `entity.rotate`, respects fluid anti-mixing and rotatable flags, auto-walks into reach when `auto_walk=true`). \
+                          Supports clockwise (`reverse=false`) / counter-clockwise (`reverse=true`), target `direction` ('north'/'east'/'south'/'west'), \
+                          flipping underground-belt/loader `input <-> output` (`type`), or batch `targets: [...]` (up to 32).",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "unit_number": { "type": "integer", "description": "Target own-force entity unit_number." },
+                    "x": { "type": "number", "description": "Target X coordinate." },
+                    "y": { "type": "number", "description": "Target Y coordinate." },
+                    "position": { "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" } } },
+                    "name": { "type": "string", "description": "Optional prototype name filter when locating by (x, y)." },
+                    "reverse": { "type": "boolean", "default": false, "description": "false = clockwise (R), true = counter-clockwise (Shift+R)." },
+                    "times": { "type": "integer", "default": 1, "description": "Number of 90-degree rotations (1..3) when `direction` is omitted." },
+                    "direction": { "description": "Optional target facing: 'north'/'east'/'south'/'west' or 0..15." },
+                    "type": { "type": "string", "enum": ["input", "output"], "description": "Optional target underground-belt/loader flow type ('input' or 'output')." },
+                    "targets": {
+                        "type": "array",
+                        "maxItems": 32,
+                        "description": "Optional batch list of {unit_number?, x?, y?, position?, name?, reverse?, times?, direction?, type?}.",
+                        "items": { "type": "object" }
+                    },
+                    "auto_walk": { "type": "boolean", "default": true },
+                    "hud": { "type": "string", "description": "Optional short overhead HUD caption." },
+                    "agent_id": { "type": "string", "default": "ai" }
+                }
+            }),
+            write: true,
+            read_only_hint: false,
+            destructive_hint: false,
+            example_args: r#"{"x": 10, "y": 4, "direction": "east"}"#,
         },
         ToolSpec {
             name: "ai_transfer",
@@ -968,7 +1010,22 @@ pub async fn dispatch(
                 && ((args.get("x").is_some() && args.get("y").is_some()) || args.get("position").is_some())
             {
                 let mut single = Map::new();
-                for k in ["name", "x", "y", "position", "direction", "recipe", "quality", "bar", "filters", "replace_existing"] {
+                for k in [
+                    "name",
+                    "x",
+                    "y",
+                    "position",
+                    "direction",
+                    "type",
+                    "belt_to_ground_type",
+                    "underground_type",
+                    "loader_type",
+                    "recipe",
+                    "quality",
+                    "bar",
+                    "filters",
+                    "replace_existing",
+                ] {
                     if let Some(v) = args.get(k) {
                         single.insert(k.into(), v.clone());
                     }
@@ -990,6 +1047,7 @@ pub async fn dispatch(
             let mut placed = Vec::new();
             let mut failed = Vec::new();
             let mut consumed: BTreeMap<String, u64> = BTreeMap::new();
+            let mut unpowered_count: usize = 0;
 
             let hud_note = str_opt(&args, "hud").map(ToOwned::to_owned);
             for (idx, ent) in entities.iter().enumerate() {
@@ -1008,6 +1066,21 @@ pub async fn dispatch(
                 if res.get("reason").and_then(Value::as_str) == Some("out_of_reach") && auto_walk {
                     if let Some((tx, ty)) = extract_xy(ent) {
                         let _ = walk_loop(svc, &agent_id, tx, ty, 5.5, 18.0, hud_note.as_deref()).await?;
+                        res = svc.snip("ai_agent", call_args.clone(), None).await?;
+                    }
+                }
+
+                // Fair-play self-sidestep: if the AI Engineer character itself is standing on the target footprint,
+                // physically walk a couple tiles aside and retry placement once (zero teleporting!).
+                if res.get("reason").and_then(Value::as_str) == Some("placement_blocked")
+                    && res.get("blocked_by_self").and_then(Value::as_bool) == Some(true)
+                    && auto_walk
+                {
+                    if let (Some(sx), Some(sy)) = (
+                        res.pointer("/sidestep_position/x").and_then(Value::as_f64),
+                        res.pointer("/sidestep_position/y").and_then(Value::as_f64),
+                    ) {
+                        let _ = walk_loop(svc, &agent_id, sx, sy, 0.8, 8.0, hud_note.as_deref()).await?;
                         res = svc.snip("ai_agent", call_args, None).await?;
                     }
                 }
@@ -1016,6 +1089,9 @@ pub async fn dispatch(
                     if let Some(item) = res.pointer("/consumed/item").and_then(Value::as_str) {
                         let cnt = res.pointer("/consumed/count").and_then(Value::as_u64).unwrap_or(1);
                         *consumed.entry(item.to_owned()).or_insert(0) += cnt;
+                    }
+                    if res.pointer("/entity/powered").and_then(Value::as_bool) == Some(false) {
+                        unpowered_count += 1;
                     }
                     placed.push(res);
                     if step_delay_ms > 0 && idx + 1 < entities.len() {
@@ -1031,7 +1107,7 @@ pub async fn dispatch(
                     }
                 }
             }
-            json!({
+            let mut summary = json!({
                 "agent_id": agent_id,
                 "requested": entities.len(),
                 "placed_count": placed.len(),
@@ -1039,7 +1115,87 @@ pub async fn dispatch(
                 "consumed": consumed,
                 "placed": placed,
                 "failed": failed,
-            })
+            });
+            if unpowered_count > 0
+                && let Some(obj) = summary.as_object_mut()
+            {
+                obj.insert("unpowered_count".into(), json!(unpowered_count));
+                obj.insert(
+                    "power_hint".into(),
+                    json!(format!(
+                        "{unpowered_count} placed electric entity/entities have no electric pole coverage; place electric poles nearby."
+                    )),
+                );
+            }
+            summary
+        }
+        "ai_rotate" => {
+            let auto_walk = bool_or(&args, "auto_walk", true);
+            let hud_note = str_opt(&args, "hud").map(ToOwned::to_owned);
+            svc.ai_agent_active.store(true, Ordering::Relaxed);
+
+            if let Some(arr) = args.get("targets").and_then(Value::as_array) {
+                if arr.is_empty() {
+                    return Err(Error::Tool("targets array cannot be empty".into()));
+                }
+                if arr.len() > 32 {
+                    return Err(Error::Tool("maximum 32 targets per ai_rotate call".into()));
+                }
+                let mut rotated_list = Vec::new();
+                let mut failed_list = Vec::new();
+                for (idx, item) in arr.iter().enumerate() {
+                    let mut call_args = match item {
+                        Value::Object(m) => m.clone(),
+                        _ => Map::new(),
+                    };
+                    call_args.insert("action".into(), json!("rotate"));
+                    call_args.insert("agent_id".into(), json!(agent_id.clone()));
+                    if let Some(ref h) = hud_note {
+                        call_args.entry("hud").or_insert_with(|| json!(h));
+                    }
+                    let mut res = svc.snip("ai_agent", call_args.clone(), None).await?;
+                    if res.get("reason").and_then(Value::as_str) == Some("out_of_reach") && auto_walk {
+                        if let (Some(tx), Some(ty)) = (
+                            res.pointer("/target_position/x").and_then(Value::as_f64),
+                            res.pointer("/target_position/y").and_then(Value::as_f64),
+                        ) {
+                            let _ = walk_loop(svc, &agent_id, tx, ty, 7.0, 18.0, hud_note.as_deref()).await?;
+                            res = svc.snip("ai_agent", call_args, None).await?;
+                        }
+                    }
+                    if res.get("ok").and_then(Value::as_bool) == Some(true) {
+                        rotated_list.push(res);
+                    } else {
+                        if let Some(obj) = res.as_object_mut() {
+                            obj.insert("index".into(), json!(idx));
+                        }
+                        failed_list.push(res);
+                    }
+                }
+                json!({
+                    "ok": failed_list.is_empty(),
+                    "agent_id": agent_id,
+                    "requested": arr.len(),
+                    "rotated_count": rotated_list.len(),
+                    "failed_count": failed_list.len(),
+                    "results": rotated_list,
+                    "failed": failed_list,
+                })
+            } else {
+                args.insert("action".into(), json!("rotate"));
+                args.insert("agent_id".into(), json!(agent_id.clone()));
+                let mut res = svc.snip("ai_agent", args.clone(), None).await?;
+                if res.get("reason").and_then(Value::as_str) == Some("out_of_reach") && auto_walk {
+                    if let (Some(tx), Some(ty)) = (
+                        res.pointer("/target_position/x").and_then(Value::as_f64),
+                        res.pointer("/target_position/y").and_then(Value::as_f64),
+                    ) {
+                        let _ = walk_loop(svc, &agent_id, tx, ty, 7.0, 18.0, hud_note.as_deref()).await?;
+                        res = svc.snip("ai_agent", args, None).await?;
+                    }
+                }
+                res
+            }
         }
         "ai_transfer" => {
             let auto_walk = bool_or(&args, "auto_walk", true);

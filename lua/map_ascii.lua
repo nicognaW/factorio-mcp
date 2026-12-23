@@ -104,10 +104,25 @@ end
 
 local arrows = { [defines.direction.north] = "^", [defines.direction.east] = ">", [defines.direction.south] = "v", [defines.direction.west] = "<" }
 local dir_types = { ["transport-belt"] = true, ["underground-belt"] = true, splitter = true, loader = true, ["loader-1x1"] = true, inserter = true }
+local ug_belts = {}
 for i = 1, #buildings do
   local e = buildings[i]
   local et = e.type
   local name = (et == "entity-ghost") and ("ghost:" .. e.ghost_name) or e.name
+  if et == "underground-belt" and #ug_belts < 64 then
+    pcall(function()
+      local nb = e.underground_belt_neighbour
+      ug_belts[#ug_belts + 1] = {
+        name = e.name,
+        unit_number = e.unit_number,
+        position = MCP.P(e.position),
+        direction = MCP.dir(e.direction),
+        type = e.belt_to_ground_type,
+        paired = (nb ~= nil and nb.valid == true),
+        neighbour = (nb and nb.valid) and MCP.P(nb.position) or nil,
+      }
+    end)
+  end
   local c
   if dir_types[et] and arrows[e.direction] then
     c = arrows[e.direction]
@@ -137,4 +152,13 @@ local leg = {}
 for name, c in pairs(legend) do leg[#leg + 1] = c .. " = " .. name end
 table.sort(leg)
 leg[#leg + 1] = ". = empty ground"
-return { surface = surface.name, origin = { x = x0, y = y0 }, width = w, height = h, note = "row 1 = y " .. y0 .. ", column 1 = x " .. x0 .. "; each char is one tile", map = table.concat(lines, "\n"), legend = leg }
+return {
+  surface = surface.name,
+  origin = { x = x0, y = y0 },
+  width = w,
+  height = h,
+  note = "row 1 = y " .. y0 .. ", column 1 = x " .. x0 .. "; each char is one tile",
+  map = table.concat(lines, "\n"),
+  legend = leg,
+  underground_belts = (#ug_belts > 0) and MCP.arr(ug_belts) or nil,
+}

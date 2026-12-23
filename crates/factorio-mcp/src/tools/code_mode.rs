@@ -37,7 +37,7 @@ pub fn specs() -> Vec<ToolSpec> {
                       - `render_map(x, y, r)`, `find_entities(opts)`, `find_resources(opts)`, `inspect(unit_number)`\n\
                       - `production(opts)`, `power()`, `logistics()`, `recipe(name)`, `recipes(name_list)`\n\
                       - `place(name, x, y)`, `place_opts(name, x, y, opts)`, `place_batch(entities)` (inserter direction = PICKUP side!)\n\
-                      - AI Engineer Companion: `ai_spawn(opts)`, `ai_status()`, `ai_hud(text)` / `ai_hud(state, text)`, `ai_walk_to(x, y)`, `ai_walk_async(x, y)`, `ai_mine(x, y, count)`, `ai_mine_async(x, y, count)`, `ai_craft(recipe, count)`, `ai_craft_async(recipe, count)`, `ai_wait(timeout_secs)` / `ai_wait_for(until, timeout_secs)`, `ai_cancel()`, `ai_place(name, x, y)`, `ai_place_opts(name, x, y, opts)`, `ai_place_batch(entities)`, `ai_transfer(unit_number, opts)`, `ai_sweep(radius, opts)` (harvest outputs & refuel row in 1 call!), `ai_pickup(x, y)` (hold F on belt/ground), `ai_research(tech)`, `ai_place_ghosts(bp_str, x, y)`\n\
+                      - AI Engineer Companion: `ai_spawn(opts)`, `ai_status()`, `ai_hud(text)` / `ai_hud(state, text)`, `ai_walk_to(x, y)`, `ai_walk_async(x, y)`, `ai_mine(x, y, count)`, `ai_mine_async(x, y, count)`, `ai_craft(recipe, count)`, `ai_craft_async(recipe, count)`, `ai_wait(timeout_secs)` / `ai_wait_for(until, timeout_secs)`, `ai_cancel()`, `ai_place(name, x, y)`, `ai_place_opts(name, x, y, opts)`, `ai_place_batch(entities)`, `ai_rotate(unit_number)` / `ai_rotate(unit_number, opts)` / `ai_rotate_at(x, y, opts)`, `ai_transfer(unit_number, opts)`, `ai_sweep(radius, opts)` (harvest outputs & refuel row in 1 call!), `ai_pickup(x, y)` (hold F on belt/ground), `ai_research(tech)`, `ai_place_ghosts(bp_str, x, y)`\n\
                       - `blueprint_create(entities, label)`, `blueprint_bom(bp_string)`\n\
                       - `helmod_list()`, `helmod_get(model_id)`\n\
                       - `tool(tool_name, args_map)` / `tool(tool_name)` (invoke any registered fair-play MCP tool)\n\
@@ -495,6 +495,47 @@ pub async fn dispatch(svc: &FactorioService, name: &str, args: Map<String, Value
             engine.register_fn("ai_place_batch", move |entities: rhai::Array| {
                 let arr: Vec<Value> = entities.iter().map(dyn_to_json).collect();
                 inv("ai_place", json!({ "entities": arr }))
+            });
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("ai_rotate", move |unit_number: i64| {
+                inv("ai_rotate", json!({ "unit_number": unit_number }))
+            });
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("ai_rotate", move |unit_number: i64, opts: RhaiMap| {
+                let mut m = match dyn_to_json(&Dynamic::from_map(opts)) {
+                    Value::Object(o) => o,
+                    _ => Map::new(),
+                };
+                m.insert("unit_number".into(), json!(unit_number));
+                inv("ai_rotate", Value::Object(m))
+            });
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("ai_rotate_at", move |x: f64, y: f64, opts: RhaiMap| {
+                let mut m = match dyn_to_json(&Dynamic::from_map(opts)) {
+                    Value::Object(o) => o,
+                    _ => Map::new(),
+                };
+                m.insert("x".into(), json!(x));
+                m.insert("y".into(), json!(y));
+                inv("ai_rotate", Value::Object(m))
+            });
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("ai_rotate_at", move |x: i64, y: i64, opts: RhaiMap| {
+                let mut m = match dyn_to_json(&Dynamic::from_map(opts)) {
+                    Value::Object(o) => o,
+                    _ => Map::new(),
+                };
+                m.insert("x".into(), json!(x));
+                m.insert("y".into(), json!(y));
+                inv("ai_rotate", Value::Object(m))
             });
         }
         {

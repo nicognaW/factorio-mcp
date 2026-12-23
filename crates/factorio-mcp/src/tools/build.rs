@@ -45,6 +45,8 @@ pub fn specs() -> Vec<ToolSpec> {
                             "x": { "type": "number", "description": "World X coordinate (must be within player.build_distance)." },
                             "y": { "type": "number", "description": "World Y coordinate (must be within player.build_distance)." },
                             "direction": { "description": "Optional facing: 'north'/'east'/'south'/'west' or 0..15." },
+                            "type": { "type": "string", "enum": ["input", "output"], "description": "Optional underground-belt / loader flow type ('input' or 'output'). Inherited from same-tile blueprint ghost if omitted." },
+                            "belt_to_ground_type": { "type": "string", "enum": ["input", "output"], "description": "Alias for `type`." },
                             "recipe": { "type": "string", "description": "Optional unlocked recipe name to set on the machine." },
                             "quality": { "type": "string", "description": "Optional Space Age quality name (default 'normal')." },
                             "bar": { "type": "integer", "description": "Optional chest inventory slot limit." },
@@ -56,6 +58,8 @@ pub fn specs() -> Vec<ToolSpec> {
                 "x": { "type": "number" },
                 "y": { "type": "number" },
                 "direction": {},
+                "type": { "type": "string", "enum": ["input", "output"] },
+                "belt_to_ground_type": { "type": "string", "enum": ["input", "output"] },
                 "recipe": { "type": "string" },
                 "quality": { "type": "string" },
                 "dry_run": { "type": "boolean", "description": "If true, validate inventory/reach/collisions without consuming or placing." },
@@ -88,7 +92,20 @@ pub async fn dispatch(svc: &FactorioService, name: &str, args: Map<String, Value
         arr.clone()
     } else if args.get("name").is_some() && args.get("x").is_some() && args.get("y").is_some() {
         let mut single = Map::new();
-        for key in ["name", "x", "y", "direction", "recipe", "quality", "bar", "filters"] {
+        for key in [
+            "name",
+            "x",
+            "y",
+            "direction",
+            "type",
+            "belt_to_ground_type",
+            "underground_type",
+            "loader_type",
+            "recipe",
+            "quality",
+            "bar",
+            "filters",
+        ] {
             if let Some(v) = args.get(key) {
                 single.insert(key.into(), v.clone());
             }

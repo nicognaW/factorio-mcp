@@ -57,7 +57,7 @@ Strict Zero-Cheat Rules:
   and unlocked recipes.
 - Autonomous Fair-Play AI Engineer Companion (`ai_spawn`, `ai_status`, `ai_hud`,
   `ai_walk_to`, `ai_mine`, `ai_craft`, `ai_wait`, `ai_cancel`, `ai_place`,
-  `ai_transfer`, `ai_pickup`, `ai_research`, `ai_place_ghosts`): spawns an
+  `ai_rotate`, `ai_transfer`, `ai_pickup`, `ai_research`, `ai_place_ghosts`): spawns an
   independent real `character` entity in the same world so the human player can
   purely spectate while the AI Engineer plays from crash-site to rocket launch
   using real walking, mining, crafting, inventory, research queueing, and ghost
@@ -392,6 +392,7 @@ impl FactorioService {
                 | "ai_mine"
                 | "ai_craft"
                 | "ai_place"
+                | "ai_rotate"
                 | "ai_transfer"
                 | "ai_pickup"
                 | "place_from_inventory"
@@ -541,7 +542,7 @@ impl FactorioService {
         }
         if self.strict_code_mode && source != "code-mode" && Self::is_single_step_action_tool(name) {
             return Err(Error::Tool(format!(
-                "tool '{name}' is hidden in --strict-code-mode: batch physical actions inside a `code_mode` Rhai script (e.g. ai_walk_async, ai_craft_async, ai_mine, ai_place_batch, ai_sweep, ai_pickup, ai_wait) instead of stepping one tool per turn."
+                "tool '{name}' is hidden in --strict-code-mode: batch physical actions inside a `code_mode` Rhai script (e.g. ai_walk_async, ai_craft_async, ai_mine, ai_place_batch, ai_rotate, ai_sweep, ai_pickup, ai_wait) instead of stepping one tool per turn."
             )));
         }
         let map = match args {

@@ -39,7 +39,19 @@ else
   local filter = { force = force }
   if area then filter.area = area end
   if args.type then filter.type = args.type end
-  if args.name then filter.name = args.name end
+  if args.name then
+    if type(args.name) == "string" and not prototypes.entity[args.name] then
+      return {
+        surface = surface_label,
+        force = force.name,
+        total = 0,
+        by_name = MCP.arr({}),
+        by_type = {},
+        note = "not a placeable entity prototype: " .. args.name .. " (use production_stats or ai_status for items)",
+      }
+    end
+    filter.name = args.name
+  end
   for _, surface in pairs(surfaces) do
     local ents = surface.find_entities_filtered(filter)
     for i = 1, #ents do

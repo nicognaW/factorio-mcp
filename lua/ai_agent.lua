@@ -1849,8 +1849,30 @@ if action == "place" then
     }
   end
 
+  local is_typed_belt = (proto.type == "underground-belt" or proto.type == "loader" or proto.type == "loader-1x1")
+  local raw_btype = ent.type
+  if raw_btype == nil then raw_btype = ent.belt_to_ground_type end
+  if raw_btype == nil then raw_btype = ent.underground_type end
+  if raw_btype == nil then raw_btype = ent.loader_type end
+  local belt_type = nil
+  if raw_btype ~= nil and raw_btype ~= "" then
+    local low_t = string.lower(tostring(raw_btype))
+    if low_t == "input" or low_t == "output" then
+      if is_typed_belt then belt_type = low_t end
+    elseif is_typed_belt then
+      return {
+        ok = false,
+        reason = "invalid_underground_type",
+        name = name,
+        type = tostring(raw_btype),
+        expected = MCP.arr({ "input", "output" }),
+      }
+    end
+  end
+
   local dir = defines.direction.north
-  if ent.direction ~= nil then
+  local has_explicit_dir = (ent.direction ~= nil)
+  if has_explicit_dir then
     if type(ent.direction) == "number" then
       dir = math.floor(ent.direction) % 16
     elseif type(ent.direction) == "string" then
@@ -1860,6 +1882,47 @@ if action == "place" then
   end
 
   local recipe = ent.recipe
+  -- Same-tile same-force ghost inheritance (zero-cheat: still consumes real item from backpack!):
+  -- prevents silent loss of direction / underground-belt `output` type / recipe when building over a blueprint ghost.
+  local inherited_from_ghost = false
+  pcall(function()
+    local ghosts = surface.find_entities_filtered({
+      force = force,
+      type = "entity-ghost",
+      position = { x, y },
+      radius = 0.5,
+    })
+    for _, g in ipairs(ghosts) do
+      if g.valid and g.ghost_name == name then
+        if not has_explicit_dir and g.direction ~= nil then
+          dir = g.direction
+          inherited_from_ghost = true
+        end
+        if is_typed_belt and belt_type == nil then
+          local ok_bt, gbt = pcall(function()
+            if proto.type == "underground-belt" then return g.belt_to_ground_type end
+            return g.loader_type
+          end)
+          if ok_bt and (gbt == "input" or gbt == "output") then
+            belt_type = gbt
+            inherited_from_ghost = true
+          end
+        end
+        if (recipe == nil or recipe == "") then
+          local ok_gr, gr = pcall(function() return g.get_recipe() end)
+          if ok_gr and gr and gr.name then
+            local fr = force.recipes[gr.name]
+            if fr and fr.enabled then
+              recipe = gr.name
+              inherited_from_ghost = true
+            end
+          end
+        end
+        break
+      end
+    end
+  end)
+
   if recipe ~= nil and recipe ~= "" then
     local fr = force.recipes[recipe]
     if not fr then return { ok = false, reason = "unknown_recipe", recipe = recipe } end
@@ -1929,22 +1992,72 @@ if action == "place" then
 
   if not (can_m and can_s) then
     local blocked_by = {}
+    local only_self = false
+    local self_seen = false
+    local other_seen = false
     pcall(function()
       local bb = proto.collision_box
-      local r_x = bb and math.max(1.0, (bb.right_bottom.x - bb.left_top.x) * 0.6) or 1.0
-      local r_y = bb and math.max(1.0, (bb.right_bottom.y - bb.left_top.y) * 0.6) or 1.0
+      local hw = bb and ((bb.right_bottom.x - bb.left_top.x) * 0.5) or 0.45
+      local hh = bb and ((bb.right_bottom.y - bb.left_top.y) * 0.5) or 0.45
+      if dir == defines.direction.east or dir == defines.direction.west then
+        hw, hh = hh, hw
+      end
+      local tx1, ty1, tx2, ty2 = x - hw, y - hh, x + hw, y + hh
+      local r_x = math.max(1.0, hw + 0.6)
+      local r_y = math.max(1.0, hh + 0.6)
       local hits = surface.find_entities_filtered({ area = { { x - r_x, y - r_y }, { x + r_x, y + r_y } } })
       for _, e in pairs(hits) do
-        if e.valid and e.type ~= "resource" and #blocked_by < 6 then
-          blocked_by[#blocked_by + 1] = {
-            name = e.name,
-            type = e.type,
-            unit_number = e.unit_number,
-            position = MCP.P(e.position),
-          }
+        if e.valid and e.type ~= "resource" and e.type ~= "corpse" and e.type ~= "item-entity" and e.type ~= "particle-source" and e.type ~= "entity-ghost" then
+          local overlaps = false
+          local ebb = e.bounding_box
+          if ebb then
+            overlaps = (ebb.right_bottom.x > tx1 + 0.01)
+              and (ebb.left_top.x < tx2 - 0.01)
+              and (ebb.right_bottom.y > ty1 + 0.01)
+              and (ebb.left_top.y < ty2 - 0.01)
+          else
+            overlaps = true
+          end
+          if overlaps then
+            if e == c then
+              self_seen = true
+            else
+              other_seen = true
+            end
+            if #blocked_by < 6 then
+              blocked_by[#blocked_by + 1] = {
+                name = e.name,
+                type = e.type,
+                unit_number = e.unit_number,
+                position = MCP.P(e.position),
+              }
+            end
+          end
         end
       end
+      only_self = self_seen and (not other_seen)
     end)
+    local sidestep_pos = nil
+    if only_self then
+      pcall(function()
+        local step_d = math.max(2.4, ent_radius + 1.6)
+        local offsets = {
+          { step_d, 0 }, { -step_d, 0 }, { 0, step_d }, { 0, -step_d },
+          { step_d, step_d }, { -step_d, step_d }, { step_d, -step_d }, { -step_d, -step_d },
+        }
+        for _, off in ipairs(offsets) do
+          local cx, cy = x + off[1], y + off[2]
+          local sp = surface.find_non_colliding_position("character", { cx, cy }, 3, 0.5)
+          if sp and MCP.is_charted(surface, force, sp.x, sp.y) then
+            local sd = math.sqrt((sp.x - x)^2 + (sp.y - y)^2)
+            if sd >= ent_radius + 1.1 then
+              sidestep_pos = MCP.P(sp)
+              break
+            end
+          end
+        end
+      end)
+    end
     local near_free = nil
     pcall(function()
       local nf = surface.find_non_colliding_position(name, { x, y }, 10, 0.5)
@@ -1958,6 +2071,8 @@ if action == "place" then
       name = name,
       position = { x = x, y = y },
       blocked_by = (#blocked_by > 0) and MCP.arr(blocked_by) or nil,
+      blocked_by_self = only_self or nil,
+      sidestep_position = sidestep_pos,
       nearest_free_position = near_free,
       replaced = (#replaced_list > 0) and MCP.arr(replaced_list) or nil,
     }
@@ -1989,6 +2104,7 @@ if action == "place" then
     raise_built = true,
     create_build_effect_smoke = true,
   }
+  if belt_type ~= nil then spec.type = belt_type end
   if quality ~= "normal" then spec.quality = quality end
   local created = surface.create_entity(spec)
   if not created or not created.valid then
@@ -2027,16 +2143,42 @@ if action == "place" then
   if args._stream_fx then
     draw_place_fx(rec, surface, force, created, name)
   end
+  local ent_out = {
+    name = created.name,
+    unit_number = created.unit_number,
+    position = MCP.P(created.position),
+    direction = MCP.dir(created.direction),
+    recipe = applied_recipe,
+  }
+  if created.type == "underground-belt" then
+    pcall(function()
+      ent_out.belt_to_ground_type = created.belt_to_ground_type
+      local nb = created.underground_belt_neighbour
+      if nb and nb.valid then
+        ent_out.underground_neighbour = { unit_number = nb.unit_number, position = MCP.P(nb.position) }
+      end
+    end)
+  elseif created.type == "loader" or created.type == "loader-1x1" then
+    pcall(function() ent_out.loader_type = created.loader_type end)
+  end
+  pcall(function()
+    local ep = created.prototype.electric_energy_source_prototype
+    if ep ~= nil and created.type ~= "electric-pole" then
+      local nid = created.electric_network_id
+      local has_pole = (nid ~= nil)
+      ent_out.powered = has_pole
+      if has_pole then
+        ent_out.electric_network_id = nid
+      else
+        ent_out.power_warning = "no_electric_pole_coverage"
+      end
+    end
+  end)
   return {
     ok = true,
-    entity = {
-      name = created.name,
-      unit_number = created.unit_number,
-      position = MCP.P(created.position),
-      direction = MCP.dir(created.direction),
-      recipe = applied_recipe,
-    },
+    entity = ent_out,
     consumed = { item = chosen_item, count = chosen_count, quality = quality },
+    inherited_from_ghost = inherited_from_ghost or nil,
     replaced = (#replaced_list > 0) and MCP.arr(replaced_list) or nil,
     remaining_in_inventory = ainv.get_item_count({ name = chosen_item, quality = quality }),
     unlocked_technologies = (#unlocked > 0) and MCP.arr(unlocked) or nil,
@@ -2080,7 +2222,7 @@ local function safe_output_invs(target)
   return out
 end
 
-local function find_friendly_entity(s, force, pos, unit_number, x, y)
+local function find_friendly_entity(s, force, pos, unit_number, x, y, want_name)
   if unit_number then
     local un = tonumber(unit_number)
     -- Fast path within 64 tiles, then full-surface fallback so auto_walk reaches distant machines
@@ -2093,12 +2235,223 @@ local function find_friendly_entity(s, force, pos, unit_number, x, y)
       if e.valid and e.unit_number == un then return e end
     end
   elseif x ~= nil and y ~= nil then
-    local hits = s.find_entities_filtered({ force = force, position = { tonumber(x), tonumber(y) }, radius = 1.5 })
+    local tx, ty = tonumber(x), tonumber(y)
+    local hits = s.find_entities_filtered({ force = force, position = { tx, ty }, radius = 1.5 })
+    local best, best_d2 = nil, math.huge
     for _, e in pairs(hits) do
-      if e.valid and e.type ~= "character" then return e end
+      if e.valid and e.type ~= "character" then
+        if not want_name or e.name == want_name then
+          local d2 = (e.position.x - tx)^2 + (e.position.y - ty)^2
+          if d2 < best_d2 then best, best_d2 = e, d2 end
+        end
+      end
     end
+    return best
   end
   return nil
+end
+
+-- ==================== ROTATE / FLIP OWN BUILDING IN REACH (FAIR-PLAY R KEY) ====================
+if action == "rotate" then
+  local rec, c = require_agent()
+  local s = c.surface
+  local force = c.force
+  local tx, ty = tonumber(args.x), tonumber(args.y)
+  if (tx == nil or ty == nil) and type(args.position) == "table" then
+    tx = tonumber(args.position.x or args.position[1])
+    ty = tonumber(args.position.y or args.position[2])
+  end
+  local target = find_friendly_entity(s, force, c.position, args.unit_number, tx, ty, args.name)
+  if not target or not target.valid then
+    return { ok = false, reason = "target_entity_not_found" }
+  end
+  if target.force ~= force then
+    return { ok = false, reason = "not_own_force" }
+  end
+  if not MCP.can_see(s, force, target) then
+    return { ok = false, reason = "unexplored_fog_of_war" }
+  end
+  local rd = 10
+  pcall(function() rd = c.reach_distance end)
+  local ent_r = 0.5
+  pcall(function()
+    local bb = target.bounding_box
+    if bb then
+      local ew = bb.right_bottom.x - bb.left_top.x
+      local eh = bb.right_bottom.y - bb.left_top.y
+      ent_r = math.sqrt(ew * ew + eh * eh) * 0.5
+    end
+  end)
+  local dx, dy = target.position.x - c.position.x, target.position.y - c.position.y
+  local dist = math.sqrt(dx * dx + dy * dy)
+  if dist > rd + ent_r + 0.5 then
+    return {
+      ok = false,
+      reason = "out_of_reach",
+      target = { name = target.name, unit_number = target.unit_number },
+      target_position = MCP.P(target.position),
+      agent_position = MCP.P(c.position),
+      distance = MCP.round(dist, 2),
+      reach_distance = MCP.round(rd, 2),
+    }
+  end
+
+  local before_dir = nil
+  pcall(function() before_dir = target.direction end)
+  local before_btype = nil
+  if target.type == "underground-belt" then
+    pcall(function() before_btype = target.belt_to_ground_type end)
+  elseif target.type == "loader" or target.type == "loader-1x1" then
+    pcall(function() before_btype = target.loader_type end)
+  end
+
+  local want_dir = nil
+  if args.direction ~= nil then
+    if type(args.direction) == "number" then
+      want_dir = math.floor(args.direction) % 16
+    elseif type(args.direction) == "string" and args.direction ~= "" then
+      local d = defines.direction[string.lower(args.direction)]
+      if d == nil then
+        return { ok = false, reason = "invalid_direction", direction = tostring(args.direction) }
+      end
+      want_dir = d
+    end
+  end
+  local raw_wt = args.type
+  if raw_wt == nil then raw_wt = args.belt_to_ground_type end
+  if raw_wt == nil then raw_wt = args.underground_type end
+  if raw_wt == nil then raw_wt = args.loader_type end
+  local want_type = nil
+  if raw_wt ~= nil and raw_wt ~= "" then
+    local low_wt = string.lower(tostring(raw_wt))
+    if low_wt ~= "input" and low_wt ~= "output" then
+      return { ok = false, reason = "invalid_underground_type", type = tostring(raw_wt), expected = MCP.arr({ "input", "output" }) }
+    end
+    want_type = low_wt
+  end
+
+  local reverse = (args.reverse == true)
+  local rotations = 0
+  local reached = true
+  local fail_reason = nil
+
+  local function read_btype()
+    if target.type == "underground-belt" then
+      local ok, v = pcall(function() return target.belt_to_ground_type end)
+      return ok and v or nil
+    elseif target.type == "loader" or target.type == "loader-1x1" then
+      local ok, v = pcall(function() return target.loader_type end)
+      return ok and v or nil
+    end
+    return nil
+  end
+
+  if want_dir ~= nil or want_type ~= nil then
+    local function matches()
+      local d_ok = (want_dir == nil) or (target.direction == want_dir)
+      local t_ok = (want_type == nil) or (read_btype() == want_type)
+      return d_ok and t_ok
+    end
+    if not matches() then
+      reached = false
+      for _ = 1, 4 do
+        local ok_r, res_r = pcall(function() return target.rotate({ reverse = reverse }) end)
+        if not ok_r or not res_r then
+          fail_reason = "not_rotatable"
+          break
+        end
+        rotations = rotations + 1
+        if matches() then
+          reached = true
+          break
+        end
+      end
+      if not reached and not fail_reason then
+        fail_reason = "cannot_reach_target_orientation_by_rotate"
+      end
+    end
+  else
+    local times = math.max(1, math.min(3, math.floor(tonumber(args.times) or 1)))
+    for _ = 1, times do
+      local ok_r, res_r = pcall(function() return target.rotate({ reverse = reverse }) end)
+      if not ok_r or not res_r then
+        reached = false
+        fail_reason = "not_rotatable"
+        break
+      end
+      rotations = rotations + 1
+    end
+  end
+
+  local after_dir = nil
+  pcall(function() after_dir = target.direction end)
+  local after_btype = read_btype()
+  local nb_info = nil
+  if target.type == "underground-belt" then
+    pcall(function()
+      local nb = target.underground_belt_neighbour
+      if nb and nb.valid then
+        nb_info = { unit_number = nb.unit_number, position = MCP.P(nb.position) }
+      end
+    end)
+  end
+
+  if not reached then
+    local hint = nil
+    if target.type == "underground-belt" then
+      hint = "Factorio's native R-key flips underground belts in-place (reversing direction and input/output together). To change axis or hood side, use ai_place with replace_existing=true, direction=..., and type='input'|'output'."
+    end
+    return {
+      ok = false,
+      reason = fail_reason or "rotate_failed",
+      hint = hint,
+      rotations = rotations,
+      entity = {
+        name = target.name,
+        type = target.type,
+        unit_number = target.unit_number,
+        position = MCP.P(target.position),
+        before_direction = MCP.dir(before_dir),
+        direction = MCP.dir(after_dir),
+        before_belt_to_ground_type = before_btype,
+        belt_to_ground_type = after_btype,
+        underground_neighbour = nb_info,
+      },
+    }
+  end
+
+  ensure_tick_pilot()
+  local cn = MCP.cn_name(target.name)
+  if rotations > 0 then
+    set_hud(rec, {
+      state = "working",
+      text = args.hud,
+      auto_text = "旋转 " .. cn,
+      icon = "item/" .. target.name,
+      hold_secs = 2.0,
+    })
+    if args._stream_fx then
+      MCP.fx_entity(s, force, target, "[AI] 旋转: " .. cn, { r = 0.35, g = 0.92, b = 1.0, a = 0.95 }, 210)
+    end
+  end
+
+  return {
+    ok = true,
+    rotated = rotations > 0,
+    rotations = rotations,
+    entity = {
+      name = target.name,
+      type = target.type,
+      unit_number = target.unit_number,
+      position = MCP.P(target.position),
+      before_direction = MCP.dir(before_dir),
+      direction = MCP.dir(after_dir),
+      before_belt_to_ground_type = before_btype,
+      belt_to_ground_type = after_btype,
+      underground_neighbour = nb_info,
+    },
+    agent_position = MCP.P(c.position),
+  }
 end
 
 local function do_single_transfer(c, ainv, target, spec)

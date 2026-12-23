@@ -60,9 +60,32 @@ if dist > reach + ent_radius + 0.5 then
   }
 end
 
+-- Underground belt / loader type parsing ("input" | "output")
+local is_typed_belt = (proto.type == "underground-belt" or proto.type == "loader" or proto.type == "loader-1x1")
+local raw_btype = ent.type
+if raw_btype == nil then raw_btype = ent.belt_to_ground_type end
+if raw_btype == nil then raw_btype = ent.underground_type end
+if raw_btype == nil then raw_btype = ent.loader_type end
+local belt_type = nil
+if raw_btype ~= nil and raw_btype ~= "" then
+  local low_t = string.lower(tostring(raw_btype))
+  if low_t == "input" or low_t == "output" then
+    if is_typed_belt then belt_type = low_t end
+  elseif is_typed_belt then
+    return {
+      ok = false,
+      reason = "invalid_underground_type",
+      name = name,
+      type = tostring(raw_btype),
+      expected = MCP.arr({ "input", "output" }),
+    }
+  end
+end
+
 -- Direction parsing (supports "north"/"east"/"south"/"west" or 0..15)
 local dir = defines.direction.north
-if ent.direction ~= nil then
+local has_explicit_dir = (ent.direction ~= nil)
+if has_explicit_dir then
   if type(ent.direction) == "number" then
     dir = math.floor(ent.direction) % 16
   elseif type(ent.direction) == "string" then
@@ -71,8 +94,48 @@ if ent.direction ~= nil then
   end
 end
 
--- Unlocked recipe check BEFORE consuming any items
 local recipe = ent.recipe
+-- Inherit direction / underground type / unlocked recipe from same-tile blueprint ghost if omitted
+local inherited_from_ghost = false
+pcall(function()
+  local ghosts = surface.find_entities_filtered({
+    force = force,
+    type = "entity-ghost",
+    position = { x, y },
+    radius = 0.5,
+  })
+  for _, g in ipairs(ghosts) do
+    if g.valid and g.ghost_name == name then
+      if not has_explicit_dir and g.direction ~= nil then
+        dir = g.direction
+        inherited_from_ghost = true
+      end
+      if is_typed_belt and belt_type == nil then
+        local ok_bt, gbt = pcall(function()
+          if proto.type == "underground-belt" then return g.belt_to_ground_type end
+          return g.loader_type
+        end)
+        if ok_bt and (gbt == "input" or gbt == "output") then
+          belt_type = gbt
+          inherited_from_ghost = true
+        end
+      end
+      if recipe == nil or recipe == "" then
+        local ok_gr, gr = pcall(function() return g.get_recipe() end)
+        if ok_gr and gr and gr.name then
+          local fr = force.recipes[gr.name]
+          if fr and fr.enabled then
+            recipe = gr.name
+            inherited_from_ghost = true
+          end
+        end
+      end
+      break
+    end
+  end
+end)
+
+-- Unlocked recipe check BEFORE consuming any items
 if recipe ~= nil and recipe ~= "" then
   local fr = force.recipes[recipe]
   if not fr then
@@ -206,6 +269,7 @@ local spec = {
   raise_built = true,
   create_build_effect_smoke = true,
 }
+if belt_type ~= nil then spec.type = belt_type end
 if quality ~= "normal" then spec.quality = quality end
 
 local created = surface.create_entity(spec)
@@ -266,15 +330,42 @@ if main_inv and main_inv.valid then
   if ok_rem and rem then remaining = rem end
 end
 
+local ent_out = {
+  name = created.name,
+  unit_number = created.unit_number,
+  position = MCP.P(created.position),
+  direction = MCP.dir(created.direction),
+  recipe = applied_recipe,
+}
+if created.type == "underground-belt" then
+  pcall(function()
+    ent_out.belt_to_ground_type = created.belt_to_ground_type
+    local nb = created.underground_belt_neighbour
+    if nb and nb.valid then
+      ent_out.underground_neighbour = { unit_number = nb.unit_number, position = MCP.P(nb.position) }
+    end
+  end)
+elseif created.type == "loader" or created.type == "loader-1x1" then
+  pcall(function() ent_out.loader_type = created.loader_type end)
+end
+pcall(function()
+  local ep = created.prototype.electric_energy_source_prototype
+  if ep ~= nil and created.type ~= "electric-pole" then
+    local nid = created.electric_network_id
+    local has_pole = (nid ~= nil)
+    ent_out.powered = has_pole
+    if has_pole then
+      ent_out.electric_network_id = nid
+    else
+      ent_out.power_warning = "no_electric_pole_coverage"
+    end
+  end
+end)
+
 return {
   ok = true,
-  entity = {
-    name = created.name,
-    unit_number = created.unit_number,
-    position = MCP.P(created.position),
-    direction = MCP.dir(created.direction),
-    recipe = applied_recipe,
-  },
+  entity = ent_out,
+  inherited_from_ghost = inherited_from_ghost or nil,
   consumed = {
     item = chosen_item,
     count = chosen_count,
