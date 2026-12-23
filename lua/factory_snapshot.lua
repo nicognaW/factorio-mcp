@@ -334,6 +334,24 @@ pcall(function()
   end
 end)
 
+-- 3c. Empty ammo turrets check (own force defense gap)
+local empty_turrets_count = 0
+pcall(function()
+  local turrets = surface.find_entities_filtered({ force = force, type = "ammo-turret" })
+  for _, t in ipairs(turrets) do
+    local ammo_cnt = 0
+    pcall(function()
+      local inv = t.get_inventory(defines.inventory.turret_ammo)
+      if inv and inv.valid then
+        for _, it in pairs(inv.get_contents()) do ammo_cnt = ammo_cnt + (it.count or 0) end
+      end
+    end)
+    if ammo_cnt <= 0 then
+      empty_turrets_count = empty_turrets_count + 1
+    end
+  end
+end)
+
 -- 4. Research summary + next 8 available technologies (with Factorio 2.1 research_trigger!)
 local cr = force.current_research
 local qnames = {}
@@ -444,19 +462,34 @@ elseif cr and (force.research_progress or 0) >= 0.85 and #qnames <= 1 and #next_
     cr.name, (force.research_progress or 0) * 100, next_avail[1].name
   )
 end
+local pack_diag = nil
+if cr then
+  local d = MCP.diagnose_research_packs(surface, force)
+  if d and ((issues_by_status["missing_science_packs"] or 0) > 0 or (type(d.unproduced_missing_packs) == "table" and #d.unproduced_missing_packs > 0)) then
+    pack_diag = d
+  end
+end
 if (issues_by_status["missing_science_packs"] or 0) > 0 and cr then
-  local packs = {}
-  pcall(function()
-    for _, ing in pairs(cr.research_unit_ingredients or {}) do
-      packs[#packs + 1] = ing.name
-    end
-  end)
-  hints[#hints + 1] = string.format(
-    "%d lab(s) stalled with missing_science_packs for '%s' (needs: %s) -> restock labs or belt science packs",
-    issues_by_status["missing_science_packs"],
-    cr.name,
-    (#packs > 0) and table.concat(packs, ", ") or "science packs"
-  )
+  if pack_diag and pack_diag.hint then
+    hints[#hints + 1] = string.format(
+      "%d lab(s) stalled with missing_science_packs -> %s",
+      issues_by_status["missing_science_packs"],
+      pack_diag.hint
+    )
+  else
+    local packs = {}
+    pcall(function()
+      for _, ing in pairs(cr.research_unit_ingredients or {}) do
+        packs[#packs + 1] = ing.name
+      end
+    end)
+    hints[#hints + 1] = string.format(
+      "%d lab(s) stalled with missing_science_packs for '%s' (needs: %s) -> restock labs or belt science packs",
+      issues_by_status["missing_science_packs"],
+      cr.name,
+      (#packs > 0) and table.concat(packs, ", ") or "science packs"
+    )
+  end
 end
 if (issues_by_status["no_power"] or 0) > 0 then
   hints[#hints + 1] = string.format(
@@ -503,6 +536,12 @@ if jammed_inserters_count > 0 then
     jammed_inserters_count
   )
 end
+if empty_turrets_count > 0 then
+  hints[#hints + 1] = string.format(
+    "%d ammo turret(s) have 0 ammo -> restock magazines via ai_transfer (see factory_health_check().empty_turrets)",
+    empty_turrets_count
+  )
+end
 if (issues_by_status["full_output"] or 0) > 0 or (issues_by_status["waiting_for_space_in_destination"] or 0) > 0 then
   hints[#hints + 1] = "output backed up -> run ai_transfer(radius=32, take_all=true) to sweep finished products"
 end
@@ -518,6 +557,7 @@ return {
     stalled_count = #stalled_all,
     dangling_inserters_count = (dangling_inserters_count > 0) and dangling_inserters_count or nil,
     jammed_inserters_count = (jammed_inserters_count > 0) and jammed_inserters_count or nil,
+    empty_turrets_count = (empty_turrets_count > 0) and empty_turrets_count or nil,
     entity_counts = entity_counts,
     issues_by_status = issues_by_status,
     actionable_stalled = MCP.arr(actionable),
@@ -535,6 +575,7 @@ return {
     research_progress = cr and MCP.round(force.research_progress, 3) or 0,
     queue = MCP.arr(qnames),
     next_available = MCP.arr(next_avail),
+    pack_diagnosis = pack_diag,
   },
   nearest_resources = nearest_res,
 }

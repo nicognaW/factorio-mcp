@@ -64,6 +64,16 @@ local r = { force = force.name }
 local cr = force.current_research
 r.current_research = cr and cr.name
 r.research_progress = MCP.round(force.research_progress, 4)
+if cr then
+  pcall(function() r.current_ingredients = ing(cr) end)
+  pcall(function()
+    local surf = MCP.surface(args)
+    if surf then
+      local diag = MCP.diagnose_research_packs(surf, force)
+      if diag then r.pack_diagnosis = diag end
+    end
+  end)
+end
 local queue = {}
 for _, t in pairs(force.research_queue or {}) do queue[#queue + 1] = t.name end
 r.queue = MCP.arr(queue)

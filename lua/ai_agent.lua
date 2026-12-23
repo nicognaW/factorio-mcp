@@ -486,6 +486,9 @@ local function update_hud_render(rec, tick)
   end)
   pcall(function() is_mining = c.mining_state and c.mining_state.mining == true end)
   pcall(function() is_crafting = (c.crafting_queue_size or 0) > 0 end)
+  if not is_walking and (rec.path_objs or rec.path_tether or rec.path_tether_back or rec.path_segs) then
+    clear_path_fx(rec)
+  end
 
   local eff_state = hud.state or "idle"
   if eff_state == "script" and now < (hud.busy_until_tick or 0) then
@@ -539,14 +542,19 @@ local function update_hud_render(rec, tick)
   elseif eff_state == "working" then
     local body = custom_text
     if body == "" then
-      if hud.auto_text and hud.auto_text ~= "" then
+      if hud.auto_text and hud.auto_text ~= "" and (is_walking or now < (hud.busy_until_tick or 0)) then
         body = hud.auto_text
       elseif is_walking then
         body = "寻路移动中"
       elseif is_mining then
         body = "采集中"
       elseif is_crafting then
-        body = "手搓物品中"
+        local c_rec = nil
+        pcall(function()
+          local q = c.crafting_queue
+          if q and q[1] and q[1].recipe then c_rec = q[1].recipe end
+        end)
+        body = c_rec and ("手搓 " .. MCP.cn_name(c_rec)) or "手搓物品中"
       else
         body = "执行中"
       end
@@ -644,6 +652,8 @@ local function set_hud(rec, opts)
   end
   if opts.auto_text ~= nil then
     hud.auto_text = sanitize_hud_text(opts.auto_text)
+  elseif opts.state == "thinking" or opts.state == "idle" then
+    hud.auto_text = ""
   end
   if opts.icon ~= nil then
     if opts.icon == "" then
@@ -844,7 +854,9 @@ __factorio_mcp_tick_fn = function(ev)
           job.active = false
           job.timed_out = true
           clear_path_fx(rec)
-          if rec.hud and rec.hud.state == "working" then
+          if rec.hud then
+            if rec.hud.state == "working" then rec.hud.state = "thinking" end
+            rec.hud.auto_text = ""
             rec.hud.busy_until_tick = 0
             rec.hud.icon = nil
           end
@@ -860,7 +872,9 @@ __factorio_mcp_tick_fn = function(ev)
             job.arrived = true
             job.final_dist = fdist
             clear_path_fx(rec)
-            if rec.hud and rec.hud.state == "working" then
+            if rec.hud then
+              if rec.hud.state == "working" then rec.hud.state = "thinking" end
+              rec.hud.auto_text = ""
               rec.hud.busy_until_tick = 0
               rec.hud.icon = nil
             end
@@ -2134,69 +2148,125 @@ if action == "place" then
     local other_seen = false
     pcall(function()
       local bb = proto.collision_box
-      local hw = bb and ((bb.right_bottom.x - bb.left_top.x) * 0.5) or 0.45
-      local hh = bb and ((bb.right_bottom.y - bb.left_top.y) * 0.5) or 0.45
-      if dir == defines.direction.east or dir == defines.direction.west then
-        hw, hh = hh, hw
+      local ltx = bb and bb.left_top.x or -0.45
+      local lty = bb and bb.left_top.y or -0.45
+      local rbx = bb and bb.right_bottom.x or 0.45
+      local rby = bb and bb.right_bottom.y or 0.45
+      if dir == defines.direction.east then
+        ltx, lty, rbx, rby = -rby, ltx, -lty, rbx
+      elseif dir == defines.direction.south then
+        ltx, lty, rbx, rby = -rbx, -rby, -ltx, -lty
+      elseif dir == defines.direction.west then
+        ltx, lty, rbx, rby = lty, -rbx, rby, -ltx
       end
-      local tx1, ty1, tx2, ty2 = x - hw, y - hh, x + hw, y + hh
-      local r_x = math.max(1.0, hw + 0.6)
-      local r_y = math.max(1.0, hh + 0.6)
-      local hits = surface.find_entities_filtered({ area = { { x - r_x, y - r_y }, { x + r_x, y + r_y } } })
+      local tw = proto.tile_width or math.max(1, math.ceil(rbx - ltx))
+      local th = proto.tile_height or math.max(1, math.ceil(rby - lty))
+      if dir == defines.direction.east or dir == defines.direction.west then
+        tw, th = th, tw
+      end
+      -- Match Factorio's entity build-grid snapping so edge belts/rocks in the snapped footprint are never missed
+      local sx = (tw % 2 == 1) and (math.floor(x) + 0.5) or math.floor(x + 0.5)
+      local sy = (th % 2 == 1) and (math.floor(y) + 0.5) or math.floor(y + 0.5)
+      local tx1, ty1, tx2, ty2 = sx + ltx, sy + lty, sx + rbx, sy + rby
+      local r_x = math.max(1.2, math.max(math.abs(ltx), math.abs(rbx), tw * 0.5) + 0.75)
+      local r_y = math.max(1.2, math.max(math.abs(lty), math.abs(rby), th * 0.5) + 0.75)
+      local hits = surface.find_entities_filtered({ area = { { sx - r_x, sy - r_y }, { sx + r_x, sy + r_y } } })
+
+      local function collect_blocker(e)
+        if e == c then
+          self_seen = true
+        else
+          other_seen = true
+        end
+        if #blocked_by < 8 then
+          local binfo = {
+            name = e.name,
+            type = e.type,
+            unit_number = e.unit_number,
+            position = MCP.P(e.position),
+            force = (e.force and e.force.name) or nil,
+          }
+          if e.type == "entity-ghost" then
+            pcall(function() binfo.ghost_name = e.ghost_name end)
+          end
+          pcall(function()
+            if e.supports_direction then binfo.direction = MCP.dir(e.direction) end
+          end)
+          pcall(function()
+            local st = e.status
+            if st ~= nil then
+              for k, v in pairs(defines.entity_status) do
+                if v == st then binfo.status = k break end
+              end
+            end
+          end)
+          pcall(function()
+            if e.type == "ammo-turret" or e.type == "artillery-turret" then
+              local ainv = e.get_inventory(defines.inventory.turret_ammo)
+              if ainv and ainv.valid then
+                local tot = 0
+                for _, it in pairs(ainv.get_contents()) do tot = tot + (it.count or 0) end
+                binfo.ammo_count = tot
+              end
+            end
+          end)
+          pcall(function()
+            local is_minable = e.prototype and e.prototype.mineable_properties and e.prototype.mineable_properties.minable
+            if is_minable then
+              if e.force == force and e.type ~= "character" then
+                binfo.minable = true
+              elseif e.type == "simple-entity" or e.type == "tree" then
+                binfo.natural_obstacle = true
+                binfo.can_mine = true
+              end
+            end
+          end)
+          blocked_by[#blocked_by + 1] = binfo
+        end
+      end
+
+      local function is_potential_blocker(e)
+        if not e.valid then return false end
+        local et = e.type
+        if et == "resource" or et == "corpse" or et == "item-entity" or et == "particle-source" or et == "smoke-with-trigger" or et == "highlight-box" then
+          return false
+        end
+        if et == "entity-ghost" and e.force == force and e.ghost_name == name then
+          return false
+        end
+        return true
+      end
+
       for _, e in pairs(hits) do
-        if e.valid and e.type ~= "resource" and e.type ~= "corpse" and e.type ~= "item-entity" and e.type ~= "particle-source" and e.type ~= "entity-ghost" then
+        if is_potential_blocker(e) then
           local overlaps = false
           local ebb = e.bounding_box
           if ebb then
-            overlaps = (ebb.right_bottom.x > tx1 + 0.01)
-              and (ebb.left_top.x < tx2 - 0.01)
-              and (ebb.right_bottom.y > ty1 + 0.01)
-              and (ebb.left_top.y < ty2 - 0.01)
+            overlaps = (ebb.right_bottom.x > tx1 + 0.005)
+              and (ebb.left_top.x < tx2 - 0.005)
+              and (ebb.right_bottom.y > ty1 + 0.005)
+              and (ebb.left_top.y < ty2 - 0.005)
           else
             overlaps = true
           end
-          if overlaps then
-            if e == c then
-              self_seen = true
-            else
-              other_seen = true
+          if overlaps then collect_blocker(e) end
+        end
+      end
+
+      -- Fallback footprint scan if tight collision_box check missed a boundary obstacle (e.g. unsnapped coords or rock/belt on footprint edge)
+      if #blocked_by == 0 then
+        local fx1, fy1, fx2, fy2 = sx - tw * 0.5 - 0.1, sy - th * 0.5 - 0.1, sx + tw * 0.5 + 0.1, sy + th * 0.5 + 0.1
+        for _, e in pairs(hits) do
+          if is_potential_blocker(e) then
+            local ep = e.position
+            local ebb = e.bounding_box
+            local in_fp = false
+            if ebb then
+              in_fp = (ebb.right_bottom.x > fx1) and (ebb.left_top.x < fx2) and (ebb.right_bottom.y > fy1) and (ebb.left_top.y < fy2)
+            elseif ep then
+              in_fp = (ep.x >= fx1 and ep.x <= fx2 and ep.y >= fy1 and ep.y <= fy2)
             end
-            if #blocked_by < 6 then
-              local binfo = {
-                name = e.name,
-                type = e.type,
-                unit_number = e.unit_number,
-                position = MCP.P(e.position),
-                force = (e.force and e.force.name) or nil,
-              }
-              pcall(function()
-                if e.supports_direction then binfo.direction = MCP.dir(e.direction) end
-              end)
-              pcall(function()
-                local st = e.status
-                if st ~= nil then
-                  for k, v in pairs(defines.entity_status) do
-                    if v == st then binfo.status = k break end
-                  end
-                end
-              end)
-              pcall(function()
-                if e.type == "ammo-turret" or e.type == "artillery-turret" then
-                  local ainv = e.get_inventory(defines.inventory.turret_ammo)
-                  if ainv and ainv.valid then
-                    local tot = 0
-                    for _, it in pairs(ainv.get_contents()) do tot = tot + (it.count or 0) end
-                    binfo.ammo_count = tot
-                  end
-                end
-              end)
-              pcall(function()
-                if e.force == force and e.type ~= "character" and e.prototype and e.prototype.mineable_properties and e.prototype.mineable_properties.minable then
-                  binfo.minable = true
-                end
-              end)
-              blocked_by[#blocked_by + 1] = binfo
-            end
+            if in_fp then collect_blocker(e) end
           end
         end
       end
@@ -2232,12 +2302,16 @@ if action == "place" then
     end)
     local same_name_blocker = false
     local minable_blocker = nil
+    local natural_blocker = nil
     for _, b in ipairs(blocked_by) do
       if b.name == name then
         same_name_blocker = true
       end
       if b.minable and not minable_blocker then
         minable_blocker = b
+      end
+      if b.natural_obstacle and not natural_blocker then
+        natural_blocker = b
       end
     end
     local tile_diag = MCP.diagnose_placement_failure(surface, force, proto, x, y, dir, blocked_by, true)
@@ -2251,6 +2325,9 @@ if action == "place" then
       place_hint = "Same-name entity already exists here; use ai_configure to change chest bar, recipe, filters, or splitter priority in-place without mining, or ai_rotate to turn it."
     elseif minable_blocker then
       place_hint = "Blocked by own-force minable entity (" .. tostring(minable_blocker.name) .. "); pass replace_existing=true or remove it with ai_mine(unit_number=" .. tostring(minable_blocker.unit_number or "") .. ")."
+    elseif natural_blocker then
+      local bp = natural_blocker.position or { x = x, y = y }
+      place_hint = string.format("Blocked by natural obstacle (%s) at (%.1f, %.1f); clear it with ai_mine(x=%.1f, y=%.1f, name='%s').", tostring(natural_blocker.name), bp.x or x, bp.y or y, bp.x or x, bp.y or y, tostring(natural_blocker.name))
     elseif tile_diag and tile_diag.hint then
       place_hint = tile_diag.hint
     end
@@ -2307,8 +2384,16 @@ if action == "place" then
   end
 
   local applied_recipe = nil
+  local recipe_warning = nil
   if recipe ~= nil and recipe ~= "" then
-    pcall(function() created.set_recipe(recipe); applied_recipe = recipe end)
+    pcall(function()
+      created.set_recipe(recipe)
+      local actual_r = created.get_recipe()
+      if actual_r then applied_recipe = actual_r.name end
+    end)
+    if applied_recipe ~= recipe then
+      recipe_warning = "requested recipe '" .. tostring(recipe) .. "' could not be applied to " .. tostring(created.name)
+    end
   end
   if ent.bar ~= nil then
     pcall(function()
@@ -2458,6 +2543,8 @@ if action == "place" then
   return {
     ok = true,
     entity = ent_out,
+    applied_recipe = applied_recipe,
+    recipe_warning = recipe_warning,
     consumed = { item = chosen_item, count = chosen_count, quality = quality },
     inherited_from_ghost = inherited_from_ghost or nil,
     replaced = (#replaced_list > 0) and MCP.arr(replaced_list) or nil,
@@ -3459,12 +3546,15 @@ if action == "transfer_batch" then
       hold_secs = 2.0,
     })
   end
+  local free_slots = nil
+  pcall(function() free_slots = ainv.count_empty_stacks() end)
   return {
     ok = true,
     processed = #done_list,
     put = total_put,
     taken = total_taken,
     backpack_full = any_full,
+    player_free_slots = free_slots,
     results = MCP.arr(done_list),
     out_of_reach = MCP.arr(out_of_reach_list),
     not_found = (#missing_list > 0) and MCP.arr(missing_list) or nil,
@@ -3502,7 +3592,12 @@ end
 if action == "transfer" then
   local rec, c = require_agent()
   local s = c.surface
-  local target = find_friendly_entity(s, c.force, c.position, args.unit_number, args.x, args.y)
+  local tx, ty = args.x, args.y
+  if (tx == nil or ty == nil) and type(args.position) == "table" then
+    tx = args.position.x or args.position[1]
+    ty = args.position.y or args.position[2]
+  end
+  local target = find_friendly_entity(s, c.force, c.position, args.unit_number, tx, ty)
   if not target or not target.valid then
     return { ok = false, reason = "target_entity_not_found" }
   end
@@ -3526,6 +3621,8 @@ if action == "transfer" then
 
   local ainv = c.get_main_inventory()
   local put_done, take_done, remaining, backpack_full = do_single_transfer(c, ainv, target, args)
+  local free_slots = nil
+  pcall(function() free_slots = ainv.count_empty_stacks() end)
 
   ensure_tick_pilot()
   set_hud(rec, {
@@ -3545,6 +3642,7 @@ if action == "transfer" then
     taken = take_done,
     remaining_in_target = remaining,
     backpack_full = backpack_full,
+    player_free_slots = free_slots,
     agent_position = MCP.P(c.position),
     active_jobs = active_jobs_snapshot(agent_id, c),
     inventory = inv_snapshot(c),

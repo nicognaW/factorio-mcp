@@ -1534,3 +1534,319 @@ async def test_v076_active_power_satisfaction_dangling_inserters_and_shore_diag(
                 )
             await s.call("ai_spawn", agent_id="test_v076", dismiss=True)
 
+
+@pytest.mark.anyio
+async def test_v077_cache_resilience_research_gap_and_empty_turrets(tmp_path):
+    """Live server verification of v0.7.7 fixes:
+    1) Multi-version storage.__fmcp cache + fail-safe fallback never leaks {"__fmcp_miss":"p"}
+    2) Research science-pack gap diagnosis & ready-now tech suggestions in research_status / health / snapshot
+    3) Empty ammo-turret detection in factory_health_check & factory_snapshot
+    """
+    from mcp import Client
+
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        s = Session(client)
+        rcon_units: list[int] = []
+        saved_tech: str | None = None
+        unlocked_pre: list[str] = []
+        try:
+            # 1) Simulate concurrent older client overwriting storage.__fmcp.ph with a stale hash
+            _raw_rcon_exec(
+                '/silent-command storage.__fmcp = storage.__fmcp or {} '
+                'storage.__fmcp.ph = "stale_v076_hash" '
+                'storage.__fmcp.ps = { stale_v076_hash = "local MCP={}" } '
+                'storage.__fmcp.po = { "stale_v076_hash" } '
+                '_G.__fmcp_r = nil '
+                'rcon.print("ok")'
+            )
+            rs0 = await s.call("research_status")
+            assert "available" in rs0, f"research_status failed after stale cache overwrite: {rs0}"
+            # Verify multi-version c.ps kept BOTH stale_v076_hash AND the new prelude hash!
+            ps_count = int(
+                _raw_rcon_exec(
+                    '/silent-command local n = 0 '
+                    'for _ in pairs((storage.__fmcp and storage.__fmcp.ps) or {}) do n = n + 1 end '
+                    'rcon.print(tostring(n))'
+                )
+            )
+            assert ps_count >= 2, f"expected multi-version prelude cache >= 2 entries, got {ps_count}"
+
+            # 2) Spawn powered lab loaded with red science + empty gun-turret, and test 2-pack research gap
+            setup = json.loads(
+                _raw_rcon_exec(
+                    '/silent-command local s = game.surfaces[1] local f = game.forces["player"] '
+                    's.daytime = 0.0 s.freeze_daytime = true '
+                    'local prev = f.current_research and f.current_research.name or "" '
+                    'local base = s.find_non_colliding_position("lab", {35, 35}, 48, 1) '
+                    'local lx, ly = math.floor(base.x) + 0.5, math.floor(base.y) + 0.5 '
+                    'local lab = s.create_entity{name="lab", position={lx, ly}, force=f} '
+                    'local pole = s.create_entity{name="small-electric-pole", position={lx - 2.5, ly}, force=f} '
+                    'local sol = s.create_entity{name="solar-panel", position={lx - 5, ly}, force=f} '
+                    'local tur = s.create_entity{name="gun-turret", position={lx + 3.5, ly}, force=f} '
+                    'lab.get_inventory(defines.inventory.lab_input).insert({name="automation-science-pack", count=5}) '
+                    'local target = nil local unlocked = {} '
+                    'local cand = f.technologies["logistics-2"] or f.technologies["fast-inserter"] '
+                    'if cand and not cand.researched then '
+                    '  for pn, pt in pairs(cand.prerequisites) do '
+                    '    if not pt.researched then pt.researched = true unlocked[#unlocked+1] = pn end '
+                    '  end '
+                    '  f.cancel_current_research() '
+                    '  f.add_research(cand.name) '
+                    '  target = cand.name '
+                    'end '
+                    'rcon.print(helpers.table_to_json({lab=lab.unit_number, pole=pole.unit_number, sol=sol.unit_number, tur=tur.unit_number, lx=lx, ly=ly, prev=prev, target=target, unlocked=unlocked}))'
+                )
+            )
+            rcon_units.extend([setup["lab"], setup["pole"], setup["sol"], setup["tur"]])
+            saved_tech = setup.get("prev") or None
+            unlocked_pre = list(setup.get("unlocked") or [])
+            await asyncio.sleep(0.3)
+
+            # 2a) research_status reports pack_diagnosis with logistic-science-pack missing & ready red-only tech
+            if setup.get("target"):
+                rs = await s.call("research_status")
+                pd = rs.get("pack_diagnosis") or {}
+                assert pd.get("technology") == setup["target"], f"missing pack_diagnosis: {rs}"
+                assert "logistic-science-pack" in (pd.get("unproduced_missing_packs") or []), f"expected missing green pack: {pd}"
+                assert (pd.get("in_labs") or {}).get("automation-science-pack", 0) >= 5, f"expected red packs in labs: {pd}"
+                assert pd.get("hint") and "logistic-science-pack" in pd["hint"], f"expected actionable pack hint: {pd}"
+
+            # 2b) factory_health_check & factory_snapshot report empty_turrets + research_diagnosis
+            hc = await s.call(
+                "factory_health_check",
+                area={
+                    "left_top": {"x": setup["lx"] - 8, "y": setup["ly"] - 8},
+                    "right_bottom": {"x": setup["lx"] + 8, "y": setup["ly"] + 8},
+                },
+                sample_limit=20,
+            )
+            et = hc.get("empty_turrets") or {}
+            assert et.get("total", 0) >= 1, f"health missed empty gun-turret: {hc}"
+            et_units = {t["unit_number"] for t in (et.get("samples") or [])}
+            assert setup["tur"] in et_units, f"our empty gun-turret missing from samples: {et}"
+            if setup.get("target"):
+                rd = hc.get("research_diagnosis") or {}
+                assert "logistic-science-pack" in (rd.get("unproduced_missing_packs") or []), f"health missed research_diagnosis: {hc}"
+
+            snap = await s.call("factory_snapshot")
+            assert (snap["factory"].get("empty_turrets_count") or 0) >= 1, f"snapshot missed empty_turrets_count: {snap['factory']}"
+            assert any("ammo turret" in h for h in snap["hints"]), f"snapshot missed empty turret hint: {snap['hints']}"
+            if setup.get("target"):
+                assert "logistic-science-pack" in ((snap["research"].get("pack_diagnosis") or {}).get("unproduced_missing_packs") or []), (
+                    f"snapshot missed pack_diagnosis: {snap['research']}"
+                )
+
+            # 2c) Loading ammo into the turret clears it from empty_turrets
+            _raw_rcon_exec(
+                f'/silent-command local s = game.surfaces[1] '
+                f'for _, e in pairs(s.find_entities_filtered{{force="player", type="ammo-turret"}}) do '
+                f'if e.unit_number == {setup["tur"]} then e.insert{{name="firearm-magazine", count=5}} end end '
+                'rcon.print("ok")'
+            )
+            hc2 = await s.call(
+                "factory_health_check",
+                area={
+                    "left_top": {"x": setup["lx"] - 8, "y": setup["ly"] - 8},
+                    "right_bottom": {"x": setup["lx"] + 8, "y": setup["ly"] + 8},
+                },
+                sample_limit=20,
+            )
+            et2_units = {t["unit_number"] for t in ((hc2.get("empty_turrets") or {}).get("samples") or [])}
+            assert setup["tur"] not in et2_units, f"loaded turret still flagged empty: {hc2.get('empty_turrets')}"
+        finally:
+            restore_lua = 'local f = game.forces["player"] f.cancel_current_research() '
+            for pn in unlocked_pre:
+                restore_lua += f'if f.technologies["{pn}"] then f.technologies["{pn}"].researched = false end '
+            if saved_tech:
+                restore_lua += f'if f.technologies["{saved_tech}"] then f.add_research("{saved_tech}") end '
+            if rcon_units:
+                id_set = ",".join(f"[{u}]=true" for u in rcon_units)
+                restore_lua += (
+                    f'local s = game.surfaces[1] s.freeze_daytime = false local kill = {{{id_set}}} '
+                    'for _, e in pairs(s.find_entities_filtered{force="player"}) '
+                    'do if e.valid and e.unit_number and kill[e.unit_number] then e.destroy() end end'
+                )
+            _raw_rcon_exec(f"/silent-command {restore_lua}")
+
+
+@pytest.mark.anyio
+async def test_v077_place_blockers_hud_clear_and_transfer_validation(tmp_path):
+    """Live server verification of v0.7.7 Phase 2 fixes:
+    1) ai_place returns non-empty blocked_by for snapped edge belts & natural obstacles (rocks/trees),
+       and returns verified top-level applied_recipe on success
+    2) ai_walk_to arrival clears path_visible & stale '寻路前往' HUD text immediately (even while crafting)
+    3) ai_transfer rejects invalid/missing directives (no silent no-op!) and returns player_free_slots
+    4) find_entities(include_obstacles=True) surfaces natural obstacles (rocks/trees/cliffs)
+    """
+    from mcp import Client
+
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        s = Session(client)
+        placed_units: list[int] = []
+        extra_cleanup = False
+        rock_pos: tuple[float, float] | None = None
+        try:
+            setup = json.loads(
+                _raw_rcon_exec(
+                    '/silent-command local s = game.surfaces[1] '
+                    'local base = s.find_non_colliding_position("rocket-silo", {-45, 45}, 60, 1) '
+                    'local bx, by = math.floor(base.x) + 0.5, math.floor(base.y) + 0.5 '
+                    'local rock_name = prototypes.entity["big-rock"] and "big-rock" or (prototypes.entity["huge-rock"] and "huge-rock" or nil) '
+                    'local rock_ok = false '
+                    'if rock_name then '
+                    '  local rk = s.create_entity{name=rock_name, position={bx + 5.5, by + 0.5}, force="neutral"} '
+                    '  rock_ok = rk ~= nil and rk.valid '
+                    'end '
+                    'rcon.print(helpers.table_to_json({bx=bx, by=by, rock_name=rock_name, rock_ok=rock_ok}))'
+                )
+            )
+            bx, by = float(setup["bx"]), float(setup["by"])
+            if setup.get("rock_ok"):
+                rock_pos = (bx + 5.5, by + 0.5)
+                extra_cleanup = True
+
+            await s.call("ai_spawn", agent_id="test_v077", name="测试v077", position={"x": bx, "y": by - 4.0})
+            _raw_rcon_exec(
+                '/silent-command local c = storage.__factorio_mcp_agents["test_v077"].entity '
+                'c.insert{name="transport-belt",count=4} '
+                'c.insert{name="assembling-machine-1",count=2} '
+                'c.insert{name="wooden-chest",count=2} '
+                'c.insert{name="iron-plate",count=20}'
+            )
+
+            # 1a) Place an edge belt at (bx - 1, by - 1) inside the 3x3 footprint of an assembler at (bx, by),
+            #     then attempt ai_place with BOTH exact (bx, by) and unsnapped (bx - 0.4, by - 0.4).
+            p_edge = await s.call(
+                "ai_place",
+                agent_id="test_v077",
+                name="transport-belt",
+                x=bx - 1.0,
+                y=by - 1.0,
+                direction="east",
+                auto_walk=True,
+            )
+            assert p_edge["placed_count"] == 1
+            edge_u = p_edge["placed"][0]["entity"]["unit_number"]
+            placed_units.append(edge_u)
+
+            p_blk_exact = await s.call(
+                "ai_place",
+                agent_id="test_v077",
+                name="assembling-machine-1",
+                x=bx,
+                y=by,
+                auto_walk=True,
+            )
+            assert p_blk_exact["failed_count"] == 1
+            fb1 = p_blk_exact["failed"][0]
+            assert fb1["reason"] == "placement_blocked"
+            assert any(b.get("name") == "transport-belt" for b in (fb1.get("blocked_by") or [])), f"missed edge belt: {fb1}"
+
+            p_blk_unsnapped = await s.call(
+                "ai_place",
+                agent_id="test_v077",
+                name="assembling-machine-1",
+                x=bx - 0.4,
+                y=by - 0.4,
+                auto_walk=True,
+            )
+            assert p_blk_unsnapped["failed_count"] == 1
+            fb2 = p_blk_unsnapped["failed"][0]
+            assert any(b.get("name") == "transport-belt" for b in (fb2.get("blocked_by") or [])), f"missed unsnapped belt: {fb2}"
+
+            # 1b) Natural obstacle (rock) in footprint -> blocked_by includes natural_obstacle & ai_mine hint,
+            #     and find_entities(include_obstacles=True) surfaces it!
+            if rock_pos is not None:
+                rx, ry = rock_pos
+                p_rk = await s.call(
+                    "ai_place",
+                    agent_id="test_v077",
+                    name="assembling-machine-1",
+                    x=rx,
+                    y=ry,
+                    auto_walk=True,
+                )
+                assert p_rk["failed_count"] == 1
+                fbrk = p_rk["failed"][0]
+                assert any(b.get("natural_obstacle") is True and b.get("can_mine") is True for b in (fbrk.get("blocked_by") or [])), (
+                    f"missed rock blocker: {fbrk}"
+                )
+                assert "ai_mine" in (fbrk.get("hint") or ""), f"expected ai_mine hint for rock: {fbrk}"
+
+                fe_obs = await s.call(
+                    "find_entities",
+                    position={"x": rx, "y": ry},
+                    radius=3,
+                    include_obstacles=True,
+                )
+                assert any(e.get("type") == "simple-entity" for e in fe_obs["entities"]), (
+                    f"find_entities(include_obstacles=True) missed rock: {fe_obs}"
+                )
+
+            # 1c) Valid assembler placement returns verified top-level applied_recipe
+            p_ok = await s.call(
+                "ai_place",
+                agent_id="test_v077",
+                name="assembling-machine-1",
+                x=bx - 5.0,
+                y=by,
+                recipe="iron-gear-wheel",
+                auto_walk=True,
+            )
+            assert p_ok["placed_count"] == 1, f"assembler place failed: {p_ok}"
+            placed_units.append(p_ok["placed"][0]["entity"]["unit_number"])
+            assert p_ok["placed"][0].get("applied_recipe") == "iron-gear-wheel"
+            assert p_ok["placed"][0]["entity"].get("recipe") == "iron-gear-wheel"
+
+            # 2) Walk arrival clears path_visible & stale '寻路前往' HUD text even when crafting
+            await s.call("ai_craft", agent_id="test_v077", recipe="iron-gear-wheel", count=2, wait=False)
+            wk = await s.call("ai_walk_to", agent_id="test_v077", x=bx, y=by - 6.0, stop_distance=1.5)
+            assert wk.get("arrived") is True, f"walk failed: {wk}"
+            assert wk.get("path_visible") is False, f"path_visible stayed True after arrival: {wk}"
+            st = await s.call("ai_status", agent_id="test_v077")
+            rendered_hud = (st.get("hud") or {}).get("rendered") or ""
+            assert "寻路前往" not in rendered_hud, f"stale walking HUD persisted after arrival: {st.get('hud')}"
+
+            # 3) ai_transfer parameter validation (no silent no-op!) & player_free_slots
+            p_ch = await s.call("ai_place", agent_id="test_v077", name="wooden-chest", x=bx, y=by - 5.0, auto_walk=True)
+            assert p_ch["placed_count"] == 1
+            ch_u = p_ch["placed"][0]["entity"]["unit_number"]
+            placed_units.append(ch_u)
+
+            err_empty = await s.call_error("ai_transfer", agent_id="test_v077", unit_number=ch_u)
+            assert "directive" in err_empty.lower() or "put" in err_empty.lower(), f"unexpected error: {err_empty}"
+
+            err_array = await s.call_error("ai_transfer", agent_id="test_v077", unit_number=ch_u, take=["iron-plate"])
+            assert "object" in err_array.lower(), f"unexpected error: {err_array}"
+
+            good_tr = await s.call(
+                "ai_transfer",
+                agent_id="test_v077",
+                position={"x": bx, "y": by - 5.0},
+                put={"iron-plate": 4},
+            )
+            assert good_tr.get("ok") is True and (good_tr.get("put") or {}).get("iron-plate") == 4, f"transfer failed: {good_tr}"
+            assert isinstance(good_tr.get("player_free_slots"), int) and good_tr["player_free_slots"] >= 0, (
+                f"missing player_free_slots: {good_tr}"
+            )
+        finally:
+            cleanup_lua = ""
+            if placed_units:
+                id_set = ",".join(f"[{u}]=true" for u in placed_units)
+                cleanup_lua += (
+                    f'local kill = {{{id_set}}} '
+                    'for _, e in pairs(game.surfaces[1].find_entities_filtered{force="player"}) '
+                    'do if e.valid and e.unit_number and kill[e.unit_number] then e.destroy() end end '
+                )
+            if extra_cleanup and rock_pos is not None:
+                rx, ry = rock_pos
+                cleanup_lua += (
+                    f'for _, e in pairs(game.surfaces[1].find_entities_filtered{{position={{{rx}, {ry}}}, radius=2, type="simple-entity"}}) '
+                    'do if e.valid then e.destroy() end end '
+                )
+            if cleanup_lua:
+                _raw_rcon_exec(f"/silent-command {cleanup_lua}")
+            await s.call("ai_spawn", agent_id="test_v077", dismiss=True)
+
+
+

@@ -22,29 +22,31 @@ use crate::rcon::{MAX_PACKET, RconClient};
 ///   750–2,000 ms under Factorio's default 100 B/tick multiplayer segmenter).
 const FMCP_RUNNER_SRC: &str = r#"return function(name, ph, sh, raw_args)
 local c = storage.__fmcp
-if not c or c.ph ~= ph or not c.p then return '{"__fmcp_miss":"p"}' end
-local entry = c.s and c.s[name]
-if not entry or entry.h ~= sh or not entry.b then return '{"__fmcp_miss":"s"}' end
-if _G.__fmcp_ph ~= ph or not _G.__fmcp_mcp then
-  local pf, perr = load(c.p .. "\nreturn MCP", "fmcp:prelude")
+local p_src = c and ((c.ps and c.ps[ph]) or (c.ph == ph and c.p))
+if not p_src then return '{"__fmcp_miss":"p"}' end
+local s_src = c and ((c.sv and c.sv[name] and c.sv[name][sh]) or (c.s and c.s[name] and c.s[name].h == sh and c.s[name].b))
+if not s_src then return '{"__fmcp_miss":"s"}' end
+_G.__fmcp_mcps = _G.__fmcp_mcps or {}
+local mcp = _G.__fmcp_mcps[ph]
+if not mcp then
+  local pf, perr = load(p_src .. "\nreturn MCP", "fmcp:prelude")
   if not pf then return helpers.table_to_json({ ok = false, error = "prelude compile: " .. tostring(perr) }) end
-  _G.__fmcp_mcp = pf()
-  _G.__fmcp_ph = ph
-  _G.__fmcp_fn = {}
-  _G.__fmcp_fh = {}
+  mcp = pf()
+  _G.__fmcp_mcps[ph] = mcp
 end
-local fn = _G.__fmcp_fn[name]
-if not fn or _G.__fmcp_fh[name] ~= sh then
-  local sf, serr = load("local MCP = ...\nreturn function(args)\n" .. entry.b .. "\nend", "fmcp:" .. name)
+_G.__fmcp_fns = _G.__fmcp_fns or {}
+local fk = ph .. ":" .. name .. ":" .. sh
+local fn = _G.__fmcp_fns[fk]
+if not fn then
+  local sf, serr = load("local MCP = ...\nreturn function(args)\n" .. s_src .. "\nend", "fmcp:" .. name)
   if not sf then return helpers.table_to_json({ ok = false, error = "snippet compile (" .. name .. "): " .. tostring(serr) }) end
-  fn = sf(_G.__fmcp_mcp)
-  _G.__fmcp_fn[name] = fn
-  _G.__fmcp_fh[name] = sh
+  fn = sf(mcp)
+  _G.__fmcp_fns[fk] = fn
 end
 local a = helpers.json_to_table(raw_args) or {}
 local ok, r = pcall(fn, a)
 if ok then
-  local ok2, j = pcall(function() return helpers.table_to_json({ ok = true, result = _G.__fmcp_mcp.S(r, 64) }) end)
+  local ok2, j = pcall(function() return helpers.table_to_json({ ok = true, result = mcp.S(r, 64) }) end)
   if ok2 then return j end
   r = "result serialization failed: " .. tostring(j)
 end
@@ -351,6 +353,21 @@ impl Factorio {
         )
     }
 
+    fn build_prelude_upload_cmd(prefix: &str, p_hash: &str, prelude: &str) -> String {
+        let q_runner = lua_long_string(FMCP_RUNNER_SRC);
+        let q_prelude = lua_long_string(prelude);
+        format!(
+            "{prefix}storage.__fmcp=storage.__fmcp or {{}};local c=storage.__fmcp;c.r={q_runner};c.ph='{p_hash}';c.p={q_prelude};c.ps=c.ps or {{}};c.po=c.po or {{}};if not c.ps['{p_hash}'] then c.po[#c.po+1]='{p_hash}';while #c.po>3 do local old=table.remove(c.po,1);if old~='{p_hash}' then c.ps[old]=nil end end end;c.ps['{p_hash}']=c.p;c.s=c.s or {{}};c.sv=c.sv or {{}};c.so=c.so or {{}};_G.__fmcp_r=nil;_G.__fmcp_ph=nil;_G.__fmcp_mcp=nil;_G.__fmcp_fn=nil;_G.__fmcp_fh=nil;_G.__fmcp_mcps=nil;_G.__fmcp_fns=nil;rcon.print('{{\"ok\":true,\"result\":true}}')"
+        )
+    }
+
+    fn build_snippet_upload_cmd(prefix: &str, name: &str, s_hash: &str, body: &str) -> String {
+        let q_body = lua_long_string(body);
+        format!(
+            "{prefix}storage.__fmcp=storage.__fmcp or {{}};local c=storage.__fmcp;c.s=c.s or {{}};c.s['{name}']={{h='{s_hash}',b={q_body}}};c.sv=c.sv or {{}};c.sv['{name}']=c.sv['{name}'] or {{}};c.so=c.so or {{}};c.so['{name}']=c.so['{name}'] or {{}};local sv,so=c.sv['{name}'],c.so['{name}'];if not sv['{s_hash}'] then so[#so+1]='{s_hash}';while #so>2 do local old=table.remove(so,1);if old~='{s_hash}' then sv[old]=nil end end end;sv['{s_hash}']=c.s['{name}'].b;if _G.__fmcp_fn then _G.__fmcp_fn['{name}']=nil;_G.__fmcp_fh['{name}']=nil end;_G.__fmcp_fns=nil;rcon.print('{{\"ok\":true,\"result\":true}}')"
+        )
+    }
+
     async fn upload_prelude_cache(
         &self,
         prefix: &str,
@@ -358,11 +375,7 @@ impl Factorio {
         prelude: &str,
         cmd_timeout: Option<Duration>,
     ) -> Result<()> {
-        let q_runner = lua_long_string(FMCP_RUNNER_SRC);
-        let q_prelude = lua_long_string(prelude);
-        let cmd = format!(
-            "{prefix}storage.__fmcp=storage.__fmcp or {{}};local c=storage.__fmcp;c.r={q_runner};c.ph='{p_hash}';c.p={q_prelude};c.s=c.s or {{}};_G.__fmcp_r=nil;_G.__fmcp_ph=nil;_G.__fmcp_mcp=nil;_G.__fmcp_fn=nil;_G.__fmcp_fh=nil;rcon.print('{{\"ok\":true,\"result\":true}}')"
-        );
+        let cmd = Self::build_prelude_upload_cmd(prefix, p_hash, prelude);
         let raw = self.exec_with_unlock(&cmd, cmd_timeout).await?;
         let _ = Self::parse_response_for_mod(&raw, None)?;
         Ok(())
@@ -376,10 +389,7 @@ impl Factorio {
         body: &str,
         cmd_timeout: Option<Duration>,
     ) -> Result<()> {
-        let q_body = lua_long_string(body);
-        let cmd = format!(
-            "{prefix}storage.__fmcp=storage.__fmcp or {{}};storage.__fmcp.s=storage.__fmcp.s or {{}};storage.__fmcp.s['{name}']={{h='{s_hash}',b={q_body}}};if _G.__fmcp_fn then _G.__fmcp_fn['{name}']=nil;_G.__fmcp_fh['{name}']=nil end;rcon.print('{{\"ok\":true,\"result\":true}}')"
-        );
+        let cmd = Self::build_snippet_upload_cmd(prefix, name, s_hash, body);
         let raw = self.exec_with_unlock(&cmd, cmd_timeout).await?;
         let _ = Self::parse_response_for_mod(&raw, None)?;
         Ok(())
@@ -462,6 +472,13 @@ impl Factorio {
                 _ => break,
             }
             raw = self.exec_with_unlock(&fast_cmd, cmd_timeout).await?;
+        }
+
+        // Fail-safe against concurrent multi-version rolling upgrades (e.g. an older client
+        // overwriting storage.__fmcp.r/ph mid-call): fall back to self-contained inline execution
+        // so raw `{"__fmcp_miss":...}` sentinels can never leak as tool errors.
+        if Self::parse_cache_miss(&raw).is_some() {
+            return self.run(body, args, mod_name, cmd_timeout).await;
         }
 
         match Self::parse_response_for_mod(&raw, mod_name) {
@@ -599,5 +616,22 @@ mod tests {
 
         let empty_err = Factorio::parse_response("").unwrap_err().to_string();
         assert!(empty_err.contains("allow_commands"), "got: {empty_err}");
+    }
+
+    #[test]
+    fn cache_miss_detection_and_multiversion_upload_cmds() {
+        assert_eq!(Factorio::parse_cache_miss(r#"{"__fmcp_miss":"r"}"#), Some("r"));
+        assert_eq!(Factorio::parse_cache_miss("warn\n{\"__fmcp_miss\":\"p\"}"), Some("p"));
+        assert_eq!(Factorio::parse_cache_miss(r#"{"__fmcp_miss":"s"}"#), Some("s"));
+        assert_eq!(Factorio::parse_cache_miss(r#"{"ok":true,"result":{}}"#), None);
+
+        let pcmd = Factorio::build_prelude_upload_cmd("/sc ", "ph1", "local MCP={}");
+        assert!(pcmd.contains("c.ps['ph1']=c.p"));
+        assert!(pcmd.contains("c.po[#c.po+1]='ph1'"));
+        assert!(FMCP_RUNNER_SRC.contains("c.ps and c.ps[ph]"));
+        assert!(FMCP_RUNNER_SRC.contains("c.sv and c.sv[name] and c.sv[name][sh]"));
+
+        let scmd = Factorio::build_snippet_upload_cmd("/sc ", "ai_walk_to", "sh1", "return 1");
+        assert!(scmd.contains("sv['sh1']=c.s['ai_walk_to'].b"));
     }
 }

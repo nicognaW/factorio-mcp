@@ -28,6 +28,11 @@ if args.exclude_resources ~= false and not args.type and not args.name and not a
     asteroid = true, ["asteroid-chunk"] = true, plant = true, segment = true,
     ["temporary-container"] = true,
   }
+  if args.include_obstacles then
+    exclude.tree = nil
+    exclude["simple-entity"] = nil
+    exclude.cliff = nil
+  end
   if not args.include_enemies then
     exclude.unit = true
     exclude["unit-spawner"] = true
@@ -51,8 +56,8 @@ if args._stream_fx and area then
   local lt, rb = area.left_top or area[1], area.right_bottom or area[2]
   local w = math.abs((rb.x or rb[1]) - (lt.x or lt[1]))
   local h = math.abs((rb.y or rb[2]) - (lt.y or lt[2]))
-  if w <= 64 and h <= 64 then
-    MCP.fx_area(surface, force, area, "[AI] 实体检索", { r = 0.35, g = 0.85, b = 1.0, a = 0.92 }, 150)
+  if w <= 36 and h <= 36 then
+    MCP.fx_area(surface, force, area, "[AI] 实体检索", { r = 0.35, g = 0.85, b = 1.0, a = 0.65 }, 72)
   end
 end
 local limit = args.limit or 200

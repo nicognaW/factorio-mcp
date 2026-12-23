@@ -369,6 +369,46 @@ pcall(function()
   end
 end)
 
+-- 7. Empty ammo turrets (own force defense gap)
+local empty_turrets_total = 0
+local empty_turrets_samples = {}
+pcall(function()
+  local t_flt = { force = f, type = "ammo-turret" }
+  if area then t_flt.area = area end
+  local turrets = s.find_entities_filtered(t_flt)
+  for _, t in ipairs(turrets) do
+    local ammo_cnt = 0
+    pcall(function()
+      local inv = t.get_inventory(defines.inventory.turret_ammo)
+      if inv and inv.valid then
+        for _, it in pairs(inv.get_contents()) do
+          ammo_cnt = ammo_cnt + (it.count or 0)
+        end
+      end
+    end)
+    if ammo_cnt <= 0 then
+      empty_turrets_total = empty_turrets_total + 1
+      if #empty_turrets_samples < max_samples then
+        empty_turrets_samples[#empty_turrets_samples + 1] = {
+          unit_number = t.unit_number,
+          name = t.name,
+          position = MCP.P(t.position),
+          ammo_count = 0,
+        }
+      end
+      if args._stream_fx and #fx_stalled < 128 then
+        local p = t.position
+        fx_stalled[#fx_stalled + 1] = { e = t, status = "empty_turret", cn = "缺弹药", x = p.x, y = p.y }
+      end
+    end
+  end
+end)
+
+local research_diag = nil
+if (issues_by_status["missing_science_packs"] or 0) > 0 then
+  research_diag = MCP.diagnose_research_packs(s, f)
+end
+
 local status_summary = {}
 for k, count in pairs(issues_by_status) do
   status_summary[#status_summary + 1] = {
@@ -387,6 +427,7 @@ if args._stream_fx then
   local STATUS_PRIORITY = {
     no_power = 100,
     low_power = 95,
+    empty_turret = 92,
     no_input_fluid = 90,
     fluid_ingredient_shortage = 88,
     dangling_inserter = 88,
@@ -480,6 +521,9 @@ if args._stream_fx then
   if jammed_total > 0 then
     extra_tail = extra_tail .. string.format(" / 卡料臂 %d", jammed_total)
   end
+  if empty_turrets_total > 0 then
+    extra_tail = extra_tail .. string.format(" / 缺弹炮塔 %d", empty_turrets_total)
+  end
   if damaged_total > 0 then
     extra_tail = extra_tail .. string.format(" / 受损 %d", damaged_total)
   end
@@ -532,7 +576,7 @@ if args._stream_fx then
     end
     banner_txt = string.format("[AI] 体检：运行 %d / 停机 %d（%s）%s", working, stalled_total, table.concat(parts, " · "), extra_tail)
   else
-    banner_txt = string.format("[AI] 体检：运行 %d / 停机 0 / 受损 %d%s", working, damaged_total, (dangling_total > 0) and string.format(" / 悬空臂 %d", dangling_total) or "")
+    banner_txt = string.format("[AI] 体检：运行 %d / 停机 0%s", working, extra_tail)
   end
   MCP.fx_banner(f, banner_txt, { r = 1.0, g = 0.78, b = 0.22, a = 0.96 }, 240)
 end
@@ -567,4 +611,9 @@ return {
     total = #contaminated_belts,
     samples = MCP.arr(contaminated_belts),
   },
+  empty_turrets = {
+    total = empty_turrets_total,
+    samples = MCP.arr(empty_turrets_samples),
+  },
+  research_diagnosis = research_diag,
 }

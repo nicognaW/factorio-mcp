@@ -1316,3 +1316,168 @@ function MCP.diagnose_placement_failure(surface, force, proto, x, y, dir, blocke
   if next(diag) == nil then return nil end
   return diag
 end
+
+-- Fair-play research science-pack gap diagnosis (own force labs, own production stats, own tech tree).
+-- Identifies which packs required by current_research are missing from labs / have 0 1m production,
+-- and lists available technologies that can be researched immediately with currently available packs.
+function MCP.diagnose_research_packs(surface, force)
+  if not surface or not force then return nil end
+  local cr = force.current_research
+  if not cr then return nil end
+  local out = nil
+  pcall(function()
+    local req = {}
+    local req_set = {}
+    for _, ing in pairs(cr.research_unit_ingredients or {}) do
+      if ing and ing.name and not req_set[ing.name] then
+        req_set[ing.name] = true
+        req[#req + 1] = ing.name
+      end
+    end
+    if #req == 0 then return end
+
+    local in_labs = {}
+    local present = {}
+    local lab_count = 0
+    local labs = surface.find_entities_filtered({ force = force, type = "lab" })
+    lab_count = #labs
+    for _, lab in ipairs(labs) do
+      pcall(function()
+        local inv = lab.get_inventory(defines.inventory.lab_input)
+        if inv and inv.valid then
+          for _, it in pairs(inv.get_contents()) do
+            if it and it.name and (it.count or 0) > 0 then
+              in_labs[it.name] = (in_labs[it.name] or 0) + it.count
+              present[it.name] = true
+            end
+          end
+        end
+      end)
+    end
+
+    local prod_1m = {}
+    pcall(function()
+      local stats = force.get_item_production_statistics(surface)
+      local prec = defines.flow_precision_index.one_minute
+      if stats then
+        for pname, _ in pairs(req_set) do
+          local rate = stats.get_flow_count({ name = pname, precision_index = prec, count = true, category = "input" }) or 0
+          prod_1m[pname] = round(rate, 1)
+          if rate > 0 then present[pname] = true end
+        end
+        for iname, _ in pairs(stats.input_counts or {}) do
+          if not prod_1m[iname] then
+            local p = prototypes.item[iname]
+            if p and p.type == "tool" then
+              local rate = stats.get_flow_count({ name = iname, precision_index = prec, count = true, category = "input" }) or 0
+              if rate > 0 then
+                prod_1m[iname] = round(rate, 1)
+                present[iname] = true
+              end
+            end
+          end
+        end
+      end
+    end)
+
+    local in_labs_out = {}
+    local missing_in_labs = {}
+    local unproduced_missing = {}
+    for _, pname in ipairs(req) do
+      local cnt = in_labs[pname] or 0
+      in_labs_out[pname] = cnt
+      if prod_1m[pname] == nil then prod_1m[pname] = 0 end
+      if cnt <= 0 then
+        missing_in_labs[#missing_in_labs + 1] = pname
+        if (prod_1m[pname] or 0) <= 0 then
+          unproduced_missing[#unproduced_missing + 1] = pname
+        end
+      end
+    end
+    for pname, cnt in pairs(in_labs) do
+      if in_labs_out[pname] == nil then in_labs_out[pname] = cnt end
+    end
+
+    local ready = {}
+    if #unproduced_missing > 0 and next(present) ~= nil then
+      for tname, t in pairs(force.technologies) do
+        if tname ~= cr.name and not t.researched and t.enabled then
+          local pre_ok = true
+          for _, pre in pairs(t.prerequisites or {}) do
+            if not pre.researched then pre_ok = false break end
+          end
+          if pre_ok then
+            local ok_ing, ings = pcall(function() return t.research_unit_ingredients end)
+            if ok_ing and ings and #ings > 0 then
+              local all_present = true
+              local packs = {}
+              for _, ing in pairs(ings) do
+                packs[#packs + 1] = ing.name
+                if not present[ing.name] then all_present = false break end
+              end
+              if all_present then
+                local cost = 100
+                pcall(function() cost = t.research_unit_count or 100 end)
+                ready[#ready + 1] = { name = tname, unit_count = cost, packs = MCP.arr(packs) }
+              end
+            end
+          end
+        end
+      end
+      table.sort(ready, function(a, b)
+        if a.unit_count ~= b.unit_count then return a.unit_count < b.unit_count end
+        return a.name < b.name
+      end)
+    end
+    local ready_top = {}
+    local ready_names = {}
+    for i = 1, math.min(#ready, 6) do
+      ready_top[i] = ready[i]
+      ready_names[i] = ready[i].name
+    end
+
+    local hint = nil
+    if #unproduced_missing > 0 then
+      local have = {}
+      for pname, _ in pairs(present) do have[#have + 1] = pname end
+      table.sort(have)
+      if #ready_names > 0 then
+        hint = string.format(
+          "Current research '%s' is blocked on missing pack(s): %s (0 in labs, 0/min). Currently available pack(s): %s -> switch to a ready tech (%s) or automate %s.",
+          cr.name,
+          table.concat(unproduced_missing, ", "),
+          (#have > 0) and table.concat(have, ", ") or "none",
+          table.concat(ready_names, ", "),
+          table.concat(unproduced_missing, ", ")
+        )
+      else
+        hint = string.format(
+          "Current research '%s' needs %s (0 in labs, 0/min) -> produce or load %s into labs.",
+          cr.name,
+          table.concat(unproduced_missing, ", "),
+          table.concat(unproduced_missing, ", ")
+        )
+      end
+    elseif #missing_in_labs > 0 then
+      hint = string.format(
+        "Current research '%s' is missing %s in labs (production active) -> deliver or belt %s to labs.",
+        cr.name,
+        table.concat(missing_in_labs, ", "),
+        table.concat(missing_in_labs, ", ")
+      )
+    end
+
+    out = {
+      technology = cr.name,
+      lab_count = lab_count,
+      required_packs = MCP.arr(req),
+      in_labs = in_labs_out,
+      prod_1m = prod_1m,
+      missing_in_labs = MCP.arr(missing_in_labs),
+      unproduced_missing_packs = MCP.arr(unproduced_missing),
+      researchable_now = MCP.arr(ready_top),
+      hint = hint,
+    }
+  end)
+  return out
+end

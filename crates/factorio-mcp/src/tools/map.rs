@@ -101,6 +101,7 @@ pub fn specs() -> Vec<ToolSpec> {
                     "limit": { "type": "integer", "default": 200, "description": "max entities returned" },
                     "details": { "type": "boolean", "default": false, "description": "add recipe/status/amount/health per entity" },
                     "include_enemies": { "type": "boolean", "default": false, "description": "include biters/spawners/worms when no name/type filter is set" },
+                    "include_obstacles": { "type": "boolean", "default": false, "description": "include natural obstacles (trees, rocks/simple-entity, cliffs) when no name/type filter is set" },
                     "count_total": { "type": "boolean", "default": false, "description": "count full-surface total even when truncated (slower on huge maps)" }
                 }),
                 &[],

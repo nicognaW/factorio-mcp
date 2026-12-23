@@ -1462,13 +1462,95 @@ pub async fn dispatch(
         "ai_transfer" => {
             let auto_walk = bool_or(&args, "auto_walk", true);
             let hud_note = str_opt(&args, "hud").map(ToOwned::to_owned);
-            svc.ai_agent_active.store(true, Ordering::Relaxed);
+
+            let validate_transfer_map = |val: &Value, field: &str| -> Result<()> {
+                let Some(obj) = val.as_object() else {
+                    return Err(Error::Tool(format!(
+                        "ai_transfer `{field}` must be an object mapping item names to counts, e.g. {{\"iron-plate\": 100}} (use `items: [\"iron-plate\"]` or `take_all: true` for lists)"
+                    )));
+                };
+                if obj.is_empty() {
+                    return Err(Error::Tool(format!(
+                        "ai_transfer `{field}` cannot be empty; pass e.g. {{\"iron-plate\": 100}}"
+                    )));
+                }
+                for (k, v) in obj {
+                    if v.as_f64().is_none_or(|n| n <= 0.0) {
+                        return Err(Error::Tool(format!(
+                            "ai_transfer `{field}.{k}` must be a positive number (got {v})"
+                        )));
+                    }
+                }
+                Ok(())
+            };
+            let has_directive = |m: &Map<String, Value>| -> Result<bool> {
+                let mut any = false;
+                if let Some(v) = m.get("put").filter(|v| !v.is_null()) {
+                    validate_transfer_map(v, "put")?;
+                    any = true;
+                }
+                if let Some(v) = m.get("take").filter(|v| !v.is_null()) {
+                    validate_transfer_map(v, "take")?;
+                    any = true;
+                }
+                if m.get("take_all").and_then(Value::as_bool) == Some(true) {
+                    any = true;
+                }
+                if let Some(v) = m.get("items").filter(|v| !v.is_null()) {
+                    let Some(arr) = v.as_array() else {
+                        return Err(Error::Tool(
+                            "ai_transfer `items` must be an array of item names, e.g. [\"iron-plate\"]".into(),
+                        ));
+                    };
+                    if !arr.is_empty() {
+                        any = true;
+                    }
+                }
+                if let Some(v) = m.get("refuel").filter(|v| !v.is_null()) {
+                    if !v.is_object() {
+                        return Err(Error::Tool(
+                            "ai_transfer `refuel` must be an object, e.g. {\"item\": \"coal\", \"min_fuel\": 5, \"put_each\": 10}".into(),
+                        ));
+                    }
+                    any = true;
+                }
+                if let Some(v) = m.get("restock").filter(|v| !v.is_null()) {
+                    if !v.is_object() {
+                        return Err(Error::Tool(
+                            "ai_transfer `restock` must be an object keyed by entity name/type".into(),
+                        ));
+                    }
+                    any = true;
+                }
+                Ok(any)
+            };
 
             let has_targets = args
                 .get("targets")
                 .and_then(Value::as_array)
                 .is_some_and(|a| !a.is_empty());
             let has_radius = args.get("radius").and_then(Value::as_f64).is_some();
+
+            if !has_targets && !has_directive(&args)? {
+                return Err(Error::Tool(
+                    "ai_transfer requires at least one transfer directive: `put: {\"item\": count}`, `take: {\"item\": count}`, `take_all: true`, `items: [\"item\"]`, `refuel: {...}`, or `restock: {...}`".into(),
+                ));
+            }
+            if has_targets
+                && let Some(arr) = args.get("targets").and_then(Value::as_array)
+            {
+                for (i, item) in arr.iter().enumerate() {
+                    let Some(m) = item.as_object() else {
+                        return Err(Error::Tool(format!("ai_transfer `targets[{i}]` must be an object")));
+                    };
+                    if !has_directive(m)? {
+                        return Err(Error::Tool(format!(
+                            "ai_transfer `targets[{i}]` must include at least one of put/take/take_all/items/refuel/restock"
+                        )));
+                    }
+                }
+            }
+            svc.ai_agent_active.store(true, Ordering::Relaxed);
 
             if has_targets || has_radius {
                 // Batch / Area sweep mode (equivalent to holding Ctrl+Click down a smelter row!)
@@ -1525,6 +1607,7 @@ pub async fn dispatch(
                 let mut all_results: Vec<Value> = Vec::new();
                 let mut stops_walked: usize = 0;
                 let mut backpack_full = false;
+                let mut player_free_slots = Value::Null;
                 let mut last_pos = Value::Null;
                 let mut last_inv = Value::Null;
                 let mut remaining_oor: Vec<Value> = Vec::new();
@@ -1553,6 +1636,9 @@ pub async fn dispatch(
                     }
                     if res.get("backpack_full").and_then(Value::as_bool) == Some(true) {
                         backpack_full = true;
+                    }
+                    if let Some(fs) = res.get("player_free_slots").filter(|v| !v.is_null()) {
+                        player_free_slots = fs.clone();
                     }
                     if let Some(arr) = res.get("results").and_then(Value::as_array) {
                         all_results.extend(arr.iter().cloned());
@@ -1601,6 +1687,7 @@ pub async fn dispatch(
                     "put": total_put,
                     "taken": total_taken,
                     "backpack_full": backpack_full,
+                    "player_free_slots": player_free_slots,
                     "results": all_results,
                     "remaining_out_of_reach": remaining_oor.len(),
                     "agent_position": last_pos,
