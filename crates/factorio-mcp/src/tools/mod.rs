@@ -7,9 +7,9 @@ pub mod helmod;
 pub mod map;
 pub mod mods_control;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use chrono::Local;
@@ -139,6 +139,8 @@ pub struct FactorioService {
     pub port: u16,
     pub password: Option<String>,
     pub read_only: bool,
+    pub offline: bool,
+    pub factorio_data: Option<PathBuf>,
     pub stream_in_game_fx: bool,
     pub stream_pacing_ms: u64,
     pub script_output: PathBuf,
@@ -147,6 +149,9 @@ pub struct FactorioService {
     pub library: Library,
     pub events: broadcast::Sender<LogEvent>,
     pub stream_events: broadcast::Sender<StreamEvent>,
+    cached_mods: Arc<RwLock<Option<HashSet<String>>>>,
+    cached_game_version: Arc<RwLock<Option<u64>>>,
+    static_cache: Arc<RwLock<HashMap<String, (Instant, Value)>>>,
     specs: Vec<ToolSpec>,
 }
 
@@ -185,6 +190,8 @@ impl FactorioService {
             port,
             password: pass_clean,
             read_only,
+            offline: false,
+            factorio_data: crate::offline_data::detect_factorio_data_dir(),
             stream_in_game_fx: true,
             stream_pacing_ms: 0,
             script_output,
@@ -193,8 +200,19 @@ impl FactorioService {
             library,
             events,
             stream_events,
+            cached_mods: Arc::new(RwLock::new(None)),
+            cached_game_version: Arc::new(RwLock::new(None)),
+            static_cache: Arc::new(RwLock::new(HashMap::new())),
             specs,
         }
+    }
+
+    pub fn with_offline_options(mut self, offline: bool, factorio_data: Option<PathBuf>) -> Self {
+        self.offline = offline;
+        if factorio_data.is_some() {
+            self.factorio_data = factorio_data;
+        }
+        self
     }
 
     pub fn with_stream_options(mut self, in_game_fx: bool, pacing_ms: u64) -> Self {
@@ -209,6 +227,8 @@ impl FactorioService {
             port: self.port,
             password: self.password.clone(),
             read_only: self.read_only,
+            offline: self.offline,
+            factorio_data: self.factorio_data.clone(),
             stream_in_game_fx: self.stream_in_game_fx,
             stream_pacing_ms: self.stream_pacing_ms,
             script_output: self.script_output.clone(),
@@ -217,8 +237,47 @@ impl FactorioService {
             library: Library::new(Some(self.library.root().to_path_buf())),
             events: self.events.clone(),
             stream_events: self.stream_events.clone(),
+            cached_mods: self.cached_mods.clone(),
+            cached_game_version: self.cached_game_version.clone(),
+            static_cache: self.static_cache.clone(),
             specs: self.specs.clone(),
         }
+    }
+
+    pub fn is_offline_safe(name: &str) -> bool {
+        matches!(
+            name,
+            "blueprint_decode"
+                | "blueprint_encode"
+                | "blueprint_create"
+                | "blueprint_transform"
+                | "blueprint_book_create"
+                | "library_list"
+                | "library_get"
+                | "library_save"
+                | "library_delete"
+                | "lookup_locale"
+                | "code_mode"
+        )
+    }
+
+    pub fn blueprint_version(&self, explicit: Option<&Value>) -> Result<u64> {
+        if let Some(v) = explicit {
+            if let Some(n) = v.as_u64() {
+                return Ok(n);
+            }
+            if let Some(s) = v.as_str()
+                && !s.trim().is_empty()
+            {
+                return crate::blueprint::version_to_int(s.trim());
+            }
+        }
+        if let Ok(guard) = self.cached_game_version.read()
+            && let Some(ver) = *guard
+        {
+            return Ok(ver);
+        }
+        Ok(crate::blueprint::DEFAULT_VERSION)
     }
 
     pub fn from_config(cfg: &AppConfig) -> Self {
@@ -231,6 +290,11 @@ impl FactorioService {
             None
         } else {
             Some(crate::library::expand_tilde(&cfg.script_output))
+        };
+        let fd = if cfg.factorio_data_dir.trim().is_empty() {
+            crate::offline_data::detect_factorio_data_dir()
+        } else {
+            Some(crate::library::expand_tilde(&cfg.factorio_data_dir))
         };
         Self::new(
             cfg.rcon_host.clone(),
@@ -245,6 +309,7 @@ impl FactorioService {
             so,
             cfg.rcon_timeout_secs,
         )
+        .with_offline_options(cfg.offline, fd)
         .with_stream_options(cfg.stream_in_game_fx, cfg.stream_pacing_ms)
     }
 
@@ -267,6 +332,7 @@ impl FactorioService {
         self.specs
             .iter()
             .filter(|s| !(s.write && self.read_only))
+            .filter(|s| !self.offline || Self::is_offline_safe(s.name))
             .collect()
     }
 
@@ -279,6 +345,13 @@ impl FactorioService {
     }
 
     pub fn need_game(&self) -> Result<&Factorio> {
+        if self.offline {
+            return Err(Error::Tool(
+                "Running in --offline achievement-safe mode: RCON and /sc commands are disabled to preserve achievements. \
+                 Only offline blueprint, local library, lookup_locale, and offline code_mode tools are available."
+                    .into(),
+            ));
+        }
         if self.password.is_none() {
             return Err(Error::Tool(
                 "No RCON password configured. Set FACTORIO_RCON_PASSWORD (and FACTORIO_RCON_HOST/PORT) \
@@ -290,6 +363,15 @@ impl FactorioService {
     }
 
     pub async fn snip(&self, name: &str, args: Map<String, Value>, mod_name: Option<&str>) -> Result<Value> {
+        if let Some(m) = mod_name
+            && let Ok(guard) = self.cached_mods.read()
+            && let Some(mods) = guard.as_ref()
+            && !mods.contains(m)
+        {
+            return Err(Error::Factorio(format!(
+                "Mod '{m}' is not active in this save (active mods cached without '{m}')"
+            )));
+        }
         let mut clean: Map<String, Value> = args
             .into_iter()
             .filter(|(_, v)| !v.is_null())
@@ -319,7 +401,7 @@ impl FactorioService {
     }
 
     pub async fn query_sizes(&self, names: &[String]) -> Option<HashMap<String, (i32, i32)>> {
-        if self.password.is_none() || names.is_empty() {
+        if self.offline || self.password.is_none() || names.is_empty() {
             return None;
         }
         let mut uniq: Vec<String> = names.iter().filter(|n| !n.is_empty()).cloned().collect();
@@ -355,11 +437,33 @@ impl FactorioService {
                 "tool '{name}' is disabled in read-only mode"
             )));
         }
+        if self.offline && !Self::is_offline_safe(name) {
+            return Err(Error::Tool(format!(
+                "tool '{name}' is disabled in --offline achievement-safe mode (0 RCON / 0 /sc)"
+            )));
+        }
         let map = match args {
             Value::Object(m) => m,
             Value::Null => Map::new(),
             _ => return Err(Error::Tool("tool arguments must be a JSON object".into())),
         };
+
+        // Short-TTL (30s) in-process cache for repeated static prototype/recipe queries.
+        // Avoids 100+ redundant RCON round-trips & pacing delays during AI planning bursts.
+        let cache_key = if matches!(name, "recipe_info" | "search_prototypes") {
+            Some(format!("{name}:{}", Value::Object(map.clone())))
+        } else {
+            None
+        };
+        if let Some(ref ck) = cache_key
+            && let Ok(guard) = self.static_cache.read()
+            && let Some((ts, cached_val)) = guard.get(ck)
+            && ts.elapsed() < Duration::from_secs(30)
+        {
+            self.emit_log(source, name, 0, true, "[cache hit]".into());
+            return Ok(ToolOutput::Json(cached_val.clone()));
+        }
+
         let emit_feed = source != "gui-probe" && source != "cli";
         if emit_feed {
             let start_ev = stream_feed::build_start_event(source, name, &map);
@@ -388,6 +492,31 @@ impl FactorioService {
             ToolCategory::Helmod => helmod::dispatch(self, name, map.clone()).await,
         };
         let ms = t0.elapsed().as_millis() as u64;
+
+        // Update cached_mods, cached_game_version, and static_cache on success
+        if let Ok(ToolOutput::Json(ref val)) = res {
+            if let Some(ref ck) = cache_key
+                && let Ok(mut guard) = self.static_cache.write()
+            {
+                if guard.len() > 256 {
+                    guard.clear();
+                }
+                guard.insert(ck.clone(), (Instant::now(), val.clone()));
+            }
+            if name == "factorio_status" || name == "list_mods" {
+                if let Some(mods_obj) = val.get("mods").and_then(Value::as_object)
+                    && let Ok(mut g) = self.cached_mods.write()
+                {
+                    *g = Some(mods_obj.keys().cloned().collect());
+                }
+                if let Some(ver_str) = val.get("game_version").and_then(Value::as_str)
+                    && let Ok(packed) = crate::blueprint::version_to_int(ver_str)
+                    && let Ok(mut g) = self.cached_game_version.write()
+                {
+                    *g = Some(packed);
+                }
+            }
+        }
         if emit_feed {
             let fin_ev = stream_feed::build_finish_event(source, name, &map, ms, &res);
             let _ = self.stream_events.send(fin_ev.clone());

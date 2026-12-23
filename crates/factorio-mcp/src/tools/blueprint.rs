@@ -50,12 +50,13 @@ pub fn specs() -> Vec<ToolSpec> {
             name: "blueprint_create",
             title: "Create blueprint",
             category: ToolCategory::Blueprint,
-            description: "Build a new blueprint from a compact entity list (offline; queries the game for modded entity sizes when connected). Checks overlaps, returns the exchange string, summary and ASCII preview.",
+            description: "Build a new blueprint from a compact entity list (offline; queries the game for modded entity sizes when connected unless --offline is set). Checks overlaps, returns the exchange string, summary and preview. IMPORTANT — Inserter direction in Factorio 2.x points toward the PICKUP side (opposite of item flow!): e.g. to pick from West and drop East into an assembler/chest, use direction='west' (12); to pick from North and drop South, use direction='north' (0). Non-rail entities must use cardinal directions (0/4/8/12).",
             input_schema: obj_schema(
                 json!({
                     "entities": { "type": "array", "items": { "type": "object" }, "description": "[{name, x, y, direction?, recipe?, ...}]" },
                     "label": { "type": "string" },
                     "description": { "type": "string" },
+                    "version": { "description": "Optional Factorio version header string (e.g. '2.1.28') or packed int; auto-inherits connected server version when online." },
                     "icons": { "type": "array", "items": { "type": "string" } },
                     "tiles": { "type": "array", "items": { "type": "object" } },
                     "wires": { "type": "array", "items": { "type": "array", "items": { "type": "integer" } } },
@@ -421,6 +422,7 @@ pub async fn dispatch(
                 .filter(|a| a.len() == 2)
                 .and_then(|a| Some((a[0].as_i64()?, a[1].as_i64()?)));
             let pos_mode = str_opt(&args, "position_mode").unwrap_or("tile");
+            let version = svc.blueprint_version(args.get("version"))?;
             let obj = bp::create_blueprint(
                 &entities,
                 bp::CreateBlueprintOpts {
@@ -431,7 +433,7 @@ pub async fn dispatch(
                     wires: wires.as_deref(),
                     position_mode: pos_mode,
                     sizes: sizes.as_ref(),
-                    version: bp::DEFAULT_VERSION,
+                    version,
                     snap_to_grid: stg,
                     absolute_snapping: bool_or(&args, "absolute_snapping", false),
                     check_overlap: bool_or(&args, "check_overlap", true),
@@ -499,11 +501,12 @@ pub async fn dispatch(
                 };
                 objs.push(bp::decode(&raw)?);
             }
+            let version = svc.blueprint_version(args.get("version"))?;
             let book = bp::create_book(
                 &objs,
                 str_opt(&args, "label"),
                 str_opt(&args, "description"),
-                bp::DEFAULT_VERSION,
+                version,
             )?;
             json!({
                 "blueprint_string": bp::encode(&book)?,

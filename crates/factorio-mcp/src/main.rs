@@ -33,9 +33,17 @@ struct Cli {
     #[arg(long, env = "FACTORIO_RCON_PASSWORD")]
     password: Option<String>,
 
-    /// Read-only mode: do not register tools that modify the game
+    /// Read-only mode: do not register write tools (still uses /sc for live reads)
     #[arg(long)]
     read_only: bool,
+
+    /// Achievement-safe offline mode: guarantees 0 RCON connections and 0 /sc commands
+    #[arg(long)]
+    offline: bool,
+
+    /// Optional Factorio static `data/` folder for zero-RCON locale (.cfg) lookups
+    #[arg(long, env = "FACTORIO_DATA_DIR")]
+    factorio_data: Option<PathBuf>,
 
     /// Local blueprint library folder
     #[arg(long, env = "FACTORIO_MCP_LIBRARY")]
@@ -84,6 +92,17 @@ async fn main() {
         .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
         .unwrap_or(false);
     let read_only = cli.read_only || env_ro || saved.read_only;
+    let env_off = std::env::var("FACTORIO_MCP_OFFLINE")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(false);
+    let offline = cli.offline || env_off || saved.offline;
+    let factorio_data = cli.factorio_data.or_else(|| {
+        if saved.factorio_data_dir.trim().is_empty() {
+            factorio_mcp::offline_data::detect_factorio_data_dir()
+        } else {
+            Some(factorio_mcp::library::expand_tilde(&saved.factorio_data_dir))
+        }
+    });
     let library = cli.library.or_else(|| {
         if saved.library_root.trim().is_empty() {
             None
@@ -110,6 +129,7 @@ async fn main() {
             script_output,
             timeout,
         )
+        .with_offline_options(offline, factorio_data)
         .with_stream_options(saved.stream_in_game_fx, saved.stream_pacing_ms),
     );
 

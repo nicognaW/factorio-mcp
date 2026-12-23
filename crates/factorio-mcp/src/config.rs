@@ -18,6 +18,10 @@ pub struct AppConfig {
     pub rcon_password: String,
     pub rcon_timeout_secs: f64,
     pub read_only: bool,
+    /// Achievement-safe offline mode: guarantees 0 RCON connections and 0 /sc commands.
+    pub offline: bool,
+    /// Optional Factorio static `data/` directory for zero-RCON locale lookups.
+    pub factorio_data_dir: String,
     pub library_root: String,
     pub script_output: String,
     pub http_host: String,
@@ -50,6 +54,12 @@ impl Default for AppConfig {
             read_only: std::env::var("FACTORIO_MCP_READ_ONLY")
                 .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
                 .unwrap_or(false),
+            offline: std::env::var("FACTORIO_MCP_OFFLINE")
+                .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+                .unwrap_or(false),
+            factorio_data_dir: crate::offline_data::detect_factorio_data_dir()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
             library_root: library::default_root().to_string_lossy().into_owned(),
             script_output: default_script_output().to_string_lossy().into_owned(),
             http_host: "127.0.0.1".into(),

@@ -8,5 +8,6 @@
   "autosave_slots": 3,
   "auto_pause": false,
   "only_admins_can_pause_the_game": true,
-  "autosave_only_on_server": true
+  "autosave_only_on_server": true,
+  "allow_commands": "true"
 }

@@ -35,8 +35,8 @@ pub fn specs() -> Vec<ToolSpec> {
                       Available SDK functions:\n\
                       - `status()`, `players()`, `surfaces()`, `health()`, `health_area(x, y, r)`\n\
                       - `render_map(x, y, r)`, `find_entities(opts)`, `find_resources(opts)`, `inspect(unit_number)`\n\
-                      - `production(opts)`, `power()`, `logistics()`, `recipe(name)`\n\
-                      - `place(name, x, y)`, `place_opts(name, x, y, opts)`, `place_batch(entities)`\n\
+                      - `production(opts)`, `power()`, `logistics()`, `recipe(name)`, `recipes(name_list)`\n\
+                      - `place(name, x, y)`, `place_opts(name, x, y, opts)`, `place_batch(entities)` (inserter direction = PICKUP side!)\n\
                       - `blueprint_create(entities, label)`, `blueprint_bom(bp_string)`\n\
                       - `helmod_list()`, `helmod_get(model_id)`\n\
                       - `tool(tool_name, args_map)` / `tool(tool_name)` (invoke any registered fair-play MCP tool)\n\
@@ -241,7 +241,14 @@ pub async fn dispatch(svc: &FactorioService, name: &str, args: Map<String, Value
         {
             let inv = invoke.clone();
             engine.register_fn("recipe", move |rname: &str| {
-                inv("recipe_info", json!({ "name": rname }))
+                inv("recipe_info", json!({ "recipe": rname }))
+            });
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("recipes", move |names: rhai::Array| {
+                let arr: Vec<Value> = names.iter().map(dyn_to_json).collect();
+                inv("recipe_info", json!({ "recipes": arr }))
             });
         }
         {

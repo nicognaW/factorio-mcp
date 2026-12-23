@@ -1,60 +1,89 @@
--- recipe_info: full recipe details + which machines can craft it + which recipes make/use an item
-local r = {}
-if args.recipe then
-  local p = prototypes.recipe[args.recipe]
-  if not p then MCP.err("unknown recipe " .. args.recipe) end
-  local function list(t)
-    local o = {}
-    for _, x in pairs(t or {}) do
-      local e = { type = x.type, name = x.name, amount = x.amount }
-      if x.amount_min then e.amount_min, e.amount_max = x.amount_min, x.amount_max end
-      if type(x.independent_probability) == "number" and x.independent_probability < 1 then e.probability = x.independent_probability end
-      if x.shared_probability then e.shared_probability = MCP.S(x.shared_probability) end
-      if x.extra_count_fraction and x.extra_count_fraction > 0 then e.extra_count_fraction = x.extra_count_fraction end
-      if x.ignored_by_productivity and x.ignored_by_productivity > 0 then e.ignored_by_productivity = x.ignored_by_productivity end
-      if x.ignored_by_stats and x.ignored_by_stats > 0 then e.ignored_by_stats = x.ignored_by_stats end
-      if x.temperature then e.temperature = x.temperature end
-      if x.minimum_temperature then e.minimum_temperature = x.minimum_temperature end
-      if x.maximum_temperature then e.maximum_temperature = x.maximum_temperature end
-      o[#o + 1] = e
-    end
-    return MCP.arr(o)
+-- recipe_info: full recipe details + compatible machines + item usage (supports single & batch)
+local force = MCP.force(args)
+local lim = args.limit or 30
+
+local function format_list(t)
+  local o = {}
+  for _, x in pairs(t or {}) do
+    local e = { type = x.type, name = x.name, amount = x.amount }
+    if x.amount_min then e.amount_min, e.amount_max = x.amount_min, x.amount_max end
+    if type(x.independent_probability) == "number" and x.independent_probability < 1 then e.probability = x.independent_probability end
+    if x.shared_probability then e.shared_probability = MCP.S(x.shared_probability) end
+    if x.extra_count_fraction and x.extra_count_fraction > 0 then e.extra_count_fraction = x.extra_count_fraction end
+    if x.ignored_by_productivity and x.ignored_by_productivity > 0 then e.ignored_by_productivity = x.ignored_by_productivity end
+    if x.ignored_by_stats and x.ignored_by_stats > 0 then e.ignored_by_stats = x.ignored_by_stats end
+    if x.temperature then e.temperature = x.temperature end
+    if x.minimum_temperature then e.minimum_temperature = x.minimum_temperature end
+    if x.maximum_temperature then e.maximum_temperature = x.maximum_temperature end
+    o[#o + 1] = e
   end
+  return MCP.arr(o)
+end
+
+local _cat_machines_cache = {}
+local function machines_for_cat(c)
+  if _cat_machines_cache[c] then return _cat_machines_cache[c] end
+  local out = {}
+  for name, e in pairs(prototypes.get_entity_filtered({ { filter = "crafting-category", crafting_category = c } })) do
+    if args.hidden or not e.hidden then
+      local m = { name = name, type = e.type }
+      pcall(function() m.crafting_speed = e.get_crafting_speed() end)
+      out[#out + 1] = m
+    end
+  end
+  _cat_machines_cache[c] = out
+  return out
+end
+
+local _unlock_index = nil
+local function get_unlock_index()
+  if _unlock_index then return _unlock_index end
+  _unlock_index = {}
+  for tname, t in pairs(prototypes.technology) do
+    for _, eff in pairs(t.effects or {}) do
+      if eff.type == "unlock-recipe" and eff.recipe then
+        local arr = _unlock_index[eff.recipe]
+        if not arr then arr = {}; _unlock_index[eff.recipe] = arr end
+        arr[#arr + 1] = tname
+      end
+    end
+  end
+  for _, arr in pairs(_unlock_index) do table.sort(arr) end
+  return _unlock_index
+end
+
+local function inspect_recipe(rname)
+  local p = prototypes.recipe[rname]
+  if not p then return nil, "unknown recipe " .. tostring(rname) end
   local cats = MCP.recipe_categories(p)
-  r.recipe = { name = p.name, categories = cats, energy_seconds = p.energy, ingredients = list(p.ingredients), products = list(p.products) }
-  pcall(function() r.recipe.main_product = p.main_product and p.main_product.name end)
-  pcall(function() r.recipe.allow_productivity = p.allowed_effects and p.allowed_effects.productivity end)
-  local force = MCP.force(args)
-  pcall(function() r.recipe.enabled = force.recipes[p.name].enabled end)
+  local rec = { name = p.name, categories = cats, energy_seconds = p.energy, ingredients = format_list(p.ingredients), products = format_list(p.products) }
+  pcall(function() rec.main_product = p.main_product and p.main_product.name end)
+  pcall(function() rec.allow_productivity = p.allowed_effects and p.allowed_effects.productivity end)
+  pcall(function() rec.enabled = force.recipes[p.name].enabled end)
   local seen_m, machines = {}, {}
   for _, c in ipairs(cats) do
-    for name, e in pairs(prototypes.get_entity_filtered({ { filter = "crafting-category", crafting_category = c } })) do
-      if not seen_m[name] and (args.hidden or not e.hidden) then
-        seen_m[name] = true
-        local m = { name = name, type = e.type }
-        pcall(function() m.crafting_speed = e.get_crafting_speed() end)
+    for _, m in ipairs(machines_for_cat(c)) do
+      if not seen_m[m.name] then
+        seen_m[m.name] = true
         machines[#machines + 1] = m
       end
     end
   end
   table.sort(machines, function(a, b) return a.name < b.name end)
-  r.machines = MCP.arr(machines)
-  local unlocked_by = {}
-  for tname, t in pairs(prototypes.technology) do
-    for _, eff in pairs(t.effects or {}) do
-      if eff.type == "unlock-recipe" and eff.recipe == p.name then unlocked_by[#unlocked_by + 1] = tname end
-    end
-  end
-  table.sort(unlocked_by)
-  r.unlocked_by = MCP.arr(unlocked_by)
+  local uidx = get_unlock_index()
+  return {
+    recipe = rec,
+    machines = MCP.arr(machines),
+    unlocked_by = MCP.arr(uidx[p.name] or {}),
+  }
 end
-if args.item then
+
+local function inspect_item(iname)
   local produced_by, used_by = {}, {}
-  local lim = args.limit or 30
   for name, p in pairs(prototypes.recipe) do
     if not p.hidden or args.hidden then
-      for _, x in pairs(p.products) do if x.name == args.item then produced_by[#produced_by + 1] = name break end end
-      for _, x in pairs(p.ingredients) do if x.name == args.item then used_by[#used_by + 1] = name break end end
+      for _, x in pairs(p.products) do if x.name == iname then produced_by[#produced_by + 1] = name break end end
+      for _, x in pairs(p.ingredients) do if x.name == iname then used_by[#used_by + 1] = name break end end
     end
   end
   table.sort(produced_by)
@@ -68,10 +97,41 @@ if args.item then
   end
   local pb, pbc, pbt = trim(produced_by)
   local ub, ubc, ubt = trim(used_by)
-  r.item = {
-    name = args.item,
+  return {
+    name = iname,
     produced_by = pb, produced_by_count = pbc, produced_by_truncated = pbt,
     used_by = ub, used_by_count = ubc, used_by_truncated = ubt,
   }
+end
+
+local r = {}
+if args.recipe then
+  local res, err_msg = inspect_recipe(args.recipe)
+  if not res then MCP.err(err_msg) end
+  r.recipe = res.recipe
+  r.machines = res.machines
+  r.unlocked_by = res.unlocked_by
+end
+if type(args.recipes) == "table" and #args.recipes > 0 then
+  local batch = {}
+  local missing = {}
+  for i = 1, math.min(#args.recipes, 32) do
+    local rname = args.recipes[i]
+    local res = inspect_recipe(rname)
+    if res then batch[rname] = res else missing[#missing + 1] = rname end
+  end
+  r.recipes = batch
+  if #missing > 0 then r.unknown_recipes = MCP.arr(missing) end
+end
+if args.item then
+  r.item = inspect_item(args.item)
+end
+if type(args.items) == "table" and #args.items > 0 then
+  local ibatch = {}
+  for i = 1, math.min(#args.items, 32) do
+    local iname = args.items[i]
+    ibatch[iname] = inspect_item(iname)
+  end
+  r.items = ibatch
 end
 return r

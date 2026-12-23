@@ -324,13 +324,15 @@ pub fn specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "recipe_info",
-            title: "Recipe info",
+            title: "Recipe info (single or batch)",
             category: ToolCategory::Map,
-            description: "Recipe details (ingredients, products, probabilities, catalyst/temperature, compatible machines, unlocking tech) and item usage (produced_by / used_by).",
+            description: "Recipe details (ingredients, products, probabilities, catalyst/temperature, compatible machines, unlocking tech) and item usage (produced_by / used_by). Supports batch queries via `recipes: [...]` and `items: [...]` (up to 32 per call) and is cached for 30s.",
             input_schema: obj_schema(
                 json!({
-                    "recipe": { "type": "string", "description": "recipe name: full details, machines that can craft it, unlocking technology" },
-                    "item": { "type": "string", "description": "item/fluid name: which recipes produce / consume it" },
+                    "recipe": { "type": "string", "description": "single recipe name" },
+                    "recipes": { "type": "array", "items": { "type": "string" }, "maxItems": 32, "description": "batch list of recipe names (preferred over many single calls)" },
+                    "item": { "type": "string", "description": "single item/fluid name: which recipes produce / consume it" },
+                    "items": { "type": "array", "items": { "type": "string" }, "maxItems": 32, "description": "batch list of item/fluid names" },
                     "force": force_prop(),
                     "limit": { "type": "integer", "default": 30 }
                 }),
@@ -339,7 +341,27 @@ pub fn specs() -> Vec<ToolSpec> {
             write: false,
             read_only_hint: true,
             destructive_hint: false,
-            example_args: r#"{"recipe": "electronic-circuit"}"#,
+            example_args: r#"{"recipes": ["iron-gear-wheel", "electronic-circuit"]}"#,
+        },
+        ToolSpec {
+            name: "lookup_locale",
+            title: "Offline locale lookup (zh-CN / en)",
+            category: ToolCategory::Meta,
+            description: "Zero-RCON, achievement-safe lookup of localized Factorio names (e.g. zh-CN / en) directly from local Factorio data/*/locale/*.cfg files. Pass `keys` to translate prototype IDs or `query` to reverse-search localized text.",
+            input_schema: obj_schema(
+                json!({
+                    "lang": { "type": "string", "default": "zh-CN", "description": "locale directory name (e.g. 'zh-CN', 'en')" },
+                    "keys": { "type": "array", "items": { "type": "string" }, "description": "exact prototype IDs to translate" },
+                    "query": { "type": "string", "description": "substring search across prototype IDs and localized names" },
+                    "section": { "type": "string", "description": "optional .cfg section (e.g. 'entity-name', 'item-name', 'recipe-name', 'technology-name')" },
+                    "limit": { "type": "integer", "default": 30 }
+                }),
+                &[],
+            ),
+            write: false,
+            read_only_hint: true,
+            destructive_hint: false,
+            example_args: r#"{"lang": "zh-CN", "keys": ["assembling-machine-2", "electronic-circuit"]}"#,
         },
         ToolSpec {
             name: "factory_health_check",
@@ -490,12 +512,49 @@ pub async fn dispatch(
         }
         "recipe_info" => {
             let has_r = str_opt(&args, "recipe").is_some_and(|s| !s.is_empty());
+            let has_rs = args
+                .get("recipes")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty());
             let has_i = str_opt(&args, "item").is_some_and(|s| !s.is_empty());
-            if !has_r && !has_i {
-                return Err(Error::Tool("give recipe and/or item".into()));
+            let has_is = args
+                .get("items")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty());
+            if !has_r && !has_rs && !has_i && !has_is {
+                return Err(Error::Tool("give recipe/recipes and/or item/items".into()));
             }
             args.entry("limit").or_insert_with(|| json!(30));
             svc.snip("recipe_info", args, None).await?
+        }
+        "lookup_locale" => {
+            let data_dir = svc.factorio_data.as_deref().ok_or_else(|| {
+                Error::Tool(
+                    "Factorio data directory not configured or auto-detected. Pass --factorio-data <path> or set FACTORIO_DATA_DIR."
+                        .into(),
+                )
+            })?;
+            let lang = str_opt(&args, "lang").unwrap_or("zh-CN");
+            let keys: Option<Vec<String>> = args.get("keys").and_then(Value::as_array).map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                    .collect()
+            });
+            let query = str_opt(&args, "query");
+            let section = str_opt(&args, "section");
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(30)
+                .clamp(1, 200) as usize;
+            crate::offline_data::lookup_locale(
+                data_dir,
+                lang,
+                keys.as_deref(),
+                query,
+                section,
+                limit,
+            )?
         }
         "factory_health_check" => {
             args.entry("sample_limit").or_insert_with(|| json!(8));

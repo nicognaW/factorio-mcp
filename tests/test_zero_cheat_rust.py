@@ -27,7 +27,7 @@ def anyio_backend():
     return "asyncio"
 
 
-def _params(tmp_library: Path, read_only: bool = False):
+def _params(tmp_library: Path, read_only: bool = False, offline: bool = False, extra_env: dict | None = None):
     from mcp.client.stdio import StdioServerParameters
 
     host, port, password = TARGET.split(":", 2)
@@ -42,6 +42,12 @@ def _params(tmp_library: Path, read_only: bool = False):
         env["FACTORIO_MCP_READ_ONLY"] = "1"
     else:
         env.pop("FACTORIO_MCP_READ_ONLY", None)
+    if offline:
+        env["FACTORIO_MCP_OFFLINE"] = "1"
+    else:
+        env.pop("FACTORIO_MCP_OFFLINE", None)
+    if extra_env:
+        env.update(extra_env)
     return StdioServerParameters(command=BIN, args=[], env=env)
 
 
@@ -81,9 +87,10 @@ async def test_zero_cheat_tool_surface_and_guards(tmp_path):
 
     async with Client(_params(tmp_path, read_only=False)) as client:
         tools = {t.name for t in (await client.list_tools()).tools}
-        assert len(tools) == 49, f"expected 49 fair-play tools, got {len(tools)}: {sorted(tools)}"
+        assert len(tools) == 50, f"expected 50 fair-play tools, got {len(tools)}: {sorted(tools)}"
         assert "place_from_inventory" in tools
         assert "code_mode" in tools
+        assert "lookup_locale" in tools
         assert not (FORBIDDEN_TOOLS & tools), f"forbidden tools leaked: {FORBIDDEN_TOOLS & tools}"
 
         s = Session(client)
@@ -158,6 +165,17 @@ async def test_legit_status_blueprints_and_helmod(tmp_path):
 
         cmp = await s.call("blueprint_bom_compare", library_path="demo/gear")
         assert "missing" in cmp and "sufficient" in cmp
+
+        # Batch recipe_info works & diagonal blueprint direction is cleanly rejected
+        batch = await s.call("recipe_info", recipes=["iron-gear-wheel", "electronic-circuit"])
+        assert "iron-gear-wheel" in batch["recipes"]
+        assert "electronic-circuit" in batch["recipes"]
+
+        diag_err = await s.call_error(
+            "blueprint_create",
+            entities=[{"name": "assembling-machine-2", "x": 0, "y": 0, "direction": 2}],
+        )
+        assert "diagonal" in diag_err.lower()
 
         # Helmod calculator planning works cleanly
         m = await s.call(
@@ -242,14 +260,58 @@ async def test_code_mode_and_place_from_inventory_guards(tmp_path):
 
 
 @pytest.mark.anyio
+async def test_offline_achievement_safe_mode_and_locale(tmp_path):
+    from mcp import Client
+
+    fake_data = tmp_path / "factorio-data"
+    loc = fake_data / "base" / "locale" / "zh-CN"
+    loc.mkdir(parents=True)
+    (loc / "base.cfg").write_text(
+        "[entity-name]\nassembling-machine-2=组装机2型\n[recipe-name]\nelectronic-circuit=电子电路\n",
+        encoding="utf-8",
+    )
+
+    async with Client(
+        _params(tmp_path / "lib", offline=True, extra_env={"FACTORIO_DATA_DIR": str(fake_data)})
+    ) as client:
+        tools = {t.name for t in (await client.list_tools()).tools}
+        assert len(tools) == 11, f"expected 11 offline tools, got {sorted(tools)}"
+        assert "blueprint_create" in tools
+        assert "lookup_locale" in tools
+        assert "factorio_status" not in tools
+        assert "place_from_inventory" not in tools
+
+        s = Session(client)
+        # Online tools are strictly rejected (0 RCON / 0 /sc)
+        err = await s.call_error("factorio_status")
+        assert "offline" in err.lower()
+
+        # Offline blueprint creation with explicit 2.1.28 version header works with 0 RCON
+        bp = await s.call(
+            "blueprint_create",
+            label="Offline 2.1.28",
+            version="2.1.28",
+            entities=[{"name": "transport-belt", "x": 0, "y": 0, "direction": "east"}],
+        )
+        assert bp["blueprint_string"].startswith("0")
+        assert bp["summary"]["game_version"] == "2.1.28"
+
+        # Offline locale lookup works with 0 RCON
+        tr = await s.call("lookup_locale", lang="zh-CN", keys=["assembling-machine-2", "electronic-circuit"])
+        assert tr["resolved"]["assembling-machine-2"] == "组装机2型"
+        assert tr["resolved"]["electronic-circuit"] == "电子电路"
+
+
+@pytest.mark.anyio
 async def test_read_only_mode_drops_helmod_writes(tmp_path):
     from mcp import Client
 
     async with Client(_params(tmp_path, read_only=True)) as client:
         tools = {t.name for t in (await client.list_tools()).tools}
-        assert len(tools) == 41
+        assert len(tools) == 42
         assert "helmod_list_models" in tools
         assert "code_mode" in tools
+        assert "lookup_locale" in tools
         assert "helmod_create_model" not in tools
         assert "place_from_inventory" not in tools
         assert not (FORBIDDEN_TOOLS & tools)

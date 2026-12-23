@@ -12,7 +12,7 @@
 
 **English** · [简体中文](README.zh-CN.md)
 
-[Features](#highlights) · [Screenshots](#desktop-gui--livestream-stage) · [Quick Start](#quick-start) · [Tools (49)](#tool-reference-49-tools) · [Architecture](#architecture) · [Development](#development)
+[Features](#highlights) · [Screenshots](#desktop-gui--livestream-stage) · [Quick Start](#quick-start) · [Tools (50)](#tool-reference-50-tools) · [Architecture](#architecture) · [Development](#development)
 
 <br />
 
@@ -47,7 +47,7 @@
 | Pure-cosmetic `LuaRendering` scan overlays for livestream visual feedback | Any gameplay-affecting world mutation |
 
 > [!NOTE]
-> Factorio disables Steam achievements on any save that executes an RCON `/sc` command, even for read-only inspection. `factorio-mcp` guarantees strict fair-play behavior regardless of achievement flags.
+> Factorio disables Steam achievements on any save that executes an RCON `/sc` command, even in `--read-only` mode. If you want **100% achievement-safe** offline blueprint design, CAD visualization, and local `zh-CN`/`en` locale lookup with **guaranteed 0 RCON / 0 `/sc`**, launch with `--offline` (or `FACTORIO_MCP_OFFLINE=1`).
 
 ---
 
@@ -90,7 +90,7 @@
 
 **Windows 10 / 11 Portable (Recommended)**
 
-Download `factorio-mcp-0.5.0-win10-x64.zip` from [GitHub Releases](https://github.com/nicognaW/factorio-mcp/releases), extract anywhere, and double-click `factorio-mcp-gui.exe`. No Python, Node.js, or runtime DLLs required.
+Download `factorio-mcp-0.5.1-win10-x64.zip` from [GitHub Releases](https://github.com/nicognaW/factorio-mcp/releases), extract anywhere, and double-click `factorio-mcp-gui.exe`. No Python, Node.js, or runtime DLLs required.
 
 **Build from Source (macOS / Linux / Windows)**
 
@@ -123,6 +123,8 @@ Restart Factorio and load your save via **Multiplayer → Host saved game** (you
 
 <details>
 <summary><b>Option B — Dedicated / Headless Server</b></summary>
+
+Make sure `server-settings.json` sets `"allow_commands": "true"` (a **quoted string**, not JSON boolean `true` — Factorio 2.1 aborts on boolean `true`), then start the server:
 
 ```bash
 factorio --start-server my-save.zip --rcon-port 27015 --rcon-password 'your-local-password'
@@ -170,7 +172,9 @@ claude mcp add factorio \
 | `FACTORIO_RCON_HOST` / `--host` | `127.0.0.1` | RCON host address |
 | `FACTORIO_RCON_PORT` / `--port` | `27015` | RCON TCP port |
 | `FACTORIO_RCON_PASSWORD` / `--password` | — | RCON password (omit to run offline blueprint & library tools only) |
-| `FACTORIO_MCP_READ_ONLY=1` / `--read-only` | `off` | Disables Helmod write tools as well (40 strictly read-only tools) |
+| `FACTORIO_MCP_READ_ONLY=1` / `--read-only` | `off` | Disables write tools (`place_from_inventory` & Helmod edits; 42 tools; still uses `/sc` for live reads) |
+| `FACTORIO_MCP_OFFLINE=1` / `--offline` | `off` | **Achievement-safe offline mode**: guarantees 0 RCON / 0 `/sc` (11 pure-offline blueprint, library, locale & `code_mode` tools) |
+| `FACTORIO_DATA_DIR` / `--factorio-data` | auto-detect | Local Factorio `data/` directory for zero-RCON `lookup_locale` (`.cfg`) translations |
 | `FACTORIO_MCP_LIBRARY` / `--library` | `~/.factorio-mcp/blueprints` | Local file-based blueprint library directory |
 | `FACTORIO_RCON_TIMEOUT` / `--timeout` | `30` | Per-command timeout in seconds |
 | `FACTORIO_SCRIPT_OUTPUT` | OS default | Factorio `script-output` directory (for `take_screenshot`) |
@@ -192,9 +196,9 @@ Built-in MCP workflow prompts: `factory_overview`, `helmod_plan(product, rate, i
 
 ---
 
-## Tool Reference (49 Tools)
+## Tool Reference (50 Tools)
 
-Tools marked `✏️` perform fair-play writes (Helmod sheets or hand-placing buildings from your real inventory) and are omitted when `--read-only` is enabled (41 strictly read-only tools).
+Tools marked `✏️` perform fair-play writes (Helmod sheets or hand-placing buildings from your real inventory) and are omitted in `--read-only` (42 tools). Use `--offline` for 11 guaranteed zero-RCON achievement-safe tools (blueprints, local library, `lookup_locale`, offline `code_mode`).
 
 <details open>
 <summary><b>Fair-Play Backpack Placement & Code Mode (2 tools)</b></summary>
@@ -228,7 +232,8 @@ Tools marked `✏️` perform fair-play writes (Helmod sheets or hand-placing bu
 | `alerts` | Active game alerts (damage, missing materials, low turret ammo, trains, speakers) |
 | `circuit_signals` | Live red and green circuit network signals on an entity or across a charted area |
 | `search_prototypes` | Look up internal prototype names and properties across any installed mod set |
-| `recipe_info` | Recipe ingredients, products, crafting machines, unlocking tech & upstream/downstream usage |
+| `recipe_info` | Recipe details & item usage — supports batch `recipes: [...]` / `items: [...]` (up to 32) with 30s cache |
+| `lookup_locale` | Zero-RCON achievement-safe lookup of `zh-CN` / `en` names directly from local Factorio `data/*/locale/*.cfg` |
 
 </details>
 

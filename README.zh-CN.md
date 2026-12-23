@@ -12,7 +12,7 @@
 
 [English](README.md) · **简体中文**
 
-[核心特性](#核心特性) · [界面预览](#桌面工作台与直播演出看板) · [快速上手](#快速上手) · [工具清单 (49)](#工具清单共-49-个公平模式工具) · [技术架构](#技术架构) · [开发与测试](#开发与测试)
+[核心特性](#核心特性) · [界面预览](#桌面工作台与直播演出看板) · [快速上手](#快速上手) · [工具清单 (50)](#工具清单共-50-个公平模式工具) · [技术架构](#技术架构) · [开发与测试](#开发与测试)
 
 <br />
 
@@ -49,7 +49,7 @@
 | 仅用于直播观赏的 `LuaRendering` 纯视觉扫描高亮框 | 任何影响游戏玩法或数值的世界写入操作 |
 
 > [!NOTE]
-> 在 Factorio 中，只要通过 RCON 执行任何 `/sc` 命令（哪怕是纯只读查询），游戏本身就会禁用该存档的 Steam 成就。`factorio-mcp` 在玩法机制层面保证 100% 公平、零作弊。
+> 在 Factorio 中，只要通过 RCON 执行任何 `/sc` 命令（即便开启 `--read-only`），游戏本身就会禁用该存档的 Steam 成就。如果你希望 **100% 保留 Steam 成就**，请使用 `--offline`（或 `FACTORIO_MCP_OFFLINE=1`）离线模式——硬保证 **0 RCON / 0 `/sc`**，仅运行离线蓝图、2D CAD、本地蓝图库与本地 `zh-CN` 词典查询（`lookup_locale`）。
 
 ---
 
@@ -92,7 +92,7 @@
 
 **Windows 10 / 11 便携版（推荐）**
 
-前往 [GitHub Releases](https://github.com/nicognaW/factorio-mcp/releases) 下载 `factorio-mcp-0.5.0-win10-x64.zip`，解压到任意目录后双击 `factorio-mcp-gui.exe` 即可启动（无需安装 Python、Node.js 或额外运行库）。
+前往 [GitHub Releases](https://github.com/nicognaW/factorio-mcp/releases) 下载 `factorio-mcp-0.5.1-win10-x64.zip`，解压到任意目录后双击 `factorio-mcp-gui.exe` 即可启动（无需安装 Python、Node.js 或额外运行库）。
 
 **从源码编译（macOS / Linux / Windows）**
 
@@ -125,6 +125,8 @@ local-rcon-password=你的本地密码
 
 <details>
 <summary><b>方式 B：无头专用服务器 / Docker</b></summary>
+
+请务必在 `server-settings.json` 中设置 `"allow_commands": "true"`（必须是**带引号的字符串**，Factorio 2.1 写布尔值 `true` 会直接启动报错），再启动服务器：
 
 ```bash
 factorio --start-server my-save.zip --rcon-port 27015 --rcon-password '你的本地密码'
@@ -172,7 +174,9 @@ claude mcp add factorio \
 | `FACTORIO_RCON_HOST` / `--host` | `127.0.0.1` | RCON 主机地址 |
 | `FACTORIO_RCON_PORT` / `--port` | `27015` | RCON TCP 端口 |
 | `FACTORIO_RCON_PASSWORD` / `--password` | — | RCON 密码（留空时仍可使用离线蓝图与本地蓝图库工具） |
-| `FACTORIO_MCP_READ_ONLY=1` / `--read-only` | 关闭 | 纯只读模式：连 Helmod 产线写入也禁用（共 40 个纯只读工具） |
+| `FACTORIO_MCP_READ_ONLY=1` / `--read-only` | 关闭 | 纯只读模式：禁用 `place_from_inventory` 与 Helmod 写入（共 42 个工具，在线查询仍走 `/sc`） |
+| `FACTORIO_MCP_OFFLINE=1` / `--offline` | 关闭 | **保成就离线模式**：硬保证 0 RCON / 0 `/sc`（仅注册 11 个纯离线蓝图、本地库、词典与离线 `code_mode` 工具） |
+| `FACTORIO_DATA_DIR` / `--factorio-data` | 自动探测 | 本地 Factorio `data/` 目录路径，供 `lookup_locale` 无 RCON 查询中英文名 |
 | `FACTORIO_MCP_LIBRARY` / `--library` | `~/.factorio-mcp/blueprints` | 本地文件蓝图库目录 |
 | `FACTORIO_RCON_TIMEOUT` / `--timeout` | `30` | 单次 RCON 指令超时时间（秒） |
 | `FACTORIO_SCRIPT_OUTPUT` | 系统默认目录 | Factorio `script-output` 路径（仅 `take_screenshot` 使用） |
@@ -194,9 +198,9 @@ claude mcp add factorio \
 
 ---
 
-## 工具清单（共 49 个公平模式工具）
+## 工具清单（共 50 个公平模式工具）
 
-标注 `✏️` 的工具执行公平模式写入（Helmod 产线表或消耗玩家真实背包物品放置建筑），开启 `--read-only` 时不会注册（剩余 41 个纯只读工具）。
+标注 `✏️` 的工具执行公平模式写入（Helmod 产线表或消耗玩家真实背包物品放置建筑），开启 `--read-only` 时不会注册（剩余 42 个工具）；开启 `--offline` 时硬保证 0 RCON / 0 `/sc`（保留 11 个纯离线工具）。
 
 <details open>
 <summary><b>背包直出建造与 Code Mode 脚本编排（2 个）</b></summary>
@@ -230,7 +234,8 @@ claude mcp add factorio \
 | `alerts` | 读取游戏内当前告警（建筑受损、缺建造材料、炮塔缺弹、列车故障、广播器） |
 | `circuit_signals` | 读取指定实体或已探索区域内的红绿电路网络实时信号 |
 | `search_prototypes` | 检索所有已安装模组中的物品、配方、实体、科技内部原型名与属性 |
-| `recipe_info` | 查询配方原料、产物、可用制造设备、解锁科技及上下游关系 |
+| `recipe_info` | 查询配方原料、产物、可用设备与上下游关系——支持 `recipes: [...]` / `items: [...]` 批量查询（最多 32 项）及 30 秒缓存 |
+| `lookup_locale` | 零 RCON 保成就模式：直接读取本地 Factorio `data/*/locale/*.cfg` 互查原型 ID 与中英文名 |
 
 </details>
 

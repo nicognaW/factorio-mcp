@@ -840,6 +840,15 @@ pub fn create_blueprint(entities: &[Value], opts: CreateBlueprintOpts<'_>) -> Re
         };
         let dir_val = e.remove("direction");
         let direction = norm_direction(dir_val.as_ref())?;
+        if direction % 4 != 0
+            && !is_rail_entity(&name)
+            && !name.contains("rail-signal")
+            && !name.contains("rail-chain-signal")
+        {
+            return Err(Error::Blueprint(format!(
+                "entity #{num} ({name}): diagonal direction {direction} is only valid for rails/signals; use cardinal 0/4/8/12 (north/east/south/west)"
+            )));
+        }
         let (mut w, mut h) = entity_size(&name, opts.sizes);
         if direction == 4 || direction == 12 {
             std::mem::swap(&mut w, &mut h);
@@ -1417,5 +1426,16 @@ mod tests {
         });
         let sum = summarize(&obj, 6, None).unwrap();
         assert_eq!(sum["bill_of_materials_approx"]["speed-module-3@legendary"], 4);
+    }
+
+    #[test]
+    fn version_packing_and_diagonal_guard() {
+        assert_eq!(version_to_int("2.1.28").unwrap(), 562954250223616);
+        let err = create_blueprint(
+            &[json!({ "name": "assembling-machine-2", "x": 0, "y": 0, "direction": 2 })],
+            CreateBlueprintOpts::default(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("diagonal direction"));
     }
 }

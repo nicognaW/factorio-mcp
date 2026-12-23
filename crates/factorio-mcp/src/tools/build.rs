@@ -26,7 +26,9 @@ pub fn specs() -> Vec<ToolSpec> {
                       player build_distance reach, charted chunks, manual collision rules, and unlocked recipes only. \
                       No free items, no teleporting. Check list_players first to see the player's position and inventory. \
                       Pass either `entities: [{name, x, y, direction?, recipe?, quality?, bar?, filters?}, ...]` \
-                      or top-level `{name, x, y, ...}` for a single building.",
+                      or top-level `{name, x, y, ...}` for a single building. \
+                      IMPORTANT — Inserter direction points toward the PICKUP side (opposite of drop/item flow): \
+                      e.g. to pick from West and drop East, set direction='west' (12).",
         input_schema: json!({
             "type": "object",
             "properties": {

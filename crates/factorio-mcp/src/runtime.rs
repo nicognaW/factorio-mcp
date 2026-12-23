@@ -197,10 +197,16 @@ impl Factorio {
     }
 
     pub fn parse_response(raw: &str) -> Result<Value> {
+        Self::parse_response_for_mod(raw, None)
+    }
+
+    pub fn parse_response_for_mod(raw: &str, mod_name: Option<&str>) -> Result<Value> {
         let text = raw.trim();
         if text.is_empty() {
             return Err(Error::Factorio(
-                "empty response from Factorio (is the command allowed for RCON?)".into(),
+                "empty response from Factorio (check that RCON commands are enabled: in dedicated server \
+                 server-settings.json set \"allow_commands\": \"true\" as a quoted string, not boolean true)"
+                    .into(),
             ));
         }
         let mut parsed: Option<Value> = None;
@@ -217,13 +223,29 @@ impl Factorio {
             }
         }
         let Some(Value::Object(mut map)) = parsed else {
-            let preview: String = text.chars().take(2000).collect();
+            let lower = text.to_ascii_lowercase();
+            if let Some(m) = mod_name {
+                if lower.contains("unknown mod")
+                    || lower.contains("doesn't exist")
+                    || lower.contains("does not exist")
+                    || lower.contains("no mod")
+                    || lower.contains("cannot execute")
+                    || lower.contains(&format!("__{m}__"))
+                {
+                    return Err(Error::Factorio(format!(
+                        "Mod '{m}' is not active in this save (cannot run /sc __{m}__)"
+                    )));
+                }
+            }
+            let first_line = text.lines().next().unwrap_or(text);
+            let preview: String = first_line.chars().take(320).collect();
             return Err(Error::Factorio(format!(
                 "unexpected response from Factorio: {preview}"
             )));
         };
         let Some(ok_val) = map.get("ok").and_then(Value::as_bool) else {
-            let preview: String = text.chars().take(2000).collect();
+            let first_line = text.lines().next().unwrap_or(text);
+            let preview: String = first_line.chars().take(320).collect();
             return Err(Error::Factorio(format!(
                 "unexpected response from Factorio: {preview}"
             )));
@@ -267,7 +289,7 @@ impl Factorio {
             // Repeat once per RCON connection.
             raw = self.rcon.execute(&cmd, cmd_timeout).await?;
         }
-        match Self::parse_response(&raw) {
+        match Self::parse_response_for_mod(&raw, mod_name) {
             Ok(v) => {
                 self.unlocked_conn.store(self.rcon.connect_count(), Ordering::Release);
                 Ok(v)
@@ -399,5 +421,20 @@ mod tests {
         let msg = r#"[string "local MCP = {}..."]:125: attempt to index nil"#;
         assert_eq!(fix_lines(msg, 120), "[lua line 5]: attempt to index nil");
         assert_eq!(fix_lines(msg, 130), "[prelude line 125]: attempt to index nil");
+    }
+
+    #[test]
+    fn unknown_mod_and_empty_responses_return_clean_hints() {
+        let err = Factorio::parse_response_for_mod(
+            "Cannot execute command. Error: Unknown mod: helmod\nlocal MCP = {} ... 2000 bytes",
+            Some("helmod"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("Mod 'helmod' is not active"), "got: {err}");
+        assert!(!err.contains("local MCP"), "leaked raw lua: {err}");
+
+        let empty_err = Factorio::parse_response("").unwrap_err().to_string();
+        assert!(empty_err.contains("allow_commands"), "got: {empty_err}");
     }
 }
