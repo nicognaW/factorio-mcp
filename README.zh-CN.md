@@ -1,0 +1,327 @@
+<div align="center">
+
+# factorio-mcp
+
+**面向 Factorio 2.x 的严格零作弊 Rust MCP 服务器与 Rune GPU 桌面工作台**
+
+[![Release](https://img.shields.io/github/v/release/nicognaW/factorio-mcp?style=flat-square&color=e58e26)](https://github.com/nicognaW/factorio-mcp/releases)
+[![Factorio](https://img.shields.io/badge/Factorio-2.x%20%2F%20%E5%A4%AA%E7%A9%BA%E6%97%B6%E4%BB%A3-2b6cb0?style=flat-square)](https://factorio.com/)
+[![Built with](https://img.shields.io/badge/Built%20with-Rust%20%2B%20Rune-b7410e?style=flat-square)](https://github.com/anomalyco/rune)
+[![Zero Cheat](https://img.shields.io/badge/%E5%85%AC%E5%B9%B3%E6%A8%A1%E5%BC%8F-%E4%B8%A5%E6%A0%BC%E9%9B%B6%E4%BD%9C%E5%BC%8A-27ae60?style=flat-square)](#严格零作弊设计)
+[![License: MIT](https://img.shields.io/badge/License-MIT-555555?style=flat-square)](LICENSE)
+
+[English](README.md) · **简体中文**
+
+[核心特性](#核心特性) · [界面预览](#桌面工作台与直播演出看板) · [快速上手](#快速上手) · [工具清单 (47)](#工具清单共-47-个零作弊工具) · [技术架构](#技术架构) · [开发与测试](#开发与测试)
+
+<br />
+
+<img src="docs/screenshots/stream-stage.png" alt="Factorio MCP 直播演出看板与 2D 蓝图工程图" width="920" />
+
+</div>
+
+---
+
+## 核心特性
+
+- **严格零作弊与公平游玩** — 所有地图查询强制遵守战争迷雾、锁定己方势力，永久移除改图、瞬建、拆建、塞物品、改科研及任意 Lua 执行等一切作弊或疑似作弊能力。
+- **蓝图由 AI 输出字符串、玩家亲自粘贴** — AI 负责离线设计、旋转镜像、内存原型校验与物流库存缺料对比，最终吐出标准 `0...` 蓝图交换字符串，由你在游戏内按 `Ctrl+V` 自行粘贴建造。
+- **无需安装任何辅助 Mod** — 通过 Factorio 内置 RCON 以无状态只读 `/sc` 指令直连游戏（并原生联动 Helmod 产线计算器），无需往游戏 `mods/` 目录放任何桥接模组。
+- **原生 Rust + Rune 桌面工作台** — 内置 5 步新手引导、Factorio `config.ini` 自动探测与一键写入（自动备份）、Claude Desktop / Cursor 一键合并配置、47 工具交互式调试台与内置 Streamable HTTP 服务。
+- **直播演出看板（OBS 友好）** — 自动监听外部 Claude / Cursor 的 `stdio` 调用并按真实过程分步播报，支持节奏控制（`0ms` / `600ms` / `1200ms`）、游戏内纯视觉扫描高亮框，以及 **GPU 实时渲染的 2D 蓝图工程图与 2D 战术小地图**（彻底告别丑陋 ASCII）。
+- **深度联动 Helmod 产线计算器** — 支持列出、展开、自动补全上游配方链、批量配置机器/插件/信标与导入导出；开启 `--read-only` 后连 Helmod 写入也会一并禁止。
+
+---
+
+## 严格零作弊设计
+
+`factorio-mcp` 让 AI 像一位坐在你身边的资深工厂规划师一样协作——只看你已经看到的地图，只给方案与蓝图串，绝不替你作弊改图。
+
+| 允许的能力（公平协作） | 永久移除的能力（彻底禁用） |
+| :--- | :--- |
+| 仅读取已探索区块（`is_chunk_charted`）与雷达/玩家实时视野内敌军（`is_chunk_visible`） | 破除战争迷雾偷图、扫描未探索矿脉、窥探敌对势力数据 |
+| 读取己方工厂设备、产量、电网、铁路、物流、电路信号、告警与全图体检 | 直接放置蓝图、免费复活虚影、批量拆除或升级实体 |
+| 离线设计、旋转镜像、内存校验原型并输出标准 `0...` 蓝图交换字符串 | 直接往玩家光标或背包塞入蓝图与物品 |
+| 对比蓝图物料与物流网络库存缺口、捕获已探索区域布局 | 修改科技研究队列、向游戏公屏注入聊天消息 |
+| 操作 Helmod 产线计算表（纯计算器，可在 `--read-only` 中完全关闭） | 任意 `run_lua`、`call_remote_interface` 及读取 `level` 剧本内部状态 |
+| 仅用于直播观赏的 `LuaRendering` 纯视觉扫描高亮框 | 任何影响游戏玩法或数值的世界写入操作 |
+
+> [!NOTE]
+> 在 Factorio 中，只要通过 RCON 执行任何 `/sc` 命令（哪怕是纯只读查询），游戏本身就会禁用该存档的 Steam 成就。`factorio-mcp` 在玩法机制层面保证 100% 公平、零作弊。
+
+---
+
+## 桌面工作台与直播演出看板
+
+`factorio-mcp-gui` 基于 [Rune](https://github.com/anomalyco/rune) 原生 GPU 渲染，无 Electron 内存开销，Windows 10/11 解压即用、零外部 DLL 依赖。
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/stream-obs-map.png" alt="OBS 精简挂件与 2D 战术小地图" />
+      <br />
+      <sub><b>OBS 精简挂件 · 2D 战术雷达小地图</b><br />还原原版水域、矿脉、传送带朝向、建筑与未探索迷雾色块</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/blueprint-cad.png" alt="离线 2D 蓝图工程图工作台" />
+      <br />
+      <sub><b>离线 2D 蓝图 CAD 工程图工作台</b><br />实体配色、配方标签、方向箭头、物料图例与离线旋转镜像</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/debugger.png" alt="47 工具零作弊调试器" />
+      <br />
+      <sub><b>47 工具零作弊调试器</b><br />分类筛选、预设参数模板、往返延迟统计与格式化响应</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/onboarding-verify.png" alt="5 步新手引导连接体检" />
+      <br />
+      <sub><b>5 步新手引导</b><br />自动探测 <code>config.ini</code>、实时体检 RCON + Helmod 并一键配置 AI 客户端</sub>
+    </td>
+  </tr>
+</table>
+
+---
+
+## 快速上手
+
+### 第一步：下载或编译
+
+**Windows 10 / 11 便携版（推荐）**
+
+前往 [GitHub Releases](https://github.com/nicognaW/factorio-mcp/releases) 下载 `factorio-mcp-0.4.1-win10-x64.zip`，解压到任意目录后双击 `factorio-mcp-gui.exe` 即可启动（无需安装 Python、Node.js 或额外运行库）。
+
+**从源码编译（macOS / Linux / Windows）**
+
+```bash
+cargo build --release --workspace
+
+# 启动 Rune 桌面工作台（首次使用推荐）
+./target/release/factorio-mcp-gui
+
+# 或在命令行直接测试 RCON 连通性
+./target/release/factorio-mcp --host 127.0.0.1 --port 27015 --password 你的密码 --test-rcon
+```
+
+### 第二步：开启 Factorio 本地 RCON
+
+<details open>
+<summary><b>方式 A：本地客户端游玩（私密多人模式）</b></summary>
+
+Factorio 普通「单人游戏」不会开放 RCON 端口。推荐使用桌面工作台的新手引导**一键写入 `config.ini`（自动备份原文件）**，或手动编辑 Factorio 配置目录中的 `config.ini`，在 `[other]` 段添加：
+
+```ini
+[other]
+local-rcon-socket=127.0.0.1:27015
+local-rcon-password=你的本地密码
+```
+
+保存后重启游戏，通过 **多人游戏 → 主持保存的游戏（Host saved game）** 进入存档（取消勾选公开即可私密单人游玩）。
+
+</details>
+
+<details>
+<summary><b>方式 B：无头专用服务器 / Docker</b></summary>
+
+```bash
+factorio --start-server my-save.zip --rcon-port 27015 --rcon-password '你的本地密码'
+```
+
+</details>
+
+### 第三步：接入你的 AI 客户端
+
+桌面工作台支持**一键安全合并写入 Claude Desktop 与 Cursor 配置文件**（自动备份旧文件）。如需手动配置：
+
+**Claude Code（命令行）**
+
+```bash
+claude mcp add factorio \
+  -e FACTORIO_RCON_HOST=127.0.0.1 \
+  -e FACTORIO_RCON_PORT=27015 \
+  -e FACTORIO_RCON_PASSWORD=你的本地密码 \
+  -- /path/to/factorio-mcp
+```
+
+**Claude Desktop / Cursor（`mcp.json`）**
+
+```json
+{
+  "mcpServers": {
+    "factorio": {
+      "command": "/path/to/factorio-mcp",
+      "args": [],
+      "env": {
+        "FACTORIO_RCON_HOST": "127.0.0.1",
+        "FACTORIO_RCON_PORT": "27015",
+        "FACTORIO_RCON_PASSWORD": "你的本地密码"
+      }
+    }
+  }
+}
+```
+
+<details>
+<summary><b>环境变量与命令行参数一览</b></summary>
+
+| 环境变量 / 命令行参数 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `FACTORIO_RCON_HOST` / `--host` | `127.0.0.1` | RCON 主机地址 |
+| `FACTORIO_RCON_PORT` / `--port` | `27015` | RCON TCP 端口 |
+| `FACTORIO_RCON_PASSWORD` / `--password` | — | RCON 密码（留空时仍可使用离线蓝图与本地蓝图库工具） |
+| `FACTORIO_MCP_READ_ONLY=1` / `--read-only` | 关闭 | 纯只读模式：连 Helmod 产线写入也禁用（共 40 个纯只读工具） |
+| `FACTORIO_MCP_LIBRARY` / `--library` | `~/.factorio-mcp/blueprints` | 本地文件蓝图库目录 |
+| `FACTORIO_RCON_TIMEOUT` / `--timeout` | `30` | 单次 RCON 指令超时时间（秒） |
+| `FACTORIO_SCRIPT_OUTPUT` | 系统默认目录 | Factorio `script-output` 路径（仅 `take_screenshot` 使用） |
+| `--transport` | `stdio` | 传输模式：`stdio` 或 `streamable-http`（配合 `--http-host` / `--http-port`） |
+
+</details>
+
+---
+
+## 推荐对话示例
+
+- *「先做一次全图工厂体检，告诉我哪些组装机停机了、原因是什么，再检查电网有没有欠压。」*
+- *「侦察一下 `(0, 0)` 周围已探索区域，看看哪里适合摆一条 12 座电炉的钢板产线。」*
+- *「把我当前的绿板产线捕获成蓝图，顺时针旋转 90°，顺便对比一下物流网络里还缺哪些建造材料，最后把蓝图串发给我自己贴进游戏。」*
+- *「在 Helmod 里规划每秒 2 个蓝板，板材作为输入，全部换成 3 级组装机加 4 个 3 级产能插件，汇总一下需要多少台机器和总功耗。」*
+- *「列出我游戏里的蓝图库，把『铁路世界』蓝图集导出到本地蓝图库保存。」*
+
+内置 MCP 提示词模板：`factory_overview`、`helmod_plan(product, rate, inputs)`、`blueprint_design(description, near_x, near_y)`。
+
+---
+
+## 工具清单（共 47 个零作弊工具）
+
+标注 `✏️` 的工具仅操作 Helmod 产线计算表（不触碰游戏地图实体），开启 `--read-only` 时不会注册。
+
+<details open>
+<summary><b>地图数据与工厂诊断（18 个）</b></summary>
+
+| 工具名 | 功能说明 |
+| :--- | :--- |
+| `factorio_status` | 读取游戏版本、Tick、已加载模组、玩家、表面、势力、当前科研与远程接口 |
+| `factory_health_check` | 一键全图体检：停机设备及原因统计、电网欠压、待建虚影积压、受损建筑与堵车列车 |
+| `render_map` | 读取已探索区域地形与建筑网格（Rune GUI 中实时渲染为 2D 战术雷达小地图） |
+| `list_surfaces` | 列出星球与太空平台，包含昼夜、种子、尺寸、污染与区块/实体统计 |
+| `list_players` | 查询玩家位置、所在表面、控制器状态、选中目标、手持物品与背包 |
+| `find_entities` | 在已探索区块内按区域/半径、名称、类型检索建筑与设备 |
+| `count_entities` | 统计已探索区块内各类实体与待建虚影数量 |
+| `inspect_entity` | 深度查看单个设备：运行状态、配方进度、库存、流体、功耗、燃料、插件、电路与列车时刻表 |
+| `find_resources` | 统计已探索区块内的矿脉总量与聚类矿区（储量、中心点与包围盒） |
+| `production_stats` | 查询指定时间窗口内的物品与流体每分钟产量/消耗、累计值、击杀与污染 |
+| `power_networks` | 读取各独立电网的发电功率、按设备分类的负载以及蓄电池储能 |
+| `research_status` | 查看当前研究进度、队列、可研发科技与单个科技详情 |
+| `trains` | 查看火车站台（列车上限、当前数量）与列车运行状态、时刻表及载货 |
+| `logistic_networks` | 统计建设/物流机器人数量、机器人指令平台与物流箱库存 |
+| `alerts` | 读取游戏内当前告警（建筑受损、缺建造材料、炮塔缺弹、列车故障、广播器） |
+| `circuit_signals` | 读取指定实体或已探索区域内的红绿电路网络实时信号 |
+| `search_prototypes` | 检索所有已安装模组中的物品、配方、实体、科技内部原型名与属性 |
+| `recipe_info` | 查询配方原料、产物、可用制造设备、解锁科技及上下游关系 |
+
+</details>
+
+<details>
+<summary><b>蓝图设计与本地蓝图库（15 个）</b></summary>
+
+| 工具名 | 功能说明 |
+| :--- | :--- |
+| `blueprint_create` | 根据精简瓦片坐标离线生成蓝图，自动检测碰撞重叠，可选接入游戏内存校验原型 |
+| `blueprint_decode` | 离线解码蓝图或蓝图集，输出摘要、BOM 物料清单、配方、树状结构或完整 JSON |
+| `blueprint_encode` | 将蓝图 JSON 编码为 Factorio 交换字符串（`0...`） |
+| `blueprint_transform` | 离线旋转（90°/180°/270°）或水平/垂直镜像（自动处理分流器优先级与非对称建筑） |
+| `blueprint_book_create` | 将多个蓝图字符串或本地库路径打包为蓝图集 |
+| `blueprint_validate` | 在游戏内存中校验蓝图原型合法性与实际建造成本（绝不向地图放置任何实体） |
+| `blueprint_bom_compare` | 对比蓝图物料清单与游戏内物流网络库存，列出充足项与确切缺口 |
+| `blueprint_capture` | 从游戏内已探索区域捕获现有布局并导出为蓝图交换字符串 |
+| `game_blueprint_library` | 列出游戏共享蓝图库或玩家「我的蓝图」中的条目 |
+| `game_blueprint_export` | 将游戏蓝图库中的条目导出为字符串（可选同步保存到本地蓝图库） |
+| `player_blueprint` | 导出玩家当前手持的蓝图或蓝图集 |
+| `library_list` / `library_get` / `library_save` / `library_delete` | 本地文件蓝图库（每个蓝图一个 `.txt`，支持文件夹分类，天然适配 Git） |
+
+</details>
+
+<details>
+<summary><b>Helmod 产线规划（10 个）</b></summary>
+
+| 工具名 | 功能说明 |
+| :--- | :--- |
+| `helmod_list_models` | 列出 Helmod 现有产线方案（所有者、时间单位、目标产物、输入、总功耗与建筑数） |
+| `helmod_get_model` | 展开产线完整区块与配方树，查看机器配比、插件、信标与速率 |
+| `helmod_export_model` | 导出 Helmod 专属分享字符串 |
+| `✏️ helmod_create_model` | 新建 Helmod 产线模型并设置初始配方与产量目标 |
+| `✏️ helmod_add_recipe` | 添加制造、采矿、抽油或发电配方（支持新建子区块） |
+| `✏️ helmod_set_objective` | 设置或清除产线区块的目标产出速率 |
+| `✏️ helmod_configure_recipe` | 配置机器等级、品质、燃料、插件、信标或固定数量（支持 `recipe_id="all"` 批量设置） |
+| `✏️ helmod_build_chain` | 自动补全所有缺失中间产物的上游配方链直至原始资源（支持按星球区分原料） |
+| `✏️ helmod_modify` | 修改时间单位、求解器（含矩阵求解器）、重排顺序、删除配方/模型或重新计算 |
+| `✏️ helmod_import_model` | 将 Helmod 分享字符串导入到玩家的产线列表中 |
+
+> 变更会直接写入 Helmod 数据表；如果游戏内已打开 Helmod 窗口，点击窗口刷新按钮（或重开窗口）即可立即看到最新结果。
+
+</details>
+
+<details>
+<summary><b>模组只读、地图标注与截图（4 个纯只读）</b></summary>
+
+| 工具名 | 功能说明 |
+| :--- | :--- |
+| `list_mods` | 列出已启用模组、已注册远程接口与可选模组设置 |
+| `read_mod_storage` | 只读查询已安装模组的 `storage` 表（已屏蔽 `level` 剧本内部数据） |
+| `map_tags` | 只读列出指定表面上的玩家地图标注 |
+| `take_screenshot` | 在游戏实际昼夜光照下对已探索区域截图（仅渲染客户端可用） |
+
+</details>
+
+---
+
+## 技术架构
+
+```mermaid
+flowchart LR
+  A["AI 客户端 (Claude / Cursor / Codex)"] -- "MCP (stdio / Streamable HTTP)" --> S["factorio-mcp (Rust)"]
+  S -. "live-events.jsonl" .-> G["factorio-mcp-gui (Rune GPU 工作台)"]
+  G -- "配置 / 调试 / 2D 工程图 / HTTP" --> S
+  S -- "RCON /sc（只读 + 战争迷雾）" --> F["Factorio 2.x"]
+  S -- "RCON /sc __helmod__" --> H["Helmod 产线计算器"]
+  S -- "本地文件" --> L["本地蓝图库"]
+```
+
+- **无状态 Lua 查询**：每次调用均为独立 `/sc` 脚本且仅使用 `local` 局部作用域，通过 `rcon.print(helpers.table_to_json(...))` 返回结构化 JSON，多人联机安全稳定。
+- **大载荷分片传输**：参数通过 Lua 长字符串传递，超过 4 MB 的蓝图载荷自动按 UTF-8 安全边界分片上传。
+- **跨进程直播联动**：由 Claude Desktop / Cursor 启动的无头 `stdio` 进程会将每次操作的结构化视觉数据（`BlueprintVisual`、`MapVisual`、`HealthVisual`、`BomVisual`、`HelmodVisual`）实时写入 `live-events.jsonl`，自动驱动 Rune 桌面工作台的 2D 直播舞台。
+
+```text
+crates/
+├── factorio-mcp/       # Rust 核心库、RCON 客户端、47 个工具、stdio 与 HTTP MCP 服务
+└── factorio-mcp-gui/   # Rune GPU 桌面工作台（新手引导、2D 工程图/小地图直播舞台、调试器）
+lua/                    # 内嵌 Factorio 2.x Lua 脚本（_prelude、_helmod、_bp_records 等）
+packaging/windows/      # Windows 10/11 x64 便携包交叉编译脚本
+tests/                  # Rust 单元测试与 Factorio 2.1 + Helmod 实机集成测试
+dev/                    # 本地无头 Factorio + Helmod 测试服 Docker Compose 配置
+```
+
+---
+
+## 开发与测试
+
+```bash
+# 运行 Rust 工作区单测与 GUI 布局交互测试
+cargo test --workspace
+
+# 交叉编译 Windows 10 x64 独立便携包（需安装 x86_64-pc-windows-gnu 工具链）
+bash packaging/windows/build-win10.sh
+
+# 启动本地 Factorio 2.1 + Helmod Docker 测试服并运行实机零作弊联调测试
+docker compose -f dev/docker-compose.yml up -d --build
+FACTORIO_MCP_BIN="$PWD/target/debug/factorio-mcp" \
+FACTORIO_TEST_RCON=127.0.0.1:27115:factorio-mcp-dev \
+  uv run pytest tests/test_zero_cheat_rust.py -v
+```
+
+---
+
+## 开源协议
+
+本项目基于 [MIT License](LICENSE) 开源。
