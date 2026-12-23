@@ -50,7 +50,9 @@ let tags = tool("map_tags", #{});
 | `ai_cancel()` | `ai_cancel` (cancel active background walk/mine/craft cleanly) |
 | `ai_place(name, x, y)` / `ai_place_opts(name, x, y, opts)` | `ai_place` (single from AI backpack, auto-walks) |
 | `ai_place_batch(entities)` | `ai_place` (up to 64 buildings from AI backpack) |
-| `ai_transfer(unit_number, opts)` | `ai_transfer` (`#{ put: #{ coal: 5 }, take_all: true }`) |
+| `ai_transfer(unit_number, opts)` | `ai_transfer` (`#{ put: #{ coal: 5 }, take_all: true }`, never steals fuel!) |
+| `ai_sweep(radius, opts)` | `ai_transfer` area sweep (`#{ take_all: true, items: [...], refuel: #{ item: "coal", min_fuel: 5, put_each: 10 } }`) |
+| `ai_pickup(x, y)` | `ai_pickup` (fair-play `F` key pickup from belts / ground) |
 | `ai_research(tech)` | `ai_research` (start legal researchable technology) |
 | `ai_place_ghosts(bp_str, x, y)` | `ai_place_ghosts` (ghosts only, zero instant build) |
 

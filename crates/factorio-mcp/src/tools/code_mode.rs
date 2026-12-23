@@ -19,31 +19,31 @@ use crate::error::{Error, Result};
 use crate::stream_feed::{self, StreamEvent, StreamPhase};
 use crate::tools::{FactorioService, ToolCategory, ToolOutput, ToolSpec};
 
-const MAX_SDK_CALLS: usize = 32;
-const MAX_SCRIPT_OPS: u64 = 50_000;
-const SCRIPT_TIMEOUT_SECS: u64 = 60;
+const MAX_SDK_CALLS: usize = 64;
+const MAX_SCRIPT_OPS: u64 = 200_000;
+const SCRIPT_TIMEOUT_SECS: u64 = 120;
 
 pub fn specs() -> Vec<ToolSpec> {
     vec![ToolSpec {
         name: "code_mode",
-        title: "Fair-Play Code Mode (SDK Script)",
+        title: "PREFERRED: Batch Multi-Step Fair-Play Script (Rhai SDK)",
         category: ToolCategory::Build,
-        description: "Run a sandboxed Rhai script (JS/Rust-like syntax) that calls the Factorio Fair-Play SDK \
-                      to combine scouting, math, loops, blueprint generation, Helmod planning, and \
-                      place_from_inventory in ONE turn (up to 32 SDK calls). Zero access to raw Lua/OS/cheats; \
-                      all calls obey fog-of-war, real inventory, build reach, and --read-only.\n\
+        description: "PREFERRED PRIMARY EXECUTION TOOL — ALWAYS use `code_mode` whenever a task needs 2 or more steps \
+                      (survey -> craft -> walk -> build -> sweep/refuel) instead of calling single-step tools one per LLM turn! \
+                      Runs a sandboxed Rhai script (up to 64 SDK calls, 120s timeout) obeying fog-of-war, real inventory, reach, and --read-only.\n\
                       Available SDK functions:\n\
                       - `snapshot()` (1-tick executive decision briefing), `find_build_site(opts)`, `craft_plan(item, count)`\n\
                       - `status()`, `players()`, `surfaces()`, `health()`, `health_area(x, y, r)`\n\
                       - `render_map(x, y, r)`, `find_entities(opts)`, `find_resources(opts)`, `inspect(unit_number)`\n\
                       - `production(opts)`, `power()`, `logistics()`, `recipe(name)`, `recipes(name_list)`\n\
                       - `place(name, x, y)`, `place_opts(name, x, y, opts)`, `place_batch(entities)` (inserter direction = PICKUP side!)\n\
-                      - AI Engineer Companion: `ai_spawn(opts)`, `ai_status()`, `ai_hud(text)` / `ai_hud(state, text)`, `ai_walk_to(x, y)`, `ai_walk_async(x, y)`, `ai_mine(x, y, count)`, `ai_mine_async(x, y, count)`, `ai_craft(recipe, count)`, `ai_craft_async(recipe, count)`, `ai_wait(timeout_secs)` / `ai_wait_for(until, timeout_secs)`, `ai_cancel()`, `ai_place(name, x, y)`, `ai_place_opts(name, x, y, opts)`, `ai_place_batch(entities)`, `ai_transfer(unit_number, opts)`, `ai_research(tech)`, `ai_place_ghosts(bp_str, x, y)`\n\
+                      - AI Engineer Companion: `ai_spawn(opts)`, `ai_status()`, `ai_hud(text)` / `ai_hud(state, text)`, `ai_walk_to(x, y)`, `ai_walk_async(x, y)`, `ai_mine(x, y, count)`, `ai_mine_async(x, y, count)`, `ai_craft(recipe, count)`, `ai_craft_async(recipe, count)`, `ai_wait(timeout_secs)` / `ai_wait_for(until, timeout_secs)`, `ai_cancel()`, `ai_place(name, x, y)`, `ai_place_opts(name, x, y, opts)`, `ai_place_batch(entities)`, `ai_transfer(unit_number, opts)`, `ai_sweep(radius, opts)` (harvest outputs & refuel row in 1 call!), `ai_pickup(x, y)` (hold F on belt/ground), `ai_research(tech)`, `ai_place_ghosts(bp_str, x, y)`\n\
                       - `blueprint_create(entities, label)`, `blueprint_bom(bp_string)`\n\
                       - `helmod_list()`, `helmod_get(model_id)`\n\
                       - `tool(tool_name, args_map)` / `tool(tool_name)` (invoke any registered fair-play MCP tool)\n\
-                      - `say(text)` (broadcast live narration to the GUI Livestream Stage), `log(val)`, `sleep_ms(ms)`\n\
-                      Note: Rhai object literals use `#{ key: value }`, e.g. `#{ name: \"transport-belt\", x: 2, y: 0, direction: \"east\" }`.",
+                      - `say(text)` (updates GUI Livestream Stage + AI overhead HUD), `log(val)`, `sleep_ms(ms)`\n\
+                      Copy-paste Rhai pattern (note map literals start with `#`): \
+                      `say(\"收板并扩建石炉\"); ai_sweep(24, #{ take_all: true, refuel: #{ item: \"coal\", min_fuel: 5, put_each: 10 } }); ai_craft_async(\"stone-furnace\", 2); let st = find_build_site(#{ mode: \"mining_drill\", resource: \"iron-ore\", count: 2 }); ai_walk_async(st.sites[0].x, st.sites[0].y); ai_wait(20); st`.",
         input_schema: json!({
             "type": "object",
             "required": ["script"],
@@ -506,6 +506,40 @@ pub async fn dispatch(svc: &FactorioService, name: &str, args: Map<String, Value
                 };
                 m.insert("unit_number".into(), json!(unit_number));
                 inv("ai_transfer", Value::Object(m))
+            });
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("ai_sweep", move |radius: f64, opts: RhaiMap| {
+                let mut m = match dyn_to_json(&Dynamic::from_map(opts)) {
+                    Value::Object(o) => o,
+                    _ => Map::new(),
+                };
+                m.insert("radius".into(), json!(radius));
+                inv("ai_transfer", Value::Object(m))
+            });
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("ai_sweep", move |radius: i64, opts: RhaiMap| {
+                let mut m = match dyn_to_json(&Dynamic::from_map(opts)) {
+                    Value::Object(o) => o,
+                    _ => Map::new(),
+                };
+                m.insert("radius".into(), json!(radius));
+                inv("ai_transfer", Value::Object(m))
+            });
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("ai_pickup", move |x: f64, y: f64| {
+                inv("ai_pickup", json!({ "x": x, "y": y }))
+            });
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("ai_pickup", move |x: i64, y: i64| {
+                inv("ai_pickup", json!({ "x": x, "y": y }))
             });
         }
         {

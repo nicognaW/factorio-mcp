@@ -12,7 +12,7 @@
 
 **English** · [简体中文](README.zh-CN.md)
 
-[Features](#highlights) · [Screenshots](#desktop-gui--livestream-stage) · [Quick Start](#quick-start) · [Tools (65)](#tool-reference-65-tools) · [Architecture](#architecture) · [Development](#development)
+[Features](#highlights) · [Screenshots](#desktop-gui--livestream-stage) · [Quick Start](#quick-start) · [Tools (67)](#tool-reference-67-tools) · [Architecture](#architecture) · [Development](#development)
 
 <br />
 
@@ -213,7 +213,7 @@ cp -r skills/factorio-autonomous-engineer ~/.claude/skills/
 
 ---
 
-## Tool Reference (65 Tools)
+## Tool Reference (67 Tools)
 
 Tools marked `✏️` perform fair-play writes (AI Engineer actions, player backpack placement, or Helmod sheets) and are omitted in `--read-only` (43 tools). Use `--offline` for 11 guaranteed zero-RCON achievement-safe tools (blueprints, local library, `lookup_locale`, offline `code_mode`).
 
@@ -225,7 +225,9 @@ Tools marked `✏️` perform fair-play writes (AI Engineer actions, player back
 | `✏️ ai_spawn` | Spawn (or dismiss) an independent real `character` entity in the same world (zero mods, empty backpack by default or fair item handover from player) |
 | `ai_status` | Read AI Engineer position, health, walking/mining/crafting state, live HUD, reach & real backpack inventory |
 | `ai_hud` | Update the AI Engineer's compact overhead status icon (thinking/script/working/idle) and short next-step caption |
+| `ai_camera` | Toggle smooth Remote View overnight broadcast camera tracking of the AI Engineer (also `/follow-ai` in-game chat command) |
 | `ai_wait` / `ai_cancel` | Wait for (`mode="all"\|"any"`) or cancel non-blocking background `walk` / `mine` / `craft` jobs |
+| `ai_pickup` | Fair-play `F`-key pickup from belts & ground into the AI Engineer's real backpack |
 | `factory_snapshot` | 1-tick executive decision briefing (AI + jobs + stalled machines with fuel/output + economy + research triggers + nearest ores/water) |
 | `find_build_site` | Fair-play geometric build solver (`area` / `offshore_pump` / `mining_drill` with `drop_position` / `check` dry-run) |
 | `craft_plan` | Recursive crafting BOM + real backpack deficit + topological prerequisite tech chain |

@@ -390,9 +390,74 @@ local function destroy_fx(rec)
   pcall(function() if rec.tag_obj and rec.tag_obj.valid then rec.tag_obj.destroy() end end)
   pcall(function() if rec.hud_obj and rec.hud_obj.valid then rec.hud_obj.destroy() end end)
   pcall(function() if rec.ring_obj and rec.ring_obj.valid then rec.ring_obj.destroy() end end)
+  pcall(function() if rec.place_fx_label and rec.place_fx_label.valid then rec.place_fx_label.destroy() end end)
   rec.tag_obj = nil
   rec.hud_obj = nil
   rec.ring_obj = nil
+  rec.place_fx_label = nil
+end
+
+-- Sleek placement visual: avoids overlapping green crosshairs & "belt belt belt" text spam
+-- when placing belts/pipes/walls/rails or rapid same-type rows!
+local LINEAR_LIGHT_FX = {
+  ["transport-belt"] = true, ["fast-transport-belt"] = true, ["express-transport-belt"] = true, ["turbo-transport-belt"] = true,
+  ["underground-belt"] = true, ["fast-underground-belt"] = true, ["express-underground-belt"] = true, ["turbo-underground-belt"] = true,
+  ["pipe"] = true, ["pipe-to-ground"] = true, ["stone-wall"] = true, ["gate"] = true,
+  ["small-electric-pole"] = true, ["medium-electric-pole"] = true, ["big-electric-pole"] = true,
+  ["straight-rail"] = true, ["curved-rail-a"] = true, ["curved-rail-b"] = true, ["half-diagonal-rail"] = true,
+}
+
+local function draw_place_fx(rec, surface, force, created, name)
+  if not rendering or not created or not created.valid then return end
+  local now = game.tick
+  local rapid_same = (rec.last_place_name == name) and ((now - (rec.last_place_tick or 0)) <= 180)
+  local is_linear = LINEAR_LIGHT_FX[name] == true
+  if rapid_same then
+    rec.last_place_count = (rec.last_place_count or 1) + 1
+  else
+    rec.last_place_name = name
+    rec.last_place_count = 1
+  end
+  rec.last_place_tick = now
+
+  if is_linear or rapid_same then
+    pcall(function()
+      local bb = created.bounding_box
+      local col = { r = 0.25 * 0.92, g = 0.95 * 0.92, b = 0.55 * 0.92, a = 0.92 }
+      local shadow = { r = 0, g = 0, b = 0, a = 0.72 }
+      rendering.draw_rectangle({
+        color = shadow, width = 3.6, filled = false,
+        left_top = bb.left_top, right_bottom = bb.right_bottom,
+        surface = surface, forces = { force }, time_to_live = 120,
+      })
+      rendering.draw_rectangle({
+        color = col, width = 2.0, filled = false,
+        left_top = bb.left_top, right_bottom = bb.right_bottom,
+        surface = surface, forces = { force }, time_to_live = 120,
+      })
+      -- Single clean rolling counter label (never stacks overlapping text along a belt row!)
+      if rec.place_fx_label and rec.place_fx_label.valid then
+        pcall(function() rec.place_fx_label.destroy() end)
+      end
+      local cnt = rec.last_place_count or 1
+      local txt = (cnt > 1)
+        and string.format("[%s] 铺设 %s ×%d", rec.name or "AI", name, cnt)
+        or string.format("[%s] 放置 %s", rec.name or "AI", name)
+      rec.place_fx_label = rendering.draw_text({
+        text = txt,
+        surface = surface,
+        target = { created.position.x, bb.left_top.y - 0.55 },
+        color = col,
+        scale = 0.98,
+        alignment = "center",
+        vertical_alignment = "bottom",
+        forces = { force },
+        time_to_live = 210,
+      })
+    end)
+  else
+    MCP.fx_entity(surface, force, created, "[" .. (rec.name or "AI") .. "] 放置: " .. name, { r = 0.25, g = 0.92, b = 0.55, a = 0.96 }, 300)
+  end
 end
 
 local function update_hud_render(rec, tick)
@@ -488,15 +553,40 @@ local function update_hud_render(rec, tick)
   local col = HUD_COLORS[eff_state] or HUD_COLORS.idle
   local pcol = { r = col.r * col.a, g = col.g * col.a, b = col.b * col.a, a = col.a }
 
+  -- Hot-upgrade existing spawned characters from older tag offsets so nametag & micro-HUD NEVER overlap!
+  if rec.tag_ver ~= 2 then
+    pcall(function() if rec.tag_obj and rec.tag_obj.valid then rec.tag_obj.destroy() end end)
+    pcall(function() if rec.hud_obj and rec.hud_obj.valid then rec.hud_obj.destroy() end end)
+    rec.tag_obj = nil
+    rec.hud_obj = nil
+    local base_col = rec.color or { r = 0.2, g = 0.88, b = 1.0, a = 0.95 }
+    local ta = base_col.a or 0.95
+    local tcol = { r = (base_col.r or 0.2) * ta, g = (base_col.g or 0.88) * ta, b = (base_col.b or 1.0) * ta, a = ta }
+    pcall(function()
+      rec.tag_obj = rendering.draw_text({
+        text = "[" .. (rec.name or "AI 工程师") .. "]",
+        surface = c.surface,
+        target = { entity = c, offset = { 0, -2.85 } },
+        color = tcol,
+        scale = 1.12,
+        alignment = "center",
+        vertical_alignment = "bottom",
+        forces = { c.force },
+      })
+    end)
+    rec.tag_ver = 2
+  end
+
   if not rec.hud_obj or not rec.hud_obj.valid then
     pcall(function()
       rec.hud_obj = rendering.draw_text({
         text = label,
         surface = c.surface,
-        target = { entity = c, offset = { 0, -1.82 } },
+        target = { entity = c, offset = { 0, -2.55 } },
         color = pcol,
-        scale = 0.88,
+        scale = 0.86,
         alignment = "center",
+        vertical_alignment = "top",
         use_rich_text = true,
         forces = { c.force },
       })
@@ -598,12 +688,14 @@ local function attach_fx(rec, col)
     rec.tag_obj = rendering.draw_text({
       text = "[" .. (rec.name or "AI 工程师") .. "]",
       surface = c.surface,
-      target = { entity = c, offset = { 0, -2.42 } },
+      target = { entity = c, offset = { 0, -2.85 } },
       color = pcol,
-      scale = 1.15,
+      scale = 1.12,
       alignment = "center",
+      vertical_alignment = "bottom",
       forces = { c.force },
     })
+    rec.tag_ver = 2
   end)
   update_hud_render(rec, game.tick)
 end
@@ -822,12 +914,33 @@ __factorio_mcp_tick_fn = function(ev)
       end
     end
 
+    -- Refresh compact overhead HUD + overnight broadcast camera tracking at 4 Hz
     if agents then
       for aid, rec in pairs(agents) do
         if rec and rec.entity and rec.entity.valid then
           rec.agent_id = aid
           sync_craft_completions(aid, rec.entity, true)
           update_hud_render(rec, ev.tick)
+        end
+      end
+    end
+    local cams = storage and storage.__factorio_mcp_camera
+    if cams and next(cams) then
+      for pidx, cam in pairs(cams) do
+        if cam and cam.active then
+          local pl = game.get_player(pidx)
+          local rec = agents and agents[cam.agent_id or "ai"]
+          local c = rec and rec.entity
+          if pl and pl.valid and pl.connected and c and c.valid then
+            pcall(function()
+              if pl.centered_on ~= c then
+                if pl.controller_type ~= defines.controllers.remote then
+                  pl.set_controller({ type = defines.controllers.remote, position = c.position, surface = c.surface })
+                end
+                pl.centered_on = c
+              end
+            end)
+          end
         end
       end
     end
@@ -848,6 +961,54 @@ ensure_tick_pilot = function()
       pcall(__factorio_mcp_tick_fn, ev)
     end
   end)
+  -- Register convenient in-game `/follow-ai [on|off|zoom]` command for overnight livestream camera tracking!
+  if commands and type(commands.add_command) == "function" then
+    pcall(function()
+      if not (commands.commands and commands.commands["follow-ai"]) then
+        commands.add_command(
+          "follow-ai",
+          "Toggle smooth camera tracking of the AI Engineer (/follow-ai [on|off|zoom])",
+          function(cmd)
+            local pl = cmd.player_index and game.get_player(cmd.player_index)
+            if not pl or not pl.valid then return end
+            storage.__factorio_mcp_camera = storage.__factorio_mcp_camera or {}
+            local cur = storage.__factorio_mcp_camera[pl.index]
+            local param = cmd.parameter and cmd.parameter:lower():gsub("^%s+", ""):gsub("%s+$", "") or ""
+            local enable
+            if param == "off" or param == "stop" or param == "0" then
+              enable = false
+            elseif param == "on" or param == "1" then
+              enable = true
+            else
+              enable = not (cur and cur.active)
+            end
+            local zoom_val = tonumber(param)
+            if zoom_val and zoom_val >= 0.2 and zoom_val <= 4.0 then enable = true end
+            local agents_tbl = storage.__factorio_mcp_agents or {}
+            local rec = agents_tbl["ai"]
+            if not rec then
+              for _, r in pairs(agents_tbl) do if r and r.entity and r.entity.valid then rec = r break end end
+            end
+            if enable and rec and rec.entity and rec.entity.valid then
+              storage.__factorio_mcp_camera[pl.index] = { active = true, agent_id = rec.agent_id or "ai" }
+              pcall(function()
+                if pl.controller_type ~= defines.controllers.remote then
+                  pl.set_controller({ type = defines.controllers.remote, position = rec.entity.position, surface = rec.entity.surface })
+                end
+                pl.centered_on = rec.entity
+                if zoom_val and zoom_val >= 0.2 and zoom_val <= 4.0 then pl.zoom = zoom_val end
+              end)
+              pl.print("[factorio-mcp] 镜头自动跟随已开启：锁定 AI 工程师（输入 /follow-ai off 解除）")
+            else
+              storage.__factorio_mcp_camera[pl.index] = { active = false }
+              pcall(function() pl.centered_on = nil end)
+              pl.print("[factorio-mcp] 镜头自动跟随已关闭")
+            end
+          end
+        )
+      end
+    end)
+  end
 end
 
 -- ==================== SPAWN / DISMISS ====================
@@ -981,6 +1142,50 @@ if action == "status" then
   local info = agent_info(rec)
   info.active = true
   return info
+end
+
+-- ==================== CAMERA FOLLOW (OVERNIGHT BROADCAST MODE) ====================
+if action == "camera" then
+  local rec = get_record()
+  ensure_tick_pilot()
+  local follow = args.follow ~= false
+  local zoom_val = tonumber(args.zoom)
+  storage.__factorio_mcp_camera = storage.__factorio_mcp_camera or {}
+  local targets = {}
+  local pl_arg = MCP.player(args, true)
+  if pl_arg and pl_arg.valid then
+    targets[#targets + 1] = pl_arg
+  else
+    for _, p in pairs(game.connected_players or {}) do
+      if p.valid then targets[#targets + 1] = p end
+    end
+  end
+  local updated = {}
+  for _, pl in ipairs(targets) do
+    if follow and rec and rec.entity and rec.entity.valid then
+      storage.__factorio_mcp_camera[pl.index] = { active = true, agent_id = agent_id }
+      pcall(function()
+        if pl.controller_type ~= defines.controllers.remote then
+          pl.set_controller({ type = defines.controllers.remote, position = rec.entity.position, surface = rec.entity.surface })
+        end
+        pl.centered_on = rec.entity
+        if zoom_val and zoom_val >= 0.2 and zoom_val <= 4.0 then pl.zoom = zoom_val end
+      end)
+      updated[#updated + 1] = { player = pl.name, following = true }
+    else
+      storage.__factorio_mcp_camera[pl.index] = { active = false }
+      pcall(function() pl.centered_on = nil end)
+      updated[#updated + 1] = { player = pl.name, following = false }
+    end
+  end
+  return {
+    ok = true,
+    follow = follow,
+    agent_id = agent_id,
+    agent_active = rec ~= nil,
+    players = MCP.arr(updated),
+    chat_command = "/follow-ai [on|off|zoom]",
+  }
 end
 
 -- ==================== HUD STATUS ====================
@@ -1759,7 +1964,7 @@ if action == "place" then
     hold_secs = 2.0,
   })
   if args._stream_fx then
-    MCP.fx_entity(surface, force, created, "[" .. (rec.name or "AI") .. "] 放置: " .. name, { r = 0.25, g = 0.92, b = 0.55, a = 0.96 }, 480)
+    draw_place_fx(rec, surface, force, created, name)
   end
   return {
     ok = true,
@@ -1778,23 +1983,415 @@ if action == "place" then
   }
 end
 
--- ==================== TRANSFER (PUT FUEL/ITEMS / TAKE OUTPUT) ====================
+-- 2.0 + 2.1 safe output/storage inventory helper:
+-- NEVER uses defines.inventory.chest (id=1) on furnaces/boilers/drills because defines.inventory.fuel == 1!
+local function safe_output_invs(target)
+  local out = {}
+  local seen = {}
+  local function add_inv(inv)
+    if inv and inv.valid and not seen[inv.index] then
+      seen[inv.index] = true
+      out[#out + 1] = inv
+    end
+  end
+  local ok_o, oi = pcall(function() return target.get_output_inventory() end)
+  if ok_o and oi and oi.valid then
+    add_inv(oi)
+  else
+    local t = target.type
+    if t == "container" or t == "logistic-container" then
+      local ok_c, ci = pcall(function() return target.get_inventory(defines.inventory.chest) end)
+      if ok_c then add_inv(ci) end
+    elseif t == "cargo-wagon" then
+      local ok_w, wi = pcall(function() return target.get_inventory(defines.inventory.cargo_wagon) end)
+      if ok_w then add_inv(wi) end
+    elseif t == "car" or t == "spider-vehicle" then
+      local ok_v, vi = pcall(function() return target.get_inventory(defines.inventory.car_trunk) end)
+      if ok_v then add_inv(vi) end
+    end
+  end
+  -- Only read burnt_result when entity genuinely has a burner (never touches fuel slot!)
+  if target.burner and defines.inventory.burnt_result then
+    local ok_b, bi = pcall(function() return target.get_inventory(defines.inventory.burnt_result) end)
+    if ok_b then add_inv(bi) end
+  end
+  return out
+end
+
+local function find_friendly_entity(s, force, pos, unit_number, x, y)
+  if unit_number then
+    local un = tonumber(unit_number)
+    -- Fast path within 64 tiles, then full-surface fallback so auto_walk reaches distant machines
+    local near = s.find_entities_filtered({ force = force, position = pos, radius = 64 })
+    for _, e in pairs(near) do
+      if e.valid and e.unit_number == un then return e end
+    end
+    local all = s.find_entities_filtered({ force = force })
+    for _, e in pairs(all) do
+      if e.valid and e.unit_number == un then return e end
+    end
+  elseif x ~= nil and y ~= nil then
+    local hits = s.find_entities_filtered({ force = force, position = { tonumber(x), tonumber(y) }, radius = 1.5 })
+    for _, e in pairs(hits) do
+      if e.valid and e.type ~= "character" then return e end
+    end
+  end
+  return nil
+end
+
+local function do_single_transfer(c, ainv, target, spec)
+  local put_done, take_done = {}, {}
+  local backpack_full = false
+
+  if type(spec.put) == "table" then
+    for iname, req_cnt in pairs(spec.put) do
+      local n = math.floor(tonumber(req_cnt) or 0)
+      if n > 0 then
+        local have = ainv.get_item_count(iname)
+        local try_n = math.min(have, n)
+        if try_n > 0 then
+          local ins = target.insert({ name = iname, count = try_n })
+          if ins > 0 then
+            ainv.remove({ name = iname, count = ins })
+            put_done[iname] = (put_done[iname] or 0) + ins
+          end
+        end
+      end
+    end
+  end
+
+  -- Optional refuel directive: top up burner fuel up to target level using real coal/fuel in AI backpack
+  if type(spec.refuel) == "table" and target.burner then
+    local fname = spec.refuel.item or "coal"
+    local min_f = math.max(1, math.floor(tonumber(spec.refuel.min_fuel) or 5))
+    local put_each = math.max(1, math.floor(tonumber(spec.refuel.put_each) or 10))
+    local cur_f = 0
+    pcall(function()
+      local finv = target.get_fuel_inventory()
+      if finv and finv.valid then
+        for _, it in pairs(finv.get_contents()) do cur_f = cur_f + (it.count or 0) end
+      end
+    end)
+    if cur_f < min_f then
+      local have = ainv.get_item_count(fname)
+      local try_n = math.min(have, put_each)
+      if try_n > 0 then
+        local ins = target.insert({ name = fname, count = try_n })
+        if ins > 0 then
+          ainv.remove({ name = fname, count = ins })
+          put_done[fname] = (put_done[fname] or 0) + ins
+        end
+      end
+    end
+  end
+
+  -- Optional restock directive: top up lab science packs / furnace ore / assembler inputs by entity name or type!
+  -- e.g. restock = { lab = { ["automation-science-pack"] = 10 }, ["stone-furnace"] = { ["iron-ore"] = 20 } }
+  if type(spec.restock) == "table" then
+    local rules = spec.restock[target.name] or spec.restock[target.type]
+    if type(rules) == "table" then
+      local in_inv = nil
+      pcall(function()
+        if target.type == "lab" and defines.inventory.lab_input then
+          in_inv = target.get_inventory(defines.inventory.lab_input)
+        elseif defines.inventory.crafter_input then
+          in_inv = target.get_inventory(defines.inventory.crafter_input)
+        elseif defines.inventory.furnace_source then
+          in_inv = target.get_inventory(defines.inventory.furnace_source)
+        end
+      end)
+      for iname, target_amt in pairs(rules) do
+        local want = math.max(1, math.floor(tonumber(target_amt) or 0))
+        local cur = 0
+        if in_inv and in_inv.valid then
+          pcall(function() cur = in_inv.get_item_count(iname) end)
+        end
+        local need = want - cur
+        if need > 0 then
+          local have = ainv.get_item_count(iname)
+          local try_n = math.min(have, need)
+          if try_n > 0 then
+            local ins = target.insert({ name = iname, count = try_n })
+            if ins > 0 then
+              ainv.remove({ name = iname, count = ins })
+              put_done[iname] = (put_done[iname] or 0) + ins
+            end
+          end
+        end
+      end
+    end
+  end
+
+  local out_invs = safe_output_invs(target)
+  local item_filter = nil
+  if type(spec.items) == "table" and #spec.items > 0 then
+    item_filter = {}
+    for _, nm in ipairs(spec.items) do item_filter[tostring(nm)] = true end
+  end
+
+  if spec.take_all == true or item_filter then
+    for _, tinv in ipairs(out_invs) do
+      for _, it in pairs(tinv.get_contents()) do
+        if not item_filter or item_filter[it.name] then
+          local q = it.quality or "normal"
+          local ins = ainv.insert({ name = it.name, count = it.count, quality = q })
+          if ins > 0 then
+            tinv.remove({ name = it.name, count = ins, quality = q })
+            take_done[it.name] = (take_done[it.name] or 0) + ins
+          end
+          if ins < it.count then backpack_full = true end
+        end
+      end
+    end
+  elseif type(spec.take) == "table" then
+    for iname, req_cnt in pairs(spec.take) do
+      local rem = math.floor(tonumber(req_cnt) or 0)
+      for _, tinv in ipairs(out_invs) do
+        if rem <= 0 then break end
+        for _, it in pairs(tinv.get_contents()) do
+          if rem <= 0 then break end
+          if it.name == iname then
+            local q = it.quality or "normal"
+            local take_n = math.min(it.count, rem)
+            local ins = ainv.insert({ name = iname, count = take_n, quality = q })
+            if ins > 0 then
+              tinv.remove({ name = iname, count = ins, quality = q })
+              take_done[iname] = (take_done[iname] or 0) + ins
+              rem = rem - ins
+            end
+            if ins < take_n then backpack_full = true end
+          end
+        end
+      end
+    end
+  end
+
+  local remaining = {}
+  for _, tinv in ipairs(out_invs) do
+    for _, it in pairs(tinv.get_contents()) do
+      remaining[it.name] = (remaining[it.name] or 0) + it.count
+    end
+  end
+  return put_done, take_done, remaining, backpack_full
+end
+
+-- ==================== TRANSFER (SINGLE / BATCH SWEEP / AUTO-REFUEL) ====================
+if action == "transfer_plan" then
+  local rec, c = require_agent()
+  local s = c.surface
+  local force = c.force
+  local radius = math.max(4, math.min(128, tonumber(args.radius) or 24))
+  local cx, cy = c.position.x, c.position.y
+  if args.position then
+    cx = tonumber(args.position.x or args.position[1]) or cx
+    cy = tonumber(args.position.y or args.position[2]) or cy
+  elseif args.x ~= nil and args.y ~= nil then
+    cx = tonumber(args.x) or cx
+    cy = tonumber(args.y) or cy
+  end
+
+  local want_types = args.types
+  if type(want_types) ~= "table" or #want_types == 0 then
+    want_types = { "furnace", "assembling-machine", "container", "logistic-container", "mining-drill", "boiler", "lab" }
+  end
+  local item_filter = nil
+  if type(args.items) == "table" and #args.items > 0 then
+    item_filter = {}
+    for _, nm in ipairs(args.items) do item_filter[tostring(nm)] = true end
+  end
+  local do_take = (args.take_all == true) or (item_filter ~= nil) or (type(args.take) == "table")
+  local refuel = type(args.refuel) == "table" and args.refuel or nil
+  local restock = type(args.restock) == "table" and args.restock or nil
+  local min_fuel = refuel and math.max(1, math.floor(tonumber(refuel.min_fuel) or 5)) or 0
+  local max_targets = math.max(1, math.min(32, math.floor(tonumber(args.limit) or 24)))
+
+  local ents = s.find_entities_filtered({
+    force = force,
+    type = want_types,
+    area = { { cx - radius, cy - radius }, { cx + radius, cy + radius } },
+  })
+  local cands = {}
+  for _, e in ipairs(ents) do
+    if e.valid and e.unit_number and MCP.is_charted(s, force, e.position.x, e.position.y) then
+      local has_out = false
+      if do_take then
+        for _, inv in ipairs(safe_output_invs(e)) do
+          for _, it in pairs(inv.get_contents()) do
+            if not item_filter or item_filter[it.name] then
+              has_out = true break
+            end
+          end
+          if has_out then break end
+        end
+      end
+      local needs_fuel = false
+      if refuel and e.burner then
+        local cur_f = 0
+        pcall(function()
+          local finv = e.get_fuel_inventory()
+          if finv and finv.valid then
+            for _, it in pairs(finv.get_contents()) do cur_f = cur_f + (it.count or 0) end
+          end
+        end)
+        if cur_f < min_fuel then needs_fuel = true end
+      end
+      local needs_restock = false
+      if restock then
+        local rules = restock[e.name] or restock[e.type]
+        if type(rules) == "table" then
+          local in_inv = nil
+          pcall(function()
+            if e.type == "lab" and defines.inventory.lab_input then
+              in_inv = e.get_inventory(defines.inventory.lab_input)
+            elseif defines.inventory.crafter_input then
+              in_inv = e.get_inventory(defines.inventory.crafter_input)
+            elseif defines.inventory.furnace_source then
+              in_inv = e.get_inventory(defines.inventory.furnace_source)
+            end
+          end)
+          for iname, target_amt in pairs(rules) do
+            local want = math.max(1, math.floor(tonumber(target_amt) or 0))
+            local cur = 0
+            if in_inv and in_inv.valid then pcall(function() cur = in_inv.get_item_count(iname) end) end
+            if cur < want then needs_restock = true break end
+          end
+        end
+      end
+      if has_out or needs_fuel or needs_restock then
+        cands[#cands + 1] = {
+          unit_number = e.unit_number,
+          name = e.name,
+          x = MCP.round(e.position.x, 2),
+          y = MCP.round(e.position.y, 2),
+          has_output = has_out,
+          needs_fuel = needs_fuel,
+          needs_restock = needs_restock,
+        }
+      end
+    end
+  end
+
+  -- Nearest-neighbor TSP route from AI Engineer's current position to minimize walking!
+  local ordered = {}
+  local cur_x, cur_y = c.position.x, c.position.y
+  local used = {}
+  while #ordered < math.min(#cands, max_targets) do
+    local best_i, best_d2 = nil, math.huge
+    for i = 1, #cands do
+      if not used[i] then
+        local d2 = (cands[i].x - cur_x)^2 + (cands[i].y - cur_y)^2
+        if d2 < best_d2 then best_d2 = d2; best_i = i end
+      end
+    end
+    if not best_i then break end
+    used[best_i] = true
+    ordered[#ordered + 1] = cands[best_i]
+    cur_x, cur_y = cands[best_i].x, cands[best_i].y
+  end
+  return { ok = true, count = #ordered, targets = MCP.arr(ordered), agent_position = MCP.P(c.position) }
+end
+
+if action == "transfer_batch" then
+  local rec, c = require_agent()
+  local s = c.surface
+  local ainv = c.get_main_inventory()
+  local rd = 10
+  pcall(function() rd = c.reach_distance end)
+  local list = args.targets
+  if type(list) ~= "table" or #list == 0 then MCP.err("transfer_batch requires targets array") end
+
+  local total_put, total_taken = {}, {}
+  local done_list, out_of_reach_list, missing_list = {}, {}, {}
+  local any_full = false
+
+  for _, spec in ipairs(list) do
+    local target = find_friendly_entity(s, c.force, c.position, spec.unit_number, spec.x, spec.y)
+    if not target then
+      missing_list[#missing_list + 1] = { unit_number = spec.unit_number, x = spec.x, y = spec.y }
+    else
+      local dist = math.sqrt((target.position.x - c.position.x)^2 + (target.position.y - c.position.y)^2)
+      if dist > rd + 1.5 then
+        out_of_reach_list[#out_of_reach_list + 1] = {
+          unit_number = target.unit_number,
+          name = target.name,
+          x = MCP.round(target.position.x, 2),
+          y = MCP.round(target.position.y, 2),
+          distance = MCP.round(dist, 2),
+          spec = spec,
+        }
+      else
+        local p_d, t_d, rem, full = do_single_transfer(c, ainv, target, spec)
+        if full then any_full = true end
+        for k, v in pairs(p_d) do total_put[k] = (total_put[k] or 0) + v end
+        for k, v in pairs(t_d) do total_taken[k] = (total_taken[k] or 0) + v end
+        done_list[#done_list + 1] = {
+          unit_number = target.unit_number,
+          name = target.name,
+          put = p_d,
+          taken = t_d,
+          remaining_in_target = rem,
+        }
+        if args._stream_fx and (next(p_d) or next(t_d)) then
+          MCP.fx_entity(s, c.force, target, "[" .. (rec.name or "AI") .. "] 扫排装卸", { r = 0.35, g = 0.9, b = 1.0, a = 0.92 }, 240)
+        end
+      end
+    end
+  end
+
+  ensure_tick_pilot()
+  if #done_list > 0 then
+    set_hud(rec, {
+      state = "working",
+      text = args.hud,
+      auto_text = string.format("扫排装卸 %d 台设备", #done_list),
+      icon = "item/iron-gear-wheel",
+      hold_secs = 2.0,
+    })
+  end
+  return {
+    ok = true,
+    processed = #done_list,
+    put = total_put,
+    taken = total_taken,
+    backpack_full = any_full,
+    results = MCP.arr(done_list),
+    out_of_reach = MCP.arr(out_of_reach_list),
+    not_found = (#missing_list > 0) and MCP.arr(missing_list) or nil,
+    agent_position = MCP.P(c.position),
+    active_jobs = active_jobs_snapshot(agent_id, c),
+    inventory = inv_snapshot(c),
+  }
+end
+
+if action == "pickup_step" then
+  -- Real fair-play 'F' key equivalent: character.picking_state = true picks items from belts & ground within pickup range
+  local rec, c = require_agent()
+  ensure_tick_pilot()
+  local before = inv_snapshot(c)
+  c.picking_state = args.enable ~= false
+  if args.enable ~= false then
+    set_hud(rec, {
+      state = "working",
+      text = args.hud,
+      auto_text = "拾取传送带/地面物资",
+      icon = "item/transport-belt",
+      hold_secs = 2.0,
+    })
+  else
+    set_hud(rec, { state = "thinking", clear_icon = true })
+  end
+  return {
+    ok = true,
+    picking = c.picking_state == true,
+    position = MCP.P(c.position),
+    inventory = before,
+  }
+end
+
 if action == "transfer" then
   local rec, c = require_agent()
   local s = c.surface
-  local target = nil
-  if args.unit_number then
-    local un = tonumber(args.unit_number)
-    local near = s.find_entities_filtered({ force = c.force, position = c.position, radius = 64 })
-    for _, e in pairs(near) do
-      if e.unit_number == un then target = e break end
-    end
-  elseif args.x ~= nil and args.y ~= nil then
-    local hits = s.find_entities_filtered({ force = c.force, position = { tonumber(args.x), tonumber(args.y) }, radius = 1.5 })
-    for _, e in pairs(hits) do
-      if e.valid and e ~= c then target = e break end
-    end
-  end
+  local target = find_friendly_entity(s, c.force, c.position, args.unit_number, args.x, args.y)
   if not target or not target.valid then
     return { ok = false, reason = "target_entity_not_found" }
   end
@@ -1805,7 +2402,7 @@ if action == "transfer" then
   pcall(function() rd = c.reach_distance end)
   local dx, dy = target.position.x - c.position.x, target.position.y - c.position.y
   local dist = math.sqrt(dx * dx + dy * dy)
-  if dist > rd + 2.0 then
+  if dist > rd + 1.5 then
     return {
       ok = false,
       reason = "out_of_reach",
@@ -1817,74 +2414,7 @@ if action == "transfer" then
   end
 
   local ainv = c.get_main_inventory()
-  local put_done, take_done = {}, {}
-
-  -- Put items from AI backpack into target entity
-  if type(args.put) == "table" then
-    for iname, req_cnt in pairs(args.put) do
-      local n = math.floor(tonumber(req_cnt) or 0)
-      if n > 0 then
-        local have = ainv.get_item_count(iname)
-        local try_n = math.min(have, n)
-        if try_n > 0 then
-          local ins = target.insert({ name = iname, count = try_n })
-          if ins > 0 then
-            ainv.remove({ name = iname, count = ins })
-            put_done[iname] = ins
-          end
-        end
-      end
-    end
-  end
-
-  -- Take output/chest items from target entity into AI backpack (Factorio 2.0 + 2.1 safe!)
-  -- In Factorio 2.1, furnace_result & assembling_machine_output were unified into crafter_output;
-  -- lookup by string key skips nil entries instead of aborting ipairs() at index 1.
-  local out_invs = {}
-  local seen_inv = {}
-  for _, key in ipairs({
-    "crafter_output",
-    "furnace_result",
-    "assembling_machine_output",
-    "chest",
-    "burnt_result",
-  }) do
-    local inv_id = defines.inventory[key]
-    if inv_id and not seen_inv[inv_id] then
-      seen_inv[inv_id] = true
-      local ok_i, inv = pcall(function() return target.get_inventory(inv_id) end)
-      if ok_i and inv and inv.valid then out_invs[#out_invs + 1] = inv end
-    end
-  end
-
-  if args.take_all == true then
-    for _, tinv in ipairs(out_invs) do
-      for _, it in pairs(tinv.get_contents()) do
-        local ins = ainv.insert({ name = it.name, count = it.count, quality = it.quality or "normal" })
-        if ins > 0 then
-          tinv.remove({ name = it.name, count = ins, quality = it.quality or "normal" })
-          take_done[it.name] = (take_done[it.name] or 0) + ins
-        end
-      end
-    end
-  elseif type(args.take) == "table" then
-    for iname, req_cnt in pairs(args.take) do
-      local rem = math.floor(tonumber(req_cnt) or 0)
-      for _, tinv in ipairs(out_invs) do
-        if rem <= 0 then break end
-        local have = tinv.get_item_count(iname)
-        local take_n = math.min(have, rem)
-        if take_n > 0 then
-          local ins = ainv.insert({ name = iname, count = take_n })
-          if ins > 0 then
-            tinv.remove({ name = iname, count = ins })
-            take_done[iname] = (take_done[iname] or 0) + ins
-            rem = rem - ins
-          end
-        end
-      end
-    end
-  end
+  local put_done, take_done, remaining, backpack_full = do_single_transfer(c, ainv, target, args)
 
   ensure_tick_pilot()
   set_hud(rec, {
@@ -1902,6 +2432,8 @@ if action == "transfer" then
     target = { name = target.name, unit_number = target.unit_number, position = MCP.P(target.position) },
     put = put_done,
     taken = take_done,
+    remaining_in_target = remaining,
+    backpack_full = backpack_full,
     agent_position = MCP.P(c.position),
     active_jobs = active_jobs_snapshot(agent_id, c),
     inventory = inv_snapshot(c),

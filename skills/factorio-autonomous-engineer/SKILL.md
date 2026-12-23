@@ -11,8 +11,11 @@ Use this skill whenever you are connected to `factorio-mcp` to diagnose a factor
 
 ## 1. Golden Rules (Read First)
 
-1. **NEVER write screenshot/pixel-analysis or OS keyboard/mouse scripts** (`/dev/uinput`, `xdotool`, `pyautogui`, `SendInput`, PIL pixel parsers). You already have full native structured perception (`render_map`, `find_resources`, `find_entities`, `factory_health_check`, `ai_status`) and fair-play physical character control (`ai_*` + `code_mode`).
-2. **Start every planning cycle with 1-shot decision tools (`factory_snapshot`, `find_build_site`, `craft_plan`)**:
+1. **MANDATORY — Script-First Execution (`code_mode`), NEVER Micro-Step One Tool Per Turn!**
+   - Any routine with **2 or more steps** (e.g., survey → craft → walk → place → fuel, or sweep → expand → research) **MUST** be executed inside **ONE `code_mode` Rhai script** (up to 32 SDK calls per turn) instead of pausing to think between every single walk/mine/craft/place!
+   - When running under `--strict-code-mode` (`FACTORIO_MCP_STRICT_CODE_MODE=1`), single-step physical tools are hidden completely and MUST be invoked inside `code_mode`.
+2. **NEVER write screenshot/pixel-analysis or OS keyboard/mouse scripts** (`/dev/uinput`, `xdotool`, `pyautogui`, `SendInput`, PIL pixel parsers). You already have full native structured perception (`factory_snapshot`, `find_build_site`, `craft_plan`, `render_map`, `find_resources`, `find_entities`, `ai_status`) and fair-play physical character control (`code_mode` + `ai_*`).
+3. **Start every planning cycle with 1-shot decision tools (`factory_snapshot`, `find_build_site`, `craft_plan`)**:
    - Call **`factory_snapshot()`** instead of 8 separate read calls — it returns AI status, active background jobs, craftable items, distance-sorted stalled machines (with exact `fuel_count` & `output_items`), 1m production/power, research + Factorio 2.1 `research_trigger`s, and nearest charted ores + water in **1 single tick**.
    - Call **`find_build_site`** (`mode="offshore_pump"`, `mode="mining_drill"`, `mode="area"`, or `mode="check"`) to get guaranteed-valid build coordinates & exact drill `drop_position` / `direct_furnace_position` on the first try — never guess coordinates blindly!
    - Call **`craft_plan(item, count)`** to compute the full recursive BOM, exact `missing_from_backpack` deficit, and topological prerequisite tech chain in one shot.
@@ -74,12 +77,14 @@ let status_now = status();
 > - Call `say("中文或英文解说")` before major actions so the Rune GUI Livestream Stage **and** the AI Engineer's overhead HUD narrate your plan to viewers in real time.
 > - Use `ai_hud(state="thinking", text="下一步计划...")` (or the optional `hud: "去挖煤建石炉"` parameter on `ai_walk_to` / `ai_mine` / `ai_craft` / `ai_place` / `ai_transfer` / `code_mode`) to keep a crisp ~10-char next-step caption above the AI Engineer's head alongside its live status icon (思考 / 脚本 / 行动 / 待机).
 
-### Phase 1 — Self-Fueling Burner Loop (Coal + Iron + Stone)
+### Phase 1 — Self-Fueling, Low-Maintenance Automation First (Coal + Iron + Stone)
+
+> **Low-Maintenance Rule**: NEVER trap yourself in long manual patrol/refuel loops! Transition to self-feeding coal drills and coal+ore belts as early as possible so machines run continuously with minimal babysitting.
 
 1. Walk to the nearest **coal** patch and **stone** patch (`ai_mine` auto-walks into reach).
-2. Place 2 `burner-mining-drill`s facing each other on coal (a self-fueling coal loop!) and feed 1 coal into one drill via `ai_transfer(unit_number, #{ put: #{ coal: 2 } })`.
-3. Place `burner-mining-drill` → `stone-furnace` directly face-to-face on **iron-ore** and **copper-ore**, then fuel both with `ai_transfer`!
-4. Whenever `factory_health_check` shows `no_fuel`, refuel those `unit_number`s with `ai_transfer` instead of idling.
+2. Place 2 `burner-mining-drill`s facing each other on coal (a **zero-maintenance self-fueling coal loop**!) and feed 1 coal into one drill via `ai_transfer(unit_number, #{ put: #{ coal: 2 } })`. When expanding to a coal belt, use `burner-inserter`s to self-feed the coal drills and boilers directly from the coal belt.
+3. Place `burner-mining-drill` → `stone-furnace` directly face-to-face on **iron-ore** and **copper-ore**, and as soon as you have ~40 iron plates, transition to a **coal + ore mixed belt** feeding a smelter row with inserters instead of hand-carrying ore!
+4. Whenever `factory_health_check` or `factory_snapshot` shows `no_fuel`, `missing_science_packs`, or full furnace outputs, use **area sweep** in ONE call instead of 10 individual calls: `ai_transfer(radius=24, take_all=true, refuel={"item": "coal", "min_fuel": 5, "put_each": 10}, restock={"lab": {"automation-science-pack": 10}})` (or `ai_sweep(24, #{ take_all: true, refuel: #{ item: "coal", min_fuel: 5, put_each: 10 }, restock: #{ lab: #{ "automation-science-pack": 10 } } })` in `code_mode`). It strictly uses `get_output_inventory()` (never steals coal fuel from furnaces!) and walks along a nearest-neighbor route covering all in-reach machines per stop. Use `ai_pickup(x, y)` to hold `F` and scoop items off belts or ground.
 
 ```rhai
 // Example: mine stone, hand-craft a stone furnace, place it, and load coal + iron ore

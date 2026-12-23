@@ -66,7 +66,39 @@ if mode == "check" then
       local can_s = surface.can_place_entity({ name = name, position = { x, y }, direction = dir, force = force, build_check_type = defines.build_check_type.script })
       if can_m and can_s then
         ok_count = ok_count + 1
-        results[#results + 1] = { index = idx - 1, ok = true, name = name, position = { x = x, y = y }, direction = MCP.dir(dir) }
+        local entry = { index = idx - 1, ok = true, name = name, position = { x = x, y = y }, direction = MCP.dir(dir) }
+        -- For mining drills, also verify actual charted ore coverage under the drill's mining radius!
+        if proto.type == "mining-drill" then
+          local mrad = 0.99
+          pcall(function()
+            local r = proto.get_mining_drill_radius()
+            if type(r) == "number" and r > 0 then mrad = r end
+          end)
+          local ores = surface.find_entities_filtered({
+            area = { { x - mrad, y - mrad }, { x + mrad, y + mrad } },
+            type = "resource",
+          })
+          local by_ore = {}
+          local ore_types = 0
+          local total_tiles = 0
+          for _, oe in ipairs(ores) do
+            if not fair or MCP.is_charted(surface, force, oe.position.x, oe.position.y) then
+              if not by_ore[oe.name] then ore_types = ore_types + 1 end
+              by_ore[oe.name] = (by_ore[oe.name] or 0) + 1
+              total_tiles = total_tiles + 1
+            end
+          end
+          entry.has_ore = total_tiles > 0
+          entry.covered_tiles = total_tiles
+          entry.covered_resources = by_ore
+          entry.is_mixed_ore = ore_types > 1
+          if total_tiles == 0 then
+            entry.warning = "no_resource_under_drill"
+          elseif ore_types > 1 then
+            entry.warning = "mixed_ore_under_drill"
+          end
+        end
+        results[#results + 1] = entry
       else
         local blocked_by = {}
         pcall(function()

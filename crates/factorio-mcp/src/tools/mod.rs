@@ -10,7 +10,7 @@ pub mod mods_control;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -28,12 +28,24 @@ use crate::stream_feed::{self, StreamEvent};
 
 pub const INSTRUCTIONS: &str = "\
 Factorio MCP server (Zero-Cheat / Fair-Play edition).
-Reads your explored (charted) live game (map, entities, resources, production,
-power, research, trains, logistics, alerts, circuit signals, prototypes), works
-with blueprints (decode/encode/create/transform offline, validate prototypes in
-memory, compare BOM against logistic storage, capture explored map areas, read
-the in-game blueprint library, manage a local file library) and plans production
-lines in Helmod (plus read-only inspection of other mods).
+
+MANDATORY EXECUTION POLICY — BATCH WITH `code_mode`, DO NOT MICRO-STEP:
+- NEVER execute routine multi-step sequences (survey -> walk -> mine -> craft -> place -> refuel)
+  as 5-10 separate LLM turns! Whenever a task takes 2 or more steps, write ONE `code_mode`
+  Rhai script (up to 32 SDK calls per turn) that runs the entire routine end-to-end:
+    let s = snapshot();
+    say(\"扫排收铁板并扩建石炉...\");
+    ai_sweep(24, #{ take_all: true, refuel: #{ item: \"coal\", min_fuel: 5, put_each: 10 } });
+    ai_craft_async(\"stone-furnace\", 2);
+    let site = find_build_site(#{ mode: \"mining_drill\", resource: \"iron-ore\", count: 2 });
+    ai_walk_async(site.sites[0].x, site.sites[0].y);
+    ai_wait(20);
+    ai_place_batch([#{ name: \"stone-furnace\", x: site.sites[0].direct_furnace_position.x, y: site.sites[0].direct_furnace_position.y }]);
+- Start every planning cycle with `factory_snapshot` (1-tick executive briefing replacing 8-10
+  separate reads), `find_build_site` (exact valid area / offshore-pump / mining-drill +
+  drop_position coordinates), and `craft_plan` (recursive BOM + real backpack deficit + tech chain).
+- Multitask like a real human engineer: fire `ai_craft_async` + `ai_walk_async` (or `wait=false`)
+  so the AI Engineer walks and hand-crafts simultaneously while you plan, then sync with `ai_wait`.
 
 Strict Zero-Cheat Rules:
 - Fog-of-war is strictly enforced: unexplored chunks and out-of-vision mobile
@@ -45,27 +57,16 @@ Strict Zero-Cheat Rules:
   and unlocked recipes.
 - Autonomous Fair-Play AI Engineer Companion (`ai_spawn`, `ai_status`, `ai_hud`,
   `ai_walk_to`, `ai_mine`, `ai_craft`, `ai_wait`, `ai_cancel`, `ai_place`,
-  `ai_transfer`, `ai_research`, `ai_place_ghosts`): spawns an independent real
-  `character` entity in the same world so the human player can purely spectate
-  while the AI Engineer plays from crash-site to rocket launch using real
-  walking, mining, crafting, inventory, research queueing, and ghost blueprints
-  (zero teleporting, zero free items).
-- 1-Shot Decision Intelligence: prefer `factory_snapshot` (1-tick executive
-  briefing replacing 8-10 separate read calls), `find_build_site` (exact valid
-  area / offshore-pump shoreline / mining-drill + drop_position coordinates),
-  and `craft_plan` (recursive BOM + real backpack deficit + prerequisite tech
-  chain).
-- True Fair-Play Multitasking: pass `wait=false` on `ai_craft`, `ai_walk_to`,
-  and `ai_mine` to walk & hand-craft simultaneously while running
-  `factory_snapshot`, `find_build_site`, `blueprint_create`, `helmod_*`, or
-  `ai_research` in parallel, then synchronize with `ai_wait`.
+  `ai_transfer`, `ai_pickup`, `ai_research`, `ai_place_ghosts`): spawns an
+  independent real `character` entity in the same world so the human player can
+  purely spectate while the AI Engineer plays from crash-site to rocket launch
+  using real walking, mining, crafting, inventory, research queueing, and ghost
+  blueprints (zero teleporting, zero free items).
 - DO NOT write external pixel-analysis/screenshot-scraping scripts or OS
   keyboard/mouse automation scripts — you already have full native structured
   perception (`factory_snapshot`, `find_build_site`, `craft_plan`, `render_map`,
   `find_resources`, `find_entities`, `ai_status`) and fair-play action control
-  (`ai_*` + `code_mode`).
-- Use `code_mode` to orchestrate multi-step scouting, math, planning, and
-  `place_from_inventory` / `ai_*` actions in a single sandboxed SDK script turn.
+  (`code_mode` + `ai_*`).
 - Read MCP resource `factorio://guide/autonomous-engineer` (and
   `factorio://guide/code-mode-sdk`) or invoke prompt `autonomous_playthrough`
   before starting an autonomous session.
@@ -182,6 +183,8 @@ pub struct FactorioService {
     static_cache: Arc<RwLock<HashMap<String, (Instant, Value)>>>,
     pub ai_agent_active: Arc<AtomicBool>,
     pub default_agent_id: String,
+    pub strict_code_mode: bool,
+    standalone_action_streak: Arc<AtomicUsize>,
     specs: Vec<ToolSpec>,
 }
 
@@ -208,11 +211,12 @@ impl FactorioService {
         let script_output = script_output.unwrap_or_else(crate::config::default_script_output);
         let (events, _) = broadcast::channel(256);
         let (stream_events, _) = broadcast::channel(256);
-        let mut specs = Vec::with_capacity(60);
+        let mut specs = Vec::with_capacity(68);
+        // Place `code_mode` FIRST so LLM clients naturally prioritize batched scripting over micro-stepping!
+        specs.extend(code_mode::specs());
         specs.extend(map::specs());
         specs.extend(agent::specs());
         specs.extend(build::specs());
-        specs.extend(code_mode::specs());
         specs.extend(blueprint::specs());
         specs.extend(mods_control::specs());
         specs.extend(helmod::specs());
@@ -236,6 +240,8 @@ impl FactorioService {
             static_cache: Arc::new(RwLock::new(HashMap::new())),
             ai_agent_active: Arc::new(AtomicBool::new(false)),
             default_agent_id: "ai".to_owned(),
+            strict_code_mode: false,
+            standalone_action_streak: Arc::new(AtomicUsize::new(0)),
             specs,
         }
     }
@@ -263,6 +269,11 @@ impl FactorioService {
         self
     }
 
+    pub fn with_strict_code_mode(mut self, strict: bool) -> Self {
+        self.strict_code_mode = strict;
+        self
+    }
+
     pub fn clone_for_script(&self) -> Self {
         Self {
             host: self.host.clone(),
@@ -284,6 +295,8 @@ impl FactorioService {
             static_cache: self.static_cache.clone(),
             ai_agent_active: self.ai_agent_active.clone(),
             default_agent_id: self.default_agent_id.clone(),
+            strict_code_mode: self.strict_code_mode,
+            standalone_action_streak: self.standalone_action_streak.clone(),
             specs: self.specs.clone(),
         }
     }
@@ -372,11 +385,25 @@ impl FactorioService {
         });
     }
 
+    pub fn is_single_step_action_tool(name: &str) -> bool {
+        matches!(
+            name,
+            "ai_walk_to"
+                | "ai_mine"
+                | "ai_craft"
+                | "ai_place"
+                | "ai_transfer"
+                | "ai_pickup"
+                | "place_from_inventory"
+        )
+    }
+
     pub fn visible_tools(&self) -> Vec<&ToolSpec> {
         self.specs
             .iter()
             .filter(|s| !(s.write && self.read_only))
             .filter(|s| !self.offline || Self::is_offline_safe(s.name))
+            .filter(|s| !self.strict_code_mode || !Self::is_single_step_action_tool(s.name))
             .collect()
     }
 
@@ -512,6 +539,11 @@ impl FactorioService {
                 "tool '{name}' is disabled in --offline achievement-safe mode (0 RCON / 0 /sc)"
             )));
         }
+        if self.strict_code_mode && source != "code-mode" && Self::is_single_step_action_tool(name) {
+            return Err(Error::Tool(format!(
+                "tool '{name}' is hidden in --strict-code-mode: batch physical actions inside a `code_mode` Rhai script (e.g. ai_walk_async, ai_craft_async, ai_mine, ai_place_batch, ai_sweep, ai_pickup, ai_wait) instead of stepping one tool per turn."
+            )));
+        }
         let map = match args {
             Value::Object(m) => m,
             Value::Null => Map::new(),
@@ -562,6 +594,7 @@ impl FactorioService {
                     | "craft_plan"
                     | "ai_status"
                     | "ai_hud"
+                    | "ai_camera"
                     | "ai_wait"
                     | "ai_cancel"
                     | "lookup_locale"
@@ -575,7 +608,7 @@ impl FactorioService {
             }
         }
         let t0 = Instant::now();
-        let res = match spec.category {
+        let mut res = match spec.category {
             ToolCategory::Meta | ToolCategory::Map => map::dispatch(self, name, map.clone()).await,
             ToolCategory::Agent => agent::dispatch(self, name, map.clone()).await,
             ToolCategory::Build => {
@@ -642,6 +675,25 @@ impl FactorioService {
             }
             Err(e) => {
                 self.emit_log(source, name, ms, false, e.to_string());
+            }
+        }
+        // Smart batch nudger: when an external LLM chains >=2 standalone single-step physical actions
+        // without using `code_mode`, attach a compact `_batch_hint` nudging it to script the workflow!
+        if source != "code-mode" && source != "gui-probe" && source != "cli" {
+            if name == "code_mode" {
+                self.standalone_action_streak.store(0, Ordering::Relaxed);
+            } else if Self::is_single_step_action_tool(name) {
+                let streak = self.standalone_action_streak.fetch_add(1, Ordering::Relaxed) + 1;
+                if streak >= 2
+                    && let Ok(ToolOutput::Json(Value::Object(ref mut obj))) = res
+                {
+                    obj.insert(
+                        "_batch_hint".into(),
+                        json!(format!(
+                            "You called {streak} single-step action tools in a row. Stop stepping 1 action per turn — combine survey, walk/craft multitasking, building, and sweeping into ONE `code_mode` Rhai script!"
+                        )),
+                    );
+                }
             }
         }
         res

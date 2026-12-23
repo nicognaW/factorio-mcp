@@ -413,6 +413,10 @@ fn narrate_start(tool: &str, args: &Map<String, Value>) -> (&'static str, String
                 ("AI 状态", format!("AI 工程师头顶状态：{txt}"))
             }
         }
+        "ai_camera" => {
+            let follow = args.get("follow").and_then(Value::as_bool).unwrap_or(true);
+            ("直播导播", if follow { "已开启远程镜头自动跟随 AI 工程师（聊天框输入 /follow-ai off 可解除）".into() } else { "已关闭镜头自动跟随，恢复自由视角".into() })
+        }
         "ai_walk_to" => ("AI 行走", format!("AI 工程师正在双腿步行前往 {}（真实走路，零瞬移）...", pos_label(args))),
         "ai_mine" => ("AI 采集", format!("AI 工程师正在前往 {} 挥镐采集资源...", pos_label(args))),
         "ai_craft" => {
@@ -424,7 +428,14 @@ fn narrate_start(tool: &str, args: &Map<String, Value>) -> (&'static str, String
             let cnt = args.get("entities").and_then(Value::as_array).map_or(1, Vec::len);
             ("AI 建造", format!("AI 工程师正在从自己背包取出并放置 {cnt} 个建筑..."))
         }
-        "ai_transfer" => ("AI 装卸", "AI 工程师正在向设备装填燃料/原料或取出成品...".into()),
+        "ai_transfer" => {
+            if args.get("radius").is_some() || args.get("targets").is_some() {
+                ("AI 扫排装卸", "AI 工程师正在顺路批量收取成品并补给沿途缺煤设备...".into())
+            } else {
+                ("AI 装卸", "AI 工程师正在向设备装填燃料/原料或取出产物...".into())
+            }
+        }
+        "ai_pickup" => ("AI 拾取", format!("AI 工程师正在 {} 按 F 拾取传送带/地面物资...", pos_label(args))),
         "ai_research" => {
             let tech = args.get("technology").and_then(Value::as_str).unwrap_or("科技");
             ("AI 科研", format!("AI 工程师正在排队研发科技：{tech}（消耗实验室真实科技包）..."))

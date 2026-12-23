@@ -88,10 +88,31 @@ pub fn specs() -> Vec<ToolSpec> {
             example_args: r#"{"state": "thinking", "text": "规划初始烧铁产线"}"#,
         },
         ToolSpec {
+            name: "ai_camera",
+            title: "Spectator camera follow AI Engineer",
+            category: ToolCategory::Agent,
+            description: "Toggle smooth overnight-livestream camera tracking of the AI Engineer for connected spectating players \
+                          using Factorio's native Remote View (`player.centered_on = character`, pure camera — never moves the human player!). \
+                          Viewers/streamers can also toggle directly in Factorio chat with `/follow-ai` or `/follow-ai off`.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "follow": { "type": "boolean", "default": true, "description": "true to lock Remote View camera onto AI Engineer, false to release." },
+                    "zoom": { "type": "number", "description": "Optional camera zoom level (0.2..4.0)." },
+                    "player": { "description": "Optional player name/index (defaults to all connected players)." },
+                    "agent_id": { "type": "string" }
+                }
+            }),
+            write: true,
+            read_only_hint: false,
+            destructive_hint: false,
+            example_args: r#"{"follow": true}"#,
+        },
+        ToolSpec {
             name: "ai_walk_to",
             title: "Walk AI Engineer to coordinates",
             category: ToolCategory::Agent,
-            description: "Physically walk the AI Engineer to (x, y) using Factorio's native C++ pathfinder (`surface.request_path`) \
+            description: "[Prefer `code_mode` when chaining 2+ steps!] Physically walk the AI Engineer to (x, y) using Factorio's native C++ pathfinder (`surface.request_path`) \
                           plus real `walking_state` physics (zero teleporting; routes smoothly around lakes, cliffs, forests & buildings). \
                           Displays the planned route continuously until arrival.",
             input_schema: json!({
@@ -116,7 +137,7 @@ pub fn specs() -> Vec<ToolSpec> {
             name: "ai_mine",
             title: "AI Engineer hand-mine ore / tree / entity",
             category: ToolCategory::Agent,
-            description: "Have the AI Engineer physically mine an ore tile, tree, rock, or own building into its backpack \
+            description: "[Prefer `code_mode` when chaining mine->craft->place!] Have the AI Engineer physically mine an ore tile, tree, rock, or own building into its backpack \
                           using real `mining_state` (real pickaxe animation & harvest time). If `auto_walk=true` (default), \
                           automatically walks into reach first.",
             input_schema: json!({
@@ -143,7 +164,7 @@ pub fn specs() -> Vec<ToolSpec> {
             name: "ai_craft",
             title: "AI Engineer hand-craft recipe",
             category: ToolCategory::Agent,
-            description: "Hand-craft items in the AI Engineer's real crafting queue using real ingredients from its backpack \
+            description: "[Prefer `code_mode` with `ai_craft_async` + `ai_walk_async` for multi-step routines!] Hand-craft items in the AI Engineer's real crafting queue using real ingredients from its backpack \
                           (unlocked recipes only). Set `wait=true` (default) to wait until crafting finishes.",
             input_schema: json!({
                 "type": "object",
@@ -166,7 +187,7 @@ pub fn specs() -> Vec<ToolSpec> {
             name: "ai_place",
             title: "AI Engineer place buildings from backpack",
             category: ToolCategory::Agent,
-            description: "Place 1–64 buildings directly from the AI Engineer's real backpack within its real build_distance. \
+            description: "[Prefer `code_mode` (`ai_place_batch` + `ai_sweep`) for multi-step build routines!] Place 1–64 buildings directly from the AI Engineer's real backpack within its real build_distance. \
                           If `auto_walk=true` (default), the AI Engineer physically walks into reach before placing far buildings. \
                           IMPORTANT — Inserter direction points toward the PICKUP side (opposite of item flow: pick West -> drop East = 'west'/12).",
             input_schema: json!({
@@ -208,20 +229,42 @@ pub fn specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "ai_transfer",
-            title: "AI Engineer load/unload entity items",
+            title: "AI Engineer load/unload/sweep entity items",
             category: ToolCategory::Agent,
-            description: "Transfer real items between the AI Engineer's backpack and a friendly machine/furnace/chest \
-                          (put coal/ore/ingredients in, or take plates/outputs out) within real reach_distance. \
-                          Automatically walks into reach when `auto_walk=true` (default).",
+            description: "Transfer real items between the AI Engineer's backpack and friendly machines/furnaces/chests \
+                          within real reach_distance (strictly uses `get_output_inventory()`, NEVER steals fuel from furnaces!). \
+                          Supports 3 fair-play modes:\n\
+                          1. Single target (`unit_number` or `x, y`): put fuel/ingredients and/or take outputs.\n\
+                          2. Batch sweep (`targets: [...]`, up to 32): sweep multiple machines with minimal walking (covers all machines within 10-tile reach per stop!).\n\
+                          3. Area harvest & auto-refuel (`radius`: 4..128 + `take_all`/`items` and/or `refuel: {item, min_fuel, put_each}`): equivalent to holding Ctrl+Click down a smelter row — collects finished plates AND tops up hungry burners along a nearest-neighbor route in ONE call!",
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "unit_number": { "type": "integer", "description": "Target machine/chest unit_number." },
-                    "x": { "type": "number", "description": "Or target entity world X coordinate." },
-                    "y": { "type": "number", "description": "Or target entity world Y coordinate." },
+                    "unit_number": { "type": "integer", "description": "Single target machine/chest unit_number (full-surface lookup)." },
+                    "x": { "type": "number", "description": "Single target X or area sweep center X." },
+                    "y": { "type": "number", "description": "Single target Y or area sweep center Y." },
+                    "position": { "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" } }, "description": "Optional area sweep center." },
+                    "radius": { "type": "number", "description": "Area sweep radius (4..128) to auto-harvest outputs and/or refuel hungry burners along a nearest-neighbor route." },
+                    "types": { "type": "array", "items": { "type": "string" }, "description": "Optional entity type filter for area sweep (e.g. ['furnace', 'container'])." },
+                    "items": { "type": "array", "items": { "type": "string" }, "description": "Optional item whitelist to collect in area/single mode (e.g. ['iron-plate', 'copper-plate'])." },
+                    "targets": { "type": "array", "maxItems": 32, "items": { "type": "object" }, "description": "Batch list of {unit_number?, x?, y?, put?, take?, take_all?, items?, refuel?}." },
                     "put": { "type": "object", "description": "Items to insert from AI backpack into entity, e.g. {\"coal\": 10, \"iron-ore\": 20}." },
                     "take": { "type": "object", "description": "Specific items to take from entity output/chest into AI backpack." },
-                    "take_all": { "type": "boolean", "default": false, "description": "Take all output/chest items from entity." },
+                    "take_all": { "type": "boolean", "default": false, "description": "Take all output/chest items (never steals fuel or modules!)." },
+                    "refuel": {
+                        "type": "object",
+                        "description": "Optional auto-refuel config for burners: {\"item\": \"coal\", \"min_fuel\": 5, \"put_each\": 10}.",
+                        "properties": {
+                            "item": { "type": "string", "default": "coal" },
+                            "min_fuel": { "type": "integer", "default": 5 },
+                            "put_each": { "type": "integer", "default": 10 }
+                        }
+                    },
+                    "restock": {
+                        "type": "object",
+                        "description": "Optional auto-restock config keyed by entity name or type, e.g. {\"lab\": {\"automation-science-pack\": 10}, \"stone-furnace\": {\"iron-ore\": 20}}."
+                    },
+                    "limit": { "type": "integer", "default": 24, "description": "Max entities in area sweep (1..32)." },
                     "auto_walk": { "type": "boolean", "default": true },
                     "hud": { "type": "string", "description": "Optional short overhead HUD caption." },
                     "agent_id": { "type": "string", "default": "ai" }
@@ -230,7 +273,30 @@ pub fn specs() -> Vec<ToolSpec> {
             write: true,
             read_only_hint: false,
             destructive_hint: false,
-            example_args: r#"{"unit_number": 100, "put": {"coal": 5}, "take_all": true}"#,
+            example_args: r#"{"radius": 24, "take_all": true, "refuel": {"item": "coal", "min_fuel": 5, "put_each": 10}}"#,
+        },
+        ToolSpec {
+            name: "ai_pickup",
+            title: "AI Engineer pick up items from belts / ground (F key)",
+            category: ToolCategory::Agent,
+            description: "Fair-play equivalent of holding the F key: physically walks to (x, y) if provided and holds \
+                          `character.picking_state = true` for `duration_secs` (0.2..4.0s) to scoop items off nearby \
+                          transport belts or ground into the AI Engineer's real backpack.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "x": { "type": "number", "description": "Optional belt/ground target X." },
+                    "y": { "type": "number", "description": "Optional belt/ground target Y." },
+                    "duration_secs": { "type": "number", "default": 0.8, "description": "How long to hold F (0.2..4.0s)." },
+                    "auto_walk": { "type": "boolean", "default": true },
+                    "hud": { "type": "string", "description": "Optional short overhead HUD caption." },
+                    "agent_id": { "type": "string" }
+                }
+            }),
+            write: true,
+            read_only_hint: false,
+            destructive_hint: false,
+            example_args: r#"{"x": 10, "y": 4, "duration_secs": 0.8}"#,
         },
         ToolSpec {
             name: "ai_research",
@@ -609,6 +675,11 @@ pub async fn dispatch(
             }
             res
         }
+        "ai_camera" => {
+            args.insert("action".into(), json!("camera"));
+            args.insert("agent_id".into(), json!(agent_id));
+            svc.snip("ai_agent", args, None).await?
+        }
         "ai_walk_to" => {
             let tx = args
                 .get("x")
@@ -940,20 +1011,217 @@ pub async fn dispatch(
         }
         "ai_transfer" => {
             let auto_walk = bool_or(&args, "auto_walk", true);
-            args.insert("action".into(), json!("transfer"));
-            args.insert("agent_id".into(), json!(agent_id.clone()));
-            let mut res = svc.snip("ai_agent", args.clone(), None).await?;
-            if res.get("reason").and_then(Value::as_str) == Some("out_of_reach") && auto_walk {
-                if let (Some(tx), Some(ty)) = (
-                    res.pointer("/target_position/x").and_then(Value::as_f64),
-                    res.pointer("/target_position/y").and_then(Value::as_f64),
-                ) {
-                    let hud_note = str_opt(&args, "hud").map(ToOwned::to_owned);
-                    let _ = walk_loop(svc, &agent_id, tx, ty, 3.5, 18.0, hud_note.as_deref()).await?;
-                    res = svc.snip("ai_agent", args, None).await?;
+            let hud_note = str_opt(&args, "hud").map(ToOwned::to_owned);
+            svc.ai_agent_active.store(true, Ordering::Relaxed);
+
+            let has_targets = args
+                .get("targets")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty());
+            let has_radius = args.get("radius").and_then(Value::as_f64).is_some();
+
+            if has_targets || has_radius {
+                // Batch / Area sweep mode (equivalent to holding Ctrl+Click down a smelter row!)
+                let mut pending: Vec<Value> = if has_targets {
+                    args.get("targets")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .take(32)
+                        .collect()
+                } else {
+                    let mut plan_args = args.clone();
+                    plan_args.insert("action".into(), json!("transfer_plan"));
+                    plan_args.insert("agent_id".into(), json!(agent_id.clone()));
+                    let plan = svc.snip("ai_agent", plan_args, None).await?;
+                    let planned = plan
+                        .get("targets")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    planned
+                        .into_iter()
+                        .map(|t| {
+                            let mut spec = Map::new();
+                            if let Some(u) = t.get("unit_number") {
+                                spec.insert("unit_number".into(), u.clone());
+                            }
+                            if let Some(v) = args.get("put") {
+                                spec.insert("put".into(), v.clone());
+                            }
+                            if let Some(v) = args.get("take") {
+                                spec.insert("take".into(), v.clone());
+                            }
+                            if let Some(v) = args.get("take_all") {
+                                spec.insert("take_all".into(), v.clone());
+                            }
+                            if let Some(v) = args.get("items") {
+                                spec.insert("items".into(), v.clone());
+                            }
+                            if let Some(v) = args.get("refuel") {
+                                spec.insert("refuel".into(), v.clone());
+                            }
+                            if let Some(v) = args.get("restock") {
+                                spec.insert("restock".into(), v.clone());
+                            }
+                            Value::Object(spec)
+                        })
+                        .collect()
+                };
+
+                let mut total_put: BTreeMap<String, i64> = BTreeMap::new();
+                let mut total_taken: BTreeMap<String, i64> = BTreeMap::new();
+                let mut all_results: Vec<Value> = Vec::new();
+                let mut stops_walked: usize = 0;
+                let mut backpack_full = false;
+                let mut last_pos = Value::Null;
+                let mut last_inv = Value::Null;
+                let mut remaining_oor: Vec<Value> = Vec::new();
+
+                for _ in 0..16 {
+                    if pending.is_empty() {
+                        break;
+                    }
+                    let mut b_args = Map::new();
+                    b_args.insert("action".into(), json!("transfer_batch"));
+                    b_args.insert("agent_id".into(), json!(agent_id.clone()));
+                    b_args.insert("targets".into(), Value::Array(pending.clone()));
+                    if let Some(ref h) = hud_note {
+                        b_args.insert("hud".into(), json!(h));
+                    }
+                    let res = svc.snip("ai_agent", b_args, None).await?;
+                    if let Some(p) = res.get("put").and_then(Value::as_object) {
+                        for (k, v) in p {
+                            *total_put.entry(k.clone()).or_insert(0) += v.as_i64().unwrap_or(0);
+                        }
+                    }
+                    if let Some(t) = res.get("taken").and_then(Value::as_object) {
+                        for (k, v) in t {
+                            *total_taken.entry(k.clone()).or_insert(0) += v.as_i64().unwrap_or(0);
+                        }
+                    }
+                    if res.get("backpack_full").and_then(Value::as_bool) == Some(true) {
+                        backpack_full = true;
+                    }
+                    if let Some(arr) = res.get("results").and_then(Value::as_array) {
+                        all_results.extend(arr.iter().cloned());
+                    }
+                    if let Some(pos) = res.get("agent_position") {
+                        last_pos = pos.clone();
+                    }
+                    if let Some(inv) = res.get("inventory") {
+                        last_inv = inv.clone();
+                    }
+
+                    let oor = res
+                        .get("out_of_reach")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    if oor.is_empty() || !auto_walk {
+                        remaining_oor = oor;
+                        break;
+                    }
+                    // Walk to within 7.0 tiles of the next cluster (comfortably inside 10-tile reach_distance!)
+                    let next_x = oor[0].get("x").and_then(Value::as_f64);
+                    let next_y = oor[0].get("y").and_then(Value::as_f64);
+                    if let (Some(tx), Some(ty)) = (next_x, next_y) {
+                        stops_walked += 1;
+                        let wk = walk_loop(svc, &agent_id, tx, ty, 7.0, 18.0, hud_note.as_deref()).await?;
+                        if wk.get("timed_out").and_then(Value::as_bool) == Some(true) {
+                            remaining_oor = oor;
+                            break;
+                        }
+                        pending = oor
+                            .into_iter()
+                            .filter_map(|item| item.get("spec").cloned())
+                            .collect();
+                    } else {
+                        remaining_oor = oor;
+                        break;
+                    }
+                }
+
+                json!({
+                    "ok": true,
+                    "mode": "sweep",
+                    "processed": all_results.len(),
+                    "stops_walked": stops_walked,
+                    "put": total_put,
+                    "taken": total_taken,
+                    "backpack_full": backpack_full,
+                    "results": all_results,
+                    "remaining_out_of_reach": remaining_oor.len(),
+                    "agent_position": last_pos,
+                    "inventory": last_inv,
+                })
+            } else {
+                args.insert("action".into(), json!("transfer"));
+                args.insert("agent_id".into(), json!(agent_id.clone()));
+                let mut res = svc.snip("ai_agent", args.clone(), None).await?;
+                if res.get("reason").and_then(Value::as_str) == Some("out_of_reach") && auto_walk {
+                    if let (Some(tx), Some(ty)) = (
+                        res.pointer("/target_position/x").and_then(Value::as_f64),
+                        res.pointer("/target_position/y").and_then(Value::as_f64),
+                    ) {
+                        let _ = walk_loop(svc, &agent_id, tx, ty, 7.0, 18.0, hud_note.as_deref()).await?;
+                        res = svc.snip("ai_agent", args, None).await?;
+                    }
+                }
+                res
+            }
+        }
+        "ai_pickup" => {
+            let auto_walk = bool_or(&args, "auto_walk", true);
+            let dur = f64_or(&args, "duration_secs", 0.8).clamp(0.2, 4.0);
+            let hud_note = str_opt(&args, "hud").map(ToOwned::to_owned);
+            svc.ai_agent_active.store(true, Ordering::Relaxed);
+            if auto_walk
+                && let (Some(tx), Some(ty)) = (
+                    args.get("x").and_then(Value::as_f64),
+                    args.get("y").and_then(Value::as_f64),
+                )
+            {
+                let _ = walk_loop(svc, &agent_id, tx, ty, 1.5, 18.0, hud_note.as_deref()).await?;
+            }
+            let mut on_args = Map::new();
+            on_args.insert("action".into(), json!("pickup_step"));
+            on_args.insert("agent_id".into(), json!(agent_id.clone()));
+            on_args.insert("enable".into(), json!(true));
+            if let Some(ref h) = hud_note {
+                on_args.insert("hud".into(), json!(h));
+            }
+            let before = svc.snip("ai_agent", on_args, None).await?;
+            let before_inv = before.get("inventory").cloned().unwrap_or(json!({}));
+            tokio::time::sleep(Duration::from_secs_f64(dur)).await;
+            let mut off_args = Map::new();
+            off_args.insert("action".into(), json!("pickup_step"));
+            off_args.insert("agent_id".into(), json!(agent_id));
+            off_args.insert("enable".into(), json!(false));
+            let after = svc.snip("ai_agent", off_args, None).await?;
+            let after_inv = after.get("inventory").cloned().unwrap_or(json!({}));
+
+            let mut picked: BTreeMap<String, i64> = BTreeMap::new();
+            let mut total_picked: i64 = 0;
+            if let Some(am) = after_inv.as_object() {
+                let bm = before_inv.as_object();
+                for (k, v) in am {
+                    let a = v.as_i64().unwrap_or(0);
+                    let b = bm.and_then(|m| m.get(k)).and_then(Value::as_i64).unwrap_or(0);
+                    if a > b {
+                        picked.insert(k.clone(), a - b);
+                        total_picked += a - b;
+                    }
                 }
             }
-            res
+            json!({
+                "ok": true,
+                "picked_up": picked,
+                "total_picked": total_picked,
+                "position": after.get("position"),
+                "inventory": after_inv,
+            })
         }
         "ai_research" => {
             args.insert("action".into(), json!("research"));

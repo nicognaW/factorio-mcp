@@ -31,6 +31,24 @@ local samples_by_status = {}
 local fx_marks = 0
 local fx_x1, fx_y1, fx_x2, fx_y2 = nil, nil, nil, nil
 
+local STATUS_CN = {
+  no_fuel = "缺燃料",
+  no_ingredients = "缺原料",
+  no_input_fluid = "缺流体",
+  full_output = "输出已满",
+  waiting_for_space_in_destination = "输出堵塞",
+  missing_science_packs = "缺科技包",
+  no_research_in_progress = "未选科研",
+  no_power = "断电",
+  low_power = "电力不足",
+  no_minable_resources = "矿已采尽",
+  no_recipe = "未设配方",
+  fluid_ingredient_shortage = "流体不足",
+  item_ingredient_shortage = "原料不足",
+  marked_for_deconstruction = "待拆除",
+  disabled_by_control_behavior = "电路禁用",
+}
+
 for _, e in pairs(ents) do
   if args._stream_fx and not area then
     local p = e.position
@@ -45,9 +63,10 @@ for _, e in pairs(ents) do
   else
     local sname = status_names[st] or tostring(st)
     issues_by_status[sname] = (issues_by_status[sname] or 0) + 1
-    if args._stream_fx and fx_marks < 10 then
+    if args._stream_fx and fx_marks < 8 then
       fx_marks = fx_marks + 1
-      MCP.fx_entity(s, f, e, "[AI] " .. sname, { r = 1.0, g = 0.62, b = 0.12, a = 0.96 }, 840)
+      local cn = STATUS_CN[sname] or sname
+      MCP.fx_entity(s, f, e, "[AI] " .. cn, { r = 1.0, g = 0.62, b = 0.12, a = 0.96 }, 600)
     end
     local arr = samples_by_status[sname]
     if not arr then arr = {}; samples_by_status[sname] = arr end
@@ -55,7 +74,7 @@ for _, e in pairs(ents) do
       local rec = nil
       local rok, r = pcall(function() return e.get_recipe() end)
       if rok and r then rec = r.name end
-      local fuel_n, out_items = nil, nil
+      local fuel_n, out_items, fluids = nil, nil, nil
       pcall(function()
         local finv = e.get_fuel_inventory()
         if finv and finv.valid then
@@ -64,16 +83,26 @@ for _, e in pairs(ents) do
           fuel_n = tot
         end
       end)
-      for _, key in ipairs({ "crafter_output", "furnace_result", "assembling_machine_output", "chest" }) do
-        local id = defines.inventory[key]
-        if id then
-          local ok_i, inv = pcall(function() return e.get_inventory(id) end)
-          if ok_i and inv and inv.valid then
-            local c = MCP.contents(inv)
-            if c and next(c) then out_items = c break end
-          end
+      pcall(function()
+        local inv = e.get_output_inventory()
+        if inv and inv.valid then
+          local c = MCP.contents(inv)
+          if c and next(c) then out_items = c end
         end
-      end
+      end)
+      pcall(function()
+        local fb = e.fluidbox
+        if fb and #fb > 0 then
+          local fl = {}
+          for i = 1, #fb do
+            local f = fb[i]
+            if f and f.name then
+              fl[f.name] = MCP.round((fl[f.name] or 0) + (f.amount or 0), 1)
+            end
+          end
+          fluids = fl
+        end
+      end)
       arr[#arr + 1] = {
         name = e.name,
         unit_number = e.unit_number,
@@ -81,6 +110,7 @@ for _, e in pairs(ents) do
         recipe = rec,
         fuel_count = fuel_n,
         output_items = out_items,
+        fluids = fluids,
       }
     end
   end

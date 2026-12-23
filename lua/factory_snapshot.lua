@@ -19,19 +19,28 @@ local function read_fuel_and_output(e)
     end
   end)
   local out_items = nil
-  local seen = {}
-  for _, key in ipairs({ "crafter_output", "furnace_result", "assembling_machine_output", "chest" }) do
-    local id = defines.inventory[key]
-    if id and not seen[id] then
-      seen[id] = true
-      local ok_i, inv = pcall(function() return e.get_inventory(id) end)
-      if ok_i and inv and inv.valid then
-        local c = MCP.contents(inv)
-        if c and next(c) then out_items = c break end
-      end
+  pcall(function()
+    local inv = e.get_output_inventory()
+    if inv and inv.valid then
+      local c = MCP.contents(inv)
+      if c and next(c) then out_items = c end
     end
-  end
-  return fuel_n, out_items
+  end)
+  local fluids = nil
+  pcall(function()
+    local fb = e.fluidbox
+    if fb and #fb > 0 then
+      local fl = {}
+      for i = 1, #fb do
+        local f = fb[i]
+        if f and f.name then
+          fl[f.name] = MCP.round((fl[f.name] or 0) + (f.amount or 0), 1)
+        end
+      end
+      fluids = fl
+    end
+  end)
+  return fuel_n, out_items, fluids
 end
 
 -- 1. AI Engineer Companion state + active background jobs + craftable_now
@@ -139,7 +148,7 @@ for i = 1, math.min(#stalled_all, sample_limit) do
   local e = item.e
   local rname = nil
   pcall(function() local r = e.get_recipe(); if r then rname = r.name end end)
-  local fuel_n, out_items = read_fuel_and_output(e)
+  local fuel_n, out_items, fluids = read_fuel_and_output(e)
   actionable[#actionable + 1] = {
     unit_number = e.unit_number,
     name = e.name,
@@ -149,6 +158,7 @@ for i = 1, math.min(#stalled_all, sample_limit) do
     recipe = rname,
     fuel_count = fuel_n,
     output_items = out_items,
+    fluids = fluids,
   }
 end
 
@@ -305,9 +315,35 @@ pcall(function()
   end
 end)
 
+-- 6. Compact actionable decision hints (saves LLM diagnosis turns)
+local hints = {}
+if (issues_by_status["no_research_in_progress"] or 0) > 0 and not cr and #next_avail > 0 then
+  hints[#hints + 1] = string.format(
+    "%d lab(s) idle with no research queued -> call ai_research('%s') and restock science packs",
+    issues_by_status["no_research_in_progress"],
+    next_avail[1].name
+  )
+end
+if (issues_by_status["no_fuel"] or 0) > 0 then
+  hints[#hints + 1] = string.format(
+    "%d burner(s) out of fuel -> run ai_transfer(radius=32, take_all=true, refuel={item:'coal', min_fuel:5, put_each:10})",
+    issues_by_status["no_fuel"]
+  )
+end
+if (issues_by_status["no_input_fluid"] or 0) > 0 then
+  hints[#hints + 1] = string.format(
+    "%d machine(s) stalled with no_input_fluid -> inspect fluids field & offshore-pump/pipe connections",
+    issues_by_status["no_input_fluid"]
+  )
+end
+if (issues_by_status["full_output"] or 0) > 0 or (issues_by_status["waiting_for_space_in_destination"] or 0) > 0 then
+  hints[#hints + 1] = "output backed up -> run ai_transfer(radius=32, take_all=true) to sweep finished products"
+end
+
 return {
   tick = game.tick,
   surface = surface.name,
+  hints = MCP.arr(hints),
   agent = agent_out,
   factory = {
     machines_total = #machines,
@@ -325,7 +361,9 @@ return {
   research = {
     researched_count = researched_n,
     current = cr and cr.name or nil,
+    current_research = cr and cr.name or nil,
     progress = cr and MCP.round(force.research_progress, 3) or 0,
+    research_progress = cr and MCP.round(force.research_progress, 3) or 0,
     queue = MCP.arr(qnames),
     next_available = MCP.arr(next_avail),
   },

@@ -61,6 +61,10 @@ struct Cli {
     #[arg(long, default_value = "ai", env = "FACTORIO_MCP_AGENT_ID")]
     agent_id: String,
 
+    /// Enforce code_mode for physical actions: hides single-step ai_walk_to/ai_mine/ai_craft/ai_place/ai_transfer/ai_pickup from top-level tools/list so agents MUST batch workflows in Rhai scripts
+    #[arg(long)]
+    strict_code_mode: bool,
+
     /// MCP transport
     #[arg(long, value_enum, default_value = "stdio", env = "FACTORIO_MCP_TRANSPORT")]
     transport: Transport,
@@ -121,6 +125,10 @@ async fn main() {
             Some(factorio_mcp::library::expand_tilde(&saved.script_output))
         }
     });
+    let env_strict = std::env::var("FACTORIO_MCP_STRICT_CODE_MODE")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(false);
+    let strict_code_mode = cli.strict_code_mode || env_strict;
     let timeout = cli.timeout.unwrap_or(saved.rcon_timeout_secs);
 
     let svc = Arc::new(
@@ -135,7 +143,8 @@ async fn main() {
         )
         .with_offline_options(offline, factorio_data)
         .with_stream_options(saved.stream_in_game_fx, saved.stream_pacing_ms)
-        .with_default_agent_id(cli.agent_id),
+        .with_default_agent_id(cli.agent_id)
+        .with_strict_code_mode(strict_code_mode),
     );
 
     if cli.test_rcon {

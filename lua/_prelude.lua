@@ -445,7 +445,7 @@ function MCP.fx_entity(surface, force, e, label, color, ttl)
     rendering.draw_circle({
       color = shadow,
       radius = rad,
-      width = 7.5,
+      width = 5.5,
       filled = false,
       target = e,
       surface = surface,
@@ -455,7 +455,7 @@ function MCP.fx_entity(surface, force, e, label, color, ttl)
     rendering.draw_circle({
       color = col,
       radius = rad,
-      width = 4.2,
+      width = 3.0,
       filled = false,
       target = e,
       surface = surface,
@@ -463,24 +463,24 @@ function MCP.fx_entity(surface, force, e, label, color, ttl)
       time_to_live = life,
     })
     -- 4 crisp outer crosshair ticks
-    local tick_in, tick_out = rad + 0.15, rad + 0.7
+    local tick_in, tick_out = rad + 0.12, rad + 0.45
     local dirs = { { 0, -1 }, { 0, 1 }, { -1, 0 }, { 1, 0 } }
     for i = 1, 4 do
       local dx, dy = dirs[i][1], dirs[i][2]
       rendering.draw_line({
-        color = shadow, width = 6.5,
+        color = shadow, width = 5.0,
         from = { entity = e, offset = { dx * tick_in, dy * tick_in } },
         to = { entity = e, offset = { dx * tick_out, dy * tick_out } },
         surface = surface, forces = forces, time_to_live = life,
       })
       rendering.draw_line({
-        color = col, width = 3.5,
+        color = col, width = 2.6,
         from = { entity = e, offset = { dx * tick_in, dy * tick_in } },
         to = { entity = e, offset = { dx * tick_out, dy * tick_out } },
         surface = surface, forces = forces, time_to_live = life,
       })
     end
-    _fx_label(surface, forces, nil, { entity = e, offset = { 0, -(rad + 1.0) } }, label, col, 1.45, life, "center")
+    _fx_label(surface, forces, nil, { entity = e, offset = { 0, -(rad + 0.75) } }, label, col, 1.08, life, "center")
   end)
 end
 

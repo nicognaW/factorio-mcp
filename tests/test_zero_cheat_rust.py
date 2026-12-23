@@ -86,8 +86,10 @@ async def test_zero_cheat_tool_surface_and_guards(tmp_path):
     from mcp import Client
 
     async with Client(_params(tmp_path, read_only=False)) as client:
-        tools = {t.name for t in (await client.list_tools()).tools}
-        assert len(tools) == 65, f"expected 65 fair-play tools, got {len(tools)}: {sorted(tools)}"
+        tool_list = (await client.list_tools()).tools
+        assert tool_list[0].name == "code_mode", f"expected code_mode first, got {tool_list[0].name}"
+        tools = {t.name for t in tool_list}
+        assert len(tools) == 67, f"expected 67 fair-play tools, got {len(tools)}: {sorted(tools)}"
         assert {
             "factory_snapshot",
             "find_build_site",
@@ -95,6 +97,7 @@ async def test_zero_cheat_tool_surface_and_guards(tmp_path):
             "ai_spawn",
             "ai_status",
             "ai_hud",
+            "ai_camera",
             "ai_walk_to",
             "ai_mine",
             "ai_craft",
@@ -102,6 +105,7 @@ async def test_zero_cheat_tool_surface_and_guards(tmp_path):
             "ai_cancel",
             "ai_place",
             "ai_transfer",
+            "ai_pickup",
             "ai_research",
             "ai_place_ghosts",
         } <= tools
@@ -399,6 +403,19 @@ async def test_ai_engineer_companion_live_walk_mine_craft_and_guards(tmp_path):
             site_area = await s.call("find_build_site", mode="area", x=0, y=0, width=6, height=6, radius=48)
             assert site_area["mode"] == "area" and site_area["found"] is True
 
+            # Verify mining-drill ore coverage check inside find_build_site(mode="check") + ai_camera toggle!
+            chk = await s.call(
+                "find_build_site",
+                mode="check",
+                entities=[{"name": "burner-mining-drill", "x": site_area["center"]["x"], "y": site_area["center"]["y"]}],
+            )
+            assert chk["mode"] == "check" and chk["total"] == 1
+            if chk["results"][0]["ok"]:
+                assert "has_ore" in chk["results"][0] and "covered_resources" in chk["results"][0]
+            cam = await s.call("ai_camera", agent_id="test_ai", follow=True)
+            assert cam["ok"] is True and cam["chat_command"] == "/follow-ai [on|off|zoom]"
+            await s.call("ai_camera", agent_id="test_ai", follow=False)
+
             plan = await s.call("craft_plan", item="stone-furnace", count=2, agent_id="test_ai")
             assert plan["recipe"] == "stone-furnace" and plan["count"] == 2
             assert "missing_from_backpack" in plan and "steps" in plan
@@ -492,8 +509,21 @@ async def test_ai_engineer_companion_live_walk_mine_craft_and_guards(tmp_path):
                     )
                     assert pl["placed_count"] == 1, f"expected stone-furnace placement, got {pl}"
                     u = pl["placed"][0]["entity"]["unit_number"]
-                    tr = await s.call("ai_transfer", agent_id="test_ai", unit_number=u, take_all=True)
-                    assert tr["ok"] is True
+                    # Regression test: put wood/coal fuel into furnace, then take_all=True MUST NOT steal fuel!
+                    if pl["placed"][0].get("remaining_in_inventory") is not None:
+                        st_now = await s.call("ai_status", agent_id="test_ai")
+                        fuel_item = "coal" if st_now["inventory"].get("coal", 0) >= 1 else ("wood" if st_now["inventory"].get("wood", 0) >= 1 else None)
+                        if fuel_item:
+                            tr_fuel = await s.call("ai_transfer", agent_id="test_ai", unit_number=u, put={fuel_item: 1})
+                            assert tr_fuel["ok"] is True and tr_fuel["put"].get(fuel_item) == 1
+                            tr_take = await s.call("ai_transfer", agent_id="test_ai", unit_number=u, take_all=True)
+                            assert tr_take["ok"] is True
+                            assert tr_take["taken"].get(fuel_item, 0) == 0, f"BUG: take_all stole fuel from furnace! {tr_take}"
+                    # Also verify area sweep mode + ai_pickup work cleanly
+                    sw = await s.call("ai_transfer", agent_id="test_ai", radius=20, take_all=True)
+                    assert sw["ok"] is True and sw["mode"] == "sweep"
+                    pk = await s.call("ai_pickup", agent_id="test_ai", duration_secs=0.25)
+                    assert pk["ok"] is True
             elif mn["inventory"].get("wood", 0) >= 2:
                 cr = await s.call("ai_craft", agent_id="test_ai", recipe="wooden-chest", count=1, wait=True)
                 assert cr["ok"] is True and cr["completed"] is True
@@ -569,3 +599,32 @@ async def test_read_only_mode_drops_helmod_writes(tmp_path):
         s = Session(client)
         err = await s.call_error("code_mode", script='place("transport-belt", 1, 1)')
         assert "read-only" in err.lower()
+
+
+@pytest.mark.anyio
+async def test_strict_code_mode_enforces_script_batching(tmp_path):
+    from mcp import Client
+
+    async with Client(
+        _params(tmp_path, read_only=False, extra_env={"FACTORIO_MCP_STRICT_CODE_MODE": "1"})
+    ) as client:
+        tool_list = (await client.list_tools()).tools
+        assert tool_list[0].name == "code_mode"
+        tools = {t.name for t in tool_list}
+        assert len(tools) == 60, f"expected 60 tools in strict-code-mode, got {len(tools)}"
+        for hidden in ("ai_walk_to", "ai_mine", "ai_craft", "ai_place", "ai_transfer", "ai_pickup", "place_from_inventory"):
+            assert hidden not in tools
+        assert {"code_mode", "factory_snapshot", "find_build_site", "craft_plan", "ai_spawn", "ai_status", "ai_hud"} <= tools
+
+        s = Session(client)
+        # Direct top-level call to a hidden single-step action tool is cleanly rejected with guidance
+        err = await s.call_error("ai_walk_to", x=2, y=2)
+        assert "strict-code-mode" in err.lower() and "code_mode" in err.lower()
+
+        # Inside code_mode, physical SDK calls work seamlessly!
+        cm = await s.call(
+            "code_mode",
+            title="strict-code-mode batch test",
+            script='let snap = snapshot(); #{ tick: snap.tick, has_agent: snap.agent != () }',
+        )
+        assert cm["ok"] is True and cm["result"]["tick"] >= 0
