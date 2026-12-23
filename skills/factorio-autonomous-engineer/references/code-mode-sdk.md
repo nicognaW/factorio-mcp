@@ -38,8 +38,9 @@ let tags = tool("map_tags", #{});
 | Function | Equivalent MCP Tool |
 | :--- | :--- |
 | `ai_spawn()` / `ai_spawn(opts)` | `ai_spawn` (`#{ name, handover_from_player, dismiss }`) |
-| `ai_status()` | `ai_status` |
-| `ai_walk_to(x, y)` | `ai_walk_to` (physical `walking_state`, obstacle steering) |
+| `ai_status()` | `ai_status` (includes live `hud` state) |
+| `ai_hud(text)` / `ai_hud(state, text)` | `ai_hud` (update AI Engineer overhead icon + short next-step caption) |
+| `ai_walk_to(x, y)` | `ai_walk_to` (Factorio native C++ pathfinder + 60Hz pilot + persistent route line) |
 | `ai_mine(x, y, count)` | `ai_mine` (auto-walks + real `mining_state`) |
 | `ai_craft(recipe, count)` | `ai_craft` (real hand-crafting queue, waits until done) |
 | `ai_place(name, x, y)` / `ai_place_opts(name, x, y, opts)` | `ai_place` (single from AI backpack, auto-walks) |
@@ -56,5 +57,5 @@ let tags = tool("map_tags", #{});
 | `blueprint_bom(bp_string)` | `blueprint_bom_compare` |
 | `helmod_list()` / `helmod_get(model_id)` | `helmod_list_models` / `helmod_get_model` |
 | `tool(name)` / `tool(name, args_map)` | Invoke any registered fair-play MCP tool |
-| `say(text)` | Push live narration step to Rune GUI Livestream Stage |
+| `say(text)` | Push live narration to Rune GUI Livestream Stage **and** AI Engineer overhead HUD |
 | `log(val)` / `sleep_ms(ms)` | Append debug log / bounded pacing pause (max 2000ms) |

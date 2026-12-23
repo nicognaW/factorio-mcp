@@ -7,6 +7,9 @@ local agent_id = args.agent_id or "ai"
 
 storage.__factorio_mcp_agents = storage.__factorio_mcp_agents or {}
 
+local hud_snapshot
+local ensure_tick_pilot
+
 local function get_record()
   local rec = storage.__factorio_mcp_agents[agent_id]
   if rec and rec.entity and rec.entity.valid then return rec end
@@ -67,13 +70,414 @@ local function agent_info(rec)
     crafting_queue_size = c.crafting_queue_size or 0,
     crafting_queue = crafting_snapshot(c),
     inventory = inv_snapshot(c),
+    hud = hud_snapshot(rec),
   }
+end
+
+local function utf8_truncate(s, max_chars)
+  local chars, i, n = 0, 1, #s
+  while i <= n do
+    local b = string.byte(s, i)
+    local step = 1
+    if b >= 240 then step = 4
+    elseif b >= 224 then step = 3
+    elseif b >= 192 then step = 2 end
+    chars = chars + 1
+    if chars > max_chars then
+      return string.sub(s, 1, i - 1) .. "…"
+    end
+    i = i + step
+  end
+  return s
+end
+
+local function sanitize_hud_text(raw)
+  if type(raw) ~= "string" then return "" end
+  local s = raw:gsub("[%c\r\n]+", " "):gsub("[%[%]]", ""):gsub("^%s+", ""):gsub("%s+$", "")
+  if s == "" then return "" end
+  return utf8_truncate(s, 28)
+end
+
+local function valid_sprite(path, fallback)
+  if type(path) == "string" and path ~= "" then
+    local ok, v = pcall(function() return helpers and helpers.is_valid_sprite_path(path) end)
+    if ok and v then return path end
+  end
+  return fallback
+end
+
+local HUD_COLORS = {
+  thinking = { r = 1.0,  g = 0.82, b = 0.36, a = 0.96 },
+  script   = { r = 0.78, g = 0.56, b = 1.0,  a = 0.96 },
+  working  = { r = 0.35, g = 0.96, b = 0.65, a = 0.96 },
+  idle     = { r = 0.64, g = 0.78, b = 0.86, a = 0.85 },
+}
+
+local function ensure_hud_state(rec)
+  rec.hud = rec.hud or {
+    state = "idle",
+    icon = nil,
+    text = "",
+    auto_text = "",
+    busy_until_tick = 0,
+    text_expire_tick = 0,
+    idle_after_tick = 0,
+    last_rendered = "",
+    last_color_key = "",
+  }
+  return rec.hud
+end
+
+local function clear_path_fx(rec)
+  if not rec then return end
+  if type(rec.path_objs) == "table" then
+    for _, obj in ipairs(rec.path_objs) do
+      pcall(function() if obj and obj.valid then obj.destroy() end end)
+    end
+  end
+  if type(rec.path_segs) == "table" then
+    for _, seg in ipairs(rec.path_segs) do
+      pcall(function() if seg.back and seg.back.valid then seg.back.destroy() end end)
+      pcall(function() if seg.fore and seg.fore.valid then seg.fore.destroy() end end)
+      pcall(function() if seg.dot and seg.dot.valid then seg.dot.destroy() end end)
+    end
+  end
+  pcall(function() if rec.path_tether and rec.path_tether.valid then rec.path_tether.destroy() end end)
+  pcall(function() if rec.path_tether_back and rec.path_tether_back.valid then rec.path_tether_back.destroy() end end)
+  rec.path_objs = nil
+  rec.path_segs = nil
+  rec.path_tether = nil
+  rec.path_tether_back = nil
+end
+
+local function draw_path_fx(rec, wps, tx, ty, max_ticks)
+  clear_path_fx(rec)
+  if not rendering then return end
+  local c = rec.entity
+  if not c or not c.valid then return end
+  local ttl = math.max(600, (max_ticks or 1200) + 300)
+  local s, f = c.surface, c.force
+  local back_col = { r = 0, g = 0, b = 0, a = 0.78 }
+  local fore_col = { r = 0.22 * 0.92, g = 0.92 * 0.92, b = 1.0 * 0.92, a = 0.92 }
+  local dot_col  = { r = 0.45 * 0.95, g = 0.96 * 0.95, b = 1.0 * 0.95, a = 0.95 }
+  local goal_col = { r = 0.25 * 0.95, g = 0.95 * 0.95, b = 1.0 * 0.95, a = 0.95 }
+
+  rec.path_objs = {}
+  rec.path_segs = {}
+
+  pcall(function()
+    local first_wp = (wps and wps[1]) or { x = tx, y = ty }
+    -- Live tether from the AI Engineer's feet to the current active waypoint
+    rec.path_tether_back = rendering.draw_line({
+      color = back_col,
+      width = 4.5,
+      from = c,
+      to = { first_wp.x, first_wp.y },
+      surface = s,
+      forces = { f },
+      time_to_live = ttl,
+    })
+    rec.path_tether = rendering.draw_line({
+      color = fore_col,
+      width = 2.4,
+      from = c,
+      to = { first_wp.x, first_wp.y },
+      surface = s,
+      forces = { f },
+      time_to_live = ttl,
+    })
+
+    -- Remaining waypoint polyline segments (persist until walk completes, trimming behind character)
+    if wps and #wps >= 2 then
+      for i = 1, #wps - 1 do
+        local a_pt, b_pt = wps[i], wps[i + 1]
+        local b_obj = rendering.draw_line({
+          color = back_col,
+          width = 4.5,
+          from = { a_pt.x, a_pt.y },
+          to = { b_pt.x, b_pt.y },
+          surface = s,
+          forces = { f },
+          time_to_live = ttl,
+        })
+        local f_obj = rendering.draw_line({
+          color = fore_col,
+          width = 2.4,
+          from = { a_pt.x, a_pt.y },
+          to = { b_pt.x, b_pt.y },
+          surface = s,
+          forces = { f },
+          time_to_live = ttl,
+        })
+        local d_obj = nil
+        if i % 2 == 1 then
+          d_obj = rendering.draw_circle({
+            color = dot_col,
+            radius = 0.16,
+            filled = true,
+            target = { a_pt.x, a_pt.y },
+            surface = s,
+            forces = { f },
+            time_to_live = ttl,
+          })
+        end
+        rec.path_segs[#rec.path_segs + 1] = { wp_idx = i, back = b_obj, fore = f_obj, dot = d_obj }
+      end
+    end
+
+    -- Persistent destination ring & crosshair (auto-cleared the instant arrival/stop occurs)
+    rec.path_objs[#rec.path_objs + 1] = rendering.draw_circle({
+      color = back_col,
+      radius = 0.72,
+      width = 4.5,
+      filled = false,
+      target = { tx, ty },
+      surface = s,
+      forces = { f },
+      time_to_live = ttl,
+    })
+    rec.path_objs[#rec.path_objs + 1] = rendering.draw_circle({
+      color = goal_col,
+      radius = 0.72,
+      width = 2.2,
+      filled = false,
+      target = { tx, ty },
+      surface = s,
+      forces = { f },
+      time_to_live = ttl,
+    })
+    rec.path_objs[#rec.path_objs + 1] = rendering.draw_circle({
+      color = goal_col,
+      radius = 0.18,
+      filled = true,
+      target = { tx, ty },
+      surface = s,
+      forces = { f },
+      time_to_live = ttl,
+    })
+  end)
+end
+
+local function trim_path_fx(rec, cur_wp_idx, target_pt)
+  if not rec then return end
+  if type(rec.path_segs) == "table" then
+    local kept = {}
+    for _, seg in ipairs(rec.path_segs) do
+      if seg.wp_idx < cur_wp_idx then
+        pcall(function() if seg.back and seg.back.valid then seg.back.destroy() end end)
+        pcall(function() if seg.fore and seg.fore.valid then seg.fore.destroy() end end)
+        pcall(function() if seg.dot and seg.dot.valid then seg.dot.destroy() end end)
+      else
+        kept[#kept + 1] = seg
+      end
+    end
+    rec.path_segs = kept
+  end
+  if target_pt then
+    pcall(function()
+      if rec.path_tether_back and rec.path_tether_back.valid then
+        rec.path_tether_back.to = { target_pt.x, target_pt.y }
+      end
+      if rec.path_tether and rec.path_tether.valid then
+        rec.path_tether.to = { target_pt.x, target_pt.y }
+      end
+    end)
+  end
 end
 
 local function destroy_fx(rec)
   if not rec then return end
+  clear_path_fx(rec)
   pcall(function() if rec.tag_obj and rec.tag_obj.valid then rec.tag_obj.destroy() end end)
+  pcall(function() if rec.hud_obj and rec.hud_obj.valid then rec.hud_obj.destroy() end end)
   pcall(function() if rec.ring_obj and rec.ring_obj.valid then rec.ring_obj.destroy() end end)
+  rec.tag_obj = nil
+  rec.hud_obj = nil
+  rec.ring_obj = nil
+end
+
+local function update_hud_render(rec, tick)
+  if not rec or not rec.entity or not rec.entity.valid or not rendering then return end
+  local c = rec.entity
+  local hud = ensure_hud_state(rec)
+  local now = tick or game.tick
+
+  local walks = storage and storage.__factorio_mcp_walks
+  local is_walking = false
+  local is_mining = false
+  local is_crafting = false
+  pcall(function()
+    is_walking = (walks and walks[rec.agent_id or agent_id] and walks[rec.agent_id or agent_id].active == true)
+      or (c.walking_state and c.walking_state.walking == true)
+  end)
+  pcall(function() is_mining = c.mining_state and c.mining_state.mining == true end)
+  pcall(function() is_crafting = (c.crafting_queue_size or 0) > 0 end)
+
+  local eff_state = hud.state or "idle"
+  if eff_state == "script" and now < (hud.busy_until_tick or 0) then
+    eff_state = "script"
+  elseif is_walking or is_mining or is_crafting or (eff_state == "working" and now < (hud.busy_until_tick or 0)) then
+    eff_state = "working"
+  elseif eff_state == "idle" or (hud.idle_after_tick and hud.idle_after_tick > 0 and now >= hud.idle_after_tick) then
+    eff_state = "idle"
+  else
+    eff_state = "thinking"
+  end
+
+  local custom_text = ""
+  if hud.text and hud.text ~= "" and ((hud.text_expire_tick or 0) == 0 or now < hud.text_expire_tick) then
+    custom_text = hud.text
+  end
+
+  local sprite
+  if eff_state == "thinking" then
+    sprite = valid_sprite(hud.icon, "item/lab")
+  elseif eff_state == "script" then
+    sprite = valid_sprite(hud.icon, "item/arithmetic-combinator")
+  elseif eff_state == "working" then
+    if is_walking then
+      sprite = valid_sprite(hud.icon, "item/exoskeleton-equipment")
+    elseif is_mining then
+      sprite = valid_sprite(hud.icon, "item/burner-mining-drill")
+    elseif is_crafting then
+      sprite = valid_sprite(hud.icon, "item/iron-gear-wheel")
+    else
+      sprite = valid_sprite(hud.icon, "item/iron-gear-wheel")
+    end
+  else
+    sprite = valid_sprite(hud.icon, "utility/clock")
+  end
+
+  local label
+  if eff_state == "thinking" then
+    local dots = string.rep(".", (math.floor(now / 30) % 3) + 1)
+    if custom_text ~= "" then
+      label = "[img=" .. sprite .. "] 思考 · " .. custom_text .. dots
+    else
+      label = "[img=" .. sprite .. "] 思考中" .. dots
+    end
+  elseif eff_state == "script" then
+    if custom_text ~= "" then
+      label = "[img=" .. sprite .. "] 脚本 · " .. custom_text
+    else
+      label = "[img=" .. sprite .. "] 执行脚本中"
+    end
+  elseif eff_state == "working" then
+    local body = custom_text
+    if body == "" then
+      if hud.auto_text and hud.auto_text ~= "" then
+        body = hud.auto_text
+      elseif is_walking then
+        body = "寻路移动中"
+      elseif is_mining then
+        body = "采集中"
+      elseif is_crafting then
+        body = "手搓物品中"
+      else
+        body = "执行中"
+      end
+    end
+    label = "[img=" .. sprite .. "] " .. body
+  else
+    if custom_text ~= "" then
+      label = "[img=" .. sprite .. "] " .. custom_text
+    else
+      label = "[img=" .. sprite .. "] 待机"
+    end
+  end
+
+  local col = HUD_COLORS[eff_state] or HUD_COLORS.idle
+  local pcol = { r = col.r * col.a, g = col.g * col.a, b = col.b * col.a, a = col.a }
+
+  if not rec.hud_obj or not rec.hud_obj.valid then
+    pcall(function()
+      rec.hud_obj = rendering.draw_text({
+        text = label,
+        surface = c.surface,
+        target = { entity = c, offset = { 0, -1.82 } },
+        color = pcol,
+        scale = 0.88,
+        alignment = "center",
+        use_rich_text = true,
+        forces = { c.force },
+      })
+    end)
+    hud.last_rendered = label
+    hud.last_color_key = eff_state
+  else
+    if hud.last_rendered ~= label then
+      pcall(function() rec.hud_obj.text = label end)
+      hud.last_rendered = label
+    end
+    if hud.last_color_key ~= eff_state then
+      pcall(function() rec.hud_obj.color = pcol end)
+      hud.last_color_key = eff_state
+    end
+  end
+  hud.effective_state = eff_state
+end
+
+hud_snapshot = function(rec)
+  local hud = ensure_hud_state(rec)
+  return {
+    state = hud.effective_state or hud.state or "idle",
+    text = hud.text or "",
+    auto_text = hud.auto_text or "",
+    rendered = hud.last_rendered or "",
+  }
+end
+
+local function set_hud(rec, opts)
+  if not rec or not rec.entity or not rec.entity.valid then return nil end
+  local hud = ensure_hud_state(rec)
+  local now = game.tick
+  if opts.clear == true then
+    hud.text = ""
+    hud.text_expire_tick = 0
+  end
+  if opts.text ~= nil then
+    local clean = sanitize_hud_text(opts.text)
+    if clean ~= "" then
+      hud.text = clean
+      local ttl = math.max(5, math.min(300, tonumber(opts.ttl_secs) or 90))
+      hud.text_expire_tick = now + math.floor(ttl * 60)
+    end
+  end
+  if opts.auto_text ~= nil then
+    hud.auto_text = sanitize_hud_text(opts.auto_text)
+  end
+  if opts.icon ~= nil then
+    if opts.icon == "" then
+      hud.icon = nil
+    else
+      hud.icon = opts.icon
+    end
+  elseif opts.clear_icon then
+    hud.icon = nil
+  end
+  if type(opts.state) == "string" and HUD_COLORS[opts.state] then
+    hud.state = opts.state
+  end
+  if opts.hold_secs ~= nil then
+    local hold = math.max(0, math.min(120, tonumber(opts.hold_secs) or 0))
+    hud.busy_until_tick = now + math.floor(hold * 60)
+  elseif hud.state == "thinking" or hud.state == "idle" then
+    hud.busy_until_tick = 0
+  end
+  if hud.state == "idle" then
+    hud.idle_after_tick = now
+  else
+    hud.idle_after_tick = now + 2700 -- 45s of inactivity -> idle
+  end
+  update_hud_render(rec, now)
+  return hud_snapshot(rec)
+end
+
+__factorio_mcp_hud_update = function(aid, opts)
+  local agents = storage and storage.__factorio_mcp_agents
+  local rec = agents and agents[aid or "ai"]
+  if not rec or not rec.entity or not rec.entity.valid then return nil end
+  return set_hud(rec, opts or {})
 end
 
 local function attach_fx(rec, col)
@@ -95,13 +499,14 @@ local function attach_fx(rec, col)
     rec.tag_obj = rendering.draw_text({
       text = "[" .. (rec.name or "AI 工程师") .. "]",
       surface = c.surface,
-      target = { entity = c, offset = { 0, -2.15 } },
+      target = { entity = c, offset = { 0, -2.42 } },
       color = pcol,
-      scale = 1.35,
+      scale = 1.15,
       alignment = "center",
       forces = { c.force },
     })
   end)
+  update_hud_render(rec, game.tick)
 end
 
 local function chart_around_agent(c)
@@ -123,6 +528,103 @@ local function dir_8way(dx, dy, step_offset)
   if d16 < 0 then d16 = d16 + 16 end
   -- Snap to 8-way (even numbers 0,2,4,6,8,10,12,14)
   return math.floor(d16 / 2) * 2
+end
+
+-- ==================== NATIVE FACTORIO PATHFINDER + 60-HZ WAYPOINT PILOT + LIVE HUD ====================
+__factorio_mcp_tick_fn = function(ev)
+  local agents = storage and storage.__factorio_mcp_agents
+  local walks = storage and storage.__factorio_mcp_walks
+
+  if walks and next(walks) then
+    for aid, job in pairs(walks) do
+      local rec = agents and agents[aid]
+      local c = rec and rec.entity
+      if not c or not c.valid then
+        if rec then clear_path_fx(rec) end
+        walks[aid] = nil
+      elseif job.active then
+        if ev.tick >= (job.expire_tick or (ev.tick + 1)) then
+          c.walking_state = { walking = false }
+          job.active = false
+          job.timed_out = true
+          clear_path_fx(rec)
+          if rec.hud and rec.hud.state == "working" then
+            rec.hud.busy_until_tick = 0
+            rec.hud.icon = nil
+          end
+          update_hud_render(rec, ev.tick)
+        else
+          local p = c.position
+          -- Check direct arrival at final destination every single tick (60 Hz -> zero overshoot!)
+          local fdx, fdy = job.tx - p.x, job.ty - p.y
+          local fdist = math.sqrt(fdx * fdx + fdy * fdy)
+          if fdist <= job.stop_dist then
+            c.walking_state = { walking = false }
+            job.active = false
+            job.arrived = true
+            job.final_dist = fdist
+            clear_path_fx(rec)
+            if rec.hud and rec.hud.state == "working" then
+              rec.hud.busy_until_tick = 0
+              rec.hud.icon = nil
+            end
+            update_hud_render(rec, ev.tick)
+          else
+            -- Advance through native waypoints cleanly & trim passed path segments
+            local wps = job.waypoints
+            local prev_idx = job.wp_idx or 1
+            local idx = prev_idx
+            while wps and idx < #wps do
+              local wp = wps[idx]
+              local wdx, wdy = wp.x - p.x, wp.y - p.y
+              if (wdx * wdx + wdy * wdy) <= 1.44 then
+                idx = idx + 1
+              else
+                break
+              end
+            end
+            job.wp_idx = idx
+            local tgt = (wps and wps[idx]) or { x = job.tx, y = job.ty }
+            if idx ~= prev_idx then
+              trim_path_fx(rec, idx, tgt)
+            end
+            local dx, dy = tgt.x - p.x, tgt.y - p.y
+            local dir = dir_8way(dx, dy, job.steer_offset or 0)
+            c.walking_state = { walking = true, direction = dir }
+            if ev.tick % 30 == 0 then
+              chart_around_agent(c)
+            end
+          end
+        end
+      end
+    end
+  end
+
+  -- Refresh compact overhead HUD (icon + animated thinking dots + next-step caption) at 4 Hz
+  if agents and (ev.tick % 15 == 0) then
+    for aid, rec in pairs(agents) do
+      if rec and rec.entity and rec.entity.valid then
+        rec.agent_id = aid
+        update_hud_render(rec, ev.tick)
+      end
+    end
+  end
+end
+
+ensure_tick_pilot = function()
+  if __factorio_mcp_tick_ver == 2 then return end
+  if not __factorio_mcp_tick_hooked then
+    __factorio_mcp_prev_tick = script.get_event_handler(defines.events.on_tick)
+    __factorio_mcp_tick_hooked = true
+  end
+  __factorio_mcp_tick_ver = 2
+  local prev = __factorio_mcp_prev_tick
+  script.on_event(defines.events.on_tick, function(ev)
+    if prev then pcall(prev, ev) end
+    if type(__factorio_mcp_tick_fn) == "function" then
+      pcall(__factorio_mcp_tick_fn, ev)
+    end
+  end)
 end
 
 -- ==================== SPAWN / DISMISS ====================
@@ -196,12 +698,17 @@ if action == "spawn" then
   local col = args.color or { r = 0.2, g = 0.88, b = 1.0, a = 1.0 }
   pcall(function() c.color = col end)
   local rec = {
+    agent_id = agent_id,
     entity = c,
     name = args.name or "AI 工程师",
     color = col,
   }
   storage.__factorio_mcp_agents[agent_id] = rec
   attach_fx(rec, col)
+  ensure_tick_pilot()
+  if args.hud then
+    set_hud(rec, { state = "thinking", text = args.hud })
+  end
   chart_around_agent(c)
   do_handover(c)
 
@@ -243,68 +750,34 @@ if action == "status" then
   if not rec then
     return { active = false, agent_id = agent_id }
   end
+  rec.agent_id = agent_id
+  ensure_tick_pilot()
+  update_hud_render(rec, game.tick)
   local info = agent_info(rec)
   info.active = true
   return info
 end
 
--- ==================== NATIVE FACTORIO PATHFINDER + 60-HZ WAYPOINT PILOT ====================
-local function ensure_tick_pilot()
-  if __factorio_mcp_tick_hooked then return end
-  __factorio_mcp_tick_hooked = true
-  local prev = script.get_event_handler(defines.events.on_tick)
-  script.on_event(defines.events.on_tick, function(ev)
-    if prev then pcall(prev, ev) end
-    local walks = storage and storage.__factorio_mcp_walks
-    if not walks or not next(walks) then return end
-    for aid, job in pairs(walks) do
-      local agents = storage.__factorio_mcp_agents
-      local rec = agents and agents[aid]
-      local c = rec and rec.entity
-      if not c or not c.valid then
-        walks[aid] = nil
-      elseif job.active then
-        if ev.tick >= (job.expire_tick or (ev.tick + 1)) then
-          c.walking_state = { walking = false }
-          job.active = false
-          job.timed_out = true
-        else
-          local p = c.position
-          -- Check direct arrival at final destination every single tick (60 Hz -> zero overshoot!)
-          local fdx, fdy = job.tx - p.x, job.ty - p.y
-          local fdist = math.sqrt(fdx * fdx + fdy * fdy)
-          if fdist <= job.stop_dist then
-            c.walking_state = { walking = false }
-            job.active = false
-            job.arrived = true
-            job.final_dist = fdist
-          else
-            -- Advance through native waypoints cleanly
-            local wps = job.waypoints
-            local idx = job.wp_idx or 1
-            while wps and idx < #wps do
-              local wp = wps[idx]
-              local wdx, wdy = wp.x - p.x, wp.y - p.y
-              if (wdx * wdx + wdy * wdy) <= 1.44 then
-                idx = idx + 1
-              else
-                break
-              end
-            end
-            job.wp_idx = idx
-            local tgt = (wps and wps[idx]) or { x = job.tx, y = job.ty }
-            local dx, dy = tgt.x - p.x, tgt.y - p.y
-            local dir = dir_8way(dx, dy, job.steer_offset or 0)
-            c.walking_state = { walking = true, direction = dir }
-            if ev.tick % 30 == 0 then
-              chart_around_agent(c)
-            end
-          end
-        end
-      end
-    end
-  end)
+-- ==================== HUD STATUS ====================
+if action == "hud" then
+  local rec = get_record()
+  if not rec then
+    return { ok = false, active = false, agent_id = agent_id, reason = "agent_not_spawned" }
+  end
+  rec.agent_id = agent_id
+  ensure_tick_pilot()
+  local snap = set_hud(rec, {
+    state = args.state,
+    text = args.text,
+    icon = args.icon,
+    ttl_secs = args.ttl_secs,
+    hold_secs = args.hold_secs,
+    clear = args.clear,
+  })
+  return { ok = true, active = true, agent_id = agent_id, hud = snap }
 end
+
+-- ==================== NATIVE FACTORIO PATHFINDER ====================
 
 if action == "path_request" then
   local rec, c = require_agent()
@@ -370,39 +843,6 @@ if action == "path_poll" then
   if not st.done then return { done = false } end
   tbl[req_id] = nil
   local wps = st.waypoints or {}
-  -- Draw subtle native planned path preview in-game for livestream clarity (zero fill!)
-  if st.found and #wps >= 2 and args._stream_fx and rendering then
-    pcall(function()
-      local pcol = { r = 0.25 * 0.75, g = 0.9 * 0.75, b = 1.0 * 0.75, a = 0.75 }
-      local step = math.max(1, math.floor(#wps / 40))
-      local prev_p = c.position
-      for i = 1, #wps, step do
-        local cur = wps[i]
-        rendering.draw_line({
-          color = pcol,
-          width = 2.5,
-          from = prev_p,
-          to = { cur.x, cur.y },
-          surface = c.surface,
-          forces = { c.force },
-          time_to_live = 420,
-        })
-        prev_p = { cur.x, cur.y }
-      end
-      local last = wps[#wps]
-      if prev_p[1] ~= last.x or prev_p[2] ~= last.y then
-        rendering.draw_line({
-          color = pcol,
-          width = 2.5,
-          from = prev_p,
-          to = { last.x, last.y },
-          surface = c.surface,
-          forces = { c.force },
-          time_to_live = 420,
-        })
-      end
-    end)
-  end
   return {
     done = true,
     found = st.found == true,
@@ -413,6 +853,7 @@ end
 
 if action == "walk_start" then
   local rec, c = require_agent()
+  rec.agent_id = agent_id
   local tx, ty = tonumber(args.x), tonumber(args.y)
   if tx == nil or ty == nil then MCP.err("walk_start requires numeric x and y") end
   local stop_dist = math.max(0.4, tonumber(args.stop_distance) or 1.5)
@@ -425,8 +866,10 @@ if action == "walk_start" then
   local dist = math.sqrt((tx - p.x)^2 + (ty - p.y)^2)
   if dist <= stop_dist then
     c.walking_state = { walking = false }
+    clear_path_fx(rec)
     if storage.__factorio_mcp_walks then storage.__factorio_mcp_walks[agent_id] = nil end
-    return { arrived = true, position = MCP.P(p), distance = MCP.round(dist, 2) }
+    set_hud(rec, { state = "thinking", text = args.hud, clear_icon = true })
+    return { arrived = true, position = MCP.P(p), distance = MCP.round(dist, 2), hud = hud_snapshot(rec) }
   end
 
   local wps = args.waypoints
@@ -444,26 +887,33 @@ if action == "walk_start" then
     steer_offset = tonumber(args.steer_offset) or 0,
     expire_tick = game.tick + max_ticks,
   }
-  if args.show_marker and args._stream_fx then
-    MCP.fx_area(
-      c.surface,
-      c.force,
-      { { tx - 1, ty - 1 }, { tx + 1, ty + 1 } },
-      "[" .. (rec.name or "AI") .. "] 前往目标",
-      { r = 0.25, g = 0.9, b = 1.0, a = 0.95 },
-      360
-    )
+  if args._stream_fx then
+    draw_path_fx(rec, wps, tx, ty, max_ticks)
   end
-  return { arrived = false, position = MCP.P(p), distance = MCP.round(dist, 2), waypoints = #wps }
+  set_hud(rec, {
+    state = "working",
+    text = args.hud,
+    auto_text = string.format("寻路前往 (%d, %d)", math.floor(tx + 0.5), math.floor(ty + 0.5)),
+    clear_icon = true,
+    hold_secs = max_ticks / 60,
+  })
+  return {
+    arrived = false,
+    position = MCP.P(p),
+    distance = MCP.round(dist, 2),
+    waypoints = #wps,
+    path_visible = rec.path_tether ~= nil,
+  }
 end
 
 if action == "walk_poll" then
-  local _, c = require_agent()
+  local rec, c = require_agent()
   local walks = storage.__factorio_mcp_walks or {}
   local job = walks[agent_id]
   local p = c.position
   if not job then
-    return { active = false, arrived = false, position = MCP.P(p) }
+    clear_path_fx(rec)
+    return { active = false, arrived = false, position = MCP.P(p), path_visible = false }
   end
   if args.steer_offset ~= nil then
     job.steer_offset = tonumber(args.steer_offset) or 0
@@ -472,11 +922,15 @@ if action == "walk_poll" then
   if job.arrived or dist <= job.stop_dist then
     c.walking_state = { walking = false }
     walks[agent_id] = nil
-    return { active = false, arrived = true, position = MCP.P(p), distance = MCP.round(dist, 2) }
+    clear_path_fx(rec)
+    set_hud(rec, { state = "thinking", clear_icon = true })
+    return { active = false, arrived = true, position = MCP.P(p), distance = MCP.round(dist, 2), path_visible = false }
   end
   if not job.active then
     walks[agent_id] = nil
-    return { active = false, arrived = false, timed_out = job.timed_out == true, position = MCP.P(p), distance = MCP.round(dist, 2) }
+    clear_path_fx(rec)
+    set_hud(rec, { state = "thinking", clear_icon = true })
+    return { active = false, arrived = false, timed_out = job.timed_out == true, position = MCP.P(p), distance = MCP.round(dist, 2), path_visible = false }
   end
   return {
     active = true,
@@ -484,6 +938,7 @@ if action == "walk_poll" then
     position = MCP.P(p),
     distance = MCP.round(dist, 2),
     wp_idx = job.wp_idx,
+    path_visible = rec.path_tether ~= nil and rec.path_tether.valid == true,
   }
 end
 
@@ -528,7 +983,9 @@ if action == "walk_stop" then
   if not rec then return { ok = true } end
   local c = rec.entity
   c.walking_state = { walking = false }
-  return { ok = true, position = MCP.P(c.position) }
+  clear_path_fx(rec)
+  set_hud(rec, { state = "thinking", clear_icon = true })
+  return { ok = true, position = MCP.P(c.position), path_visible = false }
 end
 
 -- ==================== MINE ====================
@@ -575,8 +1032,17 @@ if action == "mine_start" then
     }
   end
   c.walking_state = { walking = false }
+  clear_path_fx(rec)
   c.selected = target
   c.mining_state = { mining = true, position = target.position }
+  ensure_tick_pilot()
+  set_hud(rec, {
+    state = "working",
+    text = args.hud,
+    auto_text = "采集 " .. target.name,
+    icon = "item/burner-mining-drill",
+    hold_secs = 25,
+  })
   if args._stream_fx then
     MCP.fx_entity(s, c.force, target, "[" .. (rec.name or "AI") .. "] 采集中: " .. target.name, { r = 1.0, g = 0.78, b = 0.2, a = 0.95 }, 420)
   end
@@ -618,12 +1084,14 @@ if action == "mine_stop" then
   if not rec then return { ok = true } end
   local c = rec.entity
   c.mining_state = { mining = false }
+  set_hud(rec, { state = "thinking", clear_icon = true })
   return { ok = true, position = MCP.P(c.position), inventory = inv_snapshot(c) }
 end
 
 -- ==================== CRAFT ====================
 if action == "craft" then
-  local _, c = require_agent()
+  local rec, c = require_agent()
+  ensure_tick_pilot()
   local recipe = args.recipe
   local count = math.max(1, math.floor(tonumber(args.count) or 1))
   if type(recipe) ~= "string" or recipe == "" then MCP.err("recipe name is required") end
@@ -646,6 +1114,13 @@ if action == "craft" then
       inventory = inv_snapshot(c),
     }
   end
+  set_hud(rec, {
+    state = "working",
+    text = args.hud,
+    auto_text = "手搓 " .. recipe .. " ×" .. tostring(crafted),
+    icon = "item/iron-gear-wheel",
+    hold_secs = 15,
+  })
   return {
     ok = true,
     recipe = recipe,
@@ -787,6 +1262,14 @@ if action == "place" then
     end)
   end
 
+  ensure_tick_pilot()
+  set_hud(rec, {
+    state = "working",
+    text = args.hud,
+    auto_text = "放置 " .. name,
+    icon = "item/" .. chosen_item,
+    hold_secs = 2.0,
+  })
   if args._stream_fx then
     MCP.fx_entity(surface, force, created, "[" .. (rec.name or "AI") .. "] 放置: " .. name, { r = 0.25, g = 0.92, b = 0.55, a = 0.96 }, 480)
   end
@@ -904,6 +1387,14 @@ if action == "transfer" then
     end
   end
 
+  ensure_tick_pilot()
+  set_hud(rec, {
+    state = "working",
+    text = args.hud,
+    auto_text = "装卸 " .. target.name,
+    icon = "item/iron-gear-wheel",
+    hold_secs = 2.0,
+  })
   if args._stream_fx then
     MCP.fx_entity(s, c.force, target, "[" .. (rec.name or "AI") .. "] 装卸物料", { r = 0.35, g = 0.9, b = 1.0, a = 0.95 }, 360)
   end
@@ -968,6 +1459,17 @@ if action == "research" then
   end
   local qnames = {}
   for _, q in ipairs(force.research_queue or {}) do qnames[#qnames + 1] = q.name end
+  local rec = get_record()
+  if rec then
+    ensure_tick_pilot()
+    set_hud(rec, {
+      state = "working",
+      text = args.hud,
+      auto_text = "研发 " .. tech_name,
+      icon = "item/lab",
+      hold_secs = 2.5,
+    })
+  end
   if args._stream_fx then
     MCP.fx_banner(force, "[AI] 开始研发科技: " .. tech_name, { r = 0.35, g = 0.88, b = 1.0, a = 0.96 }, 420)
   end
@@ -1019,6 +1521,17 @@ if action == "place_ghosts" then
   inv.destroy()
   if not ok_imp then
     return { ok = false, reason = "ghost_placement_failed", detail = tostring(res_or_err) }
+  end
+  local rec = get_record()
+  if rec then
+    ensure_tick_pilot()
+    set_hud(rec, {
+      state = "working",
+      text = args.hud,
+      auto_text = string.format("规划蓝图虚影 (%d)", res_or_err),
+      icon = "item/blueprint",
+      hold_secs = 2.5,
+    })
   end
   if args._stream_fx then
     MCP.fx_area(

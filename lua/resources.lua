@@ -4,41 +4,94 @@ local surface = MCP.surface(args)
 local force = MCP.force(args)
 local fair = args._fair_play == true
 local area = MCP.area(args, args.radius or 64)
-local filter = { area = area, type = "resource" }
-if args.name then filter.name = args.name end
-local ents = surface.find_entities_filtered(filter)
 local gap = args.gap or 2
 local by_name = {}
 local totals = {}
 local skipped_uncharted = 0
-for i = 1, #ents do
-  local e = ents[i]
-  local pos = e.position
-  if fair and not MCP.is_charted(surface, force, pos.x, pos.y) then
-    skipped_uncharted = skipped_uncharted + 1
-  else
-  local n = e.name
-  local x, y = math.floor(pos.x), math.floor(pos.y)
-  local amt = e.amount
-  local t = totals[n]
-  if not t then t = { name = n, tiles = 0, amount = 0 } totals[n] = t end
-  t.tiles = t.tiles + 1
-  t.amount = t.amount + amt
-  local grp = by_name[n]
-  if not grp then grp = { grid = {}, xs = {}, ys = {}, amts = {}, count = 0 } by_name[n] = grp end
-  local col = grp.grid[x]
-  if not col then col = {} grp.grid[x] = col end
-  local idx = col[y]
-  if idx then
-    grp.amts[idx] = grp.amts[idx] + amt
-  else
-    local c = grp.count + 1
-    grp.count = c
-    col[y] = c
-    grp.xs[c] = x
-    grp.ys[c] = y
-    grp.amts[c] = amt
+local is_tile_resource = false
+
+-- Support fluid/water tile queries such as find_resources(name="water") (strictly charted tiles only!)
+local tile_filter_names = nil
+if type(args.name) == "string" and args.name ~= "" and not (prototypes and prototypes.entity and prototypes.entity[args.name]) then
+  if args.name == "water" then
+    tile_filter_names = {}
+    for _, tn in ipairs({ "water", "deepwater", "water-shallow", "water-mud", "water-green", "deepwater-green" }) do
+      if prototypes and prototypes.tile and prototypes.tile[tn] then
+        tile_filter_names[#tile_filter_names + 1] = tn
+      end
+    end
+  elseif prototypes and prototypes.tile and prototypes.tile[args.name] then
+    tile_filter_names = { args.name }
   end
+end
+
+if tile_filter_names and #tile_filter_names > 0 then
+  is_tile_resource = true
+  local tiles = surface.find_tiles_filtered({ area = area, name = tile_filter_names })
+  local step = (#tiles > 8000) and math.ceil(#tiles / 8000) or 1
+  if step > 1 and gap < step then gap = step end
+  local bucket = args.name
+  for i = 1, #tiles, step do
+    local tile = tiles[i]
+    local pos = tile.position
+    if fair and not MCP.is_charted(surface, force, pos.x, pos.y) then
+      skipped_uncharted = skipped_uncharted + step
+    else
+      local x, y = math.floor(pos.x), math.floor(pos.y)
+      local t = totals[bucket]
+      if not t then t = { name = bucket, tiles = 0, amount = 0 } totals[bucket] = t end
+      t.tiles = t.tiles + step
+      t.amount = t.amount + step
+      local grp = by_name[bucket]
+      if not grp then grp = { grid = {}, xs = {}, ys = {}, amts = {}, count = 0 } by_name[bucket] = grp end
+      local col = grp.grid[x]
+      if not col then col = {} grp.grid[x] = col end
+      local idx = col[y]
+      if idx then
+        grp.amts[idx] = grp.amts[idx] + step
+      else
+        local c = grp.count + 1
+        grp.count = c
+        col[y] = c
+        grp.xs[c] = x
+        grp.ys[c] = y
+        grp.amts[c] = step
+      end
+    end
+  end
+else
+  local filter = { area = area, type = "resource" }
+  if args.name then filter.name = args.name end
+  local ents = surface.find_entities_filtered(filter)
+  for i = 1, #ents do
+    local e = ents[i]
+    local pos = e.position
+    if fair and not MCP.is_charted(surface, force, pos.x, pos.y) then
+      skipped_uncharted = skipped_uncharted + 1
+    else
+      local n = e.name
+      local x, y = math.floor(pos.x), math.floor(pos.y)
+      local amt = e.amount
+      local t = totals[n]
+      if not t then t = { name = n, tiles = 0, amount = 0 } totals[n] = t end
+      t.tiles = t.tiles + 1
+      t.amount = t.amount + amt
+      local grp = by_name[n]
+      if not grp then grp = { grid = {}, xs = {}, ys = {}, amts = {}, count = 0 } by_name[n] = grp end
+      local col = grp.grid[x]
+      if not col then col = {} grp.grid[x] = col end
+      local idx = col[y]
+      if idx then
+        grp.amts[idx] = grp.amts[idx] + amt
+      else
+        local c = grp.count + 1
+        grp.count = c
+        col[y] = c
+        grp.xs[c] = x
+        grp.ys[c] = y
+        grp.amts[c] = amt
+      end
+    end
   end
 end
 
@@ -119,6 +172,7 @@ table.sort(tl, function(a, b) return a.amount > b.amount end)
 return {
   surface = surface.name,
   area = { left_top = { x = area[1][1], y = area[1][2] }, right_bottom = { x = area[2][1], y = area[2][2] } },
+  tile_resource = is_tile_resource or nil,
   totals = MCP.arr(tl),
   patch_count = #list,
   patches = MCP.arr(trimmed),

@@ -10,6 +10,7 @@ pub mod mods_control;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -168,6 +169,7 @@ pub struct FactorioService {
     cached_mods: Arc<RwLock<Option<HashSet<String>>>>,
     cached_game_version: Arc<RwLock<Option<u64>>>,
     static_cache: Arc<RwLock<HashMap<String, (Instant, Value)>>>,
+    pub ai_agent_active: Arc<AtomicBool>,
     specs: Vec<ToolSpec>,
 }
 
@@ -220,6 +222,7 @@ impl FactorioService {
             cached_mods: Arc::new(RwLock::new(None)),
             cached_game_version: Arc::new(RwLock::new(None)),
             static_cache: Arc::new(RwLock::new(HashMap::new())),
+            ai_agent_active: Arc::new(AtomicBool::new(false)),
             specs,
         }
     }
@@ -257,6 +260,7 @@ impl FactorioService {
             cached_mods: self.cached_mods.clone(),
             cached_game_version: self.cached_game_version.clone(),
             static_cache: self.static_cache.clone(),
+            ai_agent_active: self.ai_agent_active.clone(),
             specs: self.specs.clone(),
         }
     }
@@ -403,6 +407,32 @@ impl FactorioService {
             .await
     }
 
+    pub async fn sync_agent_hud(
+        &self,
+        state: Option<&str>,
+        text: Option<&str>,
+        hold_secs: Option<f64>,
+    ) {
+        if self.offline || self.read_only || self.password.is_none() {
+            return;
+        }
+        if !self.ai_agent_active.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut args = Map::new();
+        args.insert("agent_id".into(), json!("ai"));
+        if let Some(st) = state {
+            args.insert("state".into(), json!(st));
+        }
+        if let Some(txt) = text.map(str::trim).filter(|s| !s.is_empty()) {
+            args.insert("text".into(), json!(txt));
+        }
+        if let Some(hs) = hold_secs {
+            args.insert("hold_secs".into(), json!(hs));
+        }
+        let _ = self.snip("ai_hud_ping", args, None).await;
+    }
+
     pub fn resolve_bp(
         &self,
         blueprint_string: Option<&str>,
@@ -505,6 +535,7 @@ impl FactorioService {
                     | "search_prototypes"
                     | "recipe_info"
                     | "ai_status"
+                    | "ai_hud"
                     | "lookup_locale"
             ) {
                 self.stream_pacing_ms.min(120)

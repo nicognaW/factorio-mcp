@@ -7,6 +7,7 @@
 //! own real backpack (`build_distance`), and loads/unloads machines (`reach_distance`).
 
 use std::collections::BTreeMap;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
@@ -63,11 +64,36 @@ pub fn specs() -> Vec<ToolSpec> {
             example_args: "{}",
         },
         ToolSpec {
+            name: "ai_hud",
+            title: "Update AI Engineer overhead HUD",
+            category: ToolCategory::Agent,
+            description: "Update the compact overhead HUD badge shown above the AI Engineer character in-game: \
+                          a small Factorio status icon (thinking / script / working / idle) plus a short caption \
+                          describing what the AI Engineer is about to do next (clamped to ~28 chars, single line). \
+                          100% cosmetic livestream telemetry; zero gameplay side effects.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string", "description": "Short description of the next step (e.g. '去挖煤建石炉', '规划红瓶产线')." },
+                    "state": { "type": "string", "enum": ["thinking", "script", "working", "idle"], "default": "thinking", "description": "Status icon mode." },
+                    "icon": { "type": "string", "description": "Optional Factorio sprite path (e.g. 'item/lab', 'item/stone-furnace', 'item/coal')." },
+                    "ttl_secs": { "type": "number", "default": 90.0, "description": "How long the custom caption stays visible before clearing (5..300s)." },
+                    "clear": { "type": "boolean", "default": false, "description": "Clear the custom caption." },
+                    "agent_id": { "type": "string", "default": "ai" }
+                }
+            }),
+            write: true,
+            read_only_hint: false,
+            destructive_hint: false,
+            example_args: r#"{"state": "thinking", "text": "规划初始烧铁产线"}"#,
+        },
+        ToolSpec {
             name: "ai_walk_to",
             title: "Walk AI Engineer to coordinates",
             category: ToolCategory::Agent,
             description: "Physically walk the AI Engineer to (x, y) using Factorio's native C++ pathfinder (`surface.request_path`) \
-                          plus real `walking_state` physics (zero teleporting; routes smoothly around lakes, cliffs, forests & buildings).",
+                          plus real `walking_state` physics (zero teleporting; routes smoothly around lakes, cliffs, forests & buildings). \
+                          Displays the planned route continuously until arrival.",
             input_schema: json!({
                 "type": "object",
                 "required": ["x", "y"],
@@ -76,13 +102,14 @@ pub fn specs() -> Vec<ToolSpec> {
                     "y": { "type": "number" },
                     "stop_distance": { "type": "number", "default": 1.5, "description": "Arrival threshold in tiles." },
                     "timeout_secs": { "type": "number", "default": 20.0, "description": "Max walk time in seconds (1..60)." },
+                    "hud": { "type": "string", "description": "Optional short overhead HUD caption describing next step." },
                     "agent_id": { "type": "string", "default": "ai" }
                 }
             }),
             write: true,
             read_only_hint: false,
             destructive_hint: false,
-            example_args: r#"{"x": 10, "y": 0, "stop_distance": 1.5}"#,
+            example_args: r#"{"x": 10, "y": 0, "stop_distance": 1.5, "hud": "前往铁矿区"}"#,
         },
         ToolSpec {
             name: "ai_mine",
@@ -101,6 +128,7 @@ pub fn specs() -> Vec<ToolSpec> {
                     "count": { "type": "integer", "default": 5, "description": "Target number of harvested items to collect (1..50)." },
                     "auto_walk": { "type": "boolean", "default": true, "description": "Walk into reach automatically if currently too far." },
                     "timeout_secs": { "type": "number", "default": 25.0 },
+                    "hud": { "type": "string", "description": "Optional short overhead HUD caption." },
                     "agent_id": { "type": "string", "default": "ai" }
                 }
             }),
@@ -123,6 +151,7 @@ pub fn specs() -> Vec<ToolSpec> {
                     "count": { "type": "integer", "default": 1, "description": "Number of crafts (1..100)." },
                     "wait": { "type": "boolean", "default": true, "description": "Wait for the crafting queue to complete (up to timeout_secs)." },
                     "timeout_secs": { "type": "number", "default": 25.0 },
+                    "hud": { "type": "string", "description": "Optional short overhead HUD caption." },
                     "agent_id": { "type": "string", "default": "ai" }
                 }
             }),
@@ -166,6 +195,7 @@ pub fn specs() -> Vec<ToolSpec> {
                     "recipe": { "type": "string" },
                     "auto_walk": { "type": "boolean", "default": true },
                     "stop_on_error": { "type": "boolean", "default": false },
+                    "hud": { "type": "string", "description": "Optional short overhead HUD caption." },
                     "agent_id": { "type": "string", "default": "ai" }
                 }
             }),
@@ -191,6 +221,7 @@ pub fn specs() -> Vec<ToolSpec> {
                     "take": { "type": "object", "description": "Specific items to take from entity output/chest into AI backpack." },
                     "take_all": { "type": "boolean", "default": false, "description": "Take all output/chest items from entity." },
                     "auto_walk": { "type": "boolean", "default": true },
+                    "hud": { "type": "string", "description": "Optional short overhead HUD caption." },
                     "agent_id": { "type": "string", "default": "ai" }
                 }
             }),
@@ -210,7 +241,8 @@ pub fn specs() -> Vec<ToolSpec> {
                 "type": "object",
                 "properties": {
                     "technology": { "type": "string", "description": "Technology internal name (e.g. 'automation', 'logistics')." },
-                    "op": { "type": "string", "enum": ["start", "queue", "clear"], "default": "start" }
+                    "op": { "type": "string", "enum": ["start", "queue", "clear"], "default": "start" },
+                    "hud": { "type": "string", "description": "Optional short overhead HUD caption." }
                 }
             }),
             write: true,
@@ -234,7 +266,8 @@ pub fn specs() -> Vec<ToolSpec> {
                     "y": { "type": "number" },
                     "position": { "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" } } },
                     "direction": { "description": "Optional facing: 'north'/'east'/'south'/'west' or 0..15." },
-                    "surface": { "description": "Optional surface name." }
+                    "surface": { "description": "Optional surface name." },
+                    "hud": { "type": "string", "description": "Optional short overhead HUD caption." }
                 }
             }),
             write: true,
@@ -310,6 +343,7 @@ async fn walk_loop(
     ty: f64,
     stop_dist: f64,
     timeout_secs: f64,
+    hud_note: Option<&str>,
 ) -> Result<Value> {
     let clamped_timeout = timeout_secs.clamp(1.0, 60.0);
     let deadline = Instant::now() + Duration::from_secs_f64(clamped_timeout);
@@ -339,6 +373,9 @@ async fn walk_loop(
     start_args.insert("timeout_secs".into(), json!(clamped_timeout));
     start_args.insert("waypoints".into(), Value::Array(wp_json));
     start_args.insert("show_marker".into(), json!(true));
+    if let Some(h) = hud_note {
+        start_args.insert("hud".into(), json!(h));
+    }
 
     let mut res = svc.snip("ai_agent", start_args, None).await?;
     if res.get("arrived").and_then(Value::as_bool) == Some(true) {
@@ -361,7 +398,6 @@ async fn walk_loop(
         .pointer("/position/x")
         .and_then(Value::as_f64)
         .zip(res.pointer("/position/y").and_then(Value::as_f64));
-    let mut last_res = res;
 
     loop {
         let t_poll = Instant::now();
@@ -456,19 +492,18 @@ async fn walk_loop(
             }
         }
         prev_pos = cur_pos;
-        last_res = poll;
 
         if !active || Instant::now() >= deadline {
             let mut stop_args = Map::new();
             stop_args.insert("action".into(), json!("walk_stop"));
             stop_args.insert("agent_id".into(), json!(agent_id));
             let _ = svc.snip("ai_agent", stop_args, None).await;
-            if let Some(obj) = last_res.as_object_mut() {
+            if let Some(obj) = poll.as_object_mut() {
                 obj.insert("timed_out".into(), json!(true));
                 obj.insert("native_pathfinder".into(), json!(used_native));
                 obj.insert("waypoints".into(), json!(total_waypoints));
             }
-            return Ok(last_res);
+            return Ok(poll);
         }
 
         // Adaptive sleep: short cadence when close to target, calm 180ms poll when far (60-Hz pilot steers in-game)
@@ -502,12 +537,27 @@ pub async fn dispatch(
                 json!(if dismiss { "dismiss" } else { "spawn" }),
             );
             args.insert("agent_id".into(), json!(agent_id));
-            svc.snip("ai_agent", args, None).await?
+            let res = svc.snip("ai_agent", args, None).await?;
+            svc.ai_agent_active.store(!dismiss, Ordering::Relaxed);
+            res
         }
         "ai_status" => {
-            args.insert("action".into(), json!("status"));
             args.insert("agent_id".into(), json!(agent_id));
-            svc.snip("ai_agent", args, None).await?
+            let res = svc.snip("ai_status", args, None).await?;
+            if let Some(act) = res.get("active").and_then(Value::as_bool) {
+                svc.ai_agent_active.store(act, Ordering::Relaxed);
+            }
+            res
+        }
+        "ai_hud" => {
+            args.insert("action".into(), json!("hud"));
+            args.insert("agent_id".into(), json!(agent_id));
+            args.entry("state").or_insert_with(|| json!("thinking"));
+            let res = svc.snip("ai_agent", args, None).await?;
+            if let Some(act) = res.get("active").and_then(Value::as_bool) {
+                svc.ai_agent_active.store(act, Ordering::Relaxed);
+            }
+            res
         }
         "ai_walk_to" => {
             let tx = args
@@ -520,7 +570,9 @@ pub async fn dispatch(
                 .ok_or_else(|| Error::Tool("ai_walk_to requires numeric y".into()))?;
             let stop_dist = f64_or(&args, "stop_distance", 1.5).max(0.4);
             let timeout = f64_or(&args, "timeout_secs", 20.0);
-            walk_loop(svc, &agent_id, tx, ty, stop_dist, timeout).await?
+            let hud_note = str_opt(&args, "hud").map(ToOwned::to_owned);
+            svc.ai_agent_active.store(true, Ordering::Relaxed);
+            walk_loop(svc, &agent_id, tx, ty, stop_dist, timeout, hud_note.as_deref()).await?
         }
         "ai_mine" => {
             let target_count = args
@@ -542,7 +594,8 @@ pub async fn dispatch(
                     start.pointer("/target_position/x").and_then(Value::as_f64),
                     start.pointer("/target_position/y").and_then(Value::as_f64),
                 ) {
-                    let _ = walk_loop(svc, &agent_id, tx, ty, 3.0, timeout * 0.6).await?;
+                    let hud_note = str_opt(&args, "hud").map(ToOwned::to_owned);
+                    let _ = walk_loop(svc, &agent_id, tx, ty, 3.0, timeout * 0.6, hud_note.as_deref()).await?;
                     start = svc.snip("ai_agent", start_args, None).await?;
                 }
             }
@@ -620,9 +673,8 @@ pub async fn dispatch(
                 loop {
                     tokio::time::sleep(Duration::from_millis(250)).await;
                     let mut st_args = Map::new();
-                    st_args.insert("action".into(), json!("status"));
                     st_args.insert("agent_id".into(), json!(agent_id.clone()));
-                    let st = svc.snip("ai_agent", st_args, None).await?;
+                    let st = svc.snip("ai_status", st_args, None).await?;
                     let qsz = st
                         .get("crafting_queue_size")
                         .and_then(Value::as_u64)
@@ -674,11 +726,15 @@ pub async fn dispatch(
             let mut failed = Vec::new();
             let mut consumed: BTreeMap<String, u64> = BTreeMap::new();
 
+            let hud_note = str_opt(&args, "hud").map(ToOwned::to_owned);
             for (idx, ent) in entities.iter().enumerate() {
                 let mut call_args = Map::new();
                 call_args.insert("action".into(), json!("place"));
                 call_args.insert("agent_id".into(), json!(agent_id.clone()));
                 call_args.insert("entity".into(), ent.clone());
+                if let Some(ref h) = hud_note {
+                    call_args.insert("hud".into(), json!(h));
+                }
                 let mut res = svc.snip("ai_agent", call_args.clone(), None).await?;
 
                 if res.get("reason").and_then(Value::as_str) == Some("out_of_reach") && auto_walk {
@@ -686,7 +742,7 @@ pub async fn dispatch(
                         ent.get("x").and_then(Value::as_f64),
                         ent.get("y").and_then(Value::as_f64),
                     ) {
-                        let _ = walk_loop(svc, &agent_id, tx, ty, 5.5, 18.0).await?;
+                        let _ = walk_loop(svc, &agent_id, tx, ty, 5.5, 18.0, hud_note.as_deref()).await?;
                         res = svc.snip("ai_agent", call_args, None).await?;
                     }
                 }
@@ -730,7 +786,8 @@ pub async fn dispatch(
                     res.pointer("/target_position/x").and_then(Value::as_f64),
                     res.pointer("/target_position/y").and_then(Value::as_f64),
                 ) {
-                    let _ = walk_loop(svc, &agent_id, tx, ty, 3.5, 18.0).await?;
+                    let hud_note = str_opt(&args, "hud").map(ToOwned::to_owned);
+                    let _ = walk_loop(svc, &agent_id, tx, ty, 3.5, 18.0, hud_note.as_deref()).await?;
                     res = svc.snip("ai_agent", args, None).await?;
                 }
             }

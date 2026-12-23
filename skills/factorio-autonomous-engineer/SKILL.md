@@ -65,7 +65,8 @@ let status_now = status();
 > **Rhai Syntax Reminders (`code_mode`)**:
 > - Map/object literals MUST start with `#`: `#{ x: 1, y: 2 }` (NOT `{ x: 1, y: 2 }`).
 > - To invoke any arbitrary MCP tool by name, use `tool("tool_name", #{ ... })` — **never** `call(...)` (`call` is a Rhai reserved keyword).
-> - Call `say("中文或英文解说")` before major actions so the Rune GUI Livestream Stage narrates your plan to viewers in real time.
+> - Call `say("中文或英文解说")` before major actions so the Rune GUI Livestream Stage **and** the AI Engineer's overhead HUD narrate your plan to viewers in real time.
+> - Use `ai_hud(state="thinking", text="下一步计划...")` (or the optional `hud: "去挖煤建石炉"` parameter on `ai_walk_to` / `ai_mine` / `ai_craft` / `ai_place` / `ai_transfer` / `code_mode`) to keep a crisp ~10-char next-step caption above the AI Engineer's head alongside its live status icon (思考 / 脚本 / 行动 / 待机).
 
 ### Phase 1 — Self-Fueling Burner Loop (Coal + Iron + Stone)
 

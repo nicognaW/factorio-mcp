@@ -404,6 +404,15 @@ fn narrate_start(tool: &str, args: &Map<String, Value>) -> (&'static str, String
             )
         }
         "ai_status" => ("AI 工程师", "正在查看 AI 工程师的实时位置、队列与背包...".into()),
+        "ai_hud" => {
+            let txt = args.get("text").and_then(Value::as_str).unwrap_or("");
+            let st = args.get("state").and_then(Value::as_str).unwrap_or("thinking");
+            if txt.is_empty() {
+                ("AI 状态", format!("AI 工程师更新头顶 HUD 状态：{st}"))
+            } else {
+                ("AI 状态", format!("AI 工程师头顶状态：{txt}"))
+            }
+        }
         "ai_walk_to" => ("AI 行走", format!("AI 工程师正在双腿步行前往 {}（真实走路，零瞬移）...", pos_label(args))),
         "ai_mine" => ("AI 采集", format!("AI 工程师正在前往 {} 挥镐采集资源...", pos_label(args))),
         "ai_craft" => {

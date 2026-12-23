@@ -12,7 +12,7 @@
 
 [English](README.md) · **简体中文**
 
-[核心特性](#核心特性) · [界面预览](#桌面工作台与直播演出看板) · [快速上手](#快速上手) · [工具清单 (59)](#工具清单共-59-个公平模式工具) · [技术架构](#技术架构) · [开发与测试](#开发与测试)
+[核心特性](#核心特性) · [界面预览](#桌面工作台与直播演出看板) · [快速上手](#快速上手) · [工具清单 (60)](#工具清单共-60-个公平模式工具) · [技术架构](#技术架构) · [开发与测试](#开发与测试)
 
 <br />
 
@@ -93,7 +93,7 @@
 
 **Windows 10 / 11 便携版（推荐）**
 
-前往 [GitHub Releases](https://github.com/nicognaW/factorio-mcp/releases) 下载 `factorio-mcp-0.6.2-win10-x64.zip`，解压到任意目录后双击 `factorio-mcp-gui.exe` 即可启动（无需安装 Python、Node.js 或额外运行库）。
+前往 [GitHub Releases](https://github.com/nicognaW/factorio-mcp/releases) 获取最新发行包（或直接通过 `cargo build --release` 从源码编译），解压后运行 `factorio-mcp-gui` 即可启动（无需安装 Python、Node.js 或额外运行库）。
 
 **从源码编译（macOS / Linux / Windows）**
 
@@ -215,7 +215,7 @@ cp -r skills/factorio-autonomous-engineer ~/.claude/skills/
 
 ---
 
-## 工具清单（共 59 个公平模式工具）
+## 工具清单（共 60 个公平模式工具）
 
 标注 `✏️` 的工具执行公平模式写入（AI 工程师行动、背包直出建造或 Helmod 产线表），开启 `--read-only` 时不会注册（剩余 43 个工具）；开启 `--offline` 时硬保证 0 RCON / 0 `/sc`（保留 11 个纯离线工具）。
 
@@ -225,7 +225,8 @@ cp -r skills/factorio-autonomous-engineer ~/.claude/skills/
 | 工具名 | 功能说明 |
 | :--- | :--- |
 | `✏️ ai_spawn` | 在同一世界召唤（或收回）独立真实 `character` 角色（零 Mod，默认空背包，可选从玩家背包公平交接物资） |
-| `ai_status` | 读取 AI 工程师实时坐标、血量、行走/采矿/手搓状态、触达距离与真实背包物品 |
+| `ai_status` | 读取 AI 工程师实时坐标、血量、行走/采矿/手搓状态、头顶 HUD、触达距离与真实背包物品 |
+| `ai_hud` | 更新 AI 工程师头顶微 HUD 状态图标（思考/脚本/行动/待机）与简短下一步计划文案 |
 | `✏️ ai_walk_to` | 通过真实 `walking_state` 双腿步行前往 `(x, y)`，带闭环避障绕行（零瞬移） |
 | `✏️ ai_mine` | 自动走到触达范围内，用真实 `mining_state` 挥镐挖矿、砍树或拆除己方建筑进 AI 背包 |
 | `✏️ ai_craft` | 消耗 AI 背包真实材料在真实手搓队列中制作已解锁配方 |

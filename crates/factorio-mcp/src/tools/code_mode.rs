@@ -37,7 +37,7 @@ pub fn specs() -> Vec<ToolSpec> {
                       - `render_map(x, y, r)`, `find_entities(opts)`, `find_resources(opts)`, `inspect(unit_number)`\n\
                       - `production(opts)`, `power()`, `logistics()`, `recipe(name)`, `recipes(name_list)`\n\
                       - `place(name, x, y)`, `place_opts(name, x, y, opts)`, `place_batch(entities)` (inserter direction = PICKUP side!)\n\
-                      - AI Engineer Companion: `ai_spawn(opts)`, `ai_status()`, `ai_walk_to(x, y)`, `ai_mine(x, y, count)`, `ai_craft(recipe, count)`, `ai_place(name, x, y)`, `ai_place_opts(name, x, y, opts)`, `ai_place_batch(entities)`, `ai_transfer(unit_number, opts)`, `ai_research(tech)`, `ai_place_ghosts(bp_str, x, y)`\n\
+                      - AI Engineer Companion: `ai_spawn(opts)`, `ai_status()`, `ai_hud(text)` / `ai_hud(state, text)`, `ai_walk_to(x, y)`, `ai_mine(x, y, count)`, `ai_craft(recipe, count)`, `ai_place(name, x, y)`, `ai_place_opts(name, x, y, opts)`, `ai_place_batch(entities)`, `ai_transfer(unit_number, opts)`, `ai_research(tech)`, `ai_place_ghosts(bp_str, x, y)`\n\
                       - `blueprint_create(entities, label)`, `blueprint_bom(bp_string)`\n\
                       - `helmod_list()`, `helmod_get(model_id)`\n\
                       - `tool(tool_name, args_map)` / `tool(tool_name)` (invoke any registered fair-play MCP tool)\n\
@@ -53,7 +53,11 @@ pub fn specs() -> Vec<ToolSpec> {
                 },
                 "title": {
                     "type": "string",
-                    "description": "Optional short Chinese/English label shown on the livestream stage."
+                    "description": "Optional short Chinese/English label shown on the livestream stage and AI Engineer overhead HUD."
+                },
+                "hud": {
+                    "type": "string",
+                    "description": "Optional short caption for the AI Engineer's overhead HUD (defaults to `title`)."
                 }
             }
         }),
@@ -88,6 +92,18 @@ pub async fn dispatch(svc: &FactorioService, name: &str, args: Map<String, Value
         .ok_or_else(|| Error::Tool("script must be a non-empty string".into()))?
         .to_owned();
 
+    let hud_label = args
+        .get("hud")
+        .and_then(Value::as_str)
+        .or_else(|| args.get("title").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    // Show "running script" icon + caption on the AI Engineer's overhead HUD while code_mode executes
+    svc.sync_agent_hud(Some("script"), hud_label.as_deref(), Some(SCRIPT_TIMEOUT_SECS as f64))
+        .await;
+
     let svc_clone = Arc::new(svc.clone_for_script());
     let handle = tokio::runtime::Handle::current();
     let logs: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
@@ -103,9 +119,9 @@ pub async fn dispatch(svc: &FactorioService, name: &str, args: Map<String, Value
         engine.set_max_operations(MAX_SCRIPT_OPS);
         engine.set_max_call_levels(24);
         engine.set_max_expr_depths(32, 32);
-        engine.set_max_string_size(256 * 1024);
-        engine.set_max_array_size(2048);
-        engine.set_max_map_size(512);
+        engine.set_max_string_size(512 * 1024);
+        engine.set_max_array_size(8192);
+        engine.set_max_map_size(4096);
 
         let invoke = {
             let svc = svc_clone.clone();
@@ -323,6 +339,18 @@ pub async fn dispatch(svc: &FactorioService, name: &str, args: Map<String, Value
         }
         {
             let inv = invoke.clone();
+            engine.register_fn("ai_hud", move |text: &str| {
+                inv("ai_hud", json!({ "state": "script", "text": text }))
+            });
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("ai_hud", move |state: &str, text: &str| {
+                inv("ai_hud", json!({ "state": state, "text": text }))
+            });
+        }
+        {
+            let inv = invoke.clone();
             engine.register_fn("ai_walk_to", move |x: f64, y: f64| {
                 inv("ai_walk_to", json!({ "x": x, "y": y }))
             });
@@ -444,6 +472,7 @@ pub async fn dispatch(svc: &FactorioService, name: &str, args: Map<String, Value
         // Livestream narration + logging + bounded pacing sleep
         {
             let svc = svc_clone.clone();
+            let h = handle.clone();
             let lg = logs_r.clone();
             engine.register_fn("say", move |msg: &str| {
                 let ev = StreamEvent {
@@ -463,6 +492,8 @@ pub async fn dispatch(svc: &FactorioService, name: &str, args: Map<String, Value
                 };
                 let _ = svc.stream_events.send(ev.clone());
                 stream_feed::append_event(&ev);
+                // Mirror narration onto the AI Engineer's overhead HUD when active
+                h.block_on(svc.sync_agent_hud(Some("script"), Some(msg), Some(60.0)));
                 if let Ok(mut l) = lg.lock() {
                     l.push(json!({ "say": msg }));
                 }
@@ -490,8 +521,11 @@ pub async fn dispatch(svc: &FactorioService, name: &str, args: Map<String, Value
             .map_err(|e| e.to_string())
     });
 
-    let result = tokio::time::timeout(Duration::from_secs(SCRIPT_TIMEOUT_SECS), run)
-        .await
+    let run_res = tokio::time::timeout(Duration::from_secs(SCRIPT_TIMEOUT_SECS), run).await;
+    // Flip overhead HUD icon cleanly from "script" -> "thinking" as the agent prepares its next turn
+    svc.sync_agent_hud(Some("thinking"), None, None).await;
+
+    let result = run_res
         .map_err(|_| Error::Tool(format!("code_mode script timed out after {SCRIPT_TIMEOUT_SECS}s")))?
         .map_err(|e| Error::Tool(format!("code_mode worker panicked: {e}")))?
         .map_err(|e| Error::Tool(format!("code_mode script error: {e}")))?;

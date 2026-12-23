@@ -12,7 +12,7 @@
 
 **English** · [简体中文](README.zh-CN.md)
 
-[Features](#highlights) · [Screenshots](#desktop-gui--livestream-stage) · [Quick Start](#quick-start) · [Tools (59)](#tool-reference-59-tools) · [Architecture](#architecture) · [Development](#development)
+[Features](#highlights) · [Screenshots](#desktop-gui--livestream-stage) · [Quick Start](#quick-start) · [Tools (60)](#tool-reference-60-tools) · [Architecture](#architecture) · [Development](#development)
 
 <br />
 
@@ -91,7 +91,7 @@
 
 **Windows 10 / 11 Portable (Recommended)**
 
-Download `factorio-mcp-0.6.2-win10-x64.zip` from [GitHub Releases](https://github.com/nicognaW/factorio-mcp/releases), extract anywhere, and double-click `factorio-mcp-gui.exe`. No Python, Node.js, or runtime DLLs required.
+Download the latest Windows portable package from [GitHub Releases](https://github.com/nicognaW/factorio-mcp/releases) (or build from source with `cargo build --release`), extract anywhere, and double-click `factorio-mcp-gui.exe`. No Python, Node.js, or runtime DLLs required.
 
 **Build from Source (macOS / Linux / Windows)**
 
@@ -213,7 +213,7 @@ cp -r skills/factorio-autonomous-engineer ~/.claude/skills/
 
 ---
 
-## Tool Reference (59 Tools)
+## Tool Reference (60 Tools)
 
 Tools marked `✏️` perform fair-play writes (AI Engineer actions, player backpack placement, or Helmod sheets) and are omitted in `--read-only` (43 tools). Use `--offline` for 11 guaranteed zero-RCON achievement-safe tools (blueprints, local library, `lookup_locale`, offline `code_mode`).
 
@@ -223,7 +223,8 @@ Tools marked `✏️` perform fair-play writes (AI Engineer actions, player back
 | Tool | Description |
 | :--- | :--- |
 | `✏️ ai_spawn` | Spawn (or dismiss) an independent real `character` entity in the same world (zero mods, empty backpack by default or fair item handover from player) |
-| `ai_status` | Read AI Engineer position, health, walking/mining/crafting state, reach & real backpack inventory |
+| `ai_status` | Read AI Engineer position, health, walking/mining/crafting state, live HUD, reach & real backpack inventory |
+| `ai_hud` | Update the AI Engineer's compact overhead status icon (thinking/script/working/idle) and short next-step caption |
 | `✏️ ai_walk_to` | Physically walk to `(x, y)` using real `walking_state` with closed-loop obstacle steering (zero teleporting) |
 | `✏️ ai_mine` | Walk into reach and hand-mine ore, trees, rocks, or own buildings using real `mining_state` |
 | `✏️ ai_craft` | Hand-craft unlocked recipes in the AI Engineer's real crafting queue using its own backpack ingredients |

@@ -8,19 +8,47 @@ end
 if args.technology then
   local t = force.technologies[args.technology]
   if not t then
+    local req = tostring(args.technology)
+    local legacy_aliases = {
+      ["advanced-electronics"] = { "advanced-circuit" },
+      ["advanced-electronics-2"] = { "processing-unit" },
+      ["battery-2"] = { "battery", "battery-mk2-equipment" },
+      ["optics"] = { "lamp" },
+      ["rocket-control-unit"] = { "processing-unit", "rocket-silo" },
+    }
+    local suggestions = {}
+    local seen = {}
+    local function add_sug(name)
+      if name and force.technologies[name] and not seen[name] then
+        seen[name] = true
+        suggestions[#suggestions + 1] = name
+      end
+    end
+    if legacy_aliases[req] then
+      for _, cand in ipairs(legacy_aliases[req]) do add_sug(cand) end
+    end
     local unlockers = {}
     for tname, tech in pairs(force.technologies) do
       for _, eff in pairs(tech.prototype.effects or {}) do
-        if eff.type == "unlock-recipe" and eff.recipe == args.technology then
+        if eff.type == "unlock-recipe" and eff.recipe == req then
           unlockers[#unlockers + 1] = tname
         end
       end
     end
     if #unlockers > 0 then
       table.sort(unlockers)
-      MCP.err("unknown technology '" .. args.technology .. "' (it is a recipe unlocked by technology: " .. table.concat(unlockers, ", ") .. ")")
+      MCP.err("unknown technology '" .. req .. "' (it is a recipe unlocked by technology: " .. table.concat(unlockers, ", ") .. ")")
     end
-    MCP.err("unknown technology '" .. args.technology .. "' (use research_status without arguments to list available technologies, or recipe_info for recipes)")
+    local stem = req:gsub("%-%d+$", "")
+    for tname, _ in pairs(force.technologies) do
+      if #suggestions < 6 and (tname:find(stem, 1, true) or stem:find(tname, 1, true)) then
+        add_sug(tname)
+      end
+    end
+    if #suggestions > 0 then
+      MCP.err("unknown technology '" .. req .. "' (Factorio 2.x did you mean: " .. table.concat(suggestions, ", ") .. "?)")
+    end
+    MCP.err("unknown technology '" .. req .. "' (use research_status without arguments to list available technologies, or recipe_info for recipes)")
   end
   local pre, suc, eff = {}, {}, {}
   for n, p in pairs(t.prerequisites) do pre[#pre + 1] = { name = n, researched = p.researched } end

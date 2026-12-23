@@ -87,10 +87,11 @@ async def test_zero_cheat_tool_surface_and_guards(tmp_path):
 
     async with Client(_params(tmp_path, read_only=False)) as client:
         tools = {t.name for t in (await client.list_tools()).tools}
-        assert len(tools) == 59, f"expected 59 fair-play tools, got {len(tools)}: {sorted(tools)}"
+        assert len(tools) == 60, f"expected 60 fair-play tools, got {len(tools)}: {sorted(tools)}"
         assert {
             "ai_spawn",
             "ai_status",
+            "ai_hud",
             "ai_walk_to",
             "ai_mine",
             "ai_craft",
@@ -114,6 +115,21 @@ async def test_zero_cheat_tool_surface_and_guards(tmp_path):
         assert "read-only" in err.lower() or "zero-cheat" in err.lower()
         tags = await s.call("map_tags")
         assert "tags" in tags
+
+        # Issue #1 fixes: find_resources(name="water"), legacy 1.1 tech alias hints, and >512-key map in code_mode
+        water = await s.call("find_resources", name="water", position={"x": 0, "y": 0}, radius=64)
+        assert water.get("tile_resource") is True
+        assert "patches" in water
+
+        legacy_err = await s.call_error("research_status", technology="advanced-electronics")
+        assert "advanced-circuit" in legacy_err
+
+        big_map = await s.call(
+            "code_mode",
+            title="test large object map",
+            script='let m = #{}; for i in 0..700 { m["k" + i] = i; } m.len()',
+        )
+        assert big_map["ok"] is True and big_map["result"] == 700
 
         # scenario 'level' storage blocked, installed mod 'helmod' allowed
         err = await s.call_error("read_mod_storage", mod="level", keys_only=True)
@@ -351,8 +367,24 @@ async def test_ai_engineer_companion_live_walk_mine_craft_and_guards(tmp_path):
                 y=wk["position"]["y"],
                 stop_distance=1.2,
                 timeout_secs=6,
+                hud="测试微步寻路",
             )
             assert wk2["arrived"] is True and not wk2.get("timed_out")
+            assert wk2.get("path_visible") is False
+
+            # 2b. Overhead micro-HUD: explicit state + short next-step caption + ai_status visibility
+            hud_res = await s.call(
+                "ai_hud",
+                agent_id="test_ai",
+                state="thinking",
+                text="准备采集矿石建石炉",
+            )
+            assert hud_res["ok"] is True
+            assert hud_res["hud"]["state"] == "thinking"
+            assert hud_res["hud"]["text"] == "准备采集矿石建石炉"
+            assert "[img=item/lab]" in hud_res["hud"]["rendered"]
+            st_hud = await s.call("ai_status", agent_id="test_ai")
+            assert st_hud["hud"]["text"] == "准备采集矿石建石炉"
 
             # 3. Real hand-mining from a charted resource patch (or nearby tree if seed has no ore within 24 tiles)
             res = await s.call("find_resources", position={"x": 0, "y": 0}, radius=80)
