@@ -1,6 +1,8 @@
 //! All 50 Factorio MCP tools, 3 prompts, and the live execution service.
 
 pub mod blueprint;
+pub mod build;
+pub mod code_mode;
 pub mod helmod;
 pub mod map;
 pub mod mods_control;
@@ -34,11 +36,15 @@ lines in Helmod (plus read-only inspection of other mods).
 Strict Zero-Cheat Rules:
 - Fog-of-war is strictly enforced: unexplored chunks and out-of-vision mobile
   enemies are hidden; only your own force's data is accessible.
-- Direct world modification, instant building, item/cursor injection, and
-  arbitrary Lua execution are permanently disabled.
-- Blueprints MUST be output as blueprint exchange strings ('0...') via
-  blueprint_create / blueprint_encode / blueprint_transform so the player can
-  copy, import, and build them in-game themselves.
+- No free items, no instant/remote world cheats, no item/cursor injection, and
+  no arbitrary Factorio Lua execution.
+- Hand-placing buildings via `place_from_inventory` is allowed ONLY using real
+  items deducted from the player's actual inventory within real `build_distance`
+  and unlocked recipes.
+- Use `code_mode` to orchestrate multi-step scouting, math, planning, and
+  `place_from_inventory` in a single sandboxed SDK script turn.
+- Blueprints MUST still be output as exchange strings ('0...') via
+  blueprint_create / blueprint_encode / blueprint_transform.
 
 Conventions: positions are map tiles {x, y}; areas are
 {left_top:{x,y}, right_bottom:{x,y}} or position+radius. Directions are
@@ -50,6 +56,7 @@ Start with factorio_status or factory_health_check. Prefer render_map for spatia
 pub enum ToolCategory {
     Meta,
     Map,
+    Build,
     Blueprint,
     Library,
     Mods,
@@ -62,6 +69,7 @@ impl ToolCategory {
         match self {
             Self::Meta => "状态与诊断",
             Self::Map => "地图与数据",
+            Self::Build => "建造与脚本",
             Self::Blueprint => "蓝图设计",
             Self::Library => "本地蓝图库",
             Self::Mods => "模组只读",
@@ -165,8 +173,10 @@ impl FactorioService {
         let script_output = script_output.unwrap_or_else(crate::config::default_script_output);
         let (events, _) = broadcast::channel(256);
         let (stream_events, _) = broadcast::channel(256);
-        let mut specs = Vec::with_capacity(50);
+        let mut specs = Vec::with_capacity(52);
         specs.extend(map::specs());
+        specs.extend(build::specs());
+        specs.extend(code_mode::specs());
         specs.extend(blueprint::specs());
         specs.extend(mods_control::specs());
         specs.extend(helmod::specs());
@@ -191,6 +201,24 @@ impl FactorioService {
         self.stream_in_game_fx = in_game_fx;
         self.stream_pacing_ms = pacing_ms;
         self
+    }
+
+    pub fn clone_for_script(&self) -> Self {
+        Self {
+            host: self.host.clone(),
+            port: self.port,
+            password: self.password.clone(),
+            read_only: self.read_only,
+            stream_in_game_fx: self.stream_in_game_fx,
+            stream_pacing_ms: self.stream_pacing_ms,
+            script_output: self.script_output.clone(),
+            rcon: self.rcon.clone(),
+            game: self.game.clone(),
+            library: Library::new(Some(self.library.root().to_path_buf())),
+            events: self.events.clone(),
+            stream_events: self.stream_events.clone(),
+            specs: self.specs.clone(),
+        }
     }
 
     pub fn from_config(cfg: &AppConfig) -> Self {
@@ -344,6 +372,13 @@ impl FactorioService {
         let t0 = Instant::now();
         let res = match spec.category {
             ToolCategory::Meta | ToolCategory::Map => map::dispatch(self, name, map.clone()).await,
+            ToolCategory::Build => {
+                if name == "code_mode" {
+                    code_mode::dispatch(self, name, map.clone()).await
+                } else {
+                    build::dispatch(self, name, map.clone()).await
+                }
+            }
             ToolCategory::Blueprint | ToolCategory::Library => {
                 blueprint::dispatch(self, name, map.clone()).await
             }

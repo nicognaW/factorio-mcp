@@ -81,7 +81,9 @@ async def test_zero_cheat_tool_surface_and_guards(tmp_path):
 
     async with Client(_params(tmp_path, read_only=False)) as client:
         tools = {t.name for t in (await client.list_tools()).tools}
-        assert len(tools) == 47, f"expected 47 zero-cheat tools, got {len(tools)}: {sorted(tools)}"
+        assert len(tools) == 49, f"expected 49 fair-play tools, got {len(tools)}: {sorted(tools)}"
+        assert "place_from_inventory" in tools
+        assert "code_mode" in tools
         assert not (FORBIDDEN_TOOLS & tools), f"forbidden tools leaked: {FORBIDDEN_TOOLS & tools}"
 
         s = Session(client)
@@ -172,12 +174,87 @@ async def test_legit_status_blueprints_and_helmod(tmp_path):
 
 
 @pytest.mark.anyio
+async def test_code_mode_and_place_from_inventory_guards(tmp_path):
+    from mcp import Client
+
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        s = Session(client)
+
+        # Code Mode runs multi-step SDK logic + loops + blueprint creation in ONE call
+        cm = await s.call(
+            "code_mode",
+            title="单次脚本体检与蓝图设计",
+            script="""
+            let st = status();
+            say("脚本模式：检查版本并生成 2 个传送带蓝图");
+            let ents = [];
+            for i in 0..2 {
+                ents.push(#{ name: "transport-belt", x: i, y: 0, direction: "east" });
+            }
+            let bp = blueprint_create(ents, "CodeMode Belts");
+            #{
+                version: st.game_version,
+                bp_ok: bp.blueprint_string.starts_with("0"),
+                count: ents.len()
+            }
+            """,
+        )
+        assert cm["ok"] is True
+        assert cm["sdk_calls"] == 2
+        assert cm["result"]["version"].startswith("2.")
+        assert cm["result"]["bp_ok"] is True
+        assert cm["result"]["count"] == 2
+
+        # Nested code_mode and forbidden tools inside code_mode are strictly blocked
+        err = await s.call_error("code_mode", script='tool("code_mode", #{ script: "1+1" })')
+        assert "nested" in err.lower()
+        err2 = await s.call_error("code_mode", script='tool("run_lua", #{ code: "return 1" })')
+        assert "unknown tool" in err2.lower()
+
+        # place_from_inventory strictly requires a real player with real items (no free spawning!)
+        players_res = await s.call("list_players")
+        if players_res:
+            # Far coordinate must be rejected as out_of_reach or fog_of_war
+            far = await s.call(
+                "place_from_inventory",
+                entities=[{"name": "transport-belt", "x": 500, "y": 500, "direction": "east"}],
+                dry_run=True,
+            )
+            assert far["placed_count"] == 0 and far["failed_count"] == 1
+            assert far["failed"][0]["reason"] in {"out_of_reach", "unexplored_fog_of_war"}
+
+            # Locked recipe or missing item near player must be rejected
+            near = await s.call(
+                "place_from_inventory",
+                entities=[{"name": "rocket-silo", "x": 2, "y": 2}],
+                dry_run=True,
+            )
+            assert near["placed_count"] == 0 and near["failed_count"] == 1
+            assert near["failed"][0]["reason"] in {"missing_item", "placement_blocked", "out_of_reach"}
+        else:
+            # Headless server with 0 players: cleanly returns "no player in the game"
+            err_np = await s.call_error(
+                "place_from_inventory",
+                entities=[{"name": "transport-belt", "x": 2, "y": 2}],
+                dry_run=True,
+            )
+            assert "no player" in err_np.lower()
+
+
+@pytest.mark.anyio
 async def test_read_only_mode_drops_helmod_writes(tmp_path):
     from mcp import Client
 
     async with Client(_params(tmp_path, read_only=True)) as client:
         tools = {t.name for t in (await client.list_tools()).tools}
-        assert len(tools) == 40
+        assert len(tools) == 41
         assert "helmod_list_models" in tools
+        assert "code_mode" in tools
         assert "helmod_create_model" not in tools
+        assert "place_from_inventory" not in tools
         assert not (FORBIDDEN_TOOLS & tools)
+
+        # Even inside code_mode, write tools remain strictly blocked in read-only mode
+        s = Session(client)
+        err = await s.call_error("code_mode", script='place("transport-belt", 1, 1)')
+        assert "read-only" in err.lower()

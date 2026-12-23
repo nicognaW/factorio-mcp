@@ -12,7 +12,7 @@
 
 [English](README.md) · **简体中文**
 
-[核心特性](#核心特性) · [界面预览](#桌面工作台与直播演出看板) · [快速上手](#快速上手) · [工具清单 (47)](#工具清单共-47-个零作弊工具) · [技术架构](#技术架构) · [开发与测试](#开发与测试)
+[核心特性](#核心特性) · [界面预览](#桌面工作台与直播演出看板) · [快速上手](#快速上手) · [工具清单 (49)](#工具清单共-49-个公平模式工具) · [技术架构](#技术架构) · [开发与测试](#开发与测试)
 
 <br />
 
@@ -27,7 +27,9 @@
 - **严格零作弊与公平游玩** — 所有地图查询强制遵守战争迷雾、锁定己方势力，永久移除改图、瞬建、拆建、塞物品、改科研及任意 Lua 执行等一切作弊或疑似作弊能力。
 - **蓝图由 AI 输出字符串、玩家亲自粘贴** — AI 负责离线设计、旋转镜像、内存原型校验与物流库存缺料对比，最终吐出标准 `0...` 蓝图交换字符串，由你在游戏内按 `Ctrl+V` 自行粘贴建造。
 - **无需安装任何辅助 Mod** — 通过 Factorio 内置 RCON 以无状态只读 `/sc` 指令直连游戏（并原生联动 Helmod 产线计算器），无需往游戏 `mods/` 目录放任何桥接模组。
-- **原生 Rust + Rune 桌面工作台** — 内置 5 步新手引导、Factorio `config.ini` 自动探测与一键写入（自动备份）、Claude Desktop / Cursor 一键合并配置、47 工具交互式调试台与内置 Streamable HTTP 服务。
+- **背包直出建造（`place_from_inventory`）** — 单次函数调用即可从玩家真实背包逐个取出并放置 1–64 个建筑，严格扣减真实物品、遵守 `build_distance` 手部建造距离、手动碰撞与已解锁配方（附带 `-1` 飘字、建造音效与绿色准星）。
+- **公平模式 Code Mode（`code_mode`）** — 内置纯 Rust 沙盒脚本引擎（Rhai，零外部运行库），AI 可在**一次调用**中用 SDK 脚本完成侦察、坐标循环计算、实时舞台播报（`say(...)`）、蓝图设计与 `place_batch(...)` 建造，彻底告别来回多轮等待且绝无作弊逃逸口子。
+- **原生 Rust + Rune 桌面工作台** — 内置 5 步新手引导、Factorio `config.ini` 自动探测与一键写入（自动备份）、Claude Desktop / Cursor 一键合并配置、49 工具交互式调试台与内置 Streamable HTTP 服务。
 - **直播演出看板（OBS 友好）** — 自动监听外部 Claude / Cursor 的 `stdio` 调用并按真实过程分步播报，支持节奏控制（`0ms` / `600ms` / `1200ms`）、游戏内纯视觉扫描高亮框，以及 **GPU 实时渲染的 2D 蓝图工程图与 2D 战术小地图**（彻底告别丑陋 ASCII）。
 - **深度联动 Helmod 产线计算器** — 支持列出、展开、自动补全上游配方链、批量配置机器/插件/信标与导入导出；开启 `--read-only` 后连 Helmod 写入也会一并禁止。
 
@@ -90,7 +92,7 @@
 
 **Windows 10 / 11 便携版（推荐）**
 
-前往 [GitHub Releases](https://github.com/nicognaW/factorio-mcp/releases) 下载 `factorio-mcp-0.4.5-win10-x64.zip`，解压到任意目录后双击 `factorio-mcp-gui.exe` 即可启动（无需安装 Python、Node.js 或额外运行库）。
+前往 [GitHub Releases](https://github.com/nicognaW/factorio-mcp/releases) 下载 `factorio-mcp-0.5.0-win10-x64.zip`，解压到任意目录后双击 `factorio-mcp-gui.exe` 即可启动（无需安装 Python、Node.js 或额外运行库）。
 
 **从源码编译（macOS / Linux / Windows）**
 
@@ -192,9 +194,19 @@ claude mcp add factorio \
 
 ---
 
-## 工具清单（共 47 个零作弊工具）
+## 工具清单（共 49 个公平模式工具）
 
-标注 `✏️` 的工具仅操作 Helmod 产线计算表（不触碰游戏地图实体），开启 `--read-only` 时不会注册。
+标注 `✏️` 的工具执行公平模式写入（Helmod 产线表或消耗玩家真实背包物品放置建筑），开启 `--read-only` 时不会注册（剩余 41 个纯只读工具）。
+
+<details open>
+<summary><b>背包直出建造与 Code Mode 脚本编排（2 个）</b></summary>
+
+| 工具名 | 功能说明 |
+| :--- | :--- |
+| `✏️ place_from_inventory` | 单次调用从玩家真实背包/光标逐个取出并放置 1–64 个建筑，严格遵守真实库存、手部建造距离、手动碰撞与已解锁配方 |
+| `code_mode` | 内置纯 Rust 沙盒脚本引擎（Rhai）：一次调用内串联侦察、循环算坐标、直播舞台 `say()` 播报、蓝图生成与 `place_batch()` 建造 |
+
+</details>
 
 <details open>
 <summary><b>地图数据与工厂诊断（18 个）</b></summary>

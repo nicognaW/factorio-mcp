@@ -12,7 +12,7 @@
 
 **English** · [简体中文](README.zh-CN.md)
 
-[Features](#highlights) · [Screenshots](#desktop-gui--livestream-stage) · [Quick Start](#quick-start) · [Tools (47)](#tool-reference-47-tools) · [Architecture](#architecture) · [Development](#development)
+[Features](#highlights) · [Screenshots](#desktop-gui--livestream-stage) · [Quick Start](#quick-start) · [Tools (49)](#tool-reference-49-tools) · [Architecture](#architecture) · [Development](#development)
 
 <br />
 
@@ -27,7 +27,9 @@
 - **Strict Zero-Cheat Fair Play** — Enforces fog-of-war on every map query, restricts visibility to your own force, and permanently excludes all world-editing, instant-building, item-spawning, and arbitrary Lua execution tools.
 - **Blueprints as Exchange Strings** — AI designs, rotates, mirrors, validates prototypes in memory, compares Bills of Materials against live logistic stock, and outputs standard `0...` blueprint strings for **you** to copy and paste (`Ctrl+V`) in-game.
 - **Zero Helper Mods Required** — Connects over Factorio's built-in RCON using stateless read-only `/sc` queries (plus Helmod calculator integration). Drop nothing into your `mods/` folder.
-- **Native Rust + Rune Desktop Studio** — Ships with a 5-step beginner onboarding wizard, automatic `config.ini` patching, one-click Claude Desktop / Cursor configuration, an interactive 47-tool debugger, and an embedded Streamable HTTP MCP server.
+- **Fair-Play Backpack Placement (`place_from_inventory`)** — Take 1–64 buildings directly from your own inventory and place them one by one in a single call, strictly deducting real items, respecting real `build_distance` reach, manual collisions, and unlocked recipes (with `-1` flying text, build sound & highlight rings).
+- **Sandboxed Code Mode (`code_mode`)** — Built-in pure-Rust Rhai SDK script engine so AI can scout, compute layouts with loops/math, narrate live (`say(...)`), generate blueprints, and call `place_batch(...)` in **one LLM turn** with zero raw Lua or cheat escapes.
+- **Native Rust + Rune Desktop Studio** — Ships with a 5-step beginner onboarding wizard, automatic `config.ini` patching, one-click Claude Desktop / Cursor configuration, an interactive 49-tool debugger, and an embedded Streamable HTTP MCP server.
 - **Broadcast-Ready Livestream Stage (OBS)** — Live cross-process narration from external `stdio` AI clients, human-like pacing (`0ms` / `600ms` / `1200ms`), pure-cosmetic in-game `LuaRendering` scan boxes, and **GPU-rendered 2D Blueprint CAD & Tactical Minimap canvases** (no raw ASCII clutter).
 - **Deep Helmod Integration** — Read, plan, balance, and optimize Helmod production sheets directly from your AI assistant (or disable Helmod writes completely with `--read-only`).
 
@@ -40,10 +42,8 @@
 | Permitted (Fair Play) | Permanently Removed (Blocked) |
 | :--- | :--- |
 | Read charted chunks (`is_chunk_charted`) & radar-visible enemies (`is_chunk_visible`) | Fog-of-war peeking, unscouted ore scanning, enemy force inspection |
-| Inspect your own force's machines, production, power, trains, circuits, logistics & alerts | Direct blueprint stamping, ghost revival, entity deconstruction or upgrades |
-| Design, transform, validate in memory & export `0...` blueprint strings | Injecting blueprints or items directly into player cursor / inventory |
-| Compare blueprint BOM against live logistic storage & capture explored areas | Research queue manipulation or chat injection |
-| Plan production chains inside Helmod (pure calculator; disabled in `--read-only`) | Arbitrary `run_lua`, `call_remote_interface`, and `level` scenario state reads |
+| Hand-place buildings via `place_from_inventory` (real inventory deduction + real `build_distance` reach + unlocked recipes only) | Free item spawning, teleport/remote building, ghost revival, deconstruction or upgrades |
+| Orchestrate multi-step scouting/math/placement in one turn via sandboxed `code_mode` SDK | Arbitrary `run_lua`, `call_remote_interface`, and `level` scenario state reads |
 | Pure-cosmetic `LuaRendering` scan overlays for livestream visual feedback | Any gameplay-affecting world mutation |
 
 > [!NOTE]
@@ -90,7 +90,7 @@
 
 **Windows 10 / 11 Portable (Recommended)**
 
-Download `factorio-mcp-0.4.5-win10-x64.zip` from [GitHub Releases](https://github.com/nicognaW/factorio-mcp/releases), extract anywhere, and double-click `factorio-mcp-gui.exe`. No Python, Node.js, or runtime DLLs required.
+Download `factorio-mcp-0.5.0-win10-x64.zip` from [GitHub Releases](https://github.com/nicognaW/factorio-mcp/releases), extract anywhere, and double-click `factorio-mcp-gui.exe`. No Python, Node.js, or runtime DLLs required.
 
 **Build from Source (macOS / Linux / Windows)**
 
@@ -192,9 +192,19 @@ Built-in MCP workflow prompts: `factory_overview`, `helmod_plan(product, rate, i
 
 ---
 
-## Tool Reference (47 Tools)
+## Tool Reference (49 Tools)
 
-Tools marked `✏️` update Helmod production calculator sheets (never game world entities) and are omitted when `--read-only` is enabled.
+Tools marked `✏️` perform fair-play writes (Helmod sheets or hand-placing buildings from your real inventory) and are omitted when `--read-only` is enabled (41 strictly read-only tools).
+
+<details open>
+<summary><b>Fair-Play Backpack Placement & Code Mode (2 tools)</b></summary>
+
+| Tool | Description |
+| :--- | :--- |
+| `✏️ place_from_inventory` | Place 1–64 buildings one-by-one from the player's real inventory/cursor within real `build_distance`, enforcing manual collisions & unlocked recipes |
+| `code_mode` | Sandboxed pure-Rust Rhai SDK script engine: chain scouting, loops, math, live `say()` narration, blueprints & `place_batch()` in a single turn |
+
+</details>
 
 <details open>
 <summary><b>Map & Factory Intelligence (18 tools)</b></summary>

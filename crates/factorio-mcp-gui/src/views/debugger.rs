@@ -8,10 +8,11 @@ use super::{code_box, notice_box, panel};
 use crate::icons;
 use crate::state::AppState;
 
-const ALL_CATS: [(Option<ToolCategory>, &str); 8] = [
+const ALL_CATS: [(Option<ToolCategory>, &str); 9] = [
     (None, "全部"),
     (Some(ToolCategory::Meta), "状态"),
     (Some(ToolCategory::Map), "地图"),
+    (Some(ToolCategory::Build), "建造/脚本"),
     (Some(ToolCategory::Blueprint), "蓝图"),
     (Some(ToolCategory::Library), "蓝图库"),
     (Some(ToolCategory::Helmod), "Helmod"),

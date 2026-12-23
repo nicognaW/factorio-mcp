@@ -392,6 +392,29 @@ fn narrate_start(tool: &str, args: &Map<String, Value>) -> (&'static str, String
         "logistic_networks" => ("物流网络", "正在统计机器人数量与物流箱库存...".into()),
         "alerts" => ("游戏告警", "正在读取当前受袭、缺料与炮塔缺弹告警...".into()),
         "circuit_signals" => ("电路网络", format!("正在读取 {} 附近的红绿电路实时信号...", pos_label(args))),
+        "place_from_inventory" => {
+            let cnt = args
+                .get("entities")
+                .and_then(Value::as_array)
+                .map_or(1, Vec::len);
+            let dry = args.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+            (
+                "背包建造",
+                if dry {
+                    format!("正在预校验背包物品与可达范围（{cnt} 个建筑）...")
+                } else {
+                    format!("正在从玩家背包取出并逐个放置 {cnt} 个建筑（消耗真实物品，遵守手部距离）...")
+                },
+            )
+        }
+        "code_mode" => {
+            let title = args
+                .get("title")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("公平模式 SDK 组合脚本");
+            ("脚本编排", format!("正在沙盒中执行 Code Mode 脚本：{title}..."))
+        }
         "blueprint_create" => {
             let lbl = args.get("label").and_then(Value::as_str).unwrap_or("新蓝图");
             let cnt = args.get("entities").and_then(Value::as_array).map_or(0, Vec::len);
@@ -560,6 +583,70 @@ fn narrate_success(tool: &str, out: &ToolOutput, duration_ms: u64) -> SuccessInf
                     rows,
                     legend,
                 })),
+                None,
+                metrics,
+            )
+        }
+        "place_from_inventory" => {
+            let placed = v["placed_count"].as_u64().unwrap_or(0);
+            let failed = v["failed_count"].as_u64().unwrap_or(0);
+            let dry = v["dry_run"].as_bool().unwrap_or(false);
+            metrics.push((if dry { "校验通过" } else { "已放置" }.into(), format!("{placed}")));
+            metrics.push(("未放置".into(), format!("{failed}")));
+            metrics.push(("耗时".into(), format!("{duration_ms} ms")));
+            let mut items = Vec::new();
+            if let Some(cons) = v.get("consumed").and_then(Value::as_object) {
+                for (k, cnt) in cons {
+                    items.push((format!("消耗 {k}"), format!("-{}", cnt.as_u64().unwrap_or(0))));
+                }
+            }
+            if let Some(farr) = v.get("failed").and_then(Value::as_array) {
+                for f in farr.iter().take(4) {
+                    let ename = f["name"].as_str().unwrap_or("?");
+                    let reason = f["reason"].as_str().unwrap_or("error");
+                    items.push((format!("跳过 {ename}"), reason.to_owned()));
+                }
+            }
+            if items.is_empty() {
+                items.push(("结果".into(), format!("已放置 {placed} 个建筑")));
+            }
+            (
+                if dry {
+                    format!("背包建造预校验完成：通过 {placed} 个，不可放置 {failed} 个")
+                } else {
+                    format!("已从玩家背包取出并放置 {placed} 个建筑（跳过 {failed} 个，{duration_ms} ms）")
+                },
+                Some("summary".into()),
+                None,
+                Some(VisualPayload::Summary { items }),
+                None,
+                metrics,
+            )
+        }
+        "code_mode" => {
+            let calls = v["sdk_calls"].as_u64().unwrap_or(0);
+            metrics.push(("SDK 调用".into(), format!("{calls} 次")));
+            metrics.push(("耗时".into(), format!("{duration_ms} ms")));
+            let mut items = vec![
+                ("执行模式".into(), "Fair-Play Sandboxed Rhai SDK".into()),
+                ("SDK 调用次数".into(), format!("{calls}")),
+                ("总耗时".into(), format!("{duration_ms} ms")),
+            ];
+            if let Some(tr) = v.get("trace").and_then(Value::as_array) {
+                let seq: Vec<&str> = tr
+                    .iter()
+                    .filter_map(|e| e.get("tool").and_then(Value::as_str))
+                    .take(8)
+                    .collect();
+                if !seq.is_empty() {
+                    items.push(("调用链".into(), seq.join(" → ")));
+                }
+            }
+            (
+                format!("Code Mode 脚本执行完成（共调用 {calls} 次公平 SDK，耗时 {duration_ms} ms）"),
+                Some("summary".into()),
+                None,
+                Some(VisualPayload::Summary { items }),
                 None,
                 metrics,
             )

@@ -128,6 +128,16 @@ pub struct Factorio {
     unlocked_conn: AtomicU64,
 }
 
+impl Clone for Factorio {
+    fn clone(&self) -> Self {
+        Self {
+            rcon: self.rcon.clone(),
+            read_only: self.read_only,
+            unlocked_conn: AtomicU64::new(self.unlocked_conn.load(Ordering::Relaxed)),
+        }
+    }
+}
+
 impl Factorio {
     pub fn new(rcon: Arc<RconClient>, read_only: bool) -> Self {
         Self {
