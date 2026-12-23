@@ -432,6 +432,10 @@ fn narrate_start(tool: &str, args: &Map<String, Value>) -> (&'static str, String
             let cnt = args.get("targets").and_then(Value::as_array).map_or(1, Vec::len);
             ("AI 旋转", format!("AI 工程师正在按 R 调整 {cnt} 个己方建筑朝向..."))
         }
+        "ai_configure" => {
+            let cnt = args.get("targets").and_then(Value::as_array).map_or(1, Vec::len);
+            ("AI 配置", format!("AI 工程师正在原地配置 {cnt} 个己方建筑（限格/配方/过滤/分流优先级）..."))
+        }
         "ai_transfer" => {
             if args.get("radius").is_some() || args.get("targets").is_some() {
                 ("AI 扫排装卸", "AI 工程师正在顺路批量收取成品并补给沿途缺煤设备...".into())
@@ -775,6 +779,46 @@ fn narrate_success(tool: &str, out: &ToolOutput, duration_ms: u64) -> SuccessInf
                     Some("summary".into()),
                     None,
                     Some(VisualPayload::Summary { items }),
+                    None,
+                    metrics,
+                )
+            }
+        }
+        "ai_configure" => {
+            let ename = v.pointer("/entity/name").and_then(Value::as_str).unwrap_or("建筑");
+            let cnt = v.get("configured_count").and_then(Value::as_u64);
+            metrics.push(("耗时".into(), format!("{duration_ms} ms")));
+            if let Some(n) = cnt {
+                metrics.push(("已配置".into(), format!("{n} 个")));
+                (
+                    format!("AI 工程师原地批量配置了 {n} 个建筑"),
+                    Some("summary".into()),
+                    None,
+                    Some(VisualPayload::Summary {
+                        items: vec![("批量配置".into(), format!("{n} 个"))],
+                    }),
+                    None,
+                    metrics,
+                )
+            } else {
+                let changes: Vec<&str> = v
+                    .get("changes")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
+                let desc = if changes.is_empty() {
+                    "已更新".to_owned()
+                } else {
+                    changes.join(", ")
+                };
+                metrics.push(("配置".into(), desc.clone()));
+                (
+                    format!("AI 工程师已原地配置 {ename}（{desc}）"),
+                    Some("summary".into()),
+                    None,
+                    Some(VisualPayload::Summary {
+                        items: vec![("建筑".into(), ename.into()), ("更改".into(), desc)],
+                    }),
                     None,
                     metrics,
                 )

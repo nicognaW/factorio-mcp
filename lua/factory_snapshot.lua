@@ -187,33 +187,104 @@ pcall(function()
   for i = 1, math.min(#list, 12) do top_items[i] = list[i] end
 end)
 
-local power_summary = { networks = 0, gen_kw = 0, cons_kw = 0, min_satisfaction = 1.0 }
+local power_summary = { networks = 0, gen_kw = 0, cons_kw = 0, min_satisfaction = 1.0, unpowered_islands = 0 }
 pcall(function()
+  local unpowered_by_net = {}
+  local mlist = surface.find_entities_filtered({
+    force = force,
+    type = { "assembling-machine", "furnace", "mining-drill", "lab", "rocket-silo", "radar", "inserter" },
+  })
+  for _, m in ipairs(mlist) do
+    local st = m.status
+    if st == defines.entity_status.no_power or st == defines.entity_status.low_power then
+      local enid = m.electric_network_id
+      if enid then unpowered_by_net[enid] = (unpowered_by_net[enid] or 0) + 1 end
+    end
+  end
   local poles = surface.find_entities_filtered({ force = force, type = "electric-pole" })
-  local seen_net = {}
+  local seen_sub = {}
+  local seen_pole = {}
   for _, pole in ipairs(poles) do
     local nid = pole.electric_network_id
-    if nid and not seen_net[nid] then
-      seen_net[nid] = true
-      power_summary.networks = power_summary.networks + 1
-      local stats = pole.electric_network_statistics
-      if stats then
+    if nid then
+      local sub_id, parent_net = nil, nil
+      pcall(function()
+        local sub = pole.electric_network
+        if sub then
+          sub_id = sub.id
+          parent_net = sub.parent_network
+        end
+      end)
+      local already_seen = false
+      if sub_id ~= nil then
+        if seen_sub[sub_id] then
+          already_seen = true
+        else
+          seen_sub[sub_id] = true
+          if parent_net then
+            pcall(function()
+              for _, subn in pairs(parent_net.sub_networks or {}) do
+                if subn.id ~= nil then seen_sub[subn.id] = true end
+              end
+            end)
+          end
+        end
+      else
+        if seen_pole[nid] then
+          already_seen = true
+        else
+          seen_pole[nid] = true
+        end
+      end
+      if not already_seen then
+        power_summary.networks = power_summary.networks + 1
+        local stats = (parent_net and parent_net.statistics) or pole.electric_network_statistics
         local g, c_w = 0, 0
-        for name, _ in pairs(stats.output_counts or {}) do
-          g = g + (stats.get_flow_count({ name = name, precision_index = defines.flow_precision_index.five_seconds, category = "output" }) or 0) * 60
+        if stats then
+          for name, _ in pairs(stats.output_counts or {}) do
+            g = g + (stats.get_flow_count({ name = name, precision_index = defines.flow_precision_index.five_seconds, category = "output" }) or 0) * 60
+          end
+          for name, _ in pairs(stats.input_counts or {}) do
+            c_w = c_w + (stats.get_flow_count({ name = name, precision_index = defines.flow_precision_index.five_seconds, category = "input" }) or 0) * 60
+          end
+          power_summary.gen_kw = MCP.round(power_summary.gen_kw + g / 1000, 1)
+          power_summary.cons_kw = MCP.round(power_summary.cons_kw + c_w / 1000, 1)
         end
-        for name, _ in pairs(stats.input_counts or {}) do
-          c_w = c_w + (stats.get_flow_count({ name = name, precision_index = defines.flow_precision_index.five_seconds, category = "input" }) or 0) * 60
+        local rt_sat = nil
+        if parent_net then
+          pcall(function()
+            local fl = parent_net.flow_last_tick
+            if fl and fl.consumption_satisfaction ~= nil then rt_sat = fl.consumption_satisfaction end
+          end)
         end
-        power_summary.gen_kw = MCP.round(power_summary.gen_kw + g / 1000, 1)
-        power_summary.cons_kw = MCP.round(power_summary.cons_kw + c_w / 1000, 1)
-        if c_w > 0 and g < c_w then
-          local sat = g / c_w
+        local stalled_on_net = 0
+        local counted_ids = {}
+        local function add_net_stalled(id)
+          if id ~= nil and not counted_ids[id] then
+            counted_ids[id] = true
+            stalled_on_net = stalled_on_net + (unpowered_by_net[id] or 0)
+          end
+        end
+        add_net_stalled(nid)
+        if sub_id ~= nil then add_net_stalled(sub_id) end
+        if parent_net then
+          pcall(function()
+            for _, subn in pairs(parent_net.sub_networks or {}) do
+              add_net_stalled(subn.id)
+            end
+          end)
+        end
+        if c_w > 0 then
+          local sat = (rt_sat ~= nil) and rt_sat or (g < c_w and (g / c_w) or 1.0)
           if sat < power_summary.min_satisfaction then power_summary.min_satisfaction = MCP.round(sat, 2) end
+        elseif g == 0 and stalled_on_net > 0 then
+          power_summary.unpowered_islands = power_summary.unpowered_islands + 1
+          power_summary.min_satisfaction = 0.0
         end
       end
     end
   end
+  if power_summary.unpowered_islands == 0 then power_summary.unpowered_islands = nil end
 end)
 
 -- 4. Research summary + next 8 available technologies (with Factorio 2.1 research_trigger!)

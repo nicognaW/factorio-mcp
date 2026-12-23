@@ -8,6 +8,7 @@ Verifies against a running Factorio 2.1 + Helmod server that:
 4. Read-only mode drops the 7 Helmod write tools (40 tools total).
 """
 
+import asyncio
 import json
 import os
 from pathlib import Path
@@ -89,7 +90,7 @@ async def test_zero_cheat_tool_surface_and_guards(tmp_path):
         tool_list = (await client.list_tools()).tools
         assert tool_list[0].name == "code_mode", f"expected code_mode first, got {tool_list[0].name}"
         tools = {t.name for t in tool_list}
-        assert len(tools) == 68, f"expected 68 fair-play tools, got {len(tools)}: {sorted(tools)}"
+        assert len(tools) == 69, f"expected 69 fair-play tools, got {len(tools)}: {sorted(tools)}"
         assert {
             "factory_snapshot",
             "find_build_site",
@@ -105,6 +106,7 @@ async def test_zero_cheat_tool_surface_and_guards(tmp_path):
             "ai_cancel",
             "ai_place",
             "ai_rotate",
+            "ai_configure",
             "ai_transfer",
             "ai_pickup",
             "ai_research",
@@ -613,7 +615,7 @@ async def test_strict_code_mode_enforces_script_batching(tmp_path):
         assert tool_list[0].name == "code_mode"
         tools = {t.name for t in tool_list}
         assert len(tools) == 60, f"expected 60 tools in strict-code-mode, got {len(tools)}"
-        for hidden in ("ai_walk_to", "ai_mine", "ai_craft", "ai_place", "ai_rotate", "ai_transfer", "ai_pickup", "place_from_inventory"):
+        for hidden in ("ai_walk_to", "ai_mine", "ai_craft", "ai_place", "ai_rotate", "ai_configure", "ai_transfer", "ai_pickup", "place_from_inventory"):
             assert hidden not in tools
         assert {"code_mode", "factory_snapshot", "find_build_site", "craft_plan", "ai_spawn", "ai_status", "ai_hud"} <= tools
 
@@ -1044,4 +1046,226 @@ async def test_v074_underground_type_ghost_inherit_rotate_and_sidestep(tmp_path)
                     "do if e.valid and e.unit_number and kill[e.unit_number] then e.destroy() end end"
                 )
             await s.call("ai_spawn", agent_id="test_v074", dismiss=True)
+
+
+@pytest.mark.anyio
+async def test_v075_ai_configure_and_power_island_warnings(tmp_path):
+    """Live server verification of v0.7.5 features:
+    1) ai_configure sets/clears chest bar in-place WITHOUT mining or losing chest contents,
+    2) ai_configure changes assembler recipe in-place with 100% ingredient refund to AI backpack & rejects locked recipes,
+    3) ai_configure sets inserter filters/mode/stack override & splitter priorities/filter (plus batch & code_mode),
+    4) ai_place same-name collision returns ai_configure hint; blocked_by returns structured force/status/ammo_count/minable,
+    5) ai_mine on a single own-force belt (even without count=1) removes ONLY that belt and leaves adjacent belts untouched,
+    6) ai_place, factory_health_check & factory_snapshot detect isolated unpowered pole islands (while ignoring bare poles in health_check).
+    """
+    from mcp import Client
+
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        s = Session(client)
+        placed_units = []
+        extra_units = []
+        try:
+            setup = json.loads(
+                _raw_rcon_exec(
+                    '/silent-command local s = game.surfaces[1] '
+                    'local base = s.find_non_colliding_position("rocket-silo", {95, 95}, 60, 1) '
+                    'local bx, by = math.floor(base.x) + 0.5, math.floor(base.y) + 0.5 '
+                    'local bp = s.find_non_colliding_position("small-electric-pole", {bx - 16, by - 12}, 20, 1) '
+                    'local tp = s.find_non_colliding_position("gun-turret", {bx + 1, by + 2}, 12, 1) '
+                    'rcon.print(helpers.table_to_json({bx=bx, by=by, bare_x=math.floor(bp.x)+0.5, bare_y=math.floor(bp.y)+0.5, tur_x=math.floor(tp.x), tur_y=math.floor(tp.y)}))'
+                )
+            )
+            bx, by = float(setup["bx"]), float(setup["by"])
+            bare_x, bare_y = float(setup["bare_x"]), float(setup["bare_y"])
+            tur_x, tur_y = float(setup["tur_x"]), float(setup["tur_y"])
+
+            await s.call("ai_spawn", agent_id="test_v075", name="测试配置AI", position={"x": bx, "y": by - 3.0})
+            _raw_rcon_exec(
+                '/silent-command local c = storage.__factorio_mcp_agents["test_v075"].entity '
+                'c.insert{name="wooden-chest",count=4} '
+                'c.insert{name="assembling-machine-1",count=2} '
+                'c.insert{name="inserter",count=2} '
+                'c.insert{name="splitter",count=2} '
+                'c.insert{name="small-electric-pole",count=4} '
+                'c.insert{name="transport-belt",count=4} '
+                'c.insert{name="gun-turret",count=2} '
+                'c.insert{name="stone-furnace",count=2} '
+                'c.insert{name="iron-plate",count=10}'
+            )
+
+            # 1) Place a wooden chest, put real iron plates inside, then set bar=4 in-place (zero mining!)
+            p_ch = await s.call("ai_place", agent_id="test_v075", name="wooden-chest", x=bx, y=by, auto_walk=True)
+            assert p_ch["placed_count"] == 1, f"chest place failed: {p_ch}"
+            ch_u = p_ch["placed"][0]["entity"]["unit_number"]
+            placed_units.append(ch_u)
+
+            await s.call("ai_transfer", agent_id="test_v075", unit_number=ch_u, put={"iron-plate": 6})
+            cfg_bar = await s.call("ai_configure", agent_id="test_v075", unit_number=ch_u, bar=4)
+            assert cfg_bar.get("ok") is True, f"ai_configure bar=4 failed: {cfg_bar}"
+            assert cfg_bar["entity"]["bar"] == 4 and cfg_bar["entity"]["unit_number"] == ch_u
+            # Verify the 6 iron plates stayed untouched inside the chest!
+            det_ch = await s.call("inspect_entity", unit_number=ch_u)
+            assert det_ch["inventories"]["chest"]["iron-plate"] == 6, f"chest contents altered: {det_ch}"
+
+            # Same-name ai_place collision should suggest ai_configure
+            p_dup = await s.call("ai_place", agent_id="test_v075", name="wooden-chest", x=bx, y=by, bar=2, auto_walk=True)
+            assert p_dup["failed_count"] == 1 and "ai_configure" in (p_dup["failed"][0].get("hint") or "")
+
+            # Clear bar back to uncapped
+            cfg_unbar = await s.call("ai_configure", agent_id="test_v075", unit_number=ch_u, clear_bar=True)
+            assert cfg_unbar.get("ok") is True and cfg_unbar["entity"].get("bar") is None
+
+            # 2) Assembler in-place recipe swap refunds loaded ingredients to AI backpack & blocks locked recipes
+            p_asm = await s.call(
+                "ai_place",
+                agent_id="test_v075",
+                name="assembling-machine-1",
+                x=bx + 4,
+                y=by,
+                recipe="iron-gear-wheel",
+                auto_walk=True,
+            )
+            assert p_asm["placed_count"] == 1, f"assembler place failed: {p_asm}"
+            asm_u = p_asm["placed"][0]["entity"]["unit_number"]
+            placed_units.append(asm_u)
+            await s.call("ai_transfer", agent_id="test_v075", unit_number=asm_u, put={"iron-plate": 4})
+
+            st_before = await s.call("ai_status", agent_id="test_v075")
+            iron_before = st_before["inventory"].get("iron-plate", 0)
+            cfg_rec = await s.call("ai_configure", agent_id="test_v075", unit_number=asm_u, recipe="copper-cable")
+            assert cfg_rec.get("ok") is True and cfg_rec["entity"]["recipe"] == "copper-cable", f"recipe swap failed: {cfg_rec}"
+            assert (cfg_rec.get("refunded_items") or {}).get("iron-plate") == 4, f"expected 4 iron-plate refunded: {cfg_rec}"
+            st_after = await s.call("ai_status", agent_id="test_v075")
+            assert st_after["inventory"].get("iron-plate", 0) == iron_before + 4
+
+            # Reject locked/disabled recipe cleanly (vanilla `loader` is always disabled)
+            cfg_locked = await s.call("ai_configure", agent_id="test_v075", unit_number=asm_u, recipe="loader")
+            assert cfg_locked.get("ok") is False and cfg_locked.get("reason") == "recipe_locked"
+
+            # 3) Inserter filters + splitter priorities via batch ai_configure and code_mode helper
+            p_batch = await s.call(
+                "ai_place",
+                agent_id="test_v075",
+                entities=[
+                    {"name": "inserter", "x": bx - 3, "y": by, "direction": "east"},
+                    {"name": "splitter", "x": bx - 3, "y": by + 3, "direction": "north"},
+                ],
+                auto_walk=True,
+            )
+            assert p_batch["placed_count"] == 2, f"inserter/splitter place failed: {p_batch}"
+            ins_u = p_batch["placed"][0]["entity"]["unit_number"]
+            sp_u = p_batch["placed"][1]["entity"]["unit_number"]
+            placed_units.extend([ins_u, sp_u])
+
+            cfg_batch = await s.call(
+                "ai_configure",
+                agent_id="test_v075",
+                targets=[
+                    {"unit_number": ins_u, "filters": ["coal"], "filter_mode": "blacklist", "override_stack_size": 1},
+                    {"unit_number": sp_u, "input_priority": "left", "output_priority": "right", "splitter_filter": "iron-plate"},
+                ],
+            )
+            assert cfg_batch.get("ok") is True and cfg_batch.get("configured_count") == 2, f"batch configure failed: {cfg_batch}"
+            e_ins = cfg_batch["results"][0]["entity"]
+            e_sp = cfg_batch["results"][1]["entity"]
+            assert e_ins["use_filters"] is True and e_ins["filter_mode"] == "blacklist" and e_ins["override_stack_size"] == 1
+            assert e_ins["filters"] == ["coal"]
+            assert e_sp["input_priority"] == "left" and e_sp["output_priority"] == "right" and e_sp["splitter_filter"] == "iron-plate"
+
+            cm_cfg = await s.call(
+                "code_mode",
+                title="v0.7.5 ai_configure code_mode test",
+                script=f'ai_configure({ch_u}, #{{ agent_id: "test_v075", bar: 2 }})',
+            )
+            assert cm_cfg["ok"] is True and cm_cfg["result"]["entity"]["bar"] == 2, f"code_mode ai_configure failed: {cm_cfg}"
+
+            # 4) ai_mine precision: place 3 adjacent belts and mine ONLY the middle belt (default count=5 must NOT touch neighbors!)
+            p_belts = await s.call(
+                "ai_place",
+                agent_id="test_v075",
+                entities=[
+                    {"name": "transport-belt", "x": bx - 1, "y": by + 5, "direction": "east"},
+                    {"name": "transport-belt", "x": bx, "y": by + 5, "direction": "east"},
+                    {"name": "transport-belt", "x": bx + 1, "y": by + 5, "direction": "east"},
+                ],
+                auto_walk=True,
+            )
+            assert p_belts["placed_count"] == 3, f"belt row place failed: {p_belts}"
+            b_left = p_belts["placed"][0]["entity"]["unit_number"]
+            b_mid = p_belts["placed"][1]["entity"]["unit_number"]
+            b_right = p_belts["placed"][2]["entity"]["unit_number"]
+            placed_units.extend([b_left, b_mid, b_right])
+
+            mined_mid = await s.call("ai_mine", agent_id="test_v075", x=bx, y=by + 5, auto_walk=True)
+            assert mined_mid.get("ok") is True and mined_mid.get("single_entity") is True, f"exact belt mine failed: {mined_mid}"
+            assert mined_mid.get("total_gained") == 1 and mined_mid["gained"].get("transport-belt") == 1, f"mined neighbors!: {mined_mid}"
+            rem_belts = await s.call(
+                "find_entities",
+                name="transport-belt",
+                area={"left_top": {"x": bx - 2, "y": by + 4}, "right_bottom": {"x": bx + 2, "y": by + 6}},
+            )
+            rem_units = {e["unit_number"] for e in rem_belts.get("entities") or []}
+            assert b_left in rem_units and b_right in rem_units and b_mid not in rem_units, f"adjacent belts damaged: {rem_belts}"
+
+            # 5) Structured blocked_by details on ai_place (e.g. empty gun-turret blocking a stone-furnace)
+            p_tur = await s.call("ai_place", agent_id="test_v075", name="gun-turret", x=tur_x, y=tur_y, auto_walk=True)
+            assert p_tur["placed_count"] == 1, f"turret place failed: {p_tur}"
+            tur_u = p_tur["placed"][0]["entity"]["unit_number"]
+            placed_units.append(tur_u)
+
+            p_blk = await s.call("ai_place", agent_id="test_v075", name="stone-furnace", x=tur_x, y=tur_y, auto_walk=True)
+            assert p_blk["failed_count"] == 1, f"expected blocked furnace: {p_blk}"
+            blk0 = (p_blk["failed"][0].get("blocked_by") or [{}])[0]
+            assert blk0.get("name") == "gun-turret" and blk0.get("ammo_count") == 0 and blk0.get("minable") is True, (
+                f"expected structured turret blocker details, got: {p_blk['failed'][0]}"
+            )
+            assert blk0.get("force") == "player" and blk0.get("status") == "no_ammo", f"missing force/status: {blk0}"
+            assert "ai_mine" in (p_blk["failed"][0].get("hint") or ""), f"missing cleanup hint: {p_blk['failed'][0]}"
+
+            # 6) Power island warning: place an isolated pole next to our assembler (unpowered) and a bare pole far away
+            p_isl = await s.call("ai_place", agent_id="test_v075", name="small-electric-pole", x=bx + 4, y=by + 2, auto_walk=True)
+            assert p_isl["placed_count"] == 1
+            isl_ent = p_isl["placed"][0]["entity"]
+            isl_u = isl_ent["unit_number"]
+            placed_units.append(isl_u)
+            assert isl_ent.get("grid_has_power") is False and isl_ent.get("grid_warning") == "unpowered_island", (
+                f"expected unpowered_island grid_warning on isolated pole: {p_isl}"
+            )
+            assert isl_ent["electric_network_id"] in (p_isl.get("unpowered_island_networks") or []), (
+                f"expected unpowered_island_networks summary: {p_isl}"
+            )
+            assert "grid_hint" in p_isl, f"expected grid_hint in summary: {p_isl}"
+
+            p_bare = await s.call("ai_place", agent_id="test_v075", name="small-electric-pole", x=bare_x, y=bare_y, auto_walk=True)
+            assert p_bare["placed_count"] == 1
+            bare_u = p_bare["placed"][0]["entity"]["unit_number"]
+            bare_pos = p_bare["placed"][0]["entity"]["position"]
+            placed_units.append(bare_u)
+
+            # Check factory_health_check detects the unpowered island (and does NOT flag the bare pole!)
+            await asyncio.sleep(0.15)
+            health = await s.call("factory_health_check")
+            pw = health.get("power_warnings") or []
+            isl_warns = [w for w in pw if w.get("reason") == "unpowered_island" and w.get("stalled_consumers", 0) >= 1]
+            assert len(isl_warns) >= 1, f"expected unpowered_island power_warning, got: {pw}"
+            assert isl_warns[0]["satisfaction_pct"] == 0.0
+            for w in pw:
+                wp = w.get("position") or {}
+                assert not (abs(wp.get("x", 9999) - bare_pos["x"]) < 1.0 and abs(wp.get("y", 9999) - bare_pos["y"]) < 1.0), (
+                    f"bare pole should not trigger power_warning: {w}"
+                )
+
+            snap = await s.call("factory_snapshot")
+            epow = snap["economy"]["power"]
+            assert epow.get("unpowered_islands", 0) >= 1 and epow["min_satisfaction"] == 0.0, f"snapshot power missed unpowered island: {epow}"
+        finally:
+            all_kill = placed_units + extra_units
+            if all_kill:
+                id_set = ",".join(f"[{u}]=true" for u in all_kill)
+                _raw_rcon_exec(
+                    f"/silent-command local kill = {{{id_set}}} "
+                    "for _, e in pairs(game.surfaces[1].find_entities_filtered{force='player'}) "
+                    "do if e.valid and e.unit_number and kill[e.unit_number] then e.destroy() end end"
+                )
+            await s.call("ai_spawn", agent_id="test_v075", dismiss=True)
 

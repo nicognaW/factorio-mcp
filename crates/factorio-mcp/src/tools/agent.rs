@@ -138,16 +138,18 @@ pub fn specs() -> Vec<ToolSpec> {
             title: "AI Engineer hand-mine ore / tree / entity",
             category: ToolCategory::Agent,
             description: "[Prefer `code_mode` when chaining mine->craft->place!] Have the AI Engineer physically mine an ore tile, tree, rock, or own building into its backpack \
-                          using real `mining_state` (real pickaxe animation & harvest time). If `auto_walk=true` (default), \
-                          automatically walks into reach first.",
+                          using real `mining_state` (real pickaxe animation & harvest time). Selects the exact/closest target at (x, y) and automatically stops after mining a single own-force building \
+                          (or any `unit_number` / `exact=true` call) so neighboring belts or machines are NEVER accidentally mined! If `auto_walk=true` (default), automatically walks into reach first.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "x": { "type": "number" },
                     "y": { "type": "number" },
-                    "unit_number": { "type": "integer", "description": "Optional specific entity unit_number to mine/pick up." },
-                    "name": { "type": "string", "description": "Optional preferred prototype name at (x, y)." },
-                    "count": { "type": "integer", "default": 5, "description": "Target number of harvested items to collect (1..50)." },
+                    "unit_number": { "type": "integer", "description": "Optional specific entity unit_number to mine/pick up (strict single-entity mode, full-surface lookup)." },
+                    "name": { "type": "string", "description": "Optional prototype name filter at (x, y)." },
+                    "exact": { "type": "boolean", "default": false, "description": "Strict single-tile/single-entity mode (tight 0.65-tile radius, never mines neighboring entities)." },
+                    "radius": { "type": "number", "description": "Optional target search radius in tiles (0.1..4.0; default 1.5, or 0.65 when exact=true)." },
+                    "count": { "type": "integer", "default": 5, "description": "Target number of harvested items to collect (1..50; ignored for single own-force building unless explicitly set)." },
                     "auto_walk": { "type": "boolean", "default": true, "description": "Walk into reach automatically if currently too far." },
                     "wait": { "type": "boolean", "default": true, "description": "Wait until harvested (true) or run walk+mine in the background at 60Hz (false) for multitasking." },
                     "timeout_secs": { "type": "number", "default": 25.0 },
@@ -224,7 +226,10 @@ pub fn specs() -> Vec<ToolSpec> {
                     "type": { "type": "string", "enum": ["input", "output"], "description": "Underground belt / loader flow type ('input' or 'output')." },
                     "belt_to_ground_type": { "type": "string", "enum": ["input", "output"], "description": "Alias for `type`." },
                     "recipe": { "type": "string" },
-                    "replace_existing": { "type": "boolean", "default": false, "description": "Fair-play own-force replacement (belt -> splitter / upgrade) into backpack before placing." },
+                    "quality": { "type": "string" },
+                    "bar": { "type": "integer", "description": "Optional chest/container inventory slot limit (number of unlocked slots)." },
+                    "filters": { "type": "array", "items": { "type": "string" }, "description": "Optional inserter item filter list." },
+                    "replace_existing": { "type": "boolean", "default": false, "description": "Fair-play own-force replacement (belt -> splitter / upgrade) into backpack before placing. For in-place chest bar, recipe, filter, or splitter edits without mining, use `ai_configure`." },
                     "auto_walk": { "type": "boolean", "default": true },
                     "stop_on_error": { "type": "boolean", "default": false },
                     "hud": { "type": "string", "description": "Optional short overhead HUD caption." },
@@ -271,6 +276,54 @@ pub fn specs() -> Vec<ToolSpec> {
             read_only_hint: false,
             destructive_hint: false,
             example_args: r#"{"x": 10, "y": 4, "direction": "east"}"#,
+        },
+        ToolSpec {
+            name: "ai_configure",
+            title: "Configure own building in-place (bar/recipe/filters/splitter)",
+            category: ToolCategory::Agent,
+            description: "Fair-play in-place GUI configuration of an own-force building within the AI Engineer's real `reach_distance` \
+                          (zero cheats, NO mining/re-placing needed, auto-walks into reach when `auto_walk=true`). \
+                          Supports: (1) container/chest/wagon inventory slot limit (`bar`: unlocked slot count, or `clear_bar: true` / `bar: -1` to uncap — never dumps chest contents!), \
+                          (2) crafting machine `recipe` (strictly unlocked force recipes; refunded ingredients/products return to AI backpack or spill at feet with 100% item conservation) or `clear_recipe: true`, \
+                          (3) inserter `filters` / `clear_filters` / `filter_mode` ('whitelist'|'blacklist') / `override_stack_size`, \
+                          (4) splitter `input_priority` / `output_priority` ('left'|'right'|'none') / `splitter_filter` (or `filter`). \
+                          Supports single target or batch `targets: [...]` (up to 32).",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "unit_number": { "type": "integer", "description": "Target own-force entity unit_number." },
+                    "x": { "type": "number", "description": "Target X coordinate." },
+                    "y": { "type": "number", "description": "Target Y coordinate." },
+                    "position": { "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" } } },
+                    "name": { "type": "string", "description": "Optional prototype name filter when locating by (x, y)." },
+                    "bar": { "description": "Container unlocked slot limit (integer >= 0, or -1 / 'none' to clear limit)." },
+                    "clear_bar": { "type": "boolean", "default": false, "description": "Remove chest/container bar limit." },
+                    "recipe": { "type": "string", "description": "Unlocked force recipe name (or '' to clear)." },
+                    "clear_recipe": { "type": "boolean", "default": false, "description": "Clear crafting machine recipe (refunds inputs to AI backpack)." },
+                    "quality": { "type": "string", "description": "Optional recipe quality." },
+                    "filters": { "type": "array", "items": { "type": "string" }, "description": "Inserter item filter names ([] disables filters)." },
+                    "clear_filters": { "type": "boolean", "default": false, "description": "Disable & clear inserter filters." },
+                    "filter_mode": { "type": "string", "enum": ["whitelist", "blacklist"], "description": "Inserter filter mode." },
+                    "override_stack_size": { "type": "integer", "minimum": 0, "description": "Inserter stack size override (0 = default)." },
+                    "input_priority": { "type": "string", "enum": ["left", "right", "none"], "description": "Splitter input priority." },
+                    "output_priority": { "type": "string", "enum": ["left", "right", "none"], "description": "Splitter output priority." },
+                    "splitter_filter": { "type": "string", "description": "Splitter output filter item name ('' or 'none' to clear)." },
+                    "filter": { "type": "string", "description": "Alias for `splitter_filter` on splitters." },
+                    "targets": {
+                        "type": "array",
+                        "maxItems": 32,
+                        "description": "Optional batch list of target configuration objects (up to 32).",
+                        "items": { "type": "object" }
+                    },
+                    "auto_walk": { "type": "boolean", "default": true },
+                    "hud": { "type": "string", "description": "Optional short overhead HUD caption." },
+                    "agent_id": { "type": "string", "default": "ai" }
+                }
+            }),
+            write: true,
+            read_only_hint: false,
+            destructive_hint: false,
+            example_args: r#"{"x": 10, "y": 4, "bar": 4}"#,
         },
         ToolSpec {
             name: "ai_transfer",
@@ -775,6 +828,7 @@ pub async fn dispatch(
             }
         }
         "ai_mine" => {
+            let count_explicit = args.get("count").is_some();
             let target_count = args
                 .get("count")
                 .and_then(Value::as_i64)
@@ -791,6 +845,7 @@ pub async fn dispatch(
                 bg_args.insert("action".into(), json!("mine_bg"));
                 bg_args.insert("agent_id".into(), json!(agent_id.clone()));
                 bg_args.insert("count".into(), json!(target_count));
+                bg_args.insert("_count_explicit".into(), json!(count_explicit));
                 bg_args.insert("timeout_secs".into(), json!(timeout));
                 if auto_walk
                     && let (Some(tx), Some(ty)) = (
@@ -807,6 +862,7 @@ pub async fn dispatch(
                 let mut start_args = args.clone();
                 start_args.insert("action".into(), json!("mine_start"));
                 start_args.insert("agent_id".into(), json!(agent_id.clone()));
+                start_args.insert("_count_explicit".into(), json!(count_explicit));
                 let mut start = svc.snip("ai_agent", start_args.clone(), None).await?;
 
                 // If out of reach and auto_walk is enabled, physically walk into reach first!
@@ -828,8 +884,15 @@ pub async fn dispatch(
                     .get("target_name")
                     .and_then(Value::as_str)
                     .map(ToOwned::to_owned);
+                let target_unit_number = start.get("target_unit_number").and_then(Value::as_u64);
+                let single_entity = start
+                    .get("single_entity")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let effective_target_count = if single_entity { 1 } else { target_count };
                 let tx = start.pointer("/target_position/x").and_then(Value::as_f64);
                 let ty = start.pointer("/target_position/y").and_then(Value::as_f64);
+                let search_radius = args.get("radius").and_then(Value::as_f64);
                 let before_inv = start.get("inventory").cloned().unwrap_or(json!({}));
                 let before_total = sum_inventory_counts(&before_inv);
                 let deadline = Instant::now() + Duration::from_secs_f64(timeout);
@@ -840,6 +903,12 @@ pub async fn dispatch(
                     let mut poll_args = Map::new();
                     poll_args.insert("action".into(), json!("mine_poll"));
                     poll_args.insert("agent_id".into(), json!(agent_id.clone()));
+                    if single_entity {
+                        poll_args.insert("single_entity".into(), json!(true));
+                        if let Some(un) = target_unit_number {
+                            poll_args.insert("unit_number".into(), json!(un));
+                        }
+                    }
                     if let Some(x) = tx {
                         poll_args.insert("x".into(), json!(x));
                     }
@@ -849,11 +918,15 @@ pub async fn dispatch(
                     if let Some(ref tn) = target_name {
                         poll_args.insert("target_name".into(), json!(tn));
                     }
+                    if let Some(r) = search_radius {
+                        poll_args.insert("radius".into(), json!(r));
+                    }
                     let poll = svc.snip("ai_agent", poll_args, None).await?;
                     last_inv = poll.get("inventory").cloned().unwrap_or(last_inv);
                     let gained = sum_inventory_counts(&last_inv) - before_total;
                     let still_mining = poll.get("mining").and_then(Value::as_bool).unwrap_or(false);
-                    if gained >= target_count || !still_mining || Instant::now() >= deadline {
+                    let single_done = poll.get("single_entity_done").and_then(Value::as_bool).unwrap_or(false);
+                    if single_done || (!single_entity && gained >= effective_target_count) || !still_mining || Instant::now() >= deadline {
                         break;
                     }
                 }
@@ -882,6 +955,8 @@ pub async fn dispatch(
                 json!({
                     "ok": true,
                     "target": target_name,
+                    "target_unit_number": target_unit_number,
+                    "single_entity": single_entity,
                     "gained": delta,
                     "total_gained": sum_inventory_counts(&final_inv) - before_total,
                     "position": stopped.get("position"),
@@ -1048,6 +1123,7 @@ pub async fn dispatch(
             let mut failed = Vec::new();
             let mut consumed: BTreeMap<String, u64> = BTreeMap::new();
             let mut unpowered_count: usize = 0;
+            let mut unpowered_island_nets: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
 
             let hud_note = str_opt(&args, "hud").map(ToOwned::to_owned);
             for (idx, ent) in entities.iter().enumerate() {
@@ -1093,6 +1169,11 @@ pub async fn dispatch(
                     if res.pointer("/entity/powered").and_then(Value::as_bool) == Some(false) {
                         unpowered_count += 1;
                     }
+                    if res.pointer("/entity/grid_warning").and_then(Value::as_str) == Some("unpowered_island")
+                        && let Some(nid) = res.pointer("/entity/electric_network_id").and_then(Value::as_u64)
+                    {
+                        unpowered_island_nets.insert(nid);
+                    }
                     placed.push(res);
                     if step_delay_ms > 0 && idx + 1 < entities.len() {
                         tokio::time::sleep(Duration::from_millis(step_delay_ms)).await;
@@ -1124,6 +1205,18 @@ pub async fn dispatch(
                     "power_hint".into(),
                     json!(format!(
                         "{unpowered_count} placed electric entity/entities have no electric pole coverage; place electric poles nearby."
+                    )),
+                );
+            }
+            if !unpowered_island_nets.is_empty()
+                && let Some(obj) = summary.as_object_mut()
+            {
+                let nets: Vec<u64> = unpowered_island_nets.into_iter().collect();
+                obj.insert("unpowered_island_networks".into(), json!(nets));
+                obj.insert(
+                    "grid_hint".into(),
+                    json!(format!(
+                        "Placed entity/entities sit on unpowered island grid(s) {nets:?} with no generators/power; connect poles to your main power grid."
                     )),
                 );
             }
@@ -1183,6 +1276,74 @@ pub async fn dispatch(
                 })
             } else {
                 args.insert("action".into(), json!("rotate"));
+                args.insert("agent_id".into(), json!(agent_id.clone()));
+                let mut res = svc.snip("ai_agent", args.clone(), None).await?;
+                if res.get("reason").and_then(Value::as_str) == Some("out_of_reach") && auto_walk {
+                    if let (Some(tx), Some(ty)) = (
+                        res.pointer("/target_position/x").and_then(Value::as_f64),
+                        res.pointer("/target_position/y").and_then(Value::as_f64),
+                    ) {
+                        let _ = walk_loop(svc, &agent_id, tx, ty, 7.0, 18.0, hud_note.as_deref()).await?;
+                        res = svc.snip("ai_agent", args, None).await?;
+                    }
+                }
+                res
+            }
+        }
+        "ai_configure" => {
+            let auto_walk = bool_or(&args, "auto_walk", true);
+            let hud_note = str_opt(&args, "hud").map(ToOwned::to_owned);
+            svc.ai_agent_active.store(true, Ordering::Relaxed);
+
+            if let Some(arr) = args.get("targets").and_then(Value::as_array) {
+                if arr.is_empty() {
+                    return Err(Error::Tool("targets array cannot be empty".into()));
+                }
+                if arr.len() > 32 {
+                    return Err(Error::Tool("maximum 32 targets per ai_configure call".into()));
+                }
+                let mut ok_list = Vec::new();
+                let mut failed_list = Vec::new();
+                for (idx, item) in arr.iter().enumerate() {
+                    let mut call_args = match item {
+                        Value::Object(m) => m.clone(),
+                        _ => Map::new(),
+                    };
+                    call_args.insert("action".into(), json!("configure"));
+                    call_args.insert("agent_id".into(), json!(agent_id.clone()));
+                    if let Some(ref h) = hud_note {
+                        call_args.entry("hud").or_insert_with(|| json!(h));
+                    }
+                    let mut res = svc.snip("ai_agent", call_args.clone(), None).await?;
+                    if res.get("reason").and_then(Value::as_str) == Some("out_of_reach") && auto_walk {
+                        if let (Some(tx), Some(ty)) = (
+                            res.pointer("/target_position/x").and_then(Value::as_f64),
+                            res.pointer("/target_position/y").and_then(Value::as_f64),
+                        ) {
+                            let _ = walk_loop(svc, &agent_id, tx, ty, 7.0, 18.0, hud_note.as_deref()).await?;
+                            res = svc.snip("ai_agent", call_args, None).await?;
+                        }
+                    }
+                    if res.get("ok").and_then(Value::as_bool) == Some(true) {
+                        ok_list.push(res);
+                    } else {
+                        if let Some(obj) = res.as_object_mut() {
+                            obj.insert("index".into(), json!(idx));
+                        }
+                        failed_list.push(res);
+                    }
+                }
+                json!({
+                    "ok": failed_list.is_empty(),
+                    "agent_id": agent_id,
+                    "requested": arr.len(),
+                    "configured_count": ok_list.len(),
+                    "failed_count": failed_list.len(),
+                    "results": ok_list,
+                    "failed": failed_list,
+                })
+            } else {
+                args.insert("action".into(), json!("configure"));
                 args.insert("agent_id".into(), json!(agent_id.clone()));
                 let mut res = svc.snip("ai_agent", args.clone(), None).await?;
                 if res.get("reason").and_then(Value::as_str) == Some("out_of_reach") && auto_walk {

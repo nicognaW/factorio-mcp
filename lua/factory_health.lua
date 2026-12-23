@@ -28,6 +28,7 @@ local total_machines = #ents
 local working = 0
 local issues_by_status = {}
 local samples_by_status = {}
+local unpowered_by_net = {}
 local fx_stalled = {}
 local fx_x1, fx_y1, fx_x2, fx_y2 = nil, nil, nil, nil
 
@@ -63,6 +64,14 @@ for _, e in pairs(ents) do
   else
     local sname = status_names[st] or tostring(st)
     issues_by_status[sname] = (issues_by_status[sname] or 0) + 1
+    if sname == "no_power" or sname == "low_power" then
+      pcall(function()
+        local enid = e.electric_network_id
+        if enid then
+          unpowered_by_net[enid] = (unpowered_by_net[enid] or 0) + 1
+        end
+      end)
+    end
     local is_fluid_issue = (sname == "no_input_fluid" or sname == "fluid_ingredient_shortage")
     local arr = samples_by_status[sname]
     if not arr then arr = {}; samples_by_status[sname] = arr end
@@ -171,27 +180,99 @@ for _, tr in pairs(game.train_manager.get_trains({ force = f, surface = s })) do
   end
 end
 
--- 5. Power brownout check (sampling electric poles)
+-- 5. Power brownout & unpowered-island check (Factorio 2.1 multi-grid + real-time flow_last_tick)
 local power_warnings = {}
-local seen_net = {}
-local poles = s.find_entities_filtered({ force = f, type = "electric-pole", limit = 200 })
+local seen_sub = {}
+local seen_pole = {}
+local poles = s.find_entities_filtered({ force = f, type = "electric-pole" })
 for _, pole in pairs(poles) do
   local nid = pole.electric_network_id
-  if nid and not seen_net[nid] then
-    seen_net[nid] = true
-    local stats = pole.electric_network_statistics
-    if stats then
+  if nid then
+    local sub_id, parent_net = nil, nil
+    pcall(function()
+      local sub = pole.electric_network
+      if sub then
+        sub_id = sub.id
+        parent_net = sub.parent_network
+      end
+    end)
+    local already_seen = false
+    if sub_id ~= nil then
+      if seen_sub[sub_id] then
+        already_seen = true
+      else
+        seen_sub[sub_id] = true
+        if parent_net then
+          pcall(function()
+            for _, subn in pairs(parent_net.sub_networks or {}) do
+              if subn.id ~= nil then seen_sub[subn.id] = true end
+            end
+          end)
+        end
+      end
+    else
+      if seen_pole[nid] then
+        already_seen = true
+      else
+        seen_pole[nid] = true
+      end
+    end
+    if not already_seen then
+      local stats = (parent_net and parent_net.statistics) or pole.electric_network_statistics
       local prod, cons = 0, 0
-      for name in pairs(stats.output_counts) do
-        prod = prod + stats.get_flow_count({ name = name, category = "output", precision_index = defines.flow_precision_index.five_seconds })
+      if stats then
+        pcall(function()
+          for name in pairs(stats.output_counts or {}) do
+            prod = prod + stats.get_flow_count({ name = name, category = "output", precision_index = defines.flow_precision_index.five_seconds })
+          end
+          for name in pairs(stats.input_counts or {}) do
+            cons = cons + stats.get_flow_count({ name = name, category = "input", precision_index = defines.flow_precision_index.five_seconds })
+          end
+        end)
       end
-      for name in pairs(stats.input_counts) do
-        cons = cons + stats.get_flow_count({ name = name, category = "input", precision_index = defines.flow_precision_index.five_seconds })
+      local rt_sat = nil
+      if parent_net then
+        pcall(function()
+          local fl = parent_net.flow_last_tick
+          if fl and fl.consumption_satisfaction ~= nil then
+            rt_sat = fl.consumption_satisfaction
+          end
+        end)
       end
-      if cons > 0 and prod < cons * 0.95 then
+      local stalled_on_net = 0
+      local counted_ids = {}
+      local function add_net_stalled(id)
+        if id ~= nil and not counted_ids[id] then
+          counted_ids[id] = true
+          stalled_on_net = stalled_on_net + (unpowered_by_net[id] or 0)
+        end
+      end
+      add_net_stalled(nid)
+      if sub_id ~= nil then add_net_stalled(sub_id) end
+      if parent_net then
+        pcall(function()
+          for _, subn in pairs(parent_net.sub_networks or {}) do
+            add_net_stalled(subn.id)
+          end
+        end)
+      end
+      if cons > 0 then
+        local sat = (rt_sat ~= nil) and rt_sat or (prod / cons)
+        if sat < 0.95 then
+          power_warnings[#power_warnings + 1] = {
+            network_id = nid,
+            reason = "brownout",
+            satisfaction_pct = MCP.round(sat * 100, 1),
+            stalled_consumers = (stalled_on_net > 0) and stalled_on_net or nil,
+            position = MCP.P(pole.position),
+          }
+        end
+      elseif prod == 0 and stalled_on_net > 0 then
         power_warnings[#power_warnings + 1] = {
           network_id = nid,
-          satisfaction_pct = MCP.round((prod / cons) * 100, 1),
+          reason = "unpowered_island",
+          satisfaction_pct = 0.0,
+          stalled_consumers = stalled_on_net,
           position = MCP.P(pole.position),
         }
       end

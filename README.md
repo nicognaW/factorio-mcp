@@ -12,7 +12,7 @@
 
 **English** · [简体中文](README.zh-CN.md)
 
-[Features](#highlights) · [Screenshots](#desktop-gui--livestream-stage) · [Quick Start](#quick-start) · [Tools (68)](#tool-reference-68-tools) · [Architecture](#architecture) · [Development](#development)
+[Features](#highlights) · [Screenshots](#desktop-gui--livestream-stage) · [Quick Start](#quick-start) · [Tools (69)](#tool-reference-69-tools) · [Architecture](#architecture) · [Development](#development)
 
 <br />
 
@@ -213,7 +213,7 @@ cp -r skills/factorio-autonomous-engineer ~/.claude/skills/
 
 ---
 
-## Tool Reference (68 Tools)
+## Tool Reference (69 Tools)
 
 Tools marked `✏️` perform fair-play writes (AI Engineer actions, player backpack placement, or Helmod sheets) and are omitted in `--read-only` (43 tools). Use `--offline` for 11 guaranteed zero-RCON achievement-safe tools (blueprints, local library, `lookup_locale`, offline `code_mode`).
 
@@ -236,6 +236,7 @@ Tools marked `✏️` perform fair-play writes (AI Engineer actions, player back
 | `✏️ ai_craft` | Hand-craft unlocked recipes in the AI Engineer's real crafting queue using its own backpack ingredients |
 | `✏️ ai_place` | Auto-walk into `build_distance` (with auto-sidestep if self-blocked) and place 1–64 buildings from the AI Engineer's real backpack, supporting underground-belt/loader `type` (`input`/`output`), ghost inheritance & fair `replace_existing` |
 | `✏️ ai_rotate` | Fair-play `R` / `Shift+R` rotation of own-force buildings within `reach_distance` (CW/CCW, target `direction`, or underground-belt `input`/`output` flip) |
+| `✏️ ai_configure` | Fair-play in-place GUI configuration of own-force buildings within `reach_distance` (chest/container `bar` slot limit, unlocked `recipe` with item refund, inserter `filters`/`filter_mode`/`override_stack_size`, splitter priority/filter — no mining required) |
 | `✏️ ai_transfer` | Load fuel/ingredients into friendly machines or collect outputs/chest items within real `reach_distance` |
 | `✏️ ai_research` | Start, queue, or clear technology research (strictly validates prerequisites; real labs & science packs still do all research) |
 | `✏️ ai_place_ghosts` | Stamp a blueprint as entity GHOSTS ONLY on charted terrain (zero instant build; bots or `ai_place` must supply real items) |

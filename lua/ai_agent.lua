@@ -765,6 +765,66 @@ active_jobs_snapshot = function(aid, c)
   return out
 end
 
+-- Precision mine target selection: checks bounding-box containment first, then closest center distance,
+-- never returning the AI character itself or unminable entities.
+local function is_single_building(e, c)
+  if not e or not e.valid then return false end
+  if c and c.valid and e.force == c.force then
+    local t = e.type
+    return t ~= "resource" and t ~= "tree" and t ~= "simple-entity"
+  end
+  return false
+end
+
+local function find_entity_by_unit_number(s, c, un)
+  if not un then return nil end
+  local near = s.find_entities_filtered({ position = c.position, radius = 64 })
+  for _, e in pairs(near) do
+    if e.valid and e ~= c and e.unit_number == un then return e end
+  end
+  local all_own = s.find_entities_filtered({ force = c.force })
+  for _, e in pairs(all_own) do
+    if e.valid and e ~= c and e.unit_number == un then return e end
+  end
+  return nil
+end
+
+local function find_mine_target(s, c, tx, ty, req_name, exact_radius)
+  local r = tonumber(exact_radius) or 1.5
+  if r < 0.1 then r = 0.1 elseif r > 4.0 then r = 4.0 end
+  local hits = s.find_entities_filtered({ position = { tx, ty }, radius = r })
+  local best = nil
+  local best_inside = false
+  local best_d2 = math.huge
+  for _, e in pairs(hits) do
+    if e.valid and e ~= c then
+      local minable = false
+      pcall(function()
+        minable = e.prototype and e.prototype.mineable_properties and e.prototype.mineable_properties.minable == true
+      end)
+      if minable and (not req_name or req_name == "" or e.name == req_name) then
+        local inside = false
+        pcall(function()
+          local bb = e.bounding_box
+          if bb then
+            inside = (tx >= bb.left_top.x - 0.05 and tx <= bb.right_bottom.x + 0.05
+              and ty >= bb.left_top.y - 0.05 and ty <= bb.right_bottom.y + 0.05)
+          end
+        end)
+        local dx = e.position.x - tx
+        local dy = e.position.y - ty
+        local d2 = dx * dx + dy * dy
+        if (inside and not best_inside) or (inside == best_inside and d2 < best_d2) then
+          best = e
+          best_inside = inside
+          best_d2 = d2
+        end
+      end
+    end
+  end
+  return best
+end
+
 -- ==================== NATIVE FACTORIO PATHFINDER + 60-HZ WAYPOINT PILOT + LIVE HUD + BG JOBS ====================
 __factorio_mcp_tick_fn = function(ev)
   local agents = storage and storage.__factorio_mcp_agents
@@ -874,14 +934,22 @@ __factorio_mcp_tick_fn = function(ev)
               local still_mining = false
               pcall(function() still_mining = c.mining_state.mining end)
               if not still_mining then
-                local hits = c.surface.find_entities_filtered({ position = { mjob.tx, mjob.ty }, radius = 2.0 })
                 local picked = nil
-                for _, e in pairs(hits) do
-                  if e.valid and e ~= c and (not mjob.target_name or e.name == mjob.target_name) then
-                    picked = e break
+                if mjob.single_entity then
+                  if mjob.target_unit_number then
+                    picked = find_entity_by_unit_number(c.surface, c, mjob.target_unit_number)
                   end
+                  if not picked then
+                    -- Target building was mined: stop immediately without touching neighbors!
+                    c.mining_state = { mining = false }
+                    mjob.active = false
+                    mjob.completed = true
+                    set_hud(rec, { state = "thinking", clear_icon = true })
+                  end
+                else
+                  picked = find_mine_target(c.surface, c, mjob.tx, mjob.ty, mjob.target_name, mjob.search_radius or 1.5)
                 end
-                if picked then
+                if picked and mjob.active then
                   local rd = 10
                   pcall(function()
                     if picked.type == "resource" and c.resource_reach_distance then
@@ -901,22 +969,24 @@ __factorio_mcp_tick_fn = function(ev)
                   end
                 end
               end
-              if not still_mining then
-                mjob.idle_polls = (mjob.idle_polls or 0) + 1
-                if mjob.idle_polls >= 4 then
-                  c.mining_state = { mining = false }
-                  mjob.active = false
-                  mjob.depleted = true
-                  set_hud(rec, { state = "thinking", clear_icon = true })
+              if mjob.active then
+                if not still_mining then
+                  mjob.idle_polls = (mjob.idle_polls or 0) + 1
+                  if mjob.idle_polls >= 4 then
+                    c.mining_state = { mining = false }
+                    mjob.active = false
+                    mjob.depleted = true
+                    set_hud(rec, { state = "thinking", clear_icon = true })
+                  end
+                else
+                  mjob.idle_polls = 0
+                  set_hud(rec, {
+                    state = "working",
+                    auto_text = string.format("采集 %s (%d/%d)", tostring(mjob.target_name or "资源"), mjob.gained or 0, mjob.target_count or 1),
+                    icon = "item/burner-mining-drill",
+                    hold_secs = 2.0,
+                  })
                 end
-              else
-                mjob.idle_polls = 0
-                set_hud(rec, {
-                  state = "working",
-                  auto_text = string.format("采集 %s (%d/%d)", tostring(mjob.target_name or "资源"), mjob.gained or 0, mjob.target_count or 1),
-                  icon = "item/burner-mining-drill",
-                  hold_secs = 2.0,
-                })
               end
             end
           end
@@ -1508,23 +1578,14 @@ if action == "mine_bg" then
   local rec, c = require_agent()
   local s = c.surface
   ensure_tick_pilot()
+  local exact = (args.exact == true)
+  local search_radius = tonumber(args.radius) or (exact and 0.65 or 1.5)
   local target = nil
   if args.unit_number then
-    local un = tonumber(args.unit_number)
-    local near = s.find_entities_filtered({ position = c.position, radius = 64 })
-    for _, e in pairs(near) do
-      if e.unit_number == un then target = e break end
-    end
+    target = find_entity_by_unit_number(s, c, tonumber(args.unit_number))
   end
   if not target and args.x ~= nil and args.y ~= nil then
-    local tx, ty = tonumber(args.x), tonumber(args.y)
-    local hits = s.find_entities_filtered({ position = { tx, ty }, radius = 2.0 })
-    for _, e in pairs(hits) do
-      if e.valid and e ~= c then
-        if args.name and e.name == args.name then target = e break end
-        if not target then target = e end
-      end
-    end
+    target = find_mine_target(s, c, tonumber(args.x), tonumber(args.y), args.name, search_radius)
   end
   if not target or not target.valid then
     return { ok = false, reason = "no_mineable_target" }
@@ -1554,7 +1615,8 @@ if action == "mine_bg" then
       reach_distance = MCP.round(rd, 2),
     }
   end
-  local target_count = math.max(1, math.min(50, math.floor(tonumber(args.count) or 5)))
+  local single_entity = (args.unit_number ~= nil) or exact or (is_single_building(target, c) and args._count_explicit ~= true)
+  local target_count = single_entity and 1 or math.max(1, math.min(50, math.floor(tonumber(args.count) or 5)))
   local max_ticks = math.max(120, math.floor((tonumber(args.timeout_secs) or 25) * 60))
   storage.__factorio_mcp_mines = storage.__factorio_mcp_mines or {}
   local cur_tot = inv_total_count(c)
@@ -1564,6 +1626,9 @@ if action == "mine_bg" then
     tx = target.position.x,
     ty = target.position.y,
     target_name = target.name,
+    target_unit_number = target.unit_number,
+    single_entity = single_entity,
+    search_radius = search_radius,
     target_count = target_count,
     start_total = cur_tot,
     last_total = cur_tot,
@@ -1609,6 +1674,8 @@ if action == "mine_bg" then
     background = true,
     waiting_walk = need_walk,
     target_name = target.name,
+    target_unit_number = target.unit_number,
+    single_entity = single_entity,
     target_position = MCP.P(target.position),
     target_count = target_count,
     active_jobs = active_jobs_snapshot(agent_id, c),
@@ -1619,24 +1686,14 @@ end
 if action == "mine_start" then
   local rec, c = require_agent()
   local s = c.surface
+  local exact = (args.exact == true)
+  local search_radius = tonumber(args.radius) or (exact and 0.65 or 1.5)
   local target = nil
   if args.unit_number then
-    local un = tonumber(args.unit_number)
-    local near = s.find_entities_filtered({ position = c.position, radius = 32 })
-    for _, e in pairs(near) do
-      if e.unit_number == un then target = e break end
-    end
+    target = find_entity_by_unit_number(s, c, tonumber(args.unit_number))
   end
   if not target and args.x ~= nil and args.y ~= nil then
-    local tx, ty = tonumber(args.x), tonumber(args.y)
-    local hits = s.find_entities_filtered({ position = { tx, ty }, radius = 1.5 })
-    -- Prefer matching resource/tree/rock or requested name, never the AI character itself
-    for _, e in pairs(hits) do
-      if e.valid and e ~= c then
-        if args.name and e.name == args.name then target = e break end
-        if not target then target = e end
-      end
-    end
+    target = find_mine_target(s, c, tonumber(args.x), tonumber(args.y), args.name, search_radius)
   end
   if not target or not target.valid then
     return { ok = false, reason = "no_mineable_target" }
@@ -1665,6 +1722,7 @@ if action == "mine_start" then
       reach_distance = MCP.round(rd, 2),
     }
   end
+  local single_entity = (args.unit_number ~= nil) or exact or (is_single_building(target, c) and args._count_explicit ~= true)
   c.walking_state = { walking = false }
   clear_path_fx(rec)
   c.selected = target
@@ -1674,17 +1732,19 @@ if action == "mine_start" then
   set_hud(rec, {
     state = "working",
     text = args.hud,
-    auto_text = "采集 " .. t_cn,
+    auto_text = (single_entity and "拆除 " or "采集 ") .. t_cn,
     icon = "item/burner-mining-drill",
     hold_secs = 25,
   })
   if args._stream_fx then
-    MCP.fx_entity(s, c.force, target, "[" .. (rec.name or "AI") .. "] 采集中: " .. t_cn, { r = 1.0, g = 0.78, b = 0.2, a = 0.95 }, 300)
+    MCP.fx_entity(s, c.force, target, "[" .. (rec.name or "AI") .. "] " .. (single_entity and "拆除: " or "采集中: ") .. t_cn, { r = 1.0, g = 0.78, b = 0.2, a = 0.95 }, 300)
   end
   return {
     ok = true,
     target_name = target.name,
     target_type = target.type,
+    target_unit_number = target.unit_number,
+    single_entity = single_entity,
     target_position = MCP.P(target.position),
     inventory = inv_snapshot(c),
   }
@@ -1693,22 +1753,33 @@ end
 if action == "mine_poll" then
   local _, c = require_agent()
   local still_mining = false
+  local single_done = false
   pcall(function() still_mining = c.mining_state.mining end)
-  -- Re-select target at position if mining paused between resource ticks
-  if not still_mining and args.x ~= nil and args.y ~= nil then
+  if args.single_entity == true then
+    local un = tonumber(args.unit_number)
+    local same = un and find_entity_by_unit_number(c.surface, c, un) or nil
+    if not same or not same.valid then
+      -- Target building has been mined! Stop immediately so we never touch neighboring belts/buildings.
+      c.mining_state = { mining = false }
+      still_mining = false
+      single_done = true
+    elseif not still_mining then
+      c.selected = same
+      c.mining_state = { mining = true, position = same.position }
+      still_mining = true
+    end
+  elseif not still_mining and args.x ~= nil and args.y ~= nil then
     local tx, ty = tonumber(args.x), tonumber(args.y)
-    local hits = c.surface.find_entities_filtered({ position = { tx, ty }, radius = 1.5 })
-    for _, e in pairs(hits) do
-      if e.valid and e ~= c and (not args.target_name or e.name == args.target_name) then
-        c.selected = e
-        c.mining_state = { mining = true, position = e.position }
-        still_mining = true
-        break
-      end
+    local picked = find_mine_target(c.surface, c, tx, ty, args.target_name, tonumber(args.radius) or 1.5)
+    if picked then
+      c.selected = picked
+      c.mining_state = { mining = true, position = picked.position }
+      still_mining = true
     end
   end
   return {
     mining = still_mining,
+    single_entity_done = single_done or nil,
     position = MCP.P(c.position),
     inventory = inv_snapshot(c),
   }
@@ -1946,6 +2017,7 @@ if action == "place" then
 
   local replace_existing = (ent.replace_existing == true) or (args.replace_existing == true)
   local replaced_list = {}
+  local mine_failed = false
 
   local can_m = surface.can_place_entity({ name = name, position = { x, y }, direction = dir, force = force, build_check_type = defines.build_check_type.manual })
   local can_s = surface.can_place_entity({ name = name, position = { x, y }, direction = dir, force = force, build_check_type = defines.build_check_type.script })
@@ -1982,6 +2054,8 @@ if action == "place" then
           local ok_m, mined = pcall(function() return c.mine_entity(old, false) end)
           if ok_m and mined then
             replaced_list[#replaced_list + 1] = { name = oname, position = opos }
+          else
+            mine_failed = true
           end
         end
       end
@@ -2025,12 +2099,40 @@ if action == "place" then
               other_seen = true
             end
             if #blocked_by < 6 then
-              blocked_by[#blocked_by + 1] = {
+              local binfo = {
                 name = e.name,
                 type = e.type,
                 unit_number = e.unit_number,
                 position = MCP.P(e.position),
+                force = (e.force and e.force.name) or nil,
               }
+              pcall(function()
+                if e.supports_direction then binfo.direction = MCP.dir(e.direction) end
+              end)
+              pcall(function()
+                local st = e.status
+                if st ~= nil then
+                  for k, v in pairs(defines.entity_status) do
+                    if v == st then binfo.status = k break end
+                  end
+                end
+              end)
+              pcall(function()
+                if e.type == "ammo-turret" or e.type == "artillery-turret" then
+                  local ainv = e.get_inventory(defines.inventory.turret_ammo)
+                  if ainv and ainv.valid then
+                    local tot = 0
+                    for _, it in pairs(ainv.get_contents()) do tot = tot + (it.count or 0) end
+                    binfo.ammo_count = tot
+                  end
+                end
+              end)
+              pcall(function()
+                if e.force == force and e.type ~= "character" and e.prototype and e.prototype.mineable_properties and e.prototype.mineable_properties.minable then
+                  binfo.minable = true
+                end
+              end)
+              blocked_by[#blocked_by + 1] = binfo
             end
           end
         end
@@ -2065,6 +2167,24 @@ if action == "place" then
         near_free = MCP.P(nf)
       end
     end)
+    local same_name_blocker = false
+    local minable_blocker = nil
+    for _, b in ipairs(blocked_by) do
+      if b.name == name then
+        same_name_blocker = true
+      end
+      if b.minable and not minable_blocker then
+        minable_blocker = b
+      end
+    end
+    local place_hint = nil
+    if mine_failed then
+      place_hint = "Existing entity could not be mined (backpack full?); use ai_configure to change chest bar, recipe, filters, or splitter priority in-place without mining."
+    elseif same_name_blocker then
+      place_hint = "Same-name entity already exists here; use ai_configure to change chest bar, recipe, filters, or splitter priority in-place without mining, or ai_rotate to turn it."
+    elseif minable_blocker then
+      place_hint = "Blocked by own-force minable entity (" .. tostring(minable_blocker.name) .. "); pass replace_existing=true or remove it with ai_mine(unit_number=" .. tostring(minable_blocker.unit_number or "") .. ")."
+    end
     return {
       ok = false,
       reason = "placement_blocked",
@@ -2075,6 +2195,8 @@ if action == "place" then
       sidestep_position = sidestep_pos,
       nearest_free_position = near_free,
       replaced = (#replaced_list > 0) and MCP.arr(replaced_list) or nil,
+      mine_failed = mine_failed or nil,
+      hint = place_hint,
     }
   end
 
@@ -2162,15 +2284,86 @@ if action == "place" then
     pcall(function() ent_out.loader_type = created.loader_type end)
   end
   pcall(function()
-    local ep = created.prototype.electric_energy_source_prototype
-    if ep ~= nil and created.type ~= "electric-pole" then
+    local function grid_has_power_source(pole_ent, net_id)
+      local p_ent = pole_ent
+      if not p_ent then
+        local near_poles = surface.find_entities_filtered({ force = force, type = "electric-pole", position = created.position, radius = 18 })
+        for _, np in ipairs(near_poles) do
+          if np.valid and np.electric_network_id == net_id then p_ent = np break end
+        end
+      end
+      local sub_ids = { [net_id] = true }
+      local parent_net = nil
+      if p_ent and p_ent.valid then
+        pcall(function()
+          local sub = p_ent.electric_network
+          if sub then
+            if sub.id ~= nil then sub_ids[sub.id] = true end
+            parent_net = sub.parent_network
+            if parent_net then
+              for _, subn in pairs(parent_net.sub_networks or {}) do
+                if subn.id ~= nil then sub_ids[subn.id] = true end
+              end
+            end
+          end
+        end)
+        if parent_net then
+          local sat = nil
+          pcall(function()
+            local fl = parent_net.flow_last_tick
+            if fl and fl.consumption_satisfaction ~= nil then sat = fl.consumption_satisfaction end
+          end)
+          if sat and sat > 0 then return true end
+        end
+        local stats = (parent_net and parent_net.statistics) or p_ent.electric_network_statistics
+        if stats then
+          local prod = 0
+          pcall(function()
+            for pname in pairs(stats.output_counts or {}) do
+              prod = prod + (stats.get_flow_count({ name = pname, category = "output", precision_index = defines.flow_precision_index.five_seconds }) or 0)
+            end
+          end)
+          if prod > 0 then return true end
+        end
+      end
+      local gens = surface.find_entities_filtered({
+        force = force,
+        type = { "generator", "solar-panel", "accumulator", "fusion-generator", "electric-energy-interface" },
+      })
+      for _, g in ipairs(gens) do
+        if g.valid and g.electric_network_id and sub_ids[g.electric_network_id] then
+          return true
+        end
+      end
+      return false
+    end
+
+    if created.type == "electric-pole" then
       local nid = created.electric_network_id
-      local has_pole = (nid ~= nil)
-      ent_out.powered = has_pole
-      if has_pole then
+      if nid ~= nil then
         ent_out.electric_network_id = nid
-      else
-        ent_out.power_warning = "no_electric_pole_coverage"
+        local has_gen = grid_has_power_source(created, nid)
+        ent_out.grid_has_power = has_gen
+        if not has_gen then
+          ent_out.grid_warning = "unpowered_island"
+        end
+      end
+    else
+      local ep = created.prototype.electric_energy_source_prototype
+      if ep ~= nil then
+        local nid = created.electric_network_id
+        local has_pole = (nid ~= nil)
+        ent_out.powered = has_pole
+        if has_pole then
+          ent_out.electric_network_id = nid
+          local has_gen = grid_has_power_source(nil, nid)
+          ent_out.grid_has_power = has_gen
+          if not has_gen then
+            ent_out.grid_warning = "unpowered_island"
+          end
+        else
+          ent_out.power_warning = "no_electric_pole_coverage"
+        end
       end
     end
   end)
@@ -2450,6 +2643,358 @@ if action == "rotate" then
       belt_to_ground_type = after_btype,
       underground_neighbour = nb_info,
     },
+    agent_position = MCP.P(c.position),
+  }
+end
+
+-- ==================== CONFIGURE OWN BUILDING IN-PLACE (FAIR-PLAY GUI CLICKS) ====================
+if action == "configure" then
+  local rec, c = require_agent()
+  local s = c.surface
+  local force = c.force
+  local tx, ty = tonumber(args.x), tonumber(args.y)
+  if (tx == nil or ty == nil) and type(args.position) == "table" then
+    tx = tonumber(args.position.x or args.position[1])
+    ty = tonumber(args.position.y or args.position[2])
+  end
+  local target = find_friendly_entity(s, force, c.position, args.unit_number, tx, ty, args.name)
+  if not target or not target.valid then
+    return { ok = false, reason = "target_entity_not_found" }
+  end
+  if target.force ~= force then
+    return { ok = false, reason = "not_own_force" }
+  end
+  if not MCP.can_see(s, force, target) then
+    return { ok = false, reason = "unexplored_fog_of_war" }
+  end
+  local rd = 10
+  pcall(function() rd = c.reach_distance end)
+  local ent_r = 0.5
+  pcall(function()
+    local bb = target.bounding_box
+    if bb then
+      local ew = bb.right_bottom.x - bb.left_top.x
+      local eh = bb.right_bottom.y - bb.left_top.y
+      ent_r = math.sqrt(ew * ew + eh * eh) * 0.5
+    end
+  end)
+  local dx, dy = target.position.x - c.position.x, target.position.y - c.position.y
+  local dist = math.sqrt(dx * dx + dy * dy)
+  if dist > rd + ent_r + 0.5 then
+    return {
+      ok = false,
+      reason = "out_of_reach",
+      target = { name = target.name, unit_number = target.unit_number },
+      target_position = MCP.P(target.position),
+      agent_position = MCP.P(c.position),
+      distance = MCP.round(dist, 2),
+      reach_distance = MCP.round(rd, 2),
+    }
+  end
+
+  local has_bar = (args.bar ~= nil) or (args.clear_bar == true)
+  local has_recipe = (args.recipe ~= nil) or (args.clear_recipe == true)
+  local has_filters = (args.filters ~= nil) or (args.clear_filters == true)
+  local has_filter_mode = (args.filter_mode ~= nil)
+  local has_stack = (args.override_stack_size ~= nil)
+  local has_sp_in = (args.input_priority ~= nil)
+  local has_sp_out = (args.output_priority ~= nil)
+  local has_sp_filter = (args.splitter_filter ~= nil) or (args.filter ~= nil)
+  if not (has_bar or has_recipe or has_filters or has_filter_mode or has_stack or has_sp_in or has_sp_out or has_sp_filter) then
+    return {
+      ok = false,
+      reason = "no_config_fields_specified",
+      hint = "Provide at least one of: bar, clear_bar, recipe, clear_recipe, filters, clear_filters, filter_mode, override_stack_size, input_priority, output_priority, splitter_filter.",
+    }
+  end
+
+  local changes = {}
+  local refunded = {}
+  local spilled_overflow = {}
+
+  -- 1. Container inventory bar limit (strictly container/wagon/vehicle inventories — NEVER furnace fuel!)
+  if has_bar then
+    local inv = nil
+    local t = target.type
+    if t == "container" or t == "logistic-container" then
+      pcall(function() inv = target.get_inventory(defines.inventory.chest) end)
+    elseif t == "cargo-wagon" then
+      pcall(function() inv = target.get_inventory(defines.inventory.cargo_wagon) end)
+    elseif t == "car" or t == "spider-vehicle" then
+      pcall(function() inv = target.get_inventory(defines.inventory.car_trunk) end)
+    end
+    if not inv or not inv.valid or not inv.supports_bar() then
+      return {
+        ok = false,
+        reason = "bar_not_supported",
+        entity = { name = target.name, type = target.type, unit_number = target.unit_number },
+      }
+    end
+    local clear_bar = (args.clear_bar == true)
+      or (type(args.bar) == "string" and (string.lower(args.bar) == "none" or string.lower(args.bar) == "clear" or args.bar == ""))
+      or (type(args.bar) == "number" and args.bar < 0)
+    if clear_bar then
+      inv.set_bar()
+      changes[#changes + 1] = "clear_bar"
+    else
+      local want_slots = math.floor(tonumber(args.bar) or -1)
+      if want_slots < 0 then
+        return { ok = false, reason = "invalid_bar", bar = tostring(args.bar) }
+      end
+      local max_slots = #inv
+      if want_slots >= max_slots then
+        inv.set_bar()
+      else
+        inv.set_bar(want_slots + 1)
+      end
+      changes[#changes + 1] = "bar=" .. tostring(math.min(want_slots, max_slots))
+    end
+  end
+
+  -- 2. Crafting machine recipe (strictly unlocked force recipes + 100% item refund to AI backpack / spill)
+  if has_recipe then
+    local clear_rec = (args.clear_recipe == true) or (args.recipe == "")
+    local want_rec = nil
+    if not clear_rec then
+      want_rec = tostring(args.recipe)
+      local fr = force.recipes[want_rec]
+      if not fr then
+        return { ok = false, reason = "unknown_recipe", recipe = want_rec }
+      end
+      if not fr.enabled then
+        return { ok = false, reason = "recipe_locked", recipe = want_rec }
+      end
+    end
+    local ok_sr, ret_items = pcall(function()
+      if clear_rec then
+        return target.set_recipe(nil)
+      elseif args.quality ~= nil and args.quality ~= "" and args.quality ~= "normal" then
+        return target.set_recipe(want_rec, tostring(args.quality))
+      else
+        return target.set_recipe(want_rec)
+      end
+    end)
+    if not ok_sr then
+      return {
+        ok = false,
+        reason = "set_recipe_failed",
+        detail = tostring(ret_items),
+        entity = { name = target.name, type = target.type, unit_number = target.unit_number },
+      }
+    end
+    -- Conserve every refunded ingredient/product item (zero deletion, zero duplication)
+    if type(ret_items) == "table" then
+      local ainv = c.get_main_inventory()
+      for _, it in pairs(ret_items) do
+        if type(it) == "table" and it.name and (it.count or 0) > 0 then
+          local qname = "normal"
+          if type(it.quality) == "string" then
+            qname = it.quality
+          elseif type(it.quality) == "table" and it.quality.name then
+            qname = it.quality.name
+          end
+          local stack = { name = it.name, count = it.count, quality = qname }
+          local inserted = 0
+          if ainv and ainv.valid then
+            local ok_i, n = pcall(function() return ainv.insert(stack) end)
+            if ok_i and n then inserted = n end
+          end
+          if inserted > 0 then
+            refunded[it.name] = (refunded[it.name] or 0) + inserted
+          end
+          local rem = it.count - inserted
+          if rem > 0 then
+            pcall(function()
+              s.spill_item_stack({
+                position = c.position,
+                stack = { name = it.name, count = rem, quality = qname },
+                enable_looted = true,
+                force = force,
+              })
+            end)
+            spilled_overflow[it.name] = (spilled_overflow[it.name] or 0) + rem
+          end
+        end
+      end
+    end
+    changes[#changes + 1] = clear_rec and "clear_recipe" or ("recipe=" .. want_rec)
+  end
+
+  -- 3. Inserter filters / filter_mode / override_stack_size
+  if has_filters or has_filter_mode or has_stack then
+    if target.type ~= "inserter" then
+      return {
+        ok = false,
+        reason = "not_an_inserter",
+        entity = { name = target.name, type = target.type, unit_number = target.unit_number },
+      }
+    end
+    if has_filters then
+      local slot_count = 0
+      pcall(function() slot_count = target.filter_slot_count or 0 end)
+      local flist = (args.clear_filters == true) and {} or args.filters
+      if type(flist) ~= "table" then
+        return { ok = false, reason = "invalid_filters", hint = "filters must be an array of item names" }
+      end
+      for _, fname in ipairs(flist) do
+        local sname = tostring(fname)
+        if not prototypes.item[sname] then
+          return { ok = false, reason = "unknown_item_filter", item = sname }
+        end
+      end
+      for idx = 1, slot_count do
+        pcall(function() target.set_filter(idx, nil) end)
+      end
+      if #flist == 0 then
+        pcall(function() target.use_filters = false end)
+        changes[#changes + 1] = "clear_filters"
+      else
+        if slot_count < #flist then
+          return { ok = false, reason = "too_many_filters", max_slots = slot_count, requested = #flist }
+        end
+        pcall(function() target.use_filters = true end)
+        for idx, fname in ipairs(flist) do
+          target.set_filter(idx, { name = tostring(fname) })
+        end
+        changes[#changes + 1] = "filters(" .. tostring(#flist) .. ")"
+      end
+    end
+    if has_filter_mode then
+      local fm = string.lower(tostring(args.filter_mode))
+      if fm ~= "whitelist" and fm ~= "blacklist" then
+        return { ok = false, reason = "invalid_filter_mode", filter_mode = fm, expected = MCP.arr({ "whitelist", "blacklist" }) }
+      end
+      local ok_fm, err_fm = pcall(function() target.inserter_filter_mode = fm end)
+      if not ok_fm then
+        return { ok = false, reason = "filter_mode_failed", detail = tostring(err_fm) }
+      end
+      changes[#changes + 1] = "filter_mode=" .. fm
+    end
+    if has_stack then
+      local oss = math.floor(tonumber(args.override_stack_size) or -1)
+      if oss < 0 then
+        return { ok = false, reason = "invalid_override_stack_size", override_stack_size = tostring(args.override_stack_size) }
+      end
+      local ok_os, err_os = pcall(function() target.inserter_stack_size_override = oss end)
+      if not ok_os then
+        return { ok = false, reason = "override_stack_size_failed", detail = tostring(err_os) }
+      end
+      changes[#changes + 1] = "stack=" .. tostring(oss)
+    end
+  end
+
+  -- 4. Splitter input_priority / output_priority / splitter_filter
+  if has_sp_in or has_sp_out or has_sp_filter then
+    if target.type ~= "splitter" and target.type ~= "lane-splitter" then
+      return {
+        ok = false,
+        reason = "not_a_splitter",
+        entity = { name = target.name, type = target.type, unit_number = target.unit_number },
+      }
+    end
+    local valid_prio = { left = true, right = true, none = true }
+    if has_sp_in then
+      local p = string.lower(tostring(args.input_priority))
+      if not valid_prio[p] then
+        return { ok = false, reason = "invalid_input_priority", input_priority = p, expected = MCP.arr({ "left", "right", "none" }) }
+      end
+      target.splitter_input_priority = p
+      changes[#changes + 1] = "in=" .. p
+    end
+    if has_sp_out then
+      local p = string.lower(tostring(args.output_priority))
+      if not valid_prio[p] then
+        return { ok = false, reason = "invalid_output_priority", output_priority = p, expected = MCP.arr({ "left", "right", "none" }) }
+      end
+      target.splitter_output_priority = p
+      changes[#changes + 1] = "out=" .. p
+    end
+    if has_sp_filter then
+      local raw_sf = args.splitter_filter
+      if raw_sf == nil then raw_sf = args.filter end
+      local sf_str = (raw_sf == false) and "" or tostring(raw_sf)
+      if sf_str == "" or string.lower(sf_str) == "none" then
+        target.splitter_filter = nil
+        changes[#changes + 1] = "clear_splitter_filter"
+      else
+        if not prototypes.item[sf_str] then
+          return { ok = false, reason = "unknown_splitter_filter", item = sf_str }
+        end
+        target.splitter_filter = { name = sf_str }
+        changes[#changes + 1] = "filter=" .. sf_str
+      end
+    end
+  end
+
+  -- Read back final configured state cleanly
+  local ent_out = {
+    name = target.name,
+    type = target.type,
+    unit_number = target.unit_number,
+    position = MCP.P(target.position),
+  }
+  pcall(function()
+    local t = target.type
+    local inv = nil
+    if t == "container" or t == "logistic-container" then
+      inv = target.get_inventory(defines.inventory.chest)
+    elseif t == "cargo-wagon" then
+      inv = target.get_inventory(defines.inventory.cargo_wagon)
+    elseif t == "car" or t == "spider-vehicle" then
+      inv = target.get_inventory(defines.inventory.car_trunk)
+    end
+    if inv and inv.valid and inv.supports_bar() then
+      local sz = #inv
+      local b = inv.get_bar()
+      ent_out.inventory_size = sz
+      ent_out.bar = (b <= sz) and (b - 1) or nil
+    end
+  end)
+  pcall(function()
+    local r = target.get_recipe()
+    if r then ent_out.recipe = r.name end
+  end)
+  if target.type == "inserter" then
+    pcall(function()
+      ent_out.use_filters = target.use_filters
+      ent_out.filter_mode = target.inserter_filter_mode
+      ent_out.override_stack_size = target.inserter_stack_size_override
+      local flt = {}
+      local n = target.filter_slot_count or 0
+      for idx = 1, n do
+        local f = target.get_filter(idx)
+        if f and f.name then flt[#flt + 1] = f.name end
+      end
+      ent_out.filters = MCP.arr(flt)
+    end)
+  elseif target.type == "splitter" or target.type == "lane-splitter" then
+    pcall(function()
+      ent_out.input_priority = target.splitter_input_priority
+      ent_out.output_priority = target.splitter_output_priority
+      local sf = target.splitter_filter
+      if sf and sf.name then ent_out.splitter_filter = sf.name end
+    end)
+  end
+
+  ensure_tick_pilot()
+  local cn = MCP.cn_name(target.name)
+  set_hud(rec, {
+    state = "working",
+    text = args.hud,
+    auto_text = "配置 " .. cn,
+    icon = "item/" .. target.name,
+    hold_secs = 2.0,
+  })
+  if args._stream_fx then
+    MCP.fx_entity(s, force, target, "[AI] 配置: " .. cn, { r = 0.35, g = 0.92, b = 1.0, a = 0.95 }, 210)
+  end
+
+  return {
+    ok = true,
+    changes = MCP.arr(changes),
+    entity = ent_out,
+    refunded_items = next(refunded) and refunded or nil,
+    spilled_overflow = next(spilled_overflow) and spilled_overflow or nil,
     agent_position = MCP.P(c.position),
   }
 end
