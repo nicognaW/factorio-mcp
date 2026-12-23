@@ -338,11 +338,10 @@ function MCP.fx_area(surface, force, area, label, color, ttl)
     local x1, y1 = lt.x or lt[1], lt.y or lt[2]
     local x2, y2 = rb.x or rb[1], rb.y or rb[2]
     local w, h = math.abs(x2 - x1), math.abs(y2 - y1)
-    if w > 160 or h > 160 then return end
     local col = _premul(color, 1.0, 0.72, 0.18, 0.95)
     local shadow = { r = 0, g = 0, b = 0, a = 0.78 }
     local life = ttl or 600 -- 10 seconds at 60 UPS
-    local arm = math.max(1.2, math.min(5.0, math.min(w, h) * 0.25))
+    local arm = math.max(1.2, math.min(8.0, math.min(w, h) * 0.25))
     local forces = force and { force } or nil
 
     -- Subtle properly-premultiplied 14% tint ONLY on localized boxes (<= 48x48 tiles);

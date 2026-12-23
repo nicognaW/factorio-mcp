@@ -29,8 +29,16 @@ local working = 0
 local issues_by_status = {}
 local samples_by_status = {}
 local fx_marks = 0
+local fx_x1, fx_y1, fx_x2, fx_y2 = nil, nil, nil, nil
 
 for _, e in pairs(ents) do
+  if args._stream_fx and not area then
+    local p = e.position
+    if not fx_x1 or p.x < fx_x1 then fx_x1 = p.x end
+    if not fx_y1 or p.y < fx_y1 then fx_y1 = p.y end
+    if not fx_x2 or p.x > fx_x2 then fx_x2 = p.x end
+    if not fx_y2 or p.y > fx_y2 then fx_y2 = p.y end
+  end
   local st = e.status
   if st == nil or ok_statuses[st] then
     working = working + 1
@@ -147,8 +155,12 @@ end
 table.sort(status_summary, function(a, b) return a.count > b.count end)
 
 if args._stream_fx then
-  if area then
-    MCP.fx_area(s, f, area, "[AI] 工厂健康体检", { r = 1.0, g = 0.7, b = 0.18, a = 0.95 }, 660)
+  local fx_box = area
+  if not fx_box and fx_x1 then
+    fx_box = { { fx_x1 - 3, fx_y1 - 3 }, { fx_x2 + 3, fx_y2 + 3 } }
+  end
+  if fx_box then
+    MCP.fx_area(s, f, fx_box, "[AI] 工厂健康体检", { r = 1.0, g = 0.7, b = 0.18, a = 0.95 }, 660)
   end
   MCP.fx_banner(f, string.format("[AI] 体检完成：运行 %d / 停机 %d / 受损 %d", working, total_machines - working, damaged_total), { r = 1.0, g = 0.78, b = 0.22, a = 0.96 }, 540)
 end
