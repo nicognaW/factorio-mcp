@@ -1,5 +1,6 @@
 //! All 50 Factorio MCP tools, 3 prompts, and the live execution service.
 
+pub mod agent;
 pub mod blueprint;
 pub mod build;
 pub mod code_mode;
@@ -41,8 +42,18 @@ Strict Zero-Cheat Rules:
 - Hand-placing buildings via `place_from_inventory` is allowed ONLY using real
   items deducted from the player's actual inventory within real `build_distance`
   and unlocked recipes.
+- Autonomous Fair-Play AI Engineer Companion (`ai_spawn`, `ai_status`,
+  `ai_walk_to`, `ai_mine`, `ai_craft`, `ai_place`, `ai_transfer`, `ai_research`,
+  `ai_place_ghosts`): spawns an independent real `character` entity in the same
+  world so the human player can purely spectate while the AI Engineer plays from
+  crash-site to rocket launch using real walking, mining, crafting, inventory,
+  research queueing, and ghost blueprints (zero teleporting, zero free items).
+- DO NOT write external pixel-analysis/screenshot-scraping scripts or OS
+  keyboard/mouse automation scripts — you already have full native structured
+  perception (`render_map`, `find_resources`, `find_entities`, `ai_status`) and
+  fair-play action control (`ai_*` + `code_mode`).
 - Use `code_mode` to orchestrate multi-step scouting, math, planning, and
-  `place_from_inventory` in a single sandboxed SDK script turn.
+  `place_from_inventory` / `ai_*` actions in a single sandboxed SDK script turn.
 - Blueprints MUST still be output as exchange strings ('0...') via
   blueprint_create / blueprint_encode / blueprint_transform.
 
@@ -56,6 +67,7 @@ Start with factorio_status or factory_health_check. Prefer render_map for spatia
 pub enum ToolCategory {
     Meta,
     Map,
+    Agent,
     Build,
     Blueprint,
     Library,
@@ -69,6 +81,7 @@ impl ToolCategory {
         match self {
             Self::Meta => "状态与诊断",
             Self::Map => "地图与数据",
+            Self::Agent => "AI 工程师",
             Self::Build => "建造与脚本",
             Self::Blueprint => "蓝图设计",
             Self::Library => "本地蓝图库",
@@ -178,8 +191,9 @@ impl FactorioService {
         let script_output = script_output.unwrap_or_else(crate::config::default_script_output);
         let (events, _) = broadcast::channel(256);
         let (stream_events, _) = broadcast::channel(256);
-        let mut specs = Vec::with_capacity(52);
+        let mut specs = Vec::with_capacity(60);
         specs.extend(map::specs());
+        specs.extend(agent::specs());
         specs.extend(build::specs());
         specs.extend(code_mode::specs());
         specs.extend(blueprint::specs());
@@ -476,6 +490,7 @@ impl FactorioService {
         let t0 = Instant::now();
         let res = match spec.category {
             ToolCategory::Meta | ToolCategory::Map => map::dispatch(self, name, map.clone()).await,
+            ToolCategory::Agent => agent::dispatch(self, name, map.clone()).await,
             ToolCategory::Build => {
                 if name == "code_mode" {
                     code_mode::dispatch(self, name, map.clone()).await

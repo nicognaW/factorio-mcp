@@ -87,7 +87,18 @@ async def test_zero_cheat_tool_surface_and_guards(tmp_path):
 
     async with Client(_params(tmp_path, read_only=False)) as client:
         tools = {t.name for t in (await client.list_tools()).tools}
-        assert len(tools) == 50, f"expected 50 fair-play tools, got {len(tools)}: {sorted(tools)}"
+        assert len(tools) == 59, f"expected 59 fair-play tools, got {len(tools)}: {sorted(tools)}"
+        assert {
+            "ai_spawn",
+            "ai_status",
+            "ai_walk_to",
+            "ai_mine",
+            "ai_craft",
+            "ai_place",
+            "ai_transfer",
+            "ai_research",
+            "ai_place_ghosts",
+        } <= tools
         assert "place_from_inventory" in tools
         assert "code_mode" in tools
         assert "lookup_locale" in tools
@@ -303,13 +314,125 @@ async def test_offline_achievement_safe_mode_and_locale(tmp_path):
 
 
 @pytest.mark.anyio
+async def test_ai_engineer_companion_live_walk_mine_craft_and_guards(tmp_path):
+    from mcp import Client
+
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        s = Session(client)
+        try:
+            # 1. Spawn independent AI Engineer character (starts empty — zero free items!)
+            sp = await s.call("ai_spawn", agent_id="test_ai", name="测试AI工程师", position={"x": 0, "y": 0})
+            assert sp["unit_number"] > 0
+            assert sp["inventory"] == {}
+
+            st = await s.call("ai_status", agent_id="test_ai")
+            assert st["active"] is True
+
+            # 2. Physical walking via walking_state (zero teleporting!)
+            wk = await s.call("ai_walk_to", agent_id="test_ai", x=6, y=0, stop_distance=1.8, timeout_secs=10)
+            assert wk["arrived"] is True
+            assert abs(wk["position"]["x"] - 6.0) <= 2.5
+
+            # 3. Real hand-mining from a charted resource patch (or nearby tree if seed has no ore within 24 tiles)
+            res = await s.call("find_resources", position={"x": 0, "y": 0}, radius=80)
+            if res["patches"]:
+                stone_patches = [p for p in res["patches"] if p["name"] == "stone"]
+                patch = stone_patches[0] if stone_patches else res["patches"][0]
+                mn = await s.call(
+                    "ai_mine",
+                    agent_id="test_ai",
+                    x=patch["center"]["x"],
+                    y=patch["center"]["y"],
+                    name=patch["name"],
+                    count=5 if patch["name"] == "stone" else 2,
+                    auto_walk=True,
+                    timeout_secs=25,
+                )
+            else:
+                trees = await s.call("find_entities", position={"x": 6, "y": 0}, radius=24, type="tree", limit=5)
+                assert trees["entities"], "expected at least one charted ore patch or tree near spawn"
+                t0 = trees["entities"][0]
+                mn = await s.call(
+                    "ai_mine",
+                    agent_id="test_ai",
+                    x=t0["position"]["x"],
+                    y=t0["position"]["y"],
+                    name=t0["name"],
+                    count=2,
+                    auto_walk=True,
+                    timeout_secs=20,
+                )
+            assert mn["ok"] is True
+            assert mn["total_gained"] >= 1, f"expected mined items, got {mn}"
+
+            # 4. Fair-play place guard: refuses building not in AI backpack (zero free items!)
+            bad_place = await s.call(
+                "ai_place",
+                agent_id="test_ai",
+                entities=[{"name": "rocket-silo", "x": mn["position"]["x"] + 2, "y": mn["position"]["y"]}],
+                auto_walk=False,
+            )
+            assert bad_place["placed_count"] == 0 and bad_place["failed_count"] == 1
+            assert bad_place["failed"][0]["reason"] in {"missing_item", "placement_blocked"}
+
+            # 5. Test real hand-crafting + real placing from AI's freshly harvested materials!
+            if mn["inventory"].get("stone", 0) >= 5:
+                cr = await s.call("ai_craft", agent_id="test_ai", recipe="stone-furnace", count=1, wait=True)
+                assert cr["ok"] is True and cr["completed"] is True
+                assert cr["inventory"].get("stone-furnace", 0) >= 1
+            elif mn["inventory"].get("wood", 0) >= 2:
+                cr = await s.call("ai_craft", agent_id="test_ai", recipe="wooden-chest", count=1, wait=True)
+                assert cr["ok"] is True and cr["completed"] is True
+                assert cr["inventory"].get("wooden-chest", 0) >= 1
+                pl = await s.call(
+                    "ai_place",
+                    agent_id="test_ai",
+                    name="wooden-chest",
+                    x=round(mn["position"]["x"]) + 2.5,
+                    y=round(mn["position"]["y"]) + 0.5,
+                    auto_walk=True,
+                )
+                assert pl["placed_count"] == 1
+                assert pl["consumed"].get("wooden-chest") == 1
+
+            # 6. Fair-play research guard (rejects locked or already-researched tech; allows legal researchable tech)
+            locked = await s.call("ai_research", technology="rocket-silo", op="start")
+            assert locked["ok"] is False and locked["reason"] in {"prerequisites_not_met", "already_researched"}
+            rs = await s.call("research_status")
+            if rs.get("researchable"):
+                tname = rs["researchable"][0]["name"]
+                ok_tech = await s.call("ai_research", technology=tname, op="start")
+                assert ok_tech["ok"] is True and ok_tech["current_research"] == tname
+                await s.call("ai_research", op="clear")
+
+            # 7. Fair-play ghost blueprint planning (zero free real entities!)
+            bp = await s.call(
+                "blueprint_create",
+                label="Ghost Belt",
+                entities=[{"name": "transport-belt", "x": 0, "y": 0, "direction": "east"}],
+            )
+            gh = await s.call(
+                "ai_place_ghosts",
+                blueprint_string=bp["blueprint_string"],
+                x=round(mn["position"]["x"]) + 4.5,
+                y=round(mn["position"]["y"]) + 4.5,
+            )
+            assert gh["ok"] is True
+        finally:
+            await s.call("ai_spawn", agent_id="test_ai", dismiss=True)
+
+
+@pytest.mark.anyio
 async def test_read_only_mode_drops_helmod_writes(tmp_path):
     from mcp import Client
 
     async with Client(_params(tmp_path, read_only=True)) as client:
         tools = {t.name for t in (await client.list_tools()).tools}
-        assert len(tools) == 42
+        assert len(tools) == 43
         assert "helmod_list_models" in tools
+        assert "ai_status" in tools
+        assert "ai_spawn" not in tools
+        assert "ai_walk_to" not in tools
         assert "code_mode" in tools
         assert "lookup_locale" in tools
         assert "helmod_create_model" not in tools

@@ -249,6 +249,20 @@ local _mobile_types = {
   locomotive = true, ["cargo-wagon"] = true, ["fluid-wagon"] = true, ["artillery-wagon"] = true,
 }
 
+local function _in_agent_sight(surface, force, x, y, rad)
+  local agents = storage and storage.__factorio_mcp_agents
+  if not agents then return false end
+  local r2 = rad * rad
+  for _, rec in pairs(agents) do
+    local c = rec and rec.entity
+    if c and c.valid and c.surface.index == surface.index and c.force == force then
+      local dx, dy = x - c.position.x, y - c.position.y
+      if dx * dx + dy * dy <= r2 then return true end
+    end
+  end
+  return false
+end
+
 function MCP.is_charted(surface, force, x, y)
   local cx, cy = math.floor(x / 32), math.floor(y / 32)
   local key = (surface.index * 1000003 + cx) * 1000003 + cy
@@ -257,7 +271,8 @@ function MCP.is_charted(surface, force, x, y)
     v = force.is_chunk_charted(surface, { cx, cy }) and true or false
     _chart_cache[key] = v
   end
-  return v
+  if v then return true end
+  return _in_agent_sight(surface, force, x, y, 48)
 end
 
 function MCP.is_visible(surface, force, x, y)
@@ -268,7 +283,8 @@ function MCP.is_visible(surface, force, x, y)
     v = force.is_chunk_visible(surface, { cx, cy }) and true or false
     _vis_cache[key] = v
   end
-  return v
+  if v then return true end
+  return _in_agent_sight(surface, force, x, y, 36)
 end
 
 function MCP.can_see(surface, force, e)

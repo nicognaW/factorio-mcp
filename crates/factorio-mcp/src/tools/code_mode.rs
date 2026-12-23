@@ -37,6 +37,7 @@ pub fn specs() -> Vec<ToolSpec> {
                       - `render_map(x, y, r)`, `find_entities(opts)`, `find_resources(opts)`, `inspect(unit_number)`\n\
                       - `production(opts)`, `power()`, `logistics()`, `recipe(name)`, `recipes(name_list)`\n\
                       - `place(name, x, y)`, `place_opts(name, x, y, opts)`, `place_batch(entities)` (inserter direction = PICKUP side!)\n\
+                      - AI Engineer Companion: `ai_spawn(opts)`, `ai_status()`, `ai_walk_to(x, y)`, `ai_mine(x, y, count)`, `ai_craft(recipe, count)`, `ai_place(name, x, y)`, `ai_place_opts(name, x, y, opts)`, `ai_place_batch(entities)`, `ai_transfer(unit_number, opts)`, `ai_research(tech)`, `ai_place_ghosts(bp_str, x, y)`\n\
                       - `blueprint_create(entities, label)`, `blueprint_bom(bp_string)`\n\
                       - `helmod_list()`, `helmod_get(model_id)`\n\
                       - `tool(tool_name, args_map)` / `tool(tool_name)` (invoke any registered fair-play MCP tool)\n\
@@ -302,6 +303,126 @@ pub async fn dispatch(svc: &FactorioService, name: &str, args: Map<String, Value
             engine.register_fn("place_batch", move |entities: rhai::Array| {
                 let arr: Vec<Value> = entities.iter().map(dyn_to_json).collect();
                 inv("place_from_inventory", json!({ "entities": arr }))
+            });
+        }
+
+        // AI Engineer Companion shortcuts
+        {
+            let inv = invoke.clone();
+            engine.register_fn("ai_spawn", move || inv("ai_spawn", json!({})));
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("ai_spawn", move |opts: RhaiMap| {
+                inv("ai_spawn", dyn_to_json(&Dynamic::from_map(opts)))
+            });
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("ai_status", move || inv("ai_status", json!({})));
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("ai_walk_to", move |x: f64, y: f64| {
+                inv("ai_walk_to", json!({ "x": x, "y": y }))
+            });
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("ai_walk_to", move |x: i64, y: i64| {
+                inv("ai_walk_to", json!({ "x": x, "y": y }))
+            });
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("ai_mine", move |x: f64, y: f64, count: i64| {
+                inv("ai_mine", json!({ "x": x, "y": y, "count": count }))
+            });
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("ai_mine", move |x: i64, y: i64, count: i64| {
+                inv("ai_mine", json!({ "x": x, "y": y, "count": count }))
+            });
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("ai_craft", move |recipe: &str, count: i64| {
+                inv("ai_craft", json!({ "recipe": recipe, "count": count }))
+            });
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("ai_place", move |ename: &str, x: f64, y: f64| {
+                inv("ai_place", json!({ "name": ename, "x": x, "y": y }))
+            });
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("ai_place", move |ename: &str, x: i64, y: i64| {
+                inv("ai_place", json!({ "name": ename, "x": x, "y": y }))
+            });
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("ai_place_opts", move |ename: &str, x: f64, y: f64, opts: RhaiMap| {
+                let mut m = match dyn_to_json(&Dynamic::from_map(opts)) {
+                    Value::Object(o) => o,
+                    _ => Map::new(),
+                };
+                m.insert("name".into(), json!(ename));
+                m.insert("x".into(), json!(x));
+                m.insert("y".into(), json!(y));
+                inv("ai_place", Value::Object(m))
+            });
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("ai_place_opts", move |ename: &str, x: i64, y: i64, opts: RhaiMap| {
+                let mut m = match dyn_to_json(&Dynamic::from_map(opts)) {
+                    Value::Object(o) => o,
+                    _ => Map::new(),
+                };
+                m.insert("name".into(), json!(ename));
+                m.insert("x".into(), json!(x));
+                m.insert("y".into(), json!(y));
+                inv("ai_place", Value::Object(m))
+            });
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("ai_place_batch", move |entities: rhai::Array| {
+                let arr: Vec<Value> = entities.iter().map(dyn_to_json).collect();
+                inv("ai_place", json!({ "entities": arr }))
+            });
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("ai_transfer", move |unit_number: i64, opts: RhaiMap| {
+                let mut m = match dyn_to_json(&Dynamic::from_map(opts)) {
+                    Value::Object(o) => o,
+                    _ => Map::new(),
+                };
+                m.insert("unit_number".into(), json!(unit_number));
+                inv("ai_transfer", Value::Object(m))
+            });
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("ai_research", move |tech: &str| {
+                inv("ai_research", json!({ "technology": tech, "op": "start" }))
+            });
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("ai_place_ghosts", move |bp_str: &str, x: f64, y: f64| {
+                inv("ai_place_ghosts", json!({ "blueprint_string": bp_str, "x": x, "y": y }))
+            });
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("ai_place_ghosts", move |bp_str: &str, x: i64, y: i64| {
+                inv("ai_place_ghosts", json!({ "blueprint_string": bp_str, "x": x, "y": y }))
             });
         }
 

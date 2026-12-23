@@ -392,6 +392,35 @@ fn narrate_start(tool: &str, args: &Map<String, Value>) -> (&'static str, String
         "logistic_networks" => ("物流网络", "正在统计机器人数量与物流箱库存...".into()),
         "alerts" => ("游戏告警", "正在读取当前受袭、缺料与炮塔缺弹告警...".into()),
         "circuit_signals" => ("电路网络", format!("正在读取 {} 附近的红绿电路实时信号...", pos_label(args))),
+        "ai_spawn" => {
+            let dismiss = args.get("dismiss").and_then(Value::as_bool).unwrap_or(false);
+            (
+                "AI 工程师",
+                if dismiss {
+                    "正在收回 AI 工程师分身并归还背包物品...".into()
+                } else {
+                    "正在游戏世界中召唤独立 AI 工程师角色...".into()
+                },
+            )
+        }
+        "ai_status" => ("AI 工程师", "正在查看 AI 工程师的实时位置、队列与背包...".into()),
+        "ai_walk_to" => ("AI 行走", format!("AI 工程师正在双腿步行前往 {}（真实走路，零瞬移）...", pos_label(args))),
+        "ai_mine" => ("AI 采集", format!("AI 工程师正在前往 {} 挥镐采集资源...", pos_label(args))),
+        "ai_craft" => {
+            let rec = args.get("recipe").and_then(Value::as_str).unwrap_or("物品");
+            let cnt = args.get("count").and_then(Value::as_i64).unwrap_or(1);
+            ("AI 手搓", format!("AI 工程师正在消耗背包原料手搓 {rec} ×{cnt}..."))
+        }
+        "ai_place" => {
+            let cnt = args.get("entities").and_then(Value::as_array).map_or(1, Vec::len);
+            ("AI 建造", format!("AI 工程师正在从自己背包取出并放置 {cnt} 个建筑..."))
+        }
+        "ai_transfer" => ("AI 装卸", "AI 工程师正在向设备装填燃料/原料或取出成品...".into()),
+        "ai_research" => {
+            let tech = args.get("technology").and_then(Value::as_str).unwrap_or("科技");
+            ("AI 科研", format!("AI 工程师正在排队研发科技：{tech}（消耗实验室真实科技包）..."))
+        }
+        "ai_place_ghosts" => ("AI 虚影规划", format!("AI 工程师正在 {} 放置蓝图虚影（仅虚影，由机器人或真实物品建造）...", pos_label(args))),
         "place_from_inventory" => {
             let cnt = args
                 .get("entities")
@@ -583,6 +612,101 @@ fn narrate_success(tool: &str, out: &ToolOutput, duration_ms: u64) -> SuccessInf
                     rows,
                     legend,
                 })),
+                None,
+                metrics,
+            )
+        }
+        "ai_walk_to" => {
+            let arrived = v["arrived"].as_bool().unwrap_or(false);
+            let px = v.pointer("/position/x").and_then(Value::as_f64).unwrap_or(0.0);
+            let py = v.pointer("/position/y").and_then(Value::as_f64).unwrap_or(0.0);
+            let dist = v["distance"].as_f64().unwrap_or(0.0);
+            metrics.push(("状态".into(), if arrived { "已到达".into() } else { "停止".into() }));
+            metrics.push(("当前位置".into(), format!("({px:.1}, {py:.1})")));
+            metrics.push(("耗时".into(), format!("{duration_ms} ms")));
+            (
+                if arrived {
+                    format!("AI 工程师已步行抵达 ({px:.1}, {py:.1})（耗时 {duration_ms} ms）")
+                } else {
+                    format!("AI 工程师暂停在 ({px:.1}, {py:.1})，距目标还有 {dist:.1} 格")
+                },
+                Some("summary".into()),
+                None,
+                Some(VisualPayload::Summary {
+                    items: vec![
+                        ("到达状态".into(), if arrived { "已抵达目标".into() } else { "中途停止/受阻".into() }),
+                        ("当前位置".into(), format!("({px:.1}, {py:.1})")),
+                        ("剩余距离".into(), format!("{dist:.1} 格")),
+                        ("步行耗时".into(), format!("{duration_ms} ms")),
+                    ],
+                }),
+                None,
+                metrics,
+            )
+        }
+        "ai_mine" => {
+            let tgt = v["target"].as_str().unwrap_or("目标");
+            let gained = v["total_gained"].as_i64().unwrap_or(0);
+            metrics.push(("采集目标".into(), tgt.into()));
+            metrics.push(("本次收获".into(), format!("+{gained}")));
+            metrics.push(("耗时".into(), format!("{duration_ms} ms")));
+            let mut items = vec![("目标".into(), tgt.into()), ("总收获".into(), format!("+{gained}"))];
+            if let Some(g) = v.get("gained").and_then(Value::as_object) {
+                for (k, n) in g {
+                    items.push((k.clone(), format!("+{}", n.as_i64().unwrap_or(0))));
+                }
+            }
+            (
+                format!("AI 工程师完成采集 {tgt}，共收获 {gained} 件进背包"),
+                Some("summary".into()),
+                None,
+                Some(VisualPayload::Summary { items }),
+                None,
+                metrics,
+            )
+        }
+        "ai_craft" => {
+            let rec = v["recipe"].as_str().unwrap_or("物品");
+            let q = v["queued"].as_i64().unwrap_or(0);
+            let done = v["completed"].as_bool().unwrap_or(false);
+            metrics.push(("配方".into(), rec.into()));
+            metrics.push(("数量".into(), format!("×{q}")));
+            metrics.push(("状态".into(), if done { "已完成".into() } else { "制作中".into() }));
+            (
+                format!("AI 工程师手搓 {rec} ×{q} {}", if done { "已完成" } else { "已入队" }),
+                Some("summary".into()),
+                None,
+                Some(VisualPayload::Summary {
+                    items: vec![
+                        ("手搓配方".into(), rec.into()),
+                        ("制作数量".into(), format!("×{q}")),
+                        ("状态".into(), if done { "已入背包".into() } else { "队列制作中".into() }),
+                    ],
+                }),
+                None,
+                metrics,
+            )
+        }
+        "ai_place" => {
+            let placed = v["placed_count"].as_u64().unwrap_or(0);
+            let failed = v["failed_count"].as_u64().unwrap_or(0);
+            metrics.push(("已放置".into(), format!("{placed}")));
+            metrics.push(("未放置".into(), format!("{failed}")));
+            metrics.push(("耗时".into(), format!("{duration_ms} ms")));
+            let mut items = Vec::new();
+            if let Some(cons) = v.get("consumed").and_then(Value::as_object) {
+                for (k, cnt) in cons {
+                    items.push((format!("AI 背包消耗 {k}"), format!("-{}", cnt.as_u64().unwrap_or(0))));
+                }
+            }
+            if items.is_empty() {
+                items.push(("结果".into(), format!("放置 {placed} / 跳过 {failed}")));
+            }
+            (
+                format!("AI 工程师从自己背包放置了 {placed} 个建筑（跳过 {failed} 个）"),
+                Some("summary".into()),
+                None,
+                Some(VisualPayload::Summary { items }),
                 None,
                 metrics,
             )
