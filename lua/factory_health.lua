@@ -39,7 +39,7 @@ for _, e in pairs(ents) do
     issues_by_status[sname] = (issues_by_status[sname] or 0) + 1
     if args._stream_fx and fx_marks < 10 then
       fx_marks = fx_marks + 1
-      MCP.fx_entity(s, f, e, "[AI] " .. sname, { r = 1.0, g = 0.62, b = 0.12, a = 0.95 }, 420)
+      MCP.fx_entity(s, f, e, "[AI] " .. sname, { r = 1.0, g = 0.62, b = 0.12, a = 0.96 }, 840)
     end
     local arr = samples_by_status[sname]
     if not arr then arr = {}; samples_by_status[sname] = arr end
@@ -148,9 +148,9 @@ table.sort(status_summary, function(a, b) return a.count > b.count end)
 
 if args._stream_fx then
   if area then
-    MCP.fx_area(s, f, area, "[AI] 工厂健康体检", { r = 0.95, g = 0.65, b = 0.15, a = 0.9 }, 300)
+    MCP.fx_area(s, f, area, "[AI] 工厂健康体检", { r = 1.0, g = 0.7, b = 0.18, a = 0.95 }, 660)
   end
-  MCP.fx_banner(f, string.format("[AI] 体检完成：运行 %d / 停机 %d / 受损 %d", working, total_machines - working, damaged_total), { r = 0.95, g = 0.72, b = 0.2, a = 0.95 }, 300)
+  MCP.fx_banner(f, string.format("[AI] 体检完成：运行 %d / 停机 %d / 受损 %d", working, total_machines - working, damaged_total), { r = 1.0, g = 0.78, b = 0.22, a = 0.96 }, 540)
 end
 
 return {

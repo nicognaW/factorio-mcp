@@ -4,9 +4,6 @@ local surface = MCP.surface(args)
 local force = MCP.force(args)
 local fair = args._fair_play == true
 local area = MCP.area(args, args.radius or 64)
-if args._stream_fx then
-  MCP.fx_area(surface, force, area, "[AI] 矿脉勘探", { r = 0.2, g = 0.85, b = 0.95, a = 0.9 }, 240)
-end
 local filter = { area = area, type = "resource" }
 if args.name then filter.name = args.name end
 local ents = surface.find_entities_filtered(filter)
@@ -101,6 +98,17 @@ for n, grp in pairs(by_name) do
   end
 end
 table.sort(list, function(a, b) return a.amount > b.amount end)
+if args._stream_fx then
+  local function fmt_amt(v)
+    if v >= 1000000 then return string.format("%.1fM", v / 1000000) end
+    if v >= 1000 then return string.format("%.0fk", v / 1000) end
+    return tostring(v)
+  end
+  for i = 1, math.min(#list, 6) do
+    local p = list[i]
+    MCP.fx_area(surface, force, p.area, string.format("[AI] %s (%s)", p.name, fmt_amt(p.amount)), { r = 1.0, g = 0.78, b = 0.22, a = 0.95 }, 720)
+  end
+end
 local max = args.limit or 50
 local trimmed = {}
 for i = 1, math.min(#list, max) do trimmed[i] = list[i] end

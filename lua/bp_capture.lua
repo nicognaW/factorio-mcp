@@ -22,7 +22,7 @@ if args._fair_play then
   end
 end
 if args._stream_fx then
-  MCP.fx_area(surface, force, area, "[AI] 捕获蓝图区域", { r = 0.28, g = 0.65, b = 1.0, a = 0.95 }, 270)
+  MCP.fx_area(surface, force, area, "[AI] 捕获蓝图区域", { r = 0.35, g = 0.85, b = 1.0, a = 0.96 }, 720)
 end
 local inv = game.create_inventory(1)
 local ok, res = pcall(function()

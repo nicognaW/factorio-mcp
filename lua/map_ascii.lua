@@ -4,7 +4,7 @@ local force = MCP.force(args)
 local fair = args._fair_play == true
 local area = MCP.area(args, args.radius or 16)
 if args._stream_fx then
-  MCP.fx_area(surface, force, area, "[AI] 地图侦察", { r = 0.95, g = 0.65, b = 0.15, a = 0.9 }, 240)
+  MCP.fx_area(surface, force, area, "[AI] 地图侦察", { r = 1.0, g = 0.72, b = 0.18, a = 0.95 }, 600)
 end
 local x0, y0 = math.floor(area[1][1]), math.floor(area[1][2])
 local x1, y1 = math.ceil(area[2][1]), math.ceil(area[2][2])

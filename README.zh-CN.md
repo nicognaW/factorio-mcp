@@ -90,7 +90,7 @@
 
 **Windows 10 / 11 便携版（推荐）**
 
-前往 [GitHub Releases](https://github.com/nicognaW/factorio-mcp/releases) 下载 `factorio-mcp-0.4.2-win10-x64.zip`，解压到任意目录后双击 `factorio-mcp-gui.exe` 即可启动（无需安装 Python、Node.js 或额外运行库）。
+前往 [GitHub Releases](https://github.com/nicognaW/factorio-mcp/releases) 下载 `factorio-mcp-0.4.3-win10-x64.zip`，解压到任意目录后双击 `factorio-mcp-gui.exe` 即可启动（无需安装 Python、Node.js 或额外运行库）。
 
 **从源码编译（macOS / Linux / Windows）**
 

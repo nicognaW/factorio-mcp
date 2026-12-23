@@ -285,7 +285,51 @@ end
 
 -- Pure-cosmetic in-game livestream visual FX (LuaRendering overlays with auto-fade TTL).
 -- Strictly visual: zero gameplay impact, zero items, zero world modification.
--- Uses sleek hollow corner brackets only (never filled tint rects that wash out the screen).
+-- Uses high-contrast hollow tactical frames + dark backing stroke (NEVER filled tint rects).
+local function _premul(c0, dr, dg, db, da)
+  local a = (c0 and c0.a) or da or 0.95
+  return {
+    r = ((c0 and c0.r) or dr) * a,
+    g = ((c0 and c0.g) or dg) * a,
+    b = ((c0 and c0.b) or db) * a,
+    a = a,
+  }
+end
+
+local function _fx_label(surface, forces, players, target, label, col, scale, life, align)
+  if not label or label == "" then return end
+  local shadow = { r = 0, g = 0, b = 0, a = 0.85 }
+  local s_target
+  if type(target) == "table" and target.entity then
+    local off = target.offset or { 0, 0 }
+    s_target = { entity = target.entity, offset = { off[1] + 0.08, off[2] + 0.08 } }
+  else
+    s_target = { target[1] + 0.08, target[2] + 0.08 }
+  end
+  rendering.draw_text({
+    text = label,
+    surface = surface,
+    target = s_target,
+    color = shadow,
+    scale = scale,
+    alignment = align or "center",
+    forces = forces,
+    players = players,
+    time_to_live = life,
+  })
+  rendering.draw_text({
+    text = label,
+    surface = surface,
+    target = target,
+    color = col,
+    scale = scale,
+    alignment = align or "center",
+    forces = forces,
+    players = players,
+    time_to_live = life,
+  })
+end
+
 function MCP.fx_area(surface, force, area, label, color, ttl)
   if not area or not surface or not rendering then return end
   pcall(function()
@@ -293,107 +337,126 @@ function MCP.fx_area(surface, force, area, label, color, ttl)
     local rb = area.right_bottom or area[2]
     local x1, y1 = lt.x or lt[1], lt.y or lt[2]
     local x2, y2 = rb.x or rb[1], rb.y or rb[2]
-    local c0 = color or { r = 0.95, g = 0.65, b = 0.18, a = 0.85 }
-    local a = c0.a or 0.85
-    -- Factorio LuaRendering expects premultiplied alpha
-    local col = { r = (c0.r or 0.95) * a, g = (c0.g or 0.65) * a, b = (c0.b or 0.18) * a, a = a }
-    local life = ttl or 180
     local w, h = math.abs(x2 - x1), math.abs(y2 - y1)
-    local arm = math.max(1.5, math.min(6.0, math.min(w, h) * 0.22))
+    if w > 160 or h > 160 then return end
+    local col = _premul(color, 1.0, 0.72, 0.18, 0.95)
+    local shadow = { r = 0, g = 0, b = 0, a = 0.78 }
+    local life = ttl or 600 -- 10 seconds at 60 UPS
+    local arm = math.max(1.2, math.min(5.0, math.min(w, h) * 0.25))
     local forces = force and { force } or nil
-    local function seg(ax, ay, bx, by)
+
+    -- Crisp hollow perimeter frame with dark backing outline (zero interior fill!)
+    rendering.draw_rectangle({
+      color = shadow,
+      width = 7,
+      filled = false,
+      left_top = { x1, y1 },
+      right_bottom = { x2, y2 },
+      surface = surface,
+      forces = forces,
+      time_to_live = life,
+    })
+    rendering.draw_rectangle({
+      color = col,
+      width = 4,
+      filled = false,
+      left_top = { x1, y1 },
+      right_bottom = { x2, y2 },
+      surface = surface,
+      forces = forces,
+      time_to_live = life,
+    })
+
+    -- Reinforced tactical corner brackets
+    local function corner(ax, ay, bx, by)
       rendering.draw_line({
-        color = col,
-        width = 2.5,
-        from = { ax, ay },
-        to = { bx, by },
-        surface = surface,
-        forces = forces,
-        time_to_live = life,
+        color = shadow, width = 10, from = { ax, ay }, to = { bx, by },
+        surface = surface, forces = forces, time_to_live = life,
+      })
+      rendering.draw_line({
+        color = col, width = 6.5, from = { ax, ay }, to = { bx, by },
+        surface = surface, forces = forces, time_to_live = life,
       })
     end
-    -- 4 clean tactical corner brackets (no full-screen tint)
-    seg(x1, y1, x1 + arm, y1)
-    seg(x1, y1, x1, y1 + arm)
-    seg(x2, y1, x2 - arm, y1)
-    seg(x2, y1, x2, y1 + arm)
-    seg(x1, y2, x1 + arm, y2)
-    seg(x1, y2, x1, y2 - arm)
-    seg(x2, y2, x2 - arm, y2)
-    seg(x2, y2, x2, y2 - arm)
-    if label and label ~= "" then
-      rendering.draw_text({
-        text = label,
-        surface = surface,
-        target = { x1 + 0.5, y1 - 0.8 },
-        color = col,
-        scale = 1.25,
-        forces = forces,
-        time_to_live = life,
-      })
-    end
+    corner(x1, y1, x1 + arm, y1)
+    corner(x1, y1, x1, y1 + arm)
+    corner(x2, y1, x2 - arm, y1)
+    corner(x2, y1, x2, y1 + arm)
+    corner(x1, y2, x1 + arm, y2)
+    corner(x1, y2, x1, y2 - arm)
+    corner(x2, y2, x2 - arm, y2)
+    corner(x2, y2, x2, y2 - arm)
+
+    _fx_label(surface, forces, nil, { (x1 + x2) * 0.5, y1 - 1.1 }, label, col, 1.65, life, "center")
   end)
 end
 
 function MCP.fx_entity(surface, force, e, label, color, ttl)
   if not e or not e.valid or not surface or not rendering then return end
   pcall(function()
-    local c0 = color or { r = 0.95, g = 0.68, b = 0.2, a = 0.9 }
-    local a = c0.a or 0.9
-    local col = { r = (c0.r or 0.95) * a, g = (c0.g or 0.68) * a, b = (c0.b or 0.2) * a, a = a }
-    local life = ttl or 210
+    local col = _premul(color, 1.0, 0.72, 0.18, 0.96)
+    local shadow = { r = 0, g = 0, b = 0, a = 0.82 }
+    local life = ttl or 720 -- 12 seconds at 60 UPS
+    local forces = force and { force } or nil
     local bb = e.bounding_box
-    local rad = 1.2
+    local rad = 1.3
     if bb then
       local w = (bb.right_bottom.x - bb.left_top.x)
       local h = (bb.right_bottom.y - bb.left_top.y)
-      rad = math.max(0.8, math.max(w, h) * 0.62)
+      rad = math.max(0.95, math.max(w, h) * 0.68)
     end
+    -- High-contrast hollow reticle ring (dark halo + bright ring)
     rendering.draw_circle({
-      color = col,
+      color = shadow,
       radius = rad,
-      width = 2.5,
+      width = 7.5,
       filled = false,
       target = e,
       surface = surface,
-      forces = force and { force } or nil,
+      forces = forces,
       time_to_live = life,
     })
-    if label and label ~= "" then
-      rendering.draw_text({
-        text = label,
-        surface = surface,
-        target = { entity = e, offset = { 0, -(rad + 0.6) } },
-        color = col,
-        scale = 1.2,
-        alignment = "center",
-        forces = force and { force } or nil,
-        time_to_live = life,
+    rendering.draw_circle({
+      color = col,
+      radius = rad,
+      width = 4.2,
+      filled = false,
+      target = e,
+      surface = surface,
+      forces = forces,
+      time_to_live = life,
+    })
+    -- 4 crisp outer crosshair ticks
+    local tick_in, tick_out = rad + 0.15, rad + 0.7
+    local dirs = { { 0, -1 }, { 0, 1 }, { -1, 0 }, { 1, 0 } }
+    for i = 1, 4 do
+      local dx, dy = dirs[i][1], dirs[i][2]
+      rendering.draw_line({
+        color = shadow, width = 6.5,
+        from = { entity = e, offset = { dx * tick_in, dy * tick_in } },
+        to = { entity = e, offset = { dx * tick_out, dy * tick_out } },
+        surface = surface, forces = forces, time_to_live = life,
+      })
+      rendering.draw_line({
+        color = col, width = 3.5,
+        from = { entity = e, offset = { dx * tick_in, dy * tick_in } },
+        to = { entity = e, offset = { dx * tick_out, dy * tick_out } },
+        surface = surface, forces = forces, time_to_live = life,
       })
     end
+    _fx_label(surface, forces, nil, { entity = e, offset = { 0, -(rad + 1.0) } }, label, col, 1.45, life, "center")
   end)
 end
 
 function MCP.fx_banner(force, label, color, ttl)
   if not label or label == "" or not rendering then return end
   pcall(function()
-    local c0 = color or { r = 0.95, g = 0.68, b = 0.2, a = 0.9 }
-    local a = c0.a or 0.9
-    local col = { r = (c0.r or 0.95) * a, g = (c0.g or 0.68) * a, b = (c0.b or 0.2) * a, a = a }
-    local life = ttl or 210
+    local col = _premul(color, 1.0, 0.78, 0.24, 0.96)
+    local life = ttl or 480 -- 8 seconds at 60 UPS
     for _, pl in pairs(game.connected_players) do
       if not force or pl.force == force then
-        local target = pl.character and { entity = pl.character, offset = { 0, -2.6 } } or { pl.position.x, pl.position.y - 2.6 }
-        rendering.draw_text({
-          text = label,
-          surface = pl.surface,
-          target = target,
-          color = col,
-          scale = 1.35,
-          alignment = "center",
-          players = { pl },
-          time_to_live = life,
-        })
+        local target = pl.character and { entity = pl.character, offset = { 0, -2.8 } } or { pl.position.x, pl.position.y - 2.8 }
+        _fx_label(pl.surface, nil, { pl }, target, label, col, 1.55, life, "center")
       end
     end
   end)
