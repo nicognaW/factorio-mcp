@@ -82,26 +82,55 @@ if surface.has_global_electric_network then
   nets[1] = summarize_stats(st, gnet, 0, nil, true)
 else
   local poles = surface.find_entities_filtered({ type = "electric-pole", force = force })
+  -- Factorio 2.1: LuaEntity.electric_network_id is 1-based while LuaElectricSubNetwork.id is 0-based!
+  -- Keep the two ID namespaces strictly separate so consecutive network IDs never collide and drop a grid.
   local seen_sub = {}
+  local seen_pole = {}
   for i = 1, #poles do
     local p = poles[i]
     local id = p.electric_network_id
-    if id and not seen_sub[id] then
-      seen_sub[id] = true
-      local parent_net
+    if id then
+      local sub_id, parent_net
       pcall(function()
         local sub = p.electric_network
-        if sub and sub.parent_network then
+        if sub then
+          sub_id = sub.id
           parent_net = sub.parent_network
-          for _, s in pairs(parent_net.sub_networks or {}) do seen_sub[s.id] = true end
         end
       end)
-      local st = (parent_net and parent_net.statistics) or p.electric_network_statistics
-      nets[#nets + 1] = summarize_stats(st, parent_net, id, { name = p.name, position = MCP.P(p.position) }, false)
+      local already_seen = false
+      if sub_id ~= nil then
+        if seen_sub[sub_id] then
+          already_seen = true
+        else
+          seen_sub[sub_id] = true
+          if parent_net then
+            pcall(function()
+              for _, s in pairs(parent_net.sub_networks or {}) do
+                if s.id ~= nil then seen_sub[s.id] = true end
+              end
+            end)
+          end
+        end
+      else
+        if seen_pole[id] then
+          already_seen = true
+        else
+          seen_pole[id] = true
+        end
+      end
+      if not already_seen then
+        local st = (parent_net and parent_net.statistics) or p.electric_network_statistics
+        nets[#nets + 1] = summarize_stats(st, parent_net, id, { name = p.name, position = MCP.P(p.position) }, false)
+      end
     end
   end
 end
-table.sort(nets, function(a, b) return a.consumption_watts > b.consumption_watts end)
+table.sort(nets, function(a, b)
+  if a.consumption_watts ~= b.consumption_watts then return a.consumption_watts > b.consumption_watts end
+  if a.production_watts ~= b.production_watts then return a.production_watts > b.production_watts end
+  return (a.network_id or 0) < (b.network_id or 0)
+end)
 local total_nets = #nets
 local out = nets
 if total_nets > net_limit then

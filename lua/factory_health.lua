@@ -28,7 +28,7 @@ local total_machines = #ents
 local working = 0
 local issues_by_status = {}
 local samples_by_status = {}
-local fx_marks = 0
+local fx_stalled = {}
 local fx_x1, fx_y1, fx_x2, fx_y2 = nil, nil, nil, nil
 
 local STATUS_CN = {
@@ -63,18 +63,34 @@ for _, e in pairs(ents) do
   else
     local sname = status_names[st] or tostring(st)
     issues_by_status[sname] = (issues_by_status[sname] or 0) + 1
-    if args._stream_fx and fx_marks < 8 then
-      fx_marks = fx_marks + 1
-      local cn = STATUS_CN[sname] or sname
-      MCP.fx_entity(s, f, e, "[AI] " .. cn, { r = 1.0, g = 0.62, b = 0.12, a = 0.96 }, 600)
-    end
+    local is_fluid_issue = (sname == "no_input_fluid" or sname == "fluid_ingredient_shortage")
     local arr = samples_by_status[sname]
     if not arr then arr = {}; samples_by_status[sname] = arr end
-    if #arr < max_samples then
+    local need_sample = (#arr < max_samples)
+    local need_fx = (args._stream_fx and #fx_stalled < 64)
+    local fluids, fluid_diag = nil, nil
+    if need_sample or (need_fx and is_fluid_issue) then
+      fluids, fluid_diag = MCP.read_fluids(s, f, e, is_fluid_issue)
+    end
+    if need_fx then
+      local cn = STATUS_CN[sname] or sname
+      if is_fluid_issue and fluid_diag and fluid_diag.likely_cause then
+        if fluid_diag.likely_cause == "disconnected_no_pipe_attached" then
+          cn = "缺流体(未接管)"
+        elseif fluid_diag.likely_cause:sub(1, 17) == "upstream_stalled:" then
+          cn = "缺流体(上游停机)"
+        else
+          cn = "缺流体(上游空)"
+        end
+      end
+      local p = e.position
+      fx_stalled[#fx_stalled + 1] = { e = e, cn = cn, x = p.x, y = p.y }
+    end
+    if need_sample then
       local rec = nil
       local rok, r = pcall(function() return e.get_recipe() end)
       if rok and r then rec = r.name end
-      local fuel_n, out_items, fluids = nil, nil, nil
+      local fuel_n, out_items = nil, nil
       pcall(function()
         local finv = e.get_fuel_inventory()
         if finv and finv.valid then
@@ -90,19 +106,6 @@ for _, e in pairs(ents) do
           if c and next(c) then out_items = c end
         end
       end)
-      pcall(function()
-        local fb = e.fluidbox
-        if fb and #fb > 0 then
-          local fl = {}
-          for i = 1, #fb do
-            local f = fb[i]
-            if f and f.name then
-              fl[f.name] = MCP.round((fl[f.name] or 0) + (f.amount or 0), 1)
-            end
-          end
-          fluids = fl
-        end
-      end)
       arr[#arr + 1] = {
         name = e.name,
         unit_number = e.unit_number,
@@ -111,6 +114,7 @@ for _, e in pairs(ents) do
         fuel_count = fuel_n,
         output_items = out_items,
         fluids = fluids,
+        fluid_diagnosis = fluid_diag,
       }
     end
   end
@@ -206,14 +210,89 @@ end
 table.sort(status_summary, function(a, b) return a.count > b.count end)
 
 if args._stream_fx then
+  local fx_col = { r = 1.0, g = 0.62, b = 0.12, a = 0.96 }
+  -- Cluster nearby identical-status stalled machines so dense blocks (e.g. 8 unpowered drills
+  -- or 3 adjacent furnaces) emit ONE clean "[AI] 断电 ×8" label instead of overlapping text!
+  MCP.fx_clear_group("health_clusters")
+  local clusters = {}
+  for i = 1, #fx_stalled do
+    local it = fx_stalled[i]
+    local placed = false
+    for j = 1, #clusters do
+      local cl = clusters[j]
+      if cl.cn == it.cn
+        and it.x >= (cl.min_x - 6.5) and it.x <= (cl.max_x + 6.5)
+        and it.y >= (cl.min_y - 5.0) and it.y <= (cl.max_y + 5.0)
+      then
+        cl.members[#cl.members + 1] = it.e
+        cl.sum_x = cl.sum_x + it.x
+        cl.sum_y = cl.sum_y + it.y
+        if it.x < cl.min_x then cl.min_x = it.x end
+        if it.x > cl.max_x then cl.max_x = it.x end
+        if it.y < cl.min_y then cl.min_y = it.y end
+        if it.y > cl.max_y then cl.max_y = it.y end
+        placed = true
+        break
+      end
+    end
+    if not placed then
+      clusters[#clusters + 1] = {
+        cn = it.cn,
+        members = { it.e },
+        sum_x = it.x,
+        sum_y = it.y,
+        min_x = it.x,
+        max_x = it.x,
+        min_y = it.y,
+        max_y = it.y,
+      }
+    end
+  end
+  table.sort(clusters, function(a, b) return #a.members > #b.members end)
+
+  local avoid_pts = {}
+  local reticle_budget = 24
+  for i = 1, math.min(#clusters, 8) do
+    local cl = clusters[i]
+    local n = #cl.members
+    if n == 1 then
+      if reticle_budget > 0 then
+        reticle_budget = reticle_budget - 1
+        MCP.fx_entity(s, f, cl.members[1], "[AI] " .. cl.cn, fx_col, 360, avoid_pts)
+      end
+    else
+      local draw_n = math.min(n, 8, reticle_budget)
+      for k = 1, draw_n do
+        reticle_budget = reticle_budget - 1
+        MCP.fx_entity(s, f, cl.members[k], "", fx_col, 360)
+      end
+      local cx = cl.sum_x / n
+      local cy = cl.min_y - 1.55
+      MCP.fx_point_label(s, f, "health_clusters", { cx, cy }, string.format("[AI] %s ×%d", cl.cn, n), fx_col, 360, avoid_pts)
+    end
+  end
+
   local fx_box = area
   if not fx_box and fx_x1 then
     fx_box = { { fx_x1 - 3, fx_y1 - 3 }, { fx_x2 + 3, fx_y2 + 3 } }
   end
   if fx_box then
-    MCP.fx_area(s, f, fx_box, "[AI] 工厂健康体检", { r = 1.0, g = 0.7, b = 0.18, a = 0.95 }, 660)
+    MCP.fx_area(s, f, fx_box, "[AI] 工厂健康体检", { r = 1.0, g = 0.7, b = 0.18, a = 0.95 }, 360)
   end
-  MCP.fx_banner(f, string.format("[AI] 体检完成：运行 %d / 停机 %d / 受损 %d", working, total_machines - working, damaged_total), { r = 1.0, g = 0.78, b = 0.22, a = 0.96 }, 540)
+  local stalled_total = total_machines - working
+  local banner_txt
+  if stalled_total > 0 and #status_summary > 0 then
+    local parts = {}
+    for i = 1, math.min(#status_summary, 3) do
+      local row = status_summary[i]
+      parts[#parts + 1] = (STATUS_CN[row.status] or row.status) .. " " .. tostring(row.count)
+    end
+    local tail = (damaged_total > 0) and string.format(" / 受损 %d", damaged_total) or ""
+    banner_txt = string.format("[AI] 体检：运行 %d / 停机 %d（%s）%s", working, stalled_total, table.concat(parts, " · "), tail)
+  else
+    banner_txt = string.format("[AI] 体检：运行 %d / 停机 0 / 受损 %d", working, damaged_total)
+  end
+  MCP.fx_banner(f, banner_txt, { r = 1.0, g = 0.78, b = 0.22, a = 0.96 }, 300)
 end
 
 return {

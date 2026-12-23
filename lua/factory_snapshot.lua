@@ -7,8 +7,8 @@ local agent_id = args.agent_id or "ai"
 local sample_limit = math.max(1, math.min(20, tonumber(args.sample_limit) or 8))
 local res_radius = math.max(32, math.min(300, tonumber(args.resource_radius) or 160))
 
--- Helper: 2.0 + 2.1 safe output/fuel inventory reads
-local function read_fuel_and_output(e)
+-- Helper: 2.0 + 2.1 safe output/fuel/fluid reads + optional pipe-connection diagnosis
+local function read_fuel_and_output(e, diagnose_fluid)
   local fuel_n = nil
   pcall(function()
     local finv = e.get_fuel_inventory()
@@ -26,21 +26,8 @@ local function read_fuel_and_output(e)
       if c and next(c) then out_items = c end
     end
   end)
-  local fluids = nil
-  pcall(function()
-    local fb = e.fluidbox
-    if fb and #fb > 0 then
-      local fl = {}
-      for i = 1, #fb do
-        local f = fb[i]
-        if f and f.name then
-          fl[f.name] = MCP.round((fl[f.name] or 0) + (f.amount or 0), 1)
-        end
-      end
-      fluids = fl
-    end
-  end)
-  return fuel_n, out_items, fluids
+  local fluids, fluid_diag = MCP.read_fluids(surface, force, e, diagnose_fluid)
+  return fuel_n, out_items, fluids, fluid_diag
 end
 
 -- 1. AI Engineer Companion state + active background jobs + craftable_now
@@ -143,12 +130,21 @@ for _, e in ipairs(machines) do
 end
 table.sort(stalled_all, function(a, b) return a.dist < b.dist end)
 local actionable = {}
+local fluid_unpiped_n, fluid_upstream_n = 0, 0
 for i = 1, math.min(#stalled_all, sample_limit) do
   local item = stalled_all[i]
   local e = item.e
   local rname = nil
   pcall(function() local r = e.get_recipe(); if r then rname = r.name end end)
-  local fuel_n, out_items, fluids = read_fuel_and_output(e)
+  local is_fluid_issue = (item.status == "no_input_fluid" or item.status == "fluid_ingredient_shortage")
+  local fuel_n, out_items, fluids, fluid_diag = read_fuel_and_output(e, is_fluid_issue)
+  if is_fluid_issue and fluid_diag then
+    if fluid_diag.likely_cause == "disconnected_no_pipe_attached" then
+      fluid_unpiped_n = fluid_unpiped_n + 1
+    else
+      fluid_upstream_n = fluid_upstream_n + 1
+    end
+  end
   actionable[#actionable + 1] = {
     unit_number = e.unit_number,
     name = e.name,
@@ -159,6 +155,7 @@ for i = 1, math.min(#stalled_all, sample_limit) do
     fuel_count = fuel_n,
     output_items = out_items,
     fluids = fluids,
+    fluid_diagnosis = fluid_diag,
   }
 end
 
@@ -323,6 +320,17 @@ if (issues_by_status["no_research_in_progress"] or 0) > 0 and not cr and #next_a
     issues_by_status["no_research_in_progress"],
     next_avail[1].name
   )
+elseif cr and (force.research_progress or 0) >= 0.85 and #qnames <= 1 and #next_avail > 0 then
+  hints[#hints + 1] = string.format(
+    "research '%s' is %.0f%% done with no next tech queued -> pre-queue with ai_research(technology='%s', op='queue') to avoid lab downtime",
+    cr.name, (force.research_progress or 0) * 100, next_avail[1].name
+  )
+end
+if (issues_by_status["no_power"] or 0) > 0 then
+  hints[#hints + 1] = string.format(
+    "%d machine(s) stalled with no_power -> place electric poles connecting them to the main power grid (see actionable_stalled)",
+    issues_by_status["no_power"]
+  )
 end
 if (issues_by_status["no_fuel"] or 0) > 0 then
   hints[#hints + 1] = string.format(
@@ -331,10 +339,17 @@ if (issues_by_status["no_fuel"] or 0) > 0 then
   )
 end
 if (issues_by_status["no_input_fluid"] or 0) > 0 then
-  hints[#hints + 1] = string.format(
-    "%d machine(s) stalled with no_input_fluid -> inspect fluids field & offshore-pump/pipe connections",
-    issues_by_status["no_input_fluid"]
-  )
+  if fluid_unpiped_n > 0 then
+    hints[#hints + 1] = string.format(
+      "%d machine(s) stalled with no_input_fluid (%d disconnected/missing pipe, %d upstream empty/stalled) -> connect pipes to disconnected machines (see actionable_stalled[*].fluid_diagnosis)",
+      issues_by_status["no_input_fluid"], fluid_unpiped_n, fluid_upstream_n
+    )
+  else
+    hints[#hints + 1] = string.format(
+      "%d machine(s) stalled with no_input_fluid -> inspect actionable_stalled[*].fluid_diagnosis & offshore-pump/upstream boiler",
+      issues_by_status["no_input_fluid"]
+    )
+  end
 end
 if (issues_by_status["full_output"] or 0) > 0 or (issues_by_status["waiting_for_space_in_destination"] or 0) > 0 then
   hints[#hints + 1] = "output backed up -> run ai_transfer(radius=32, take_all=true) to sweep finished products"

@@ -628,3 +628,121 @@ async def test_strict_code_mode_enforces_script_batching(tmp_path):
             script='let snap = snapshot(); #{ tick: snap.tick, has_agent: snap.agent != () }',
         )
         assert cm["ok"] is True and cm["result"]["tick"] >= 0
+
+
+def _raw_rcon_exec(cmd: str) -> str:
+    import socket
+    import struct
+
+    host, port_s, password = TARGET.split(":", 2)
+    sock = socket.create_connection((host, int(port_s)), timeout=10)
+    try:
+        def _send(rid: int, rtype: int, body: str) -> None:
+            payload = struct.pack("<ii", rid, rtype) + body.encode("utf-8") + b"\x00\x00"
+            sock.sendall(struct.pack("<i", len(payload)) + payload)
+
+        def _recv() -> str:
+            hdr = b""
+            while len(hdr) < 4:
+                chunk = sock.recv(4 - len(hdr))
+                assert chunk, "RCON closed"
+                hdr += chunk
+            sz = struct.unpack("<i", hdr)[0]
+            buf = b""
+            while len(buf) < sz:
+                chunk = sock.recv(sz - len(buf))
+                assert chunk, "RCON closed mid-packet"
+                buf += chunk
+            return buf[8:-2].decode("utf-8", "replace")
+
+        _send(1, 3, password)
+        _recv()
+        _send(2, 2, cmd)
+        return _recv()
+    finally:
+        sock.close()
+
+
+@pytest.mark.anyio
+async def test_power_networks_multi_grid_and_fluid_diagnosis(tmp_path):
+    """Regression test for v0.7.2 live fixes:
+    1) Factorio 2.1 power_networks must not drop consecutive-ID electric networks
+       (1-based electric_network_id vs 0-based LuaElectricSubNetwork.id collision).
+    2) Factorio 2.1 factory_health_check & factory_snapshot must report real fluids
+       and distinguish disconnected boilers from pipe-connected empty boilers.
+    3) Repeated factory_health_check calls with stream FX enabled must not error.
+    """
+    from mcp import Client
+
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        s = Session(client)
+        before_nets = await s.call("power_networks")
+        base_ids = {n["network_id"] for n in before_nets["networks"]}
+
+        setup_lua = """/silent-command local s = game.surfaces[1]
+local p1_pos = s.find_non_colliding_position("small-electric-pole", {80, 80}, 40, 1)
+local p1 = s.create_entity{name="small-electric-pole", position=p1_pos, force="player"}
+local p2_pos = s.find_non_colliding_position("small-electric-pole", {p1_pos.x + 20, p1_pos.y}, 40, 1)
+local p2 = s.create_entity{name="small-electric-pole", position=p2_pos, force="player"}
+local b1_pos = s.find_non_colliding_position("boiler", {80, 110}, 40, 1)
+local b1 = s.create_entity{name="boiler", position=b1_pos, force="player"}
+b1.insert{name="coal", count=5}
+local b2_pos = s.find_non_colliding_position("boiler", {b1_pos.x + 12, b1_pos.y}, 40, 1)
+local b2 = s.create_entity{name="boiler", position=b2_pos, force="player"}
+b2.insert{name="coal", count=5}
+local pp = s.create_entity{name="pipe", position={b2_pos.x + 2, b2_pos.y + 0.5}, force="player"}
+local a1_pos = s.find_non_colliding_position("assembling-machine-1", {b1_pos.x, b1_pos.y + 12}, 40, 1)
+local a1 = s.create_entity{name="assembling-machine-1", position=a1_pos, force="player", recipe="iron-gear-wheel"}
+local a2_pos = s.find_non_colliding_position("assembling-machine-1", {a1_pos.x + 3.5, a1_pos.y}, 40, 1)
+local a2 = s.create_entity{name="assembling-machine-1", position=a2_pos, force="player", recipe="iron-gear-wheel"}
+storage.__mcp_test_v072 = {p1, p2, b1, b2, pp, a1, a2}
+rcon.print(helpers.table_to_json({
+  p1_nid = p1.electric_network_id,
+  p2_nid = p2.electric_network_id,
+  b1_u = b1.unit_number,
+  b2_u = b2.unit_number,
+  has_pipe = (pp ~= nil),
+  has_unpowered = (a1 ~= nil and a2 ~= nil)
+}))"""
+        info = json.loads(_raw_rcon_exec(setup_lua))
+        try:
+            assert info["has_pipe"] is True
+            assert info["has_unpowered"] is True
+            assert info["p1_nid"] != info["p2_nid"]
+
+            # 1) power_networks MUST report BOTH new isolated networks (never drop consecutive IDs)
+            after_nets = await s.call("power_networks")
+            after_ids = {n["network_id"] for n in after_nets["networks"]}
+            assert info["p1_nid"] in after_ids, f"dropped network {info['p1_nid']}: {after_nets}"
+            assert info["p2_nid"] in after_ids, f"dropped network {info['p2_nid']}: {after_nets}"
+            assert len(after_ids - base_ids) >= 2
+
+            # 2) factory_health_check (run twice to exercise FX clustering + dedup/replacement) + fluid_diagnosis
+            fh1 = await s.call("factory_health_check", sample_limit=20)
+            fh2 = await s.call("factory_health_check", sample_limit=20)
+            by_issue = {row["status"]: row["samples"] for row in fh2["machines"]["by_issue"]}
+            nif_samples = {e["unit_number"]: e for e in by_issue.get("no_input_fluid", [])}
+            assert info["b1_u"] in nif_samples and info["b2_u"] in nif_samples, f"missing boilers in {fh1}"
+
+            unpiped = nif_samples[info["b1_u"]]
+            piped = nif_samples[info["b2_u"]]
+            assert unpiped["fluids"] == {}, f"expected empty dict fluids in 2.1, got {unpiped}"
+            assert unpiped["fluid_diagnosis"]["likely_cause"] == "disconnected_no_pipe_attached"
+            assert "water" in unpiped["fluid_diagnosis"]["missing_fluids"]
+            assert piped["fluid_diagnosis"]["likely_cause"] == "connected_but_upstream_empty"
+            assert "pipe" in piped["fluid_diagnosis"]["connected_neighbors"]
+
+            # 3) factory_snapshot also includes fluid_diagnosis & actionable hints (fluid + no_power)
+            snap = await s.call("factory_snapshot", sample_limit=20)
+            stalled_by_u = {e["unit_number"]: e for e in snap["factory"]["actionable_stalled"]}
+            if info["b1_u"] in stalled_by_u:
+                assert stalled_by_u[info["b1_u"]]["fluid_diagnosis"]["likely_cause"] == "disconnected_no_pipe_attached"
+            assert any("no_input_fluid" in h for h in snap["hints"])
+            assert any("no_power" in h for h in snap["hints"]), f"expected no_power hint, got {snap['hints']}"
+        finally:
+            _raw_rcon_exec(
+                "/silent-command if storage.__mcp_test_v072 then "
+                "for _, e in pairs(storage.__mcp_test_v072) do if e and e.valid then e.destroy() end end "
+                "storage.__mcp_test_v072 = nil end"
+            )
+

@@ -312,7 +312,15 @@ local function _premul(c0, dr, dg, db, da)
   }
 end
 
-local function _fx_label(surface, forces, players, target, label, col, scale, life, align)
+local function _fx_destroy_list(objs)
+  if not objs then return end
+  for i = 1, #objs do
+    local o = objs[i]
+    if o then pcall(function() if o.valid then o.destroy() end end) end
+  end
+end
+
+local function _fx_label(surface, forces, players, target, label, col, scale, life, align, valign, out_objs)
   if not label or label == "" then return end
   local shadow = { r = 0, g = 0, b = 0, a = 0.85 }
   local s_target
@@ -322,28 +330,34 @@ local function _fx_label(surface, forces, players, target, label, col, scale, li
   else
     s_target = { target[1] + 0.08, target[2] + 0.08 }
   end
-  rendering.draw_text({
+  local o1 = rendering.draw_text({
     text = label,
     surface = surface,
     target = s_target,
     color = shadow,
     scale = scale,
     alignment = align or "center",
+    vertical_alignment = valign or "center",
     forces = forces,
     players = players,
     time_to_live = life,
   })
-  rendering.draw_text({
+  local o2 = rendering.draw_text({
     text = label,
     surface = surface,
     target = target,
     color = col,
     scale = scale,
     alignment = align or "center",
+    vertical_alignment = valign or "center",
     forces = forces,
     players = players,
     time_to_live = life,
   })
+  if out_objs then
+    out_objs[#out_objs + 1] = o1
+    out_objs[#out_objs + 1] = o2
+  end
 end
 
 function MCP.fx_area(surface, force, area, label, color, ttl)
@@ -359,6 +373,13 @@ function MCP.fx_area(surface, force, area, label, color, ttl)
     local life = ttl or 600 -- 10 seconds at 60 UPS
     local arm = math.max(1.2, math.min(8.0, math.min(w, h) * 0.25))
     local forces = force and { force } or nil
+    local objs = {}
+
+    if storage and label and label ~= "" then
+      storage.__factorio_mcp_fx_areas = storage.__factorio_mcp_fx_areas or {}
+      _fx_destroy_list(storage.__factorio_mcp_fx_areas[label])
+      storage.__factorio_mcp_fx_areas[label] = objs
+    end
 
     -- Subtle properly-premultiplied 14% tint ONLY on localized boxes (<= 48x48 tiles);
     -- never fills large/full-screen areas so the screen never washes out.
@@ -370,7 +391,7 @@ function MCP.fx_area(surface, force, area, label, color, ttl)
         b = ((color and color.b) or 0.18) * fa,
         a = fa,
       }
-      rendering.draw_rectangle({
+      objs[#objs + 1] = rendering.draw_rectangle({
         color = tint,
         filled = true,
         left_top = { x1, y1 },
@@ -382,7 +403,7 @@ function MCP.fx_area(surface, force, area, label, color, ttl)
     end
 
     -- Crisp perimeter frame with dark backing outline
-    rendering.draw_rectangle({
+    objs[#objs + 1] = rendering.draw_rectangle({
       color = shadow,
       width = 7,
       filled = false,
@@ -392,7 +413,7 @@ function MCP.fx_area(surface, force, area, label, color, ttl)
       forces = forces,
       time_to_live = life,
     })
-    rendering.draw_rectangle({
+    objs[#objs + 1] = rendering.draw_rectangle({
       color = col,
       width = 4,
       filled = false,
@@ -405,11 +426,11 @@ function MCP.fx_area(surface, force, area, label, color, ttl)
 
     -- Reinforced tactical corner brackets
     local function corner(ax, ay, bx, by)
-      rendering.draw_line({
+      objs[#objs + 1] = rendering.draw_line({
         color = shadow, width = 10, from = { ax, ay }, to = { bx, by },
         surface = surface, forces = forces, time_to_live = life,
       })
-      rendering.draw_line({
+      objs[#objs + 1] = rendering.draw_line({
         color = col, width = 6.5, from = { ax, ay }, to = { bx, by },
         surface = surface, forces = forces, time_to_live = life,
       })
@@ -423,11 +444,11 @@ function MCP.fx_area(surface, force, area, label, color, ttl)
     corner(x2, y2, x2 - arm, y2)
     corner(x2, y2, x2, y2 - arm)
 
-    _fx_label(surface, forces, nil, { (x1 + x2) * 0.5, y1 - 1.1 }, label, col, 1.65, life, "center")
+    _fx_label(surface, forces, nil, { (x1 + x2) * 0.5, y1 - 1.1 }, label, col, 1.65, life, "center", "bottom", objs)
   end)
 end
 
-function MCP.fx_entity(surface, force, e, label, color, ttl)
+function MCP.fx_entity(surface, force, e, label, color, ttl, avoid_pts)
   if not e or not e.valid or not surface or not rendering then return end
   pcall(function()
     local col = _premul(color, 1.0, 0.72, 0.18, 0.96)
@@ -441,8 +462,35 @@ function MCP.fx_entity(surface, force, e, label, color, ttl)
       local h = (bb.right_bottom.y - bb.left_top.y)
       rad = math.max(0.95, math.max(w, h) * 0.68)
     end
+    local objs = {}
+    local unum = e.unit_number
+    if storage and unum then
+      local tbl = storage.__factorio_mcp_fx_entities
+      if not tbl then
+        tbl = {}
+        storage.__factorio_mcp_fx_entities = tbl
+      end
+      _fx_destroy_list(tbl[unum])
+      tbl[unum] = objs
+      -- Periodic lightweight pruning of expired entity FX slots
+      local nkeys = 0
+      for _ in pairs(tbl) do nkeys = nkeys + 1 end
+      if nkeys > 64 then
+        for k, list in pairs(tbl) do
+          if k ~= unum then
+            local alive = false
+            for i = 1, #(list or {}) do
+              local o = list[i]
+              if o and pcall(function() return o.valid end) and o.valid then alive = true break end
+            end
+            if not alive then tbl[k] = nil end
+          end
+        end
+      end
+    end
+
     -- High-contrast hollow reticle ring (dark halo + bright ring)
-    rendering.draw_circle({
+    objs[#objs + 1] = rendering.draw_circle({
       color = shadow,
       radius = rad,
       width = 5.5,
@@ -452,7 +500,7 @@ function MCP.fx_entity(surface, force, e, label, color, ttl)
       forces = forces,
       time_to_live = life,
     })
-    rendering.draw_circle({
+    objs[#objs + 1] = rendering.draw_circle({
       color = col,
       radius = rad,
       width = 3.0,
@@ -467,20 +515,119 @@ function MCP.fx_entity(surface, force, e, label, color, ttl)
     local dirs = { { 0, -1 }, { 0, 1 }, { -1, 0 }, { 1, 0 } }
     for i = 1, 4 do
       local dx, dy = dirs[i][1], dirs[i][2]
-      rendering.draw_line({
+      objs[#objs + 1] = rendering.draw_line({
         color = shadow, width = 5.0,
         from = { entity = e, offset = { dx * tick_in, dy * tick_in } },
         to = { entity = e, offset = { dx * tick_out, dy * tick_out } },
         surface = surface, forces = forces, time_to_live = life,
       })
-      rendering.draw_line({
+      objs[#objs + 1] = rendering.draw_line({
         color = col, width = 2.6,
         from = { entity = e, offset = { dx * tick_in, dy * tick_in } },
         to = { entity = e, offset = { dx * tick_out, dy * tick_out } },
         surface = surface, forces = forces, time_to_live = life,
       })
     end
-    _fx_label(surface, forces, nil, { entity = e, offset = { 0, -(rad + 0.75) } }, label, col, 1.08, life, "center")
+
+    if label and label ~= "" then
+      -- Avoid overlapping the AI Engineer's overhead nametag/micro-HUD or nearby placed labels
+      local label_off_y = -(rad + 0.65)
+      local label_valign = "bottom"
+      local epos = e.position
+      local top_label_y = epos.y + label_off_y
+      local flip_bottom = false
+      local agents = storage and storage.__factorio_mcp_agents
+      if agents then
+        for _, rec in pairs(agents) do
+          local c = rec and rec.entity
+          if c and c.valid and c.surface.index == surface.index then
+            local cp = c.position
+            if math.abs(epos.x - cp.x) < 3.8 and top_label_y >= (cp.y - 4.2) and top_label_y <= (cp.y - 1.3) then
+              flip_bottom = true
+              break
+            end
+          end
+        end
+      end
+      if not flip_bottom and avoid_pts then
+        for i = 1, #avoid_pts do
+          local ap = avoid_pts[i]
+          if math.abs(epos.x - ap[1]) < 5.0 and math.abs(top_label_y - ap[2]) < 1.25 then
+            flip_bottom = true
+            break
+          end
+        end
+      end
+      if flip_bottom then
+        label_off_y = rad + 0.45
+        label_valign = "top"
+      end
+      if avoid_pts then
+        avoid_pts[#avoid_pts + 1] = { epos.x, epos.y + label_off_y }
+      end
+      _fx_label(surface, forces, nil, { entity = e, offset = { 0, label_off_y } }, label, col, 1.05, life, "center", label_valign, objs)
+    end
+  end)
+end
+
+function MCP.fx_point_label(surface, force, group_key, pos, label, color, ttl, avoid_pts)
+  if not pos or not label or label == "" or not rendering then return end
+  pcall(function()
+    local col = _premul(color, 1.0, 0.72, 0.18, 0.96)
+    local life = ttl or 420
+    local forces = force and { force } or nil
+    local lx, ly = pos[1] or pos.x, pos[2] or pos.y
+    local valign = "bottom"
+    -- Avoid AI Engineer overhead nametag/micro-HUD
+    local agents = storage and storage.__factorio_mcp_agents
+    if agents then
+      for _, rec in pairs(agents) do
+        local c = rec and rec.entity
+        if c and c.valid and c.surface.index == surface.index then
+          local cp = c.position
+          if math.abs(lx - cp.x) < 4.0 and ly >= (cp.y - 4.2) and ly <= (cp.y - 1.3) then
+            ly = cp.y + 1.4
+            valign = "top"
+            break
+          end
+        end
+      end
+    end
+    -- Nudge vertically if colliding with another recently placed label in this batch
+    if avoid_pts then
+      for _ = 1, 3 do
+        local hit = false
+        for i = 1, #avoid_pts do
+          local ap = avoid_pts[i]
+          if math.abs(lx - ap[1]) < 5.5 and math.abs(ly - ap[2]) < 1.35 then
+            ly = ly - 1.45
+            hit = true
+            break
+          end
+        end
+        if not hit then break end
+      end
+      avoid_pts[#avoid_pts + 1] = { lx, ly }
+    end
+    local objs = {}
+    _fx_label(surface, forces, nil, { lx, ly }, label, col, 1.12, life, "center", valign, objs)
+    if storage and group_key then
+      storage.__factorio_mcp_fx_groups = storage.__factorio_mcp_fx_groups or {}
+      local g = storage.__factorio_mcp_fx_groups[group_key]
+      if not g then g = {}; storage.__factorio_mcp_fx_groups[group_key] = g end
+      for i = 1, #objs do g[#g + 1] = objs[i] end
+    end
+  end)
+end
+
+function MCP.fx_clear_group(group_key)
+  if not storage or not group_key then return end
+  pcall(function()
+    local gs = storage.__factorio_mcp_fx_groups
+    if gs and gs[group_key] then
+      _fx_destroy_list(gs[group_key])
+      gs[group_key] = nil
+    end
   end)
 end
 
@@ -488,14 +635,182 @@ function MCP.fx_banner(force, label, color, ttl)
   if not label or label == "" or not rendering then return end
   pcall(function()
     local col = _premul(color, 1.0, 0.78, 0.24, 0.96)
-    local life = ttl or 480 -- 8 seconds at 60 UPS
+    local life = ttl or 300 -- 5 seconds at 60 UPS
+    local store = storage and (storage.__factorio_mcp_fx_banners or {}) or nil
+    if storage then storage.__factorio_mcp_fx_banners = store end
     for _, pl in pairs(game.connected_players) do
       if not force or pl.force == force then
-        local target = pl.character and { entity = pl.character, offset = { 0, -2.8 } } or { pl.position.x, pl.position.y - 2.8 }
-        _fx_label(pl.surface, nil, { pl }, target, label, col, 1.55, life, "center")
+        if store then _fx_destroy_list(store[pl.index]) end
+        local objs = {}
+        -- Place well above the AI Engineer nametag (-2.85..-3.55) & adjacent building labels,
+        -- and anchor to pl.character or /follow-ai's pl.centered_on so it glides smoothly with camera!
+        local anchor_ent = pl.character
+        if not anchor_ent then
+          pcall(function()
+            if pl.centered_on and pl.centered_on.valid then anchor_ent = pl.centered_on end
+          end)
+        end
+        local target = anchor_ent
+          and { entity = anchor_ent, offset = { 0, -5.6 } }
+          or { pl.position.x, pl.position.y - 5.6 }
+        _fx_label(pl.surface, nil, { pl }, target, label, col, 1.22, life, "center", "bottom", objs)
+        if store then store[pl.index] = objs end
       end
     end
   end)
+end
+
+-- Factorio 2.1 + 2.0 compatible fluid reader & optional pipe-connection diagnosis for stalled machines.
+function MCP.read_fluids(surface, force, e, diagnose)
+  local fluids = nil
+  local diag = nil
+  pcall(function()
+    local n21 = nil
+    local ok_n, cnt = pcall(function() return e.fluids_count end)
+    if ok_n and type(cnt) == "number" then n21 = cnt end
+    if n21 ~= nil then
+      if n21 > 0 then
+        local fl = {}
+        for i = 1, n21 do
+          local f = e.get_fluid(i)
+          if f and f.name then
+            fl[f.name] = round((fl[f.name] or 0) + (f.amount or 0), 1)
+          end
+        end
+        fluids = fl
+      end
+    else
+      -- Factorio 2.0 fallback
+      local fb = e.fluidbox
+      if fb and #fb > 0 then
+        local fl = {}
+        for i = 1, #fb do
+          local f = fb[i]
+          if f and f.name then
+            fl[f.name] = round((fl[f.name] or 0) + (f.amount or 0), 1)
+          end
+        end
+        fluids = fl
+      end
+    end
+
+    if diagnose and n21 and n21 > 0 and surface and force then
+      local missing = {}
+      local missing_seen = {}
+      local input_segs = {}
+      local proto_fbs = nil
+      pcall(function() proto_fbs = e.prototype.fluidbox_prototypes end)
+      for i = 1, n21 do
+        local f = e.get_fluid(i)
+        local amt = (f and f.amount) or 0
+        local prod_type, flt_name = nil, nil
+        if proto_fbs and proto_fbs[i] then
+          pcall(function()
+            prod_type = proto_fbs[i].production_type
+            if proto_fbs[i].filter then flt_name = proto_fbs[i].filter.name end
+          end)
+        end
+        if not flt_name then
+          pcall(function()
+            local gf = e.get_fluid_filter(i)
+            if type(gf) == "string" then flt_name = gf
+            elseif type(gf) == "table" and gf.name then flt_name = gf.name end
+          end)
+        end
+        local is_input = (prod_type == nil or prod_type == "input" or prod_type == "input-output" or prod_type == "none")
+        if is_input then
+          if amt <= 0.1 and flt_name and not missing_seen[flt_name] then
+            missing_seen[flt_name] = true
+            missing[#missing + 1] = flt_name
+          end
+          local ok_s, sid = pcall(function() return e.get_fluid_segment_id(i) end)
+          if ok_s and sid then input_segs[sid] = true end
+        end
+      end
+
+      -- Check recipe fluid ingredients if prototype filters didn't name them (e.g. assembling-machine / chemical-plant)
+      if #missing == 0 then
+        pcall(function()
+          local r = e.get_recipe()
+          if r and r.ingredients then
+            for _, ing in pairs(r.ingredients) do
+              if ing.type == "fluid" and ((fluids and fluids[ing.name]) or 0) <= 0.1 and not missing_seen[ing.name] then
+                missing_seen[ing.name] = true
+                missing[#missing + 1] = ing.name
+              end
+            end
+          end
+        end)
+      end
+
+      local connected = {}
+      local upstream_stalled = nil
+      local bb = e.bounding_box
+      if bb then
+        local nearby = surface.find_entities_filtered({
+          force = force,
+          area = {
+            { bb.left_top.x - 1.5, bb.left_top.y - 1.5 },
+            { bb.right_bottom.x + 1.5, bb.right_bottom.y + 1.5 },
+          },
+        })
+        for _, nb in ipairs(nearby) do
+          if nb.unit_number ~= e.unit_number then
+            local nb_n = 0
+            pcall(function() nb_n = nb.fluids_count or 0 end)
+            if nb_n > 0 then
+              local shares_seg = false
+              for j = 1, nb_n do
+                local ok_s, nsid = pcall(function() return nb.get_fluid_segment_id(j) end)
+                if ok_s and nsid and input_segs[nsid] then
+                  shares_seg = true
+                  break
+                end
+              end
+              -- Direct boiler -> generator coupling: boiler output fluidbox has no segment ID of its own
+              local direct_upstream = false
+              if not shares_seg and e.type == "generator" and (nb.type == "boiler" or nb.type == "reactor" or nb.type == "pipe" or nb.type == "pipe-to-ground") then
+                local nbb = nb.bounding_box
+                if nbb then
+                  local gap_x = math.max(0, math.max(bb.left_top.x - nbb.right_bottom.x, nbb.left_top.x - bb.right_bottom.x))
+                  local gap_y = math.max(0, math.max(bb.left_top.y - nbb.right_bottom.y, nbb.left_top.y - bb.right_bottom.y))
+                  if gap_x <= 0.6 and gap_y <= 0.6 and not (gap_x > 0.25 and gap_y > 0.25) then
+                    direct_upstream = true
+                  end
+                end
+              end
+              if shares_seg or direct_upstream then
+                if #connected < 4 then
+                  connected[#connected + 1] = nb.name
+                end
+                if not upstream_stalled and (nb.type == "boiler" or nb.type == "offshore-pump" or nb.type == "pump") then
+                  local nst = MCP.status_name(nb)
+                  if nst and nst ~= "working" and nst ~= "normal" then
+                    upstream_stalled = nb.name .. ":" .. tostring(nst)
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+
+      local cause
+      if #connected == 0 then
+        cause = "disconnected_no_pipe_attached"
+      elseif upstream_stalled then
+        cause = "upstream_stalled:" .. upstream_stalled
+      else
+        cause = "connected_but_upstream_empty"
+      end
+      diag = {
+        missing_fluids = MCP.arr(missing),
+        connected_neighbors = MCP.arr(connected),
+        likely_cause = cause,
+      }
+    end
+  end)
+  return fluids, diag
 end
 
 -- recipe categories: 2.1 has `categories` (multiple), 2.0 had `category`

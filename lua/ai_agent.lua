@@ -2301,7 +2301,7 @@ if action == "transfer_batch" then
   if type(list) ~= "table" or #list == 0 then MCP.err("transfer_batch requires targets array") end
 
   local total_put, total_taken = {}, {}
-  local done_list, out_of_reach_list, missing_list = {}, {}, {}
+  local done_list, out_of_reach_list, missing_list, fx_targets = {}, {}, {}, {}
   local any_full = false
 
   for _, spec in ipairs(list) do
@@ -2332,8 +2332,33 @@ if action == "transfer_batch" then
           remaining_in_target = rem,
         }
         if args._stream_fx and (next(p_d) or next(t_d)) then
-          MCP.fx_entity(s, c.force, target, "[" .. (rec.name or "AI") .. "] 扫排装卸", { r = 0.35, g = 0.9, b = 1.0, a = 0.92 }, 240)
+          fx_targets[#fx_targets + 1] = target
         end
+      end
+    end
+  end
+
+  if args._stream_fx and #fx_targets > 0 then
+    local col = { r = 0.35, g = 0.9, b = 1.0, a = 0.92 }
+    if #fx_targets == 1 then
+      MCP.fx_entity(s, c.force, fx_targets[1], "[AI] 装卸物料", col, 240)
+    else
+      local minx, miny, maxx, maxy = nil, nil, nil, nil
+      for i = 1, #fx_targets do
+        local t = fx_targets[i]
+        if t and t.valid then
+          if i <= 12 then
+            MCP.fx_entity(s, c.force, t, "", { r = 0.35, g = 0.9, b = 1.0, a = 0.80 }, 180)
+          end
+          local p = t.position
+          if not minx or p.x < minx then minx = p.x end
+          if not miny or p.y < miny then miny = p.y end
+          if not maxx or p.x > maxx then maxx = p.x end
+          if not maxy or p.y > maxy then maxy = p.y end
+        end
+      end
+      if minx then
+        MCP.fx_area(s, c.force, { { minx - 1.2, miny - 1.2 }, { maxx + 1.2, maxy + 1.2 } }, string.format("[AI] 批量装卸 ×%d", #fx_targets), col, 240)
       end
     end
   end
@@ -2425,7 +2450,7 @@ if action == "transfer" then
     hold_secs = 2.0,
   })
   if args._stream_fx then
-    MCP.fx_entity(s, c.force, target, "[" .. (rec.name or "AI") .. "] 装卸物料", { r = 0.35, g = 0.9, b = 1.0, a = 0.95 }, 360)
+    MCP.fx_entity(s, c.force, target, "[AI] 装卸物料", { r = 0.35, g = 0.9, b = 1.0, a = 0.95 }, 240)
   end
   return {
     ok = true,
