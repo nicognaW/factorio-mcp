@@ -1449,8 +1449,8 @@ async fn request_native_path_from(
         return PathProbe::Found(np);
     }
     // Pass 3: expanded-radius resilience if target sits inside a dense building/pipe footprint
-    if radius < 4.5 {
-        let expanded = (radius + 2.5).min(5.5);
+    if radius < 6.5 {
+        let expanded = (radius + 2.5).clamp(4.0, 6.5);
         return request_native_path_mode(svc, agent_id, start_override, tx, ty, expanded, false, true).await;
     }
     PathProbe::NotFound

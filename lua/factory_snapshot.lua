@@ -228,6 +228,7 @@ pcall(function()
   local seen_sub = {}
   local seen_pole = {}
   local active_min_sat = nil
+  local primary_cons_w, primary_sat = nil, nil
   local has_active_gen = false
   for _, pole in ipairs(poles) do
     local nid = pole.electric_network_id
@@ -306,7 +307,9 @@ pcall(function()
         end
         local zero_supply
         if rt_max_prod ~= nil then
-          zero_supply = (rt_max_prod == 0) and ((rt_acc or 0) == 0)
+          local no_acc = ((rt_acc or 0) == 0)
+          local dead_gen = (g == 0 and (rt_sat == nil or rt_sat == 0))
+          zero_supply = no_acc and (rt_max_prod == 0 or dead_gen)
         else
           zero_supply = (g == 0) and ((rt_acc or 0) == 0)
         end
@@ -317,8 +320,13 @@ pcall(function()
             power_summary.max_production_kw = MCP.round((power_summary.max_production_kw or 0) + (rt_max_prod * 60 / 1000), 1)
           end
           local sat = (rt_sat ~= nil) and rt_sat or (g < c_w and (g / c_w) or 1.0)
-          if active_min_sat == nil or sat < active_min_sat then
-            active_min_sat = MCP.round(sat, 2)
+          local sat_r = MCP.round(sat, 2)
+          if primary_cons_w == nil or c_w > primary_cons_w then
+            primary_cons_w = c_w
+            primary_sat = sat_r
+          end
+          if active_min_sat == nil or sat_r < active_min_sat then
+            active_min_sat = sat_r
           end
           if rt_load ~= nil then
             local load_pct = MCP.round(rt_load * 100, 1)
@@ -350,9 +358,11 @@ pcall(function()
   -- Exclude unlinked 0/0 pole islands from min_satisfaction when at least one active grid exists
   -- (prevents false 'TOTAL POWER BLACKOUT' alerts when main grid is healthy!).
   if active_min_sat ~= nil then
+    power_summary.primary_network_satisfaction = primary_sat or active_min_sat
     power_summary.active_min_satisfaction = active_min_sat
     power_summary.min_satisfaction = active_min_sat
   elseif has_active_gen then
+    power_summary.primary_network_satisfaction = 1.0
     power_summary.active_min_satisfaction = 1.0
     power_summary.min_satisfaction = 1.0
   elseif #unpowered_island_list > 0 then

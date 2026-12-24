@@ -648,6 +648,28 @@ pub fn mission_dedupe_key(title: &str) -> String {
     trimmed.to_owned()
 }
 
+/// Detect titles that explicitly describe a paused, suspended, blocked, or still-retrying task
+/// so they are NEVER falsely marked as `Done` (`✓`).
+pub fn looks_paused_or_retrying_title(title: &str) -> bool {
+    let t = title.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let low = t.to_ascii_lowercase();
+    t.contains("暂停")
+        || t.contains("已暂停")
+        || t.contains("挂起")
+        || t.contains("暂缓")
+        || t.contains("重试中")
+        || t.contains("待重试")
+        || t.contains("受阻")
+        || t.contains("阻塞")
+        || low.contains("paused")
+        || low.contains("on hold")
+        || low.contains("retrying")
+        || low.contains("blocked")
+}
+
 /// Strip a leading task code (`P0D`, `P95C`, etc.) to inspect the human body text of a mission title.
 fn mission_body_text(title: &str) -> &str {
     let trimmed = title.trim();
@@ -898,6 +920,10 @@ impl LiveTelemetryState {
                 if cloned.started_at.is_empty() {
                     cloned.started_at = timestamp.to_owned();
                 }
+                // Never allow a task whose title explicitly says paused/retrying/blocked to display `✓` Done
+                if cloned.status == MissionStatus::Done && looks_paused_or_retrying_title(&cloned.title) {
+                    cloned.status = MissionStatus::Blocked;
+                }
                 let key = mission_dedupe_key(&cloned.title);
                 let prev_match = self
                     .missions
@@ -989,61 +1015,90 @@ impl LiveTelemetryState {
         if let Some(ref title) = upd.title {
             let clean = title.trim();
             if !clean.is_empty() {
-                let new_status = upd.status.unwrap_or(MissionStatus::InProgress);
+                let had_full_tasks = upd.tasks.is_some();
+                let mut new_status = upd.status.unwrap_or(MissionStatus::InProgress);
+                if new_status == MissionStatus::Done && looks_paused_or_retrying_title(clean) {
+                    new_status = MissionStatus::Blocked;
+                }
                 let cat = upd
                     .category
                     .clone()
                     .unwrap_or_else(|| "主控任务".to_owned());
                 let key = mission_dedupe_key(clean);
-                if let Some(idx) = self
-                    .missions
-                    .iter()
-                    .position(|m| mission_dedupe_key(&m.title) == key)
-                {
-                    if new_status == MissionStatus::InProgress {
-                        for (i, m) in self.missions.iter_mut().enumerate() {
-                            if i != idx && m.status == MissionStatus::InProgress {
-                                m.status = MissionStatus::Done;
-                                m.updated_at = Some(timestamp.to_owned());
+                let incoming_is_coded = key.starts_with("code:");
+                // When a full `tasks` snapshot was ALREADY provided in this same update and already has
+                // an explicit active/blocked entry (and the accompanying `title` is just an uncoded HUD
+                // status line), do not clobber or duplicate the structured task list.
+                let skip_uncoded_companion = had_full_tasks
+                    && !incoming_is_coded
+                    && self
+                        .missions
+                        .iter()
+                        .any(|m| m.status == MissionStatus::InProgress || m.status == MissionStatus::Blocked);
+                if !skip_uncoded_companion {
+                    if let Some(idx) = self
+                        .missions
+                        .iter()
+                        .position(|m| mission_dedupe_key(&m.title) == key)
+                    {
+                        if new_status == MissionStatus::InProgress && !had_full_tasks {
+                            for (i, m) in self.missions.iter_mut().enumerate() {
+                                if i != idx && m.status == MissionStatus::InProgress {
+                                    m.status = if looks_paused_or_retrying_title(&m.title) {
+                                        MissionStatus::Blocked
+                                    } else {
+                                        MissionStatus::Done
+                                    };
+                                    m.updated_at = Some(timestamp.to_owned());
+                                }
                             }
                         }
-                    }
-                    let m = &mut self.missions[idx];
-                    m.title = clean.to_owned();
-                    m.status = new_status;
-                    if upd.detail.is_some() {
-                        m.detail = upd.detail.clone();
-                    }
-                    if upd.progress_pct.is_some() {
-                        m.progress_pct = upd.progress_pct;
-                    }
-                    m.updated_at = Some(timestamp.to_owned());
-                } else {
-                    if new_status == MissionStatus::InProgress {
-                        for m in &mut self.missions {
-                            if m.status == MissionStatus::InProgress {
-                                m.status = MissionStatus::Done;
-                                m.updated_at = Some(timestamp.to_owned());
+                        let m = &mut self.missions[idx];
+                        m.title = clean.to_owned();
+                        m.status = new_status;
+                        if upd.detail.is_some() {
+                            m.detail = upd.detail.clone();
+                        }
+                        if upd.progress_pct.is_some() {
+                            m.progress_pct = upd.progress_pct;
+                        }
+                        m.updated_at = Some(timestamp.to_owned());
+                    } else {
+                        if new_status == MissionStatus::InProgress && !had_full_tasks {
+                            for m in &mut self.missions {
+                                if m.status == MissionStatus::InProgress {
+                                    // Never falsely mark a paused/retrying task OR a structured coded task
+                                    // (`D179`, `P103`) as `✓ Done` just because an uncoded HUD line arrived!
+                                    let prev_coded = mission_dedupe_key(&m.title).starts_with("code:");
+                                    m.status = if looks_paused_or_retrying_title(&m.title) {
+                                        MissionStatus::Blocked
+                                    } else if prev_coded && !incoming_is_coded {
+                                        MissionStatus::Pending
+                                    } else {
+                                        MissionStatus::Done
+                                    };
+                                    m.updated_at = Some(timestamp.to_owned());
+                                }
                             }
                         }
-                    }
-                    let id = format!("m-{}", self.missions.len() + 1);
-                    self.missions.insert(
-                        0,
-                        MissionItem {
-                            id,
-                            title: clean.to_owned(),
-                            category: cat,
-                            status: new_status,
-                            detail: upd.detail.clone(),
-                            progress_pct: upd.progress_pct,
-                            started_at: timestamp.to_owned(),
-                            updated_at: Some(timestamp.to_owned()),
-                            ops_count: 0,
-                        },
-                    );
-                    if self.missions.len() > 24 {
-                        self.missions.truncate(24);
+                        let id = format!("m-{}", self.missions.len() + 1);
+                        self.missions.insert(
+                            0,
+                            MissionItem {
+                                id,
+                                title: clean.to_owned(),
+                                category: cat,
+                                status: new_status,
+                                detail: upd.detail.clone(),
+                                progress_pct: upd.progress_pct,
+                                started_at: timestamp.to_owned(),
+                                updated_at: Some(timestamp.to_owned()),
+                                ops_count: 0,
+                            },
+                        );
+                        if self.missions.len() > 24 {
+                            self.missions.truncate(24);
+                        }
                     }
                 }
             }
@@ -1342,5 +1397,70 @@ mod tests {
         assert_eq!(st.missions[0].title, "P94 商城39台组装机升二级");
         assert_eq!(st.missions[1].title, "P95C 炼油厂一次性装料");
         assert_eq!(st.missions[2].title, "P0D 清理东北弹药线挡路树木");
+    }
+
+    #[test]
+    fn paused_or_retrying_coded_mission_never_duplicates_or_marks_done() {
+        let mut st = LiveTelemetryState::default();
+        let mk = |id: &str, title: &str, status: MissionStatus| MissionItem {
+            id: id.into(),
+            title: title.into(),
+            category: "主控任务".into(),
+            status,
+            detail: None,
+            progress_pct: None,
+            started_at: String::new(),
+            updated_at: None,
+            ops_count: 0,
+        };
+        // Full tasks list with D179 retrying + companion HUD text must NOT duplicate D179 or mark it Done!
+        st.apply_mission_update(
+            &MissionUpdate {
+                title: Some("D179 远端采集区冷启动（重试中）".into()),
+                status: Some(MissionStatus::InProgress),
+                tasks: Some(vec![
+                    mk("1", "D179 远端采集区冷启动（重试中）", MissionStatus::InProgress),
+                    mk("2", "P52G 仅用虚影扩建", MissionStatus::Done),
+                ]),
+                ..Default::default()
+            },
+            "07:13:00",
+        );
+        assert_eq!(st.missions.len(), 2);
+        assert_eq!(st.missions[0].status, MissionStatus::InProgress);
+
+        // Switching to an uncoded HUD note while D179 is retrying must move D179 to Blocked, NOT Done!
+        st.apply_mission_update(
+            &MissionUpdate {
+                title: Some("排查机器人守卫区域".into()),
+                status: Some(MissionStatus::InProgress),
+                ..Default::default()
+            },
+            "07:14:00",
+        );
+        let d179 = st
+            .missions
+            .iter()
+            .find(|m| m.title.contains("D179"))
+            .expect("D179 present");
+        assert_eq!(d179.status, MissionStatus::Blocked);
+
+        // Even if a noisy tasks sync tries to mark a paused D179 as Done, downgrade to Blocked!
+        st.apply_mission_update(
+            &MissionUpdate {
+                tasks: Some(vec![
+                    mk("1", "D179 远端采集区冷启动（已暂停）", MissionStatus::Done),
+                    mk("2", "P52G 仅用虚影扩建", MissionStatus::Done),
+                ]),
+                ..Default::default()
+            },
+            "07:15:00",
+        );
+        let d179_after = st
+            .missions
+            .iter()
+            .find(|m| m.title.contains("D179"))
+            .expect("D179 still present");
+        assert_eq!(d179_after.status, MissionStatus::Blocked);
     }
 }

@@ -697,7 +697,7 @@ impl FactorioService {
             "research_status" | "production_stats" | "power_networks" | "logistic_networks" | "trains"
         ) && !map.contains_key("area")
             && !map.contains_key("position")
-            && !map.contains_key("include_coverage");
+            && map.get("include_coverage").and_then(Value::as_bool) != Some(true);
 
         let is_short_inspect = name == "inspect_entity";
         let is_short_find_entities = name == "find_entities";
@@ -731,7 +731,7 @@ impl FactorioService {
             match name {
                 "recipe_info" | "search_prototypes" => Some(30),
                 _ if is_heavy_full_scan => Some(explicit_max_age_secs.unwrap_or(default_heavy_ttl)),
-                _ if is_bounded_belt_audit => Some(explicit_max_age_secs.unwrap_or(5)),
+                _ if is_bounded_belt_audit => Some(explicit_max_age_secs.unwrap_or(8)),
                 _ if is_short_inspect => Some(explicit_max_age_secs.unwrap_or(5)),
                 _ if is_short_find_entities => Some(explicit_max_age_secs.unwrap_or(4)),
                 _ if is_noop_blueprint_cacheable => Some(explicit_max_age_secs.unwrap_or(4)),
@@ -740,10 +740,10 @@ impl FactorioService {
                     Some(explicit_max_age_secs.unwrap_or(if is_tech_query { 20 } else { 15 }))
                 }
                 "trains" => Some(explicit_max_age_secs.unwrap_or(30)),
-                "count_entities"
-                | "production_stats"
+                "production_stats"
                 | "power_networks"
-                | "logistic_networks" => Some(explicit_max_age_secs.unwrap_or(5)),
+                | "logistic_networks" => Some(explicit_max_age_secs.unwrap_or(8)),
+                "count_entities" => Some(explicit_max_age_secs.unwrap_or(5)),
                 _ => explicit_max_age_secs,
             }
         };
@@ -775,9 +775,9 @@ impl FactorioService {
             return Ok(ToolOutput::Json(out_val));
         }
 
-        // Coalesce & pace concurrent unbounded full-map scans (and full summary scans) so multiple
+        // Coalesce & pace concurrent unbounded full-map scans (and full summary / bounded belt scans) so multiple
         // agents / GUI pollers never pile heavy Lua sweeps into the same 16.7ms Factorio game tick.
-        let mut heavy_guard = if is_heavy_full_scan || is_coalesced_summary {
+        let mut heavy_guard = if is_heavy_full_scan || is_coalesced_summary || is_bounded_belt_audit {
             let g = self.heavy_scan_gate.lock().await;
             if let (Some(ck), Some(ttl)) = (cache_key.as_ref(), cache_ttl_secs)
                 && ttl > 0
@@ -967,7 +967,11 @@ impl FactorioService {
                         .and_then(Value::as_object)
                         .map(|m| m.values().filter_map(Value::as_u64).sum())
                         .unwrap_or(0);
-                    ms >= 100 || machines_total >= 150 || belts_total >= 400 || entity_sum >= 500
+                    ms >= 100
+                        || machines_total >= 150
+                        || belts_total >= 400
+                        || entity_sum >= 500
+                        || (name == "audit_belt_network" && ms >= 40)
                 }
             } else if is_bounded_belt_audit {
                 if explicit_max_age_secs.is_some() {
@@ -976,9 +980,10 @@ impl FactorioService {
                     let belts_total = val
                         .get("belts_checked")
                         .or_else(|| val.get("belts_total"))
+                        .or_else(|| val.get("belts_scanned"))
                         .and_then(Value::as_u64)
                         .unwrap_or(0);
-                    ms >= 40 || belts_total >= 20
+                    ms >= 35 || belts_total >= 20
                 }
             } else if is_short_inspect {
                 if explicit_max_age_secs.is_some() {
@@ -1015,10 +1020,19 @@ impl FactorioService {
                         .get("total_roboports")
                         .and_then(Value::as_u64)
                         .unwrap_or(0);
+                    let item_cnt = val
+                        .get("item_count")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
                     let is_tech_lookup = name == "research_status"
                         && (val.get("technology").is_some() || val.get("technologies").is_some());
                     let is_trains_live = name == "trains" && ms >= 25;
-                    ms >= 55 || researched_cnt >= 15 || roboports_cnt >= 2 || (is_tech_lookup && ms >= 25) || is_trains_live
+                    ms >= 35
+                        || researched_cnt >= 15
+                        || roboports_cnt >= 2
+                        || item_cnt >= 10
+                        || (is_tech_lookup && ms >= 25)
+                        || is_trains_live
                 }
             } else {
                 true

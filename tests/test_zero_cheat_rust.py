@@ -9192,6 +9192,114 @@ async def test_v01012_degraded_research_alternatives_trains_hint_and_hud(tmp_pat
             await s.call("ai_spawn", agent_id="test_v01012", dismiss=True)
 
 
+@pytest.mark.anyio
+async def test_v01013_hazard_roboports_place_guard_and_hud_fixes(tmp_path: Path):
+    """Live Factorio 2.1.28 verification for v0.10.13:
+    1) ai_place(roboport) returns zero-cheat `roboport_hazard_warning` when charted enemy spawner is inside construction zone;
+    2) logistic_networks detects `hazard_roboports` and emits CRITICAL `ROBOPORT SUICIDE BRIDGE` action_nudge;
+    3) Lua ai_hud sanitizer intercepts `通知评论员` and normalizes `交流电排`/`停靠表`/`停放位`.
+    """
+    from mcp import Client
+
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        s = Session(client)
+        rcon_player_units: list[int] = []
+        rcon_enemy_units: list[int] = []
+        try:
+            setup = json.loads(
+                _raw_rcon_exec(
+                    '/silent-command local s=game.surfaces[1] local f=game.forces["player"] '
+                    'local base = s.find_non_colliding_position("rocket-silo", {310, -140}, 80, 1) '
+                    'assert(base, "no clear land for v01013 test") '
+                    'local bx, by = math.floor(base.x) + 0.5, math.floor(base.y) + 0.5 '
+                    'f.chart(s, {{bx-48, by-48}, {bx+48, by+48}}) '
+                    'for _, e in pairs(s.find_entities_filtered{area={{bx-26,by-26},{bx+26,by+26}}, type={"tree","simple-entity"}}) do if e.valid then e.destroy() end end '
+                    'local sp = s.create_entity{name="biter-spawner", position={bx+16, by}, force="enemy"} '
+                    'assert(sp and sp.valid, "failed to create test biter-spawner") '
+                    'rcon.print(helpers.table_to_json({bx=bx, by=by, sp_u=sp.unit_number}))'
+                )
+            )
+            bx, by = setup["bx"], setup["by"]
+            rcon_enemy_units.append(setup["sp_u"])
+
+            await s.call("ai_spawn", agent_id="test_v01013", name="巡检v01013", position={"x": bx - 4.0, "y": by})
+            _raw_rcon_exec(
+                '/silent-command local c = storage.__factorio_mcp_agents["test_v01013"].entity '
+                'c.get_main_inventory().insert{name="roboport", count=1}'
+            )
+
+            # 1) Placing a roboport whose construction zone overlaps the charted spawner emits roboport_hazard_warning
+            pl = await s.call(
+                "ai_place",
+                agent_id="test_v01013",
+                name="roboport",
+                x=bx,
+                y=by,
+                auto_walk=True,
+            )
+            assert pl.get("ok") is True and pl.get("placed_count") == 1, f"roboport ai_place failed: {pl}"
+            rp_ent = ((pl.get("placed") or [{}])[0]).get("entity") or {}
+            if rp_ent.get("unit_number"):
+                rcon_player_units.append(rp_ent["unit_number"])
+            hw = rp_ent.get("roboport_hazard_warning")
+            assert isinstance(hw, dict) and hw.get("nearby_spawners", 0) >= 1, (
+                f"expected roboport_hazard_warning on ai_place near spawner: {pl}"
+            )
+
+            # 2) logistic_networks detects hazard_roboports & CRITICAL ROBOPORT SUICIDE BRIDGE action_nudge
+            ln = await s.call("logistic_networks", fresh=True)
+            hz = ln.get("hazard_roboports") or []
+            matched = [h for h in hz if h.get("unit_number") == rp_ent.get("unit_number")]
+            assert matched and matched[0].get("nearby_spawners", 0) >= 1, (
+                f"expected roboport #{rp_ent.get('unit_number')} in hazard_roboports: {ln}"
+            )
+            assert "ROBOPORT SUICIDE BRIDGE" in (ln.get("action_nudge") or ""), (
+                f"expected ROBOPORT SUICIDE BRIDGE nudge: {ln.get('action_nudge')}"
+            )
+
+            # 3) Lua ai_hud sanitizer intercepts `通知评论员` and normalizes `交流电排`/`停靠表`/`停放位`
+            h1 = await s.call("ai_hud", agent_id="test_v01013", state="working", text="核对完后通知评论员继续排查")
+            assert (h1.get("hud") or {}).get("text") == "工厂自动化巡检", f"unexpected HUD text: {h1}"
+            h2 = await s.call("ai_hud", agent_id="test_v01013", state="working", text="排查三条交流电排与停靠表停放位")
+            h2t = (h2.get("hud") or {}).get("text") or ""
+            assert "高级电路产线" in h2t and "工位坐标表" in h2t and "落点位" in h2t, f"unexpected HUD terms: {h2}"
+
+            # 4) ai_walk_to targeting the center of a solid building on land snaps cleanly to a standable tile inside stop_distance
+            wk_bldg = await s.call(
+                "ai_walk_to",
+                agent_id="test_v01013",
+                x=bx,
+                y=by,
+                stop_distance=3.0,
+                avoid_enemy_detour=False,
+                abort_on_damage=False,
+                timeout_secs=12.0,
+            )
+            assert wk_bldg.get("arrived") is True, f"ai_walk_to should snap standable tile near building center: {wk_bldg}"
+        finally:
+            if rcon_player_units:
+                id_set = ",".join(f"[{u}]=true" for u in rcon_player_units)
+                _raw_rcon_exec(
+                    f'/silent-command local s=game.surfaces[1] local kill={{{id_set}}} '
+                    'for _, e in pairs(s.find_entities_filtered{force="player"}) do '
+                    'if e.valid and e.unit_number and kill[e.unit_number] then e.destroy() end end'
+                )
+            if rcon_enemy_units:
+                id_set = ",".join(f"[{u}]=true" for u in rcon_enemy_units)
+                _raw_rcon_exec(
+                    f'/silent-command local s=game.surfaces[1] local kill={{{id_set}}} '
+                    'for _, e in pairs(s.find_entities_filtered{force="enemy"}) do '
+                    'if e.valid and e.unit_number and kill[e.unit_number] then e.destroy() end end'
+                )
+                # Clear any biters spawned during the test near bx, by
+                _raw_rcon_exec(
+                    f'/silent-command local s=game.surfaces[1] '
+                    f'for _, e in pairs(s.find_entities_filtered{{area={{{{{setup["bx"]-40},{setup["by"]-40}}},{{{setup["bx"]+40},{setup["by"]+40}}}}}, force="enemy"}}) do '
+                    'if e.valid then e.destroy() end end'
+                )
+            await s.call("ai_spawn", agent_id="test_v01013", dismiss=True)
+
+
 
 
 

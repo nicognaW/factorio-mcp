@@ -96,8 +96,11 @@ pub struct ProgressWatchdog {
     depleted_drills: i64,
     foundation_deficit_since: Option<Instant>,
 
-    // Channel G: Empty roboport network (roboports deployed with 0 construction bots while ghosts pile up)
+    // Channel G: Empty roboport network, bot fleet wipeout & hazard roboport suicide-bridges
     last_known_ghosts: i64,
+    last_construction_bots: Option<i64>,
+    bot_wipeout_from: Option<i64>,
+    hazard_roboports: Vec<String>,
     empty_roboport_count: i64,
     empty_roboport_ghosts: i64,
     empty_roboport_unit: Option<i64>,
@@ -179,6 +182,9 @@ impl ProgressWatchdog {
             depleted_drills: 0,
             foundation_deficit_since: None,
             last_known_ghosts: 0,
+            last_construction_bots: None,
+            bot_wipeout_from: None,
+            hazard_roboports: Vec::new(),
             empty_roboport_count: 0,
             empty_roboport_ghosts: 0,
             empty_roboport_unit: None,
@@ -900,6 +906,33 @@ impl ProgressWatchdog {
             {
                 self.last_known_ghosts = pg;
             }
+            self.hazard_roboports = val
+                .get("hazard_roboports")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|h| {
+                            let x = h.pointer("/position/x").and_then(Value::as_f64)?;
+                            let y = h.pointer("/position/y").and_then(Value::as_f64)?;
+                            let u = h.get("unit_number").and_then(Value::as_i64);
+                            Some(if let Some(uid) = u {
+                                format!("({x:.0},{y:.0})#{uid}")
+                            } else {
+                                format!("({x:.0},{y:.0})")
+                            })
+                        })
+                        .take(3)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if cb == 0 && self.last_construction_bots.unwrap_or(0) >= 10 {
+                self.bot_wipeout_from = self.last_construction_bots;
+            } else if cb > 0 {
+                self.bot_wipeout_from = None;
+            }
+            if rp > 0 || cb > 0 {
+                self.last_construction_bots = Some(cb);
+            }
             if cb > 0 || rp == 0 {
                 self.empty_roboport_count = 0;
                 self.empty_roboport_ghosts = 0;
@@ -1056,6 +1089,36 @@ impl ProgressWatchdog {
                 self.base_attack_count = 0;
                 self.base_destroyed_count = 0;
                 self.base_attack_samples.clear();
+            }
+        } else if tool == "audit_pollution" {
+            let dst = val
+                .get("active_destroyed_alerts_count")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let tot = val
+                .get("active_attack_alerts_count")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let atk = (tot - dst).max(0);
+            if atk > 0 || dst > 0 {
+                self.base_attack_until = Some(now + Duration::from_secs(75));
+                self.base_attack_count = self.base_attack_count.max(atk);
+                self.base_destroyed_count = self.base_destroyed_count.max(dst);
+                if let Some(zones) = val.get("active_attack_zones").and_then(Value::as_array) {
+                    let mut samples = Vec::new();
+                    for z in zones.iter().take(3) {
+                        if let (Some(x), Some(y)) = (
+                            z.pointer("/position/x").and_then(Value::as_f64),
+                            z.pointer("/position/y").and_then(Value::as_f64),
+                        ) {
+                            let k = z.get("kind").and_then(Value::as_str).unwrap_or("attack");
+                            samples.push(format!("{k}@({x:.0},{y:.0})"));
+                        }
+                    }
+                    if !samples.is_empty() {
+                        self.base_attack_samples = samples;
+                    }
+                }
             }
         }
     }
@@ -1512,14 +1575,42 @@ impl ProgressWatchdog {
             }
         }
 
-        // Channel G: Empty roboport network (roboports powered/deployed but 0 construction bots while ghosts pile up)
+        // Channel G: Hazard roboport suicide-bridges, bot fleet wipeout, and empty roboport networks
+        if !self.hazard_roboports.is_empty() {
+            level = PressureLevel::Critical;
+            let hz_list = self.hazard_roboports.join(", ");
+            blockers.push(format!(
+                "HAZARD_ROBOPORT_BRIDGE: {} roboport(s) [{hz_list}] overlap enemy nests / active combat alerts — bots dispatched into this zone will be wiped out!",
+                self.hazard_roboports.len()
+            ));
+            if required_action.is_none() {
+                required_action = Some(format!(
+                    "Disconnect/mine hazard roboport(s) [{hz_list}] or clear nearby enemy nests FIRST — do NOT insert new construction-robots until the suicide bridge is broken!"
+                ));
+            }
+        } else if let Some(prev_bots) = self.bot_wipeout_from
+            && self.empty_roboport_count > 0
+        {
+            level = PressureLevel::Critical;
+            blockers.push(format!(
+                "BOT_FLEET_WIPEOUT: construction-robots dropped from {prev_bots} -> 0 across {} roboport(s) — check logistic_networks() `hazard_roboports` and disconnect any roboport bridging into biter fire BEFORE restocking bots!",
+                self.empty_roboport_count
+            ));
+            if required_action.is_none() {
+                required_action = Some(
+                    "Run logistic_networks() to inspect `hazard_roboports` & disconnect any roboport reaching enemy nests/combat zones, then restock construction-robots!"
+                        .into(),
+                );
+            }
+        }
+
         let eff_ghosts = self.empty_roboport_ghosts.max(self.last_known_ghosts);
         if let Some(since) = self.empty_roboport_since
             && self.empty_roboport_count > 0
             && eff_ghosts >= 10
         {
             let secs = now.saturating_duration_since(since).as_secs();
-            let severe_empty_grid = self.empty_roboport_count >= 8 && eff_ghosts >= 100;
+            let severe_empty_grid = self.empty_roboport_count >= 8 && eff_ghosts >= 20;
             let lv = if (severe_empty_grid && secs >= 120)
                 || (secs >= 240 && eff_ghosts >= 50)
                 || (secs >= 300 && eff_ghosts >= 30)
@@ -2381,5 +2472,78 @@ mod tests {
                 .contains("electric-energy-distribution-2"),
             "missing non-bottleneck tech switch suggestion: {p_alt}"
         );
+    }
+
+    #[test]
+    fn detects_hazard_roboport_bridge_bot_wipeout_and_audit_pollution_attacks() {
+        let t0 = Instant::now();
+        // 1) Hazard roboport bridge fires immediate CRITICAL before restocking bots
+        let mut wd = ProgressWatchdog::new_at(t0);
+        wd.observe(
+            "logistic_networks",
+            &json!({
+                "total_roboports": 33,
+                "total_construction_robots": 45,
+                "pending_ghosts": 34
+            }),
+            t0,
+        );
+        wd.observe(
+            "logistic_networks",
+            &json!({
+                "total_roboports": 33,
+                "total_construction_robots": 0,
+                "pending_ghosts": 34,
+                "hazard_roboports": [
+                    {"unit_number": 9001, "position": {"x": -120.0, "y": 40.0}, "nearby_spawners": 2, "attack_alerts": 4}
+                ]
+            }),
+            t0 + Duration::from_secs(10),
+        );
+        let p = wd
+            .maybe_pressure("ai_status", t0 + Duration::from_secs(12))
+            .expect("expected immediate CRITICAL for hazard roboport bridge");
+        assert_eq!(p["level"], "CRITICAL");
+        assert!(p["blockers"][0].as_str().unwrap().contains("HAZARD_ROBOPORT_BRIDGE"));
+        assert!(p["required_action"].as_str().unwrap().contains("(-120,40)#9001"));
+
+        // 2) Bot fleet wipeout without explicit hazard_roboports still fires immediate CRITICAL
+        let mut wd2 = ProgressWatchdog::new_at(t0);
+        wd2.observe(
+            "logistic_networks",
+            &json!({ "total_roboports": 33, "total_construction_robots": 45, "pending_ghosts": 20 }),
+            t0,
+        );
+        wd2.observe(
+            "logistic_networks",
+            &json!({ "total_roboports": 33, "total_construction_robots": 0, "pending_ghosts": 34 }),
+            t0 + Duration::from_secs(5),
+        );
+        let p2 = wd2
+            .maybe_pressure("find_entities", t0 + Duration::from_secs(6))
+            .expect("expected immediate CRITICAL for 45->0 bot wipeout");
+        assert_eq!(p2["level"], "CRITICAL");
+        assert!(p2["blockers"][0].as_str().unwrap().contains("BOT_FLEET_WIPEOUT"));
+
+        // 3) audit_pollution reporting active destroyed/attack alerts triggers Channel H2 BASE_UNDER_ATTACK
+        let mut wd3 = ProgressWatchdog::new_at(t0);
+        wd3.observe(
+            "audit_pollution",
+            &json!({
+                "spawners_in_cloud_count": 0,
+                "active_attack_alerts_count": 19,
+                "active_destroyed_alerts_count": 12,
+                "active_attack_zones": [
+                    {"kind": "entity_destroyed", "position": {"x": -95.0, "y": 22.0}, "count": 12}
+                ]
+            }),
+            t0,
+        );
+        let p3 = wd3
+            .maybe_pressure("ai_status", t0 + Duration::from_secs(3))
+            .expect("expected immediate CRITICAL BASE_UNDER_ATTACK from audit_pollution");
+        assert_eq!(p3["level"], "CRITICAL");
+        assert!(p3["blockers"][0].as_str().unwrap().contains("BASE_UNDER_ATTACK"));
+        assert!(p3["blockers"][0].as_str().unwrap().contains("(-95,22)"));
     }
 }

@@ -243,17 +243,123 @@ if include_coverage then
   end)
 end
 
--- Proactive zero-bot roboport diagnostic + trapped plain-chest ghost-item detector
--- (single-pass own-force scan; zero cheats, fog-of-war respected!)
+-- Proactive zero-bot roboport diagnostic + trapped plain-chest ghost-item detector +
+-- zero-cheat hazard-roboport (suicide-bridge into enemy nests/active attack zones) detector
+-- (single-pass own-force & charted-only scan; zero cheats, fog-of-war respected!)
 local pending_ghosts = nil
 local empty_roboport_warning = nil
 local ghost_items_trapped_in_plain_chests = nil
+local hazard_roboports = nil
 local action_nudge = nil
 if total_roboports > 0 then
   pcall(function()
     local surf = target_surf_obj or MCP.surface(args)
     local fair = args._fair_play == true
     pending_ghosts = surf.count_entities_filtered({ force = force, type = "entity-ghost" })
+
+    -- Zero-cheat hazard roboport check: detect roboports whose construction zone overlaps
+    -- charted enemy spawners/worms or own-force active entity_under_attack/entity_destroyed alerts
+    -- (prevents construction bots flying straight into enemy fire and getting wiped out).
+    local hazard_list = {}
+    pcall(function()
+      local attack_pts = {}
+      local pl = nil
+      for _, p in pairs(game.connected_players) do
+        if p.valid and p.force == force then pl = p break end
+      end
+      if not pl then
+        for _, p in pairs(game.players) do
+          if p.valid and p.force == force then pl = p break end
+        end
+      end
+      if pl then
+        local raw = pl.get_alerts({ surface = surf })
+        local by_type = raw and raw[surf.index]
+        if by_type then
+          for _, atype in ipairs({ defines.alert_type.entity_destroyed, defines.alert_type.entity_under_attack }) do
+            if atype then
+              for _, al in ipairs(by_type[atype] or {}) do
+                if al.position then
+                  attack_pts[#attack_pts + 1] = { x = al.position.x, y = al.position.y }
+                end
+              end
+            end
+          end
+        end
+      end
+
+      local enemy_pts = {}
+      local enemies = surf.find_entities_filtered({ type = { "unit-spawner", "turret" } })
+      for i = 1, #enemies do
+        local en = enemies[i]
+        if en.valid and en.force ~= force and (not fair or MCP.can_see(surf, force, en)) then
+          enemy_pts[#enemy_pts + 1] = {
+            x = en.position.x,
+            y = en.position.y,
+            is_spawner = (en.type == "unit-spawner"),
+          }
+        end
+      end
+
+      if #attack_pts > 0 or #enemy_pts > 0 then
+        local seen_rp = {}
+        local nets_on_surf = force.logistic_networks[surf.name] or {}
+        for _, net in pairs(nets_on_surf) do
+          for _, cell in pairs(net.cells or {}) do
+            local ow = cell and cell.valid and cell.owner
+            if ow and ow.valid and ow.unit_number and not seen_rp[ow.unit_number] then
+              seen_rp[ow.unit_number] = true
+              local rx, ry = ow.position.x, ow.position.y
+              local cr = cell.construction_radius or 25
+              local reach = cr + 8
+              local sp_cnt, wm_cnt, al_cnt = 0, 0, 0
+              local best_d2, best_pos = 1e18, nil
+              for i = 1, #enemy_pts do
+                local ep = enemy_pts[i]
+                if math.abs(ep.x - rx) <= reach and math.abs(ep.y - ry) <= reach then
+                  if ep.is_spawner then sp_cnt = sp_cnt + 1 else wm_cnt = wm_cnt + 1 end
+                  local dx, dy = ep.x - rx, ep.y - ry
+                  local d2 = dx * dx + dy * dy
+                  if d2 < best_d2 then best_d2 = d2; best_pos = ep end
+                end
+              end
+              for i = 1, #attack_pts do
+                local ap = attack_pts[i]
+                if math.abs(ap.x - rx) <= reach and math.abs(ap.y - ry) <= reach then
+                  al_cnt = al_cnt + 1
+                  local dx, dy = ap.x - rx, ap.y - ry
+                  local d2 = dx * dx + dy * dy
+                  if d2 < best_d2 then best_d2 = d2; best_pos = ap end
+                end
+              end
+              if sp_cnt > 0 or wm_cnt > 0 or al_cnt > 0 then
+                hazard_list[#hazard_list + 1] = {
+                  name = ow.name,
+                  unit_number = ow.unit_number,
+                  network_id = net.network_id,
+                  position = MCP.P(ow.position),
+                  construction_radius = cr,
+                  nearby_spawners = sp_cnt,
+                  nearby_worms = wm_cnt,
+                  attack_alerts = al_cnt,
+                  nearest_threat_pos = best_pos and MCP.P(best_pos) or nil,
+                  _score = al_cnt * 10 + sp_cnt * 3 + wm_cnt,
+                }
+              end
+            end
+          end
+        end
+        if #hazard_list > 0 then
+          table.sort(hazard_list, function(a, b) return a._score > b._score end)
+          local capped_hz = {}
+          for i = 1, math.min(#hazard_list, 6) do
+            hazard_list[i]._score = nil
+            capped_hz[i] = hazard_list[i]
+          end
+          hazard_roboports = MCP.arr(capped_hz)
+        end
+      end
+    end)
 
     -- Map unbuilt ghost item names that are currently MISSING (0) in logistic network storage
     local missing_ghost_items = {}
@@ -423,6 +529,25 @@ if total_roboports > 0 then
       end
     end
 
+    if hazard_roboports and type(hazard_roboports) == "table" and #hazard_roboports > 0 then
+      local h1 = hazard_roboports[1]
+      local hz_nudge = string.format(
+        "CRITICAL ROBOPORT SUICIDE BRIDGE: %d roboport(s) (worst #%s at (%.0f, %.0f), spawners=%d, worms=%d, attack_alerts=%d) have construction zones overlapping enemy nests/active attack zone — bots dispatched here risk total wipeout! Disconnect/mine hazard roboport(s) BEFORE inserting more construction-robots!",
+        #hazard_roboports,
+        tostring(h1.unit_number),
+        h1.position.x,
+        h1.position.y,
+        h1.nearby_spawners or 0,
+        h1.nearby_worms or 0,
+        h1.attack_alerts or 0
+      )
+      if action_nudge then
+        action_nudge = hz_nudge .. " | " .. action_nudge
+      else
+        action_nudge = hz_nudge
+      end
+    end
+
     if not action_nudge and trapped_list[1] then
       local t1 = trapped_list[1]
       action_nudge = string.format(
@@ -442,6 +567,7 @@ return {
   total_logistic_robots = total_logistic_robots,
   pending_ghosts = pending_ghosts,
   empty_roboport_warning = empty_roboport_warning,
+  hazard_roboports = hazard_roboports,
   ghost_items_trapped_in_plain_chests = ghost_items_trapped_in_plain_chests,
   action_nudge = action_nudge,
   truncated = #all_nets > #out or nil,

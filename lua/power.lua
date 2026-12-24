@@ -89,7 +89,10 @@ local function summarize_stats(st, net_obj, id, sample_pole, is_global)
     local lt = entry.last_tick
     local zero_supply
     if lt ~= nil then
-      zero_supply = ((lt.maximum_production_watts or 0) == 0 and (lt.accumulator_energy_j or 0) == 0)
+      local no_acc = ((lt.accumulator_energy_j or 0) == 0)
+      local no_max = ((lt.maximum_production_watts or 0) == 0)
+      local dead_gen = (ptot == 0 and (lt.consumption_satisfaction or 0) == 0)
+      zero_supply = no_acc and (no_max or dead_gen)
     else
       zero_supply = (ptot == 0)
     end

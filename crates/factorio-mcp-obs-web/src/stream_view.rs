@@ -1070,7 +1070,8 @@ fn localize_deficit_cn(def: &str) -> String {
     let Some((slug, rest)) = def.split_once(' ') else {
         return def.to_owned();
     };
-    let cn = match slug {
+    let lower = slug.to_ascii_lowercase();
+    let cn = match lower.as_str() {
         "iron-ore" => "铁矿",
         "copper-ore" => "铜矿",
         "coal" => "煤炭",
@@ -1998,7 +1999,8 @@ fn overlay_right_telemetry_wing(t: &LiveTelemetryState, glass: bool) -> El {
 }
 
 fn fmt_item_short_zh(name: &str) -> String {
-    match name {
+    let lower = name.trim().to_ascii_lowercase();
+    match lower.as_str() {
         "iron-plate" => "铁板".into(),
         "copper-plate" => "铜板".into(),
         "copper-cable" => "铜线".into(),
@@ -2494,41 +2496,67 @@ fn overlay_swimlane_pod(t: &LiveTelemetryState, glass: bool) -> El {
         .map(|m| format!("下步: {}", m.title))
         .unwrap_or_else(|| format!("MCP 可用率 {:.1}% · 协同 {} 次", t.success_rate_pct(), t.total_calls));
 
-    // Prioritize the worst negative deficits (across items & fluids) so bottom swimlane pills
-    // stay aligned with the top-bar worst deficit readout instead of only showing the first 2 rows.
-    let mut chip_rows: Vec<&factorio_mcp_telemetry::ProductionRow> = t
+    // Prioritize the worst negative deficits (across items, fluids, and top-bar deficits) so bottom
+    // swimlane pills stay aligned with the top-bar worst deficit readout and never show `0/m` over real surplus.
+    let mut chip_entries: Vec<(String, f64)> = t
         .top_production
         .iter()
         .chain(t.top_fluids.iter())
         .filter(|r| r.net_per_min < -0.5)
+        .map(|r| (r.name.clone(), r.net_per_min))
         .collect();
-    chip_rows.sort_by(|a, b| a.net_per_min.total_cmp(&b.net_per_min));
-    chip_rows.truncate(2);
-    if chip_rows.len() < 2 {
+    for def in &t.deficits {
+        if let Some((slug, rest)) = def.split_once(' ') {
+            let num_str = rest.trim().trim_end_matches("/m").trim();
+            if let Ok(val) = num_str.parse::<f64>()
+                && val < -0.5
+                && !chip_entries.iter().any(|(n, _)| n.eq_ignore_ascii_case(slug))
+            {
+                chip_entries.push((slug.to_owned(), val));
+            }
+        }
+    }
+    chip_entries.sort_by(|a, b| a.1.total_cmp(&b.1));
+    chip_entries.truncate(2);
+    if chip_entries.len() < 2 {
+        let mut surplus: Vec<&factorio_mcp_telemetry::ProductionRow> = t
+            .top_production
+            .iter()
+            .filter(|r| r.net_per_min > 0.5 && !chip_entries.iter().any(|(n, _)| n.eq_ignore_ascii_case(&r.name)))
+            .collect();
+        surplus.sort_by(|a, b| b.net_per_min.total_cmp(&a.net_per_min));
+        for r in surplus {
+            chip_entries.push((r.name.clone(), r.net_per_min));
+            if chip_entries.len() >= 2 {
+                break;
+            }
+        }
+    }
+    if chip_entries.len() < 2 {
         for r in &t.top_production {
-            if !chip_rows.iter().any(|c| c.name == r.name) {
-                chip_rows.push(r);
-                if chip_rows.len() >= 2 {
+            if !chip_entries.iter().any(|(n, _)| n.eq_ignore_ascii_case(&r.name)) {
+                chip_entries.push((r.name.clone(), r.net_per_min));
+                if chip_entries.len() >= 2 {
                     break;
                 }
             }
         }
     }
     let mut prod_chips = row().gap(5.0).center_y();
-    for item in chip_rows {
-        let short_n = fmt_item_short_zh(&item.name);
-        let sign = if item.net_per_min >= 0.0 { "+" } else { "" };
-        let (bg, bd, fg) = if item.net_per_min < -20.0 {
+    for (name, net_per_min) in chip_entries {
+        let short_n = fmt_item_short_zh(&name);
+        let sign = if net_per_min >= 0.0 { "+" } else { "" };
+        let (bg, bd, fg) = if net_per_min < -20.0 {
             (rgb("#2a1015"), rgb("#ef4444"), rgb("#fca5a5"))
-        } else if item.net_per_min < -0.5 {
+        } else if net_per_min < -0.5 {
             (rgb("#291a10"), rgb("#f59e0b"), rgb("#fcd34d"))
-        } else if item.net_per_min > 10.0 {
+        } else if net_per_min > 10.0 {
             (rgb("#0a241d"), rgb("#10b981"), rgb("#6ee7b7"))
         } else {
             (rgb("#141e30"), rgb("#3b5270"), rgb("#cbd5e1"))
         };
         prod_chips = prod_chips.child(pill(
-            &format!("{short_n} {sign}{:.0}/m", item.net_per_min),
+            &format!("{short_n} {sign}{:.0}/m", net_per_min),
             bg,
             bd,
             fg,

@@ -2086,8 +2086,10 @@ body.mode-hud .swim-pane, body.mode-card .swim-pane, body.mode-ticker .swim-pane
   };
   function locDef(d) {
     if (LANG === "en" || !d) return d;
-    const m = String(d).match(/^([a-z0-9-]+)(\s+.+)$/);
-    return (m && DEF_CN[m[1]]) ? (DEF_CN[m[1]] + m[2]) : d;
+    const m = String(d).match(/^([A-Za-z0-9_-]+)(\s+.+)$/);
+    if (!m) return d;
+    const key = m[1].toLowerCase();
+    return DEF_CN[key] ? (DEF_CN[key] + m[2]) : d;
   }
 
   function renderAnalytics(t) {
@@ -2316,63 +2318,108 @@ body.mode-hud .swim-pane, body.mode-card .swim-pane, body.mode-ticker .swim-pane
     }
   }
 
+  function missionDedupeKey(title) {
+    const trimmed = String(title || "").trim();
+    const first = trimmed.split(/\s+/)[0] || "";
+    const code = first.replace(/^[✓✗▶•·:\-：()\[\]]+|[✓✗▶•·:\-：()\[\]]+$/g, "");
+    if (/^[A-Z][A-Za-z0-9\-_]{1,11}$/.test(code) && /\d/.test(code)) {
+      return "code:" + code.toUpperCase();
+    }
+    return trimmed;
+  }
+
+  function looksPausedOrRetrying(title) {
+    const t = String(title || "").trim();
+    if (!t) return false;
+    const low = t.toLowerCase();
+    return /暂停|已暂停|挂起|暂缓|重试中|待重试|受阻|阻塞/.test(t) ||
+      low.includes("paused") || low.includes("on hold") || low.includes("retrying") || low.includes("blocked");
+  }
+
   function applyMissionUpdate(upd, ts) {
     if (!upd) return;
-    telemetry.missions = telemetry.missions || [];
-    if (Array.isArray(upd.tasks)) {
-      telemetry.missions = upd.tasks.slice(0, 24).map((item) => {
+    const prevList = telemetry.missions || [];
+    telemetry.missions = prevList;
+    const hadFullTasks = Array.isArray(upd.tasks);
+    if (hadFullTasks) {
+      const next = [];
+      for (const item of upd.tasks.slice(0, 24)) {
         const cloned = Object.assign({}, item);
         if (!cloned.started_at) cloned.started_at = ts || "";
-        if (!cloned.ops_count) {
-          const prev = telemetry.missions.find((m) => m.title === cloned.title);
-          if (prev) {
+        if (cloned.status === "done" && looksPausedOrRetrying(cloned.title)) {
+          cloned.status = "blocked";
+        }
+        const key = missionDedupeKey(cloned.title);
+        const prev = prevList.find((m) => missionDedupeKey(m.title) === key);
+        if (prev) {
+          if (!cloned.ops_count) {
             cloned.ops_count = prev.ops_count || 0;
             cloned.started_at = prev.started_at || cloned.started_at;
           }
+          if (key.startsWith("code:") && prev.status === "done" && cloned.status === "done") {
+            cloned.title = prev.title;
+          }
         }
-        return cloned;
-      });
+        const dupIdx = next.findIndex((m) => missionDedupeKey(m.title) === key);
+        if (dupIdx >= 0) {
+          next[dupIdx] = cloned;
+        } else {
+          next.push(cloned);
+        }
+      }
+      const rank = { in_progress: 0, pending: 1, blocked: 2, done: 3 };
+      next.sort((a, b) => (rank[a.status] ?? 9) - (rank[b.status] ?? 9));
+      telemetry.missions = next;
     }
     const clean = typeof upd.title === "string" ? upd.title.trim() : "";
     if (clean) {
-      const newStatus = upd.status || "in_progress";
+      let newStatus = upd.status || "in_progress";
+      if (newStatus === "done" && looksPausedOrRetrying(clean)) newStatus = "blocked";
       const cat = upd.category || "主控任务";
-      const idx = telemetry.missions.findIndex((m) => m.title === clean);
-      if (idx >= 0) {
-        if (newStatus === "in_progress") {
-          telemetry.missions.forEach((m, i) => {
-            if (i !== idx && m.status === "in_progress") {
-              m.status = "done";
-              m.updated_at = ts || m.updated_at;
-            }
+      const key = missionDedupeKey(clean);
+      const incomingCoded = key.startsWith("code:");
+      const skipUncodedCompanion = hadFullTasks && !incomingCoded &&
+        telemetry.missions.some((m) => m.status === "in_progress" || m.status === "blocked");
+      if (!skipUncodedCompanion) {
+        const idx = telemetry.missions.findIndex((m) => missionDedupeKey(m.title) === key);
+        if (idx >= 0) {
+          if (newStatus === "in_progress" && !hadFullTasks) {
+            telemetry.missions.forEach((m, i) => {
+              if (i !== idx && m.status === "in_progress") {
+                m.status = looksPausedOrRetrying(m.title) ? "blocked" : "done";
+                m.updated_at = ts || m.updated_at;
+              }
+            });
+          }
+          const m = telemetry.missions[idx];
+          m.title = clean;
+          m.status = newStatus;
+          if (upd.detail != null) m.detail = upd.detail;
+          if (upd.progress_pct != null) m.progress_pct = upd.progress_pct;
+          m.updated_at = ts || m.updated_at;
+        } else {
+          if (newStatus === "in_progress" && !hadFullTasks) {
+            telemetry.missions.forEach((m) => {
+              if (m.status === "in_progress") {
+                const prevCoded = missionDedupeKey(m.title).startsWith("code:");
+                m.status = looksPausedOrRetrying(m.title) ? "blocked" : (prevCoded && !incomingCoded ? "pending" : "done");
+                m.updated_at = ts || m.updated_at;
+              }
+            });
+          }
+          telemetry.missions.unshift({
+            id: "m-" + (telemetry.missions.length + 1),
+            title: clean,
+            category: cat,
+            status: newStatus,
+            detail: upd.detail != null ? upd.detail : null,
+            progress_pct: upd.progress_pct != null ? upd.progress_pct : null,
+            started_at: ts || "",
+            updated_at: ts || "",
+            ops_count: 0,
           });
+          if (telemetry.missions.length > 24) telemetry.missions.length = 24;
         }
-        const m = telemetry.missions[idx];
-        m.status = newStatus;
-        if (upd.detail != null) m.detail = upd.detail;
-        if (upd.progress_pct != null) m.progress_pct = upd.progress_pct;
-        m.updated_at = ts || m.updated_at;
-      } else {
-        if (newStatus === "in_progress") {
-          telemetry.missions.forEach((m) => {
-            if (m.status === "in_progress") {
-              m.status = "done";
-              m.updated_at = ts || m.updated_at;
-            }
-          });
-        }
-        telemetry.missions.unshift({
-          id: "m-" + (telemetry.missions.length + 1),
-          title: clean,
-          category: cat,
-          status: newStatus,
-          detail: upd.detail != null ? upd.detail : null,
-          progress_pct: upd.progress_pct != null ? upd.progress_pct : null,
-          started_at: ts || "",
-          updated_at: ts || "",
-          ops_count: 0,
-        });
-        if (telemetry.missions.length > 24) telemetry.missions.length = 24;
       }
     } else if (upd.status) {
       const active = telemetry.missions.find((m) => m.status === "in_progress");

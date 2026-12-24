@@ -731,7 +731,9 @@ fn parse_mission_status(s: &str) -> MissionStatus {
     match s.trim().to_ascii_lowercase().as_str() {
         "done" | "completed" | "finished" => MissionStatus::Done,
         "pending" | "queued" | "todo" => MissionStatus::Pending,
-        "blocked" | "failed" | "error" => MissionStatus::Blocked,
+        "blocked" | "failed" | "error" | "paused" | "pause" | "hold" | "on_hold" | "suspended" | "deferred" => {
+            MissionStatus::Blocked
+        }
         _ => MissionStatus::InProgress,
     }
 }
@@ -767,6 +769,13 @@ fn parse_mission_tasks(arr: Option<&Vec<Value>>) -> Option<Vec<MissionItem>> {
         if clean_title.is_empty() {
             continue;
         }
+        let status = if status == MissionStatus::Done
+            && factorio_mcp_telemetry::looks_paused_or_retrying_title(&clean_title)
+        {
+            MissionStatus::Blocked
+        } else {
+            status
+        };
         let next_item = MissionItem {
             id: format!("t-{}", idx + 1),
             title: clean_title,
@@ -1190,14 +1199,9 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
             } else {
                 format!("{name} @ ({x:.0}, {y:.0}) · HP {hp:.0}/{max_hp:.0}")
             };
-            let mission_update = (!hud_text.is_empty()).then(|| MissionUpdate {
-                title: Some(hud_text.clone()),
-                category: Some("主控任务".into()),
-                status: Some(MissionStatus::InProgress),
-                detail: None,
-                progress_pct: None,
-                tasks: None,
-            });
+            // Do NOT fabricate a `mission_update` from `ai_status` polling: `agent_task` already updates
+            // the AI Engineer card, whereas injecting an uncoded `mission_update` on every status poll
+            // falsely flips structured `ai_hud` tasks (e.g. `D179`) to `✓ Done` or duplicates them.
             let patch = LiveTelemetryPatch {
                 surface: Some(surf.clone()),
                 agent_name: Some(name.clone()),
@@ -1211,7 +1215,6 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
                 inv_total,
                 top_backpack: Some(top_items.clone()),
                 alert_banner: alert.clone(),
-                mission_update,
                 ..Default::default()
             };
             (
@@ -1296,7 +1299,11 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
             let pw_cons_mw = v.pointer("/economy/power/cons_kw").and_then(Value::as_f64).map(|kw| kw / 1000.0);
             let pw_max_mw = v.pointer("/economy/power/max_production_kw").and_then(Value::as_f64).map(|kw| kw / 1000.0);
             let pw_load = v.pointer("/economy/power/max_generator_load_pct").and_then(Value::as_f64);
-            let pw_sat = v.pointer("/economy/power/min_satisfaction").and_then(Value::as_f64).map(|s| s * 100.0)
+            let pw_sat = v
+                .pointer("/economy/power/primary_network_satisfaction")
+                .or_else(|| v.pointer("/economy/power/min_satisfaction"))
+                .and_then(Value::as_f64)
+                .map(|s| s * 100.0)
                 .or_else(|| v.pointer("/economy/power/satisfaction").and_then(Value::as_f64).map(|s| s * 100.0));
 
             metrics.push(("运行中".into(), format!("{working}/{total}")));
@@ -1960,18 +1967,36 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
                         })
                         .unwrap_or(0)
                 });
+            let hz_cnt = v
+                .get("hazard_roboports")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
             metrics.push(("网络数".into(), format!("{nets}")));
             metrics.push(("机器人".into(), format!("建 {cbots} / 物 {lbots}")));
+            if hz_cnt > 0 {
+                metrics.push(("危险指令塔".into(), format!("{hz_cnt} 座")));
+            }
             metrics.push(("耗时".into(), format!("{duration_ms} ms")));
-            (
-                format!("物流网络巡检完成：{nets} 张网络，建造机 {cbots} / 物流机 {lbots}（{duration_ms} ms）"),
-                None,
-                None,
-                None,
-                None,
-                metrics,
-                None,
-            )
+            let (narration, patch) = if hz_cnt > 0 {
+                let first_pos = v
+                    .pointer("/hazard_roboports/0/position")
+                    .and_then(|p| Some(format!("({:.0},{:.0})", p.get("x")?.as_f64()?, p.get("y")?.as_f64()?)))
+                    .unwrap_or_default();
+                let banner = format!("⚠️ {hz_cnt} 座指令塔覆盖虫巢/战损区{first_pos}，需断开防机器人团灭");
+                (
+                    format!("物流网络预警：{nets} 张网络，建造机 {cbots} / 物流机 {lbots}，{hz_cnt} 座指令塔覆盖敌区{first_pos}（{duration_ms} ms）"),
+                    Some(LiveTelemetryPatch {
+                        alert_banner: Some(banner),
+                        ..Default::default()
+                    }),
+                )
+            } else {
+                (
+                    format!("物流网络巡检完成：{nets} 张网络，建造机 {cbots} / 物流机 {lbots}（{duration_ms} ms）"),
+                    None,
+                )
+            };
+            (narration, None, None, None, None, metrics, patch)
         }
         "ai_order_upgrade" => {
             let n = v.get("ordered_count").or_else(|| v.get("marked_count")).and_then(Value::as_u64).unwrap_or(0);
@@ -2031,27 +2056,92 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
             )
         }
         "audit_pollution" => {
-            let nests = v
-                .pointer("/threatened_spawners/total")
-                .or_else(|| v.get("threatened_spawners_count"))
+            let in_cloud = v
+                .get("spawners_in_cloud_count")
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
-            let evo = v
-                .pointer("/evolution/factor")
-                .or_else(|| v.get("evolution_factor"))
+            let near_cloud = v
+                .get("spawners_near_cloud_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let nests = v
+                .get("threatened_spawners")
+                .and_then(Value::as_array)
+                .map(|a| a.len() as u64)
+                .or_else(|| v.pointer("/threatened_spawners/total").and_then(Value::as_u64))
+                .or_else(|| v.get("threatened_spawners_count").and_then(Value::as_u64))
+                .unwrap_or(in_cloud + near_cloud);
+            let active_destroyed = v
+                .get("active_destroyed_alerts_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let active_total = v
+                .get("active_attack_alerts_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let active_attack = active_total.saturating_sub(active_destroyed);
+            let uncharted_abs = v
+                .get("uncharted_spawners_absorbing_pollution")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let sp_abs_rate = v
+                .pointer("/statistics/spawner_absorption_per_min")
                 .and_then(Value::as_f64)
-                .map(|f| format!("{:.1}%", f * 100.0));
+                .unwrap_or(0.0);
+            let evo = v
+                .pointer("/evolution/percent")
+                .and_then(Value::as_f64)
+                .map(|p| format!("{p:.1}%"))
+                .or_else(|| {
+                    v.pointer("/evolution/total")
+                        .or_else(|| v.pointer("/evolution/factor"))
+                        .or_else(|| v.get("evolution_factor"))
+                        .and_then(Value::as_f64)
+                        .map(|f| format!("{:.1}%", f * 100.0))
+                });
+            if active_total > 0 {
+                metrics.push(("实战告警".into(), format!("毁 {active_destroyed} / 袭 {active_attack}")));
+            }
             metrics.push(("受威胁虫巢".into(), format!("{nests} 处")));
             if let Some(ref e) = evo {
                 metrics.push(("进化度".into(), e.clone()));
             }
             metrics.push(("耗时".into(), format!("{duration_ms} ms")));
-            let narration = if nests > 0 {
-                format!("污染预警巡检：发现 {nests} 处虫巢处于污染区威胁范围（{duration_ms} ms）")
+            let (narration, patch) = if active_total > 0 {
+                let loc = v
+                    .pointer("/active_attack_zones/0/position")
+                    .and_then(|p| Some(format!("({:.0},{:.0})", p.get("x")?.as_f64()?, p.get("y")?.as_f64()?)))
+                    .unwrap_or_default();
+                let banner = format!("防线告警：发现 {active_destroyed} 处被毁 / {active_attack} 处受袭{loc}");
+                (
+                    format!("污染防线告警：{active_destroyed} 处建筑被毁、{active_attack} 处正遭虫袭{loc}（已探明受激虫巢 {in_cloud} 处，{duration_ms} ms）"),
+                    Some(LiveTelemetryPatch {
+                        alert_banner: Some(banner),
+                        ..Default::default()
+                    }),
+                )
+            } else if in_cloud > 0 {
+                (
+                    format!("污染预警巡检：发现 {in_cloud} 处虫巢已进入污染云（共 {nests} 处受威胁，{duration_ms} ms）"),
+                    None,
+                )
+            } else if uncharted_abs {
+                (
+                    format!("污染预警巡检：未探索区虫巢正吸收污染（{sp_abs_rate:.1}/m），建议外推雷达侦察（{duration_ms} ms）"),
+                    None,
+                )
+            } else if nests > 0 {
+                (
+                    format!("污染预警巡检：发现 {nests} 处虫巢逼近污染区边缘（{duration_ms} ms）"),
+                    None,
+                )
             } else {
-                format!("污染预警巡检完成：已探索污染区暂无受激虫巢（{duration_ms} ms）")
+                (
+                    format!("污染预警巡检完成：已探索污染区暂无受激虫巢（{duration_ms} ms）"),
+                    None,
+                )
             };
-            (narration, None, None, None, None, metrics, None)
+            (narration, None, None, None, None, metrics, patch)
         }
         "trains" => {
             let tr_cnt = v
@@ -2871,7 +2961,8 @@ pub fn localize_entity_name(slug: &str) -> String {
     if trimmed.is_empty() || trimmed.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)) {
         return trimmed.to_owned();
     }
-    match trimmed {
+    let lower = trimmed.to_ascii_lowercase();
+    match lower.as_str() {
         "iron-ore" => "铁矿",
         "copper-ore" => "铜矿",
         "coal" => "煤炭",
@@ -3102,6 +3193,11 @@ pub fn sanitize_obs_hud_text(raw: &str) -> String {
         .replace("为北东", "为东北")
         .replace("处理器前端", "处理器上游")
         .replace("取料插件", "取料机械臂")
+        .replace("交流电供电", "高级电路供料")
+        .replace("交流电排", "高级电路产线")
+        .replace("交流电条", "高级电路产线")
+        .replace("停靠表", "工位坐标表")
+        .replace("停放位", "落点位")
         .replace("进钢插件", "进钢机械臂")
         .replace("进铁插件", "进铁机械臂")
         .replace("进铜插件", "进铜机械臂")
@@ -3252,6 +3348,8 @@ pub fn sanitize_obs_hud_text(raw: &str) -> String {
         || s.contains("回报修复")
         || s.contains("汇报进展")
         || s.contains("审阅方")
+        || s.contains("通知评论员")
+        || s.contains("评论员")
         || s.contains("记录位置")
         || s.contains("误报失败")
         || s.contains("副本用错")
@@ -4033,6 +4131,10 @@ mod tests {
         assert!(!empty_insp_narr.contains("目标设备"), "must not leak placeholder: {empty_insp_narr}");
         assert!(!ev_pw.narration.contains("正在优先恢复"), "read-only power_networks must not claim active recovery: {}", ev_pw.narration);
         assert_eq!(localize_entity_name("light"), "轻油");
+        assert_eq!(localize_entity_name("Light"), "轻油");
+        assert_eq!(localize_entity_name("PETRO"), "石油气");
+        assert_eq!(localize_entity_name("Crude"), "原油");
+        assert_eq!(localize_entity_name("Water"), "水");
         assert_eq!(sanitize_obs_hud_text("给建筑师库存箱加装栏杆，为北东处理器前端补取料插件"), "给商城物资箱设置箱格上限，为东北处理器上游补取料机械臂");
         assert_eq!(sanitize_obs_hud_text("拆掉进钢插件断供，改拆插件断供"), "拆掉进钢机械臂断供，改拆机械臂断供");
         let cfg_pos_out = ToolOutput::Json(serde_json::json!({
@@ -4047,5 +4149,33 @@ mod tests {
             ev_cfg_pos.narration
         );
         assert!(ev_cfg_pos.narration.contains("41 ms"), "ai_configure must include duration: {}", ev_cfg_pos.narration);
+        assert_eq!(sanitize_obs_hud_text("核对完后通知评论员继续排查"), "工厂自动化巡检");
+        assert_eq!(sanitize_obs_hud_text("排查三条交流电排与停靠表停放位"), "排查三条高级电路产线与工位坐标表落点位");
+
+        // Verify audit_pollution reads real Lua fields (spawners_in_cloud_count, active_destroyed_alerts_count, evolution.percent)
+        let ap_out = ToolOutput::Json(serde_json::json!({
+            "spawners_in_cloud_count": 0,
+            "spawners_near_cloud_count": 1,
+            "threatened_spawners": [{"name": "biter-spawner"}],
+            "evolution": {"total": 0.425, "percent": 42.5},
+            "active_attack_alerts_count": 19,
+            "active_destroyed_alerts_count": 12,
+            "active_attack_zones": [{"kind": "entity_destroyed", "position": {"x": -95.0, "y": 22.0}, "count": 12}]
+        }));
+        let ev_ap = build_finish_event("mcp", "audit_pollution", &Map::new(), 68, &Ok(ap_out));
+        assert!(ev_ap.narration.contains("12 处建筑被毁"), "narration={}", ev_ap.narration);
+        assert!(ev_ap.narration.contains("(-95,22)"), "narration={}", ev_ap.narration);
+        assert!(ev_ap.telemetry.as_ref().and_then(|t| t.alert_banner.as_ref()).is_some());
+
+        // Verify logistic_networks surfaces hazard_roboports warning banner
+        let ln_hz_out = ToolOutput::Json(serde_json::json!({
+            "networks": [{"network_id": 1, "robots": {"total": 0, "construction_total": 0}}],
+            "total_construction_robots": 0,
+            "total_logistic_robots": 0,
+            "hazard_roboports": [{"unit_number": 9001, "position": {"x": -120.0, "y": 40.0}}]
+        }));
+        let ev_hz = build_finish_event("mcp", "logistic_networks", &Map::new(), 112, &Ok(ln_hz_out));
+        assert!(ev_hz.narration.contains("1 座指令塔覆盖敌区"), "narration={}", ev_hz.narration);
+        assert!(ev_hz.telemetry.as_ref().and_then(|t| t.alert_banner.as_ref()).is_some());
     }
 }

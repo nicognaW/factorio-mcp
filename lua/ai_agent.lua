@@ -279,6 +279,8 @@ local function sanitize_hud_text(raw)
   -- Fix common Chinese mall typo ("商场" -> "商城"), ghost/lane/science-pack terminology, and inserter mistranslations
   s = s:gsub("建筑师库存箱", "商城物资箱"):gsub("首页区域", "主基地区域"):gsub("加装栏杆", "设置箱格上限"):gsub("加限量栏", "设置箱格上限")
   s = s:gsub("为北东", "为东北"):gsub("处理器前端", "处理器上游"):gsub("取料插件", "取料机械臂")
+  s = s:gsub("交流电供电", "高级电路供料"):gsub("交流电排", "高级电路产线"):gsub("交流电条", "高级电路产线")
+  s = s:gsub("停靠表", "工位坐标表"):gsub("停放位", "落点位")
   s = s:gsub("进钢插件", "进钢机械臂"):gsub("进铁插件", "进铁机械臂"):gsub("进铜插件", "进铜机械臂"):gsub("进煤插件", "进煤机械臂"):gsub("进料插件", "进料机械臂")
   s = s:gsub("改拆插件", "改拆机械臂"):gsub("拆插件", "拆机械臂"):gsub("拆掉插件", "拆掉机械臂")
   s = s:gsub("商场", "商城"):gsub("家区", "主基地"):gsub("幽灵", "虚影"):gsub("鬼影", "虚影"):gsub("化工包", "化学科技包"):gsub("批准的冲洗", "传送带清杂")
@@ -408,7 +410,7 @@ local function sanitize_hud_text(raw)
       or s:find("回复评审") or s:find("跑测试确认")
       or s:find("代码里的") or s:find("v0%.10%.") or s:find("v0%.11%.") or s:find("0%.10%.") or s:find("0%.11%.") or s:find("MCP") or s:find("修复解构")
       or s:find("热更新") or s:find("更新到新版") or s:find("回报修复") or s:find("汇报进展")
-      or s:find("审阅方") or s:find("记录位置") or s:find("误报失败") or s:find("副本用错") or s:find("卡住守护")
+      or s:find("审阅方") or s:find("通知评论员") or s:find("评论员") or s:find("记录位置") or s:find("误报失败") or s:find("副本用错") or s:find("卡住守护")
       or s:find("热重启") or s:find("写进代码")
       or s:find("运行器") or s:find("走位代码") or s:find("守卫逻辑")
       or s:find("规划方") or s:find("规划员") or s:find("交给规划")
@@ -2431,6 +2433,18 @@ if action == "path_request" then
       -- Snap C++ pathfinder goal to the nearest walkable shore tile inside `rad` so shoreline builds (e.g. offshore-pump) route cleanly!
       req_goal = { in_rad.x, in_rad.y }
     end
+  else
+    -- On land: if destination (tx, ty) sits directly inside a solid building/chest/pole/pipe footprint,
+    -- snap C++ pathfinder goal to the nearest standable tile inside `rad` so native request_path succeeds cleanly!
+    pcall(function()
+      local exact = c.surface.find_non_colliding_position("character", { tx, ty }, 0.1, 0.1)
+      if not exact then
+        local near = c.surface.find_non_colliding_position("character", { tx, ty }, math.max(rad, 1.5), 0.5)
+        if near then
+          req_goal = { near.x, near.y }
+        end
+      end
+    end)
   end
 
   if avoid_belts then
@@ -5037,6 +5051,67 @@ if action == "place" then
         else
           ent_out.power_warning = "no_electric_pole_coverage"
         end
+      end
+      -- Zero-cheat roboport suicide-bridge guard: warn immediately if a newly placed roboport's
+      -- construction zone overlaps charted enemy spawners/worms or active attack/destruction alerts.
+      if created.type == "roboport" then
+        pcall(function()
+          local cr = 25
+          if created.logistic_cell and created.logistic_cell.valid and created.logistic_cell.construction_radius then
+            cr = created.logistic_cell.construction_radius
+          end
+          local reach = cr + 8
+          local rx, ry = created.position.x, created.position.y
+          local box = { { rx - reach, ry - reach }, { rx + reach, ry + reach } }
+          local fair = args._fair_play == true
+          local enemies = surface.find_entities_filtered({ area = box, type = { "unit-spawner", "turret" } })
+          local sp_cnt, wm_cnt = 0, 0
+          local first_threat = nil
+          for _, en in ipairs(enemies) do
+            if en.valid and en.force ~= force and (not fair or MCP.can_see(surface, force, en)) then
+              if en.type == "unit-spawner" then sp_cnt = sp_cnt + 1 else wm_cnt = wm_cnt + 1 end
+              if not first_threat then first_threat = MCP.P(en.position) end
+            end
+          end
+          local al_cnt = 0
+          local pl = nil
+          for _, p in pairs(game.connected_players) do
+            if p.valid and p.force == force then pl = p break end
+          end
+          if not pl then
+            for _, p in pairs(game.players) do
+              if p.valid and p.force == force then pl = p break end
+            end
+          end
+          if pl then
+            local raw = pl.get_alerts({ surface = surface })
+            local by_type = raw and raw[surface.index]
+            if by_type then
+              for _, atype in ipairs({ defines.alert_type.entity_destroyed, defines.alert_type.entity_under_attack }) do
+                if atype then
+                  for _, al in ipairs(by_type[atype] or {}) do
+                    if al.position and math.abs(al.position.x - rx) <= reach and math.abs(al.position.y - ry) <= reach then
+                      al_cnt = al_cnt + 1
+                      if not first_threat then first_threat = MCP.P(al.position) end
+                    end
+                  end
+                end
+              end
+            end
+          end
+          if sp_cnt > 0 or wm_cnt > 0 or al_cnt > 0 then
+            ent_out.roboport_hazard_warning = {
+              nearby_spawners = sp_cnt,
+              nearby_worms = wm_cnt,
+              attack_alerts = al_cnt,
+              nearest_threat_pos = first_threat,
+              hint = string.format(
+                "ROBOPORT HAZARD: construction zone (±%.0f) overlaps %d enemy spawner(s), %d worm(s), %d active attack alert(s) — construction bots dispatched into this zone risk wipeout! Clear nests or disconnect this roboport before expanding coverage here.",
+                cr, sp_cnt, wm_cnt, al_cnt
+              ),
+            }
+          end
+        end)
       end
     end
   end)
