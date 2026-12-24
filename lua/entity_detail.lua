@@ -128,11 +128,11 @@ local function serialize_entity(e, spec)
   end)
   try("splitter", function()
     if e.type == "splitter" then
-      local sf = e.splitter_filter
+      local sf = MCP.serialize_item_filter(e.splitter_filter)
       return {
         input_priority = e.splitter_input_priority,
         output_priority = e.splitter_output_priority,
-        filter = sf and { name = sf.name, quality = sf.quality } or nil,
+        filter = sf,
       }
     end
   end)
@@ -151,7 +151,18 @@ local function serialize_entity(e, spec)
     end
   end)
   try("loader_type", function() if e.type == "loader" or e.type == "loader-1x1" then return e.loader_type end end)
-  try("filters", function() if e.filter_slot_count and e.filter_slot_count > 0 then local f = {} for i = 1, e.filter_slot_count do local x = e.get_filter(i) if x then f[#f + 1] = MCP.S(x) end end if #f > 0 then return f end end end)
+  try("filters", function()
+    if e.filter_slot_count and e.filter_slot_count > 0 then
+      local f = {}
+      for i = 1, e.filter_slot_count do
+        local x = e.get_filter(i)
+        if x then
+          f[#f + 1] = MCP.serialize_item_filter(x, i) or MCP.S(x)
+        end
+      end
+      if #f > 0 then return MCP.arr(f) end
+    end
+  end)
   try("fuel", function()
     if e.burner then
       local cb = e.burner.currently_burning
@@ -293,8 +304,10 @@ local function serialize_entity(e, spec)
       if inv and inv.valid and inv.supports_filters() then
         local out = {}
         for i = 1, #inv do
-          local f = inv.get_filter(i)
-          if f and f.name then out[#out + 1] = { slot = i, name = f.name, quality = f.quality } end
+          local f = MCP.serialize_item_filter(inv.get_filter(i))
+          if f and f.name then
+            out[#out + 1] = { slot = i, name = f.name, quality = f.quality, comparator = f.comparator }
+          end
         end
         if #out > 0 then return MCP.arr(out) end
       end

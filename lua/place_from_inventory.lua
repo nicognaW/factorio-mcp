@@ -388,9 +388,17 @@ pcall(function()
   end
 end)
 
+pcall(function()
+  local mb_warn = MCP.check_belt_contamination_risk(surface, force, created)
+  if mb_warn then
+    ent_out.mixed_belt_warning = mb_warn
+  end
+end)
+
 return {
   ok = true,
   entity = ent_out,
+  mixed_belt_warning = ent_out.mixed_belt_warning,
   inherited_from_ghost = inherited_from_ghost or nil,
   consumed = {
     item = chosen_item,

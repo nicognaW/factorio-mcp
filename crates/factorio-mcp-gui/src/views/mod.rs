@@ -22,6 +22,19 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let dark = s.is_dark(cx.system_dark());
     let k = theme::kit(dark);
 
+    // Pure transparent OBS overlay mode: zero opaque shell/toolbar/sidebar, alpha=0 canvas!
+    if s.transparent_overlay && s.page == NavPage::Stream {
+        return rune_kit::root(
+            col()
+                .key("root")
+                .w_full()
+                .h_full()
+                .fill(Color::TRANSPARENT)
+                .child(stream_view::view(s, k)),
+            Vec::new(),
+        );
+    }
+
     let sidebar_el = build_sidebar(s, k, dark);
     let main_el = build_main_pane(s, k);
     let toolbar = build_toolbar(s, k, dark);
@@ -281,9 +294,20 @@ fn build_toolbar(s: &AppState, k: &Kit, _dark: bool) -> Toolbar {
 }
 
 fn build_main_pane(s: &AppState, k: &Kit) -> El {
+    if s.page == NavPage::Stream {
+        return col()
+            .key("main-stream")
+            .w_full()
+            .h_full()
+            .min_h(0.0)
+            .fill(k.c.bg_base)
+            .px(8.0)
+            .py(6.0)
+            .child(stream_view::view(s, k));
+    }
     let content = match s.page {
         NavPage::Onboarding => onboarding::view(s, k),
-        NavPage::Stream => stream_view::view(s, k),
+        NavPage::Stream => unreachable!(),
         NavPage::Config => config_view::view(s, k),
         NavPage::Debugger => debugger::view(s, k),
         NavPage::Blueprint => blueprint_view::view(s, k),
@@ -300,9 +324,9 @@ fn build_main_pane(s: &AppState, k: &Kit) -> El {
             col()
                 .key("main-inner")
                 .w_full()
-                .px(24.0)
-                .py(20.0)
-                .gap(16.0)
+                .px(20.0)
+                .py(16.0)
+                .gap(12.0)
                 .child(content),
         )
 }

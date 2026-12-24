@@ -90,7 +90,7 @@ async def test_zero_cheat_tool_surface_and_guards(tmp_path):
         tool_list = (await client.list_tools()).tools
         assert tool_list[0].name == "code_mode", f"expected code_mode first, got {tool_list[0].name}"
         tools = {t.name for t in tool_list}
-        assert len(tools) == 97, f"expected 97 fair-play tools, got {len(tools)}: {sorted(tools)}"
+        assert len(tools) == 100, f"expected 100 fair-play tools, got {len(tools)}: {sorted(tools)}"
         assert "verify_entities" in tools
         assert {
             "factory_snapshot",
@@ -603,7 +603,7 @@ async def test_read_only_mode_drops_helmod_writes(tmp_path):
 
     async with Client(_params(tmp_path, read_only=True)) as client:
         tools = {t.name for t in (await client.list_tools()).tools}
-        assert len(tools) == 61
+        assert len(tools) == 62
         assert "trace_item_flow" in tools
         assert "plan_belt_route" in tools
         assert "plan_pipe_route" in tools
@@ -648,7 +648,7 @@ async def test_strict_code_mode_enforces_script_batching(tmp_path):
         tool_list = (await client.list_tools()).tools
         assert tool_list[0].name == "code_mode"
         tools = {t.name for t in tool_list}
-        assert len(tools) == 87, f"expected 87 tools in strict-code-mode, got {len(tools)}"
+        assert len(tools) == 90, f"expected 90 tools in strict-code-mode, got {len(tools)}"
         for hidden in ("ai_walk_to", "ai_mine", "ai_craft", "ai_place", "ai_rotate", "ai_configure", "ai_repair", "ai_transfer", "ai_pickup", "place_from_inventory"):
             assert hidden not in tools
         assert {"code_mode", "factory_snapshot", "find_build_site", "craft_plan", "ai_spawn", "ai_status", "ai_hud"} <= tools
@@ -1104,6 +1104,7 @@ async def test_v075_ai_configure_and_power_island_warnings(tmp_path):
                     '/silent-command local s = game.surfaces[1] '
                     'local base = s.find_non_colliding_position("rocket-silo", {95, 95}, 60, 1) '
                     'local bx, by = math.floor(base.x) + 0.5, math.floor(base.y) + 0.5 '
+                    'for _, en in pairs(s.find_entities_filtered{force="enemy", position={bx, by}, radius=45}) do if en.valid then en.destroy() end end '
                     'local bp = s.find_non_colliding_position("small-electric-pole", {bx + 16, by + 12}, 20, 1) '
                     'local tp = s.find_non_colliding_position("gun-turret", {bx + 1, by + 2}, 12, 1) '
                     'rcon.print(helpers.table_to_json({bx=bx, by=by, bare_x=math.floor(bp.x)+0.5, bare_y=math.floor(bp.y)+0.5, tur_x=math.floor(tp.x), tur_y=math.floor(tp.y)}))'
@@ -7027,6 +7028,375 @@ async def test_v0913_obstacles_clear_preflight_transfer_and_ammo_gap(tmp_path):
                     f'end'
                 )
             await s.call("ai_spawn", agent_id="test_v0913", dismiss=True)
+
+
+@pytest.mark.anyio
+async def test_v0100_quality_aware_filters_and_clear_area_budget(tmp_path):
+    """Verify Factorio 2.1 quality-aware inserter/splitter/cargo-wagon filters (`quality` + `comparator` + `default_quality`),
+    `inspect_entity` readback, `production_stats` short-TTL cache, and `ai_clear_area(max_duration_ms=...)`."""
+    from mcp import Client
+
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        s = Session(client)
+        sp = await s.call("ai_spawn", agent_id="test_v0100", name="测试v0100", handover_from_player=False)
+        assert sp.get("spawned") or sp.get("already_existed"), f"ai_spawn failed: {sp}"
+        cleanup_box = None
+        try:
+            raw_base = _raw_rcon_exec(
+                '/silent-command local s=game.surfaces[1]; local f=game.forces.player; '
+                'local c=storage.__factorio_mcp_agents["test_v0100"].entity; '
+                'local p=s.find_non_colliding_position("rocket-silo", {c.position.x + 12, c.position.y - 12}, 50, 1) or {x=c.position.x, y=c.position.y}; '
+                'local bx, by = math.floor(p.x), math.floor(p.y); '
+                'f.chart(s, {{bx-24, by-24}, {bx+24, by+24}}); '
+                'for _, e in pairs(s.find_entities_filtered{area={{bx-16, by-16},{bx+16, by+16}}}) do '
+                '  if e.valid and e.type ~= "character" and e.type ~= "resource" then e.destroy() end '
+                'end; '
+                'c.teleport({bx, by}); '
+                'local inv = c.get_main_inventory(); '
+                'inv.clear(); '
+                'inv.insert({name="fast-inserter", count=4}); '
+                'inv.insert({name="splitter", count=2}); '
+                'rcon.print(helpers.table_to_json({bx=bx, by=by}))'
+            )
+            assert raw_base.strip().startswith("{"), f"RCON setup failed: {raw_base!r}"
+            info = json.loads(raw_base)
+            bx, by = int(info["bx"]), int(info["by"])
+            cleanup_box = (bx - 16, by - 16, bx + 16, by + 16)
+
+            # 1) ai_place inserter with explicit quality+comparator filter object
+            p_ins = await s.call(
+                "ai_place",
+                agent_id="test_v0100",
+                name="fast-inserter",
+                x=bx + 2,
+                y=by,
+                direction="east",
+                filters=[{"name": "iron-plate", "quality": "normal", "comparator": "="}],
+                auto_walk=True,
+            )
+            assert p_ins.get("ok") is True and len(p_ins.get("placed") or []) == 1, f"place inserter failed: {p_ins}"
+            ins_ent = p_ins["placed"][0]["entity"]
+            assert ins_ent.get("filters") == ["iron-plate"], f"compat filters list broken: {ins_ent}"
+            fdet = ins_ent.get("filter_details") or []
+            assert len(fdet) == 1 and fdet[0].get("name") == "iron-plate" and fdet[0].get("quality") == "normal", (
+                f"expected quality-aware filter_details: {ins_ent}"
+            )
+            ins_u = ins_ent["unit_number"]
+
+            insp_ins = await s.call("inspect_entity", unit_number=ins_u)
+            iflt = insp_ins.get("filters") or []
+            assert len(iflt) == 1 and iflt[0].get("name") == "iron-plate" and iflt[0].get("quality") == "normal", (
+                f"inspect_entity filters missing quality: {insp_ins}"
+            )
+            assert iflt[0].get("comparator") in ("=", "=="), f"inspect_entity missing comparator: {insp_ins}"
+
+            # 2) ai_configure inserter using plain string + default_quality="normal"
+            cfg_ins = await s.call(
+                "ai_configure",
+                agent_id="test_v0100",
+                unit_number=ins_u,
+                filters=["steel-plate"],
+                default_quality="normal",
+                default_comparator=">=",
+                auto_walk=True,
+            )
+            assert cfg_ins.get("ok") is True, f"ai_configure inserter failed: {cfg_ins}"
+            cdet = (cfg_ins.get("entity") or {}).get("filter_details") or []
+            assert len(cdet) == 1 and cdet[0].get("name") == "steel-plate" and cdet[0].get("quality") == "normal", (
+                f"default_quality not applied: {cfg_ins}"
+            )
+            assert cdet[0].get("comparator") in (">=", "≥"), f"default_comparator not applied: {cfg_ins}"
+
+            # 3) ai_place + ai_configure splitter with quality-aware filter object
+            p_sp = await s.call(
+                "ai_place",
+                agent_id="test_v0100",
+                name="splitter",
+                x=bx + 4,
+                y=by + 2,
+                direction="east",
+                output_priority="left",
+                splitter_filter={"name": "copper-plate", "quality": "normal", "comparator": "="},
+                auto_walk=True,
+            )
+            assert p_sp.get("ok") is True and len(p_sp.get("placed") or []) == 1, f"place splitter failed: {p_sp}"
+            sp_ent = p_sp["placed"][0]["entity"]
+            assert sp_ent.get("splitter_filter") == "copper-plate"
+            sdet = sp_ent.get("splitter_filter_detail") or {}
+            assert sdet.get("name") == "copper-plate" and sdet.get("quality") == "normal", f"splitter detail missing: {sp_ent}"
+            sp_u = sp_ent["unit_number"]
+
+            insp_sp = await s.call("inspect_entity", unit_number=sp_u)
+            sfilt = (insp_sp.get("splitter") or {}).get("filter") or {}
+            assert sfilt.get("name") == "copper-plate" and sfilt.get("quality") == "normal", f"inspect splitter missing quality: {insp_sp}"
+            assert sfilt.get("comparator") in ("=", "=="), f"inspect splitter missing comparator: {insp_sp}"
+
+            cfg_sp = await s.call(
+                "ai_configure",
+                agent_id="test_v0100",
+                unit_number=sp_u,
+                splitter_filter={"name": "coal", "quality": "normal", "comparator": "!="},
+                auto_walk=True,
+            )
+            assert cfg_sp.get("ok") is True, f"ai_configure splitter failed: {cfg_sp}"
+            csdet = (cfg_sp.get("entity") or {}).get("splitter_filter_detail") or {}
+            assert csdet.get("name") == "coal" and csdet.get("quality") == "normal" and csdet.get("comparator") in ("!=", "≠"), (
+                f"splitter configure detail mismatch: {cfg_sp}"
+            )
+
+            # 4) production_stats 2s cache returns clean result on consecutive calls + fresh=True bypass
+            ps1 = await s.call("production_stats", precision="one_minute")
+            ps2 = await s.call("production_stats", precision="one_minute")
+            ps3 = await s.call("production_stats", precision="one_minute", fresh=True)
+            assert "items" in ps1 and "items" in ps2 and "items" in ps3
+
+            # 5) ai_clear_area accepts max_duration_ms and returns `completed` flag
+            clr = await s.call(
+                "ai_clear_area",
+                agent_id="test_v0100",
+                position={"x": bx, "y": by},
+                radius=4,
+                padding=0,
+                max_duration_ms=5000,
+            )
+            assert clr.get("ok") is True and clr.get("completed") is True, f"ai_clear_area budget failed: {clr}"
+        finally:
+            if cleanup_box:
+                _raw_rcon_exec(
+                    f'/silent-command local s = game.surfaces[1]; '
+                    f'for _, e in pairs(s.find_entities_filtered{{area={{{{{cleanup_box[0]},{cleanup_box[1]}}},{{{cleanup_box[2]},{cleanup_box[3]}}}}}}}) do '
+                    f'  if e.valid and e.type ~= "character" and e.type ~= "resource" then e.destroy() end '
+                    f'end'
+                )
+            await s.call("ai_spawn", agent_id="test_v0100", dismiss=True)
+
+
+@pytest.mark.anyio
+async def test_v010_mixed_belt_warnings_and_global_detection(tmp_path):
+    """Live server verification of mixed-belt prevention, real-time placement/rotation warnings,
+    and proactive global detection in factory_snapshot & factory_health_check:
+    1) Clean dual-lane belt (lane 1 = iron-plate, lane 2 = coal) produces ZERO false positive when matching.
+    2) ai_place of an inserter dropping iron-gear-wheel onto a lane carrying coal triggers `mixed_belt_warning`.
+    3) ai_place/ai_rotate of a belt side-loading copper-plate into a lane carrying iron-plate triggers `mixed_belt_warning`.
+    4) Both factory_snapshot and factory_health_check detect standalone mixed-lane belts and surface P1 warnings with ai_flush_belt hints.
+    """
+    from mcp import Client
+
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        s = Session(client)
+        cleanup_box = None
+        try:
+            setup = json.loads(
+                _raw_rcon_exec(
+                    '/silent-command local s = game.surfaces[1] '
+                    'local base = s.find_non_colliding_position("rocket-silo", {140, 140}, 80, 1) '
+                    'local bx, by = math.floor(base.x) + 0.5, math.floor(base.y) + 0.5 '
+                    'for _, e in pairs(s.find_entities_filtered{area={{bx-10,by-10},{bx+12,by+12}}}) do '
+                    '  if e.valid and e.type ~= "character" and e.type ~= "resource" then e.destroy() end '
+                    'end '
+                    'rcon.print(helpers.table_to_json({bx=bx, by=by}))'
+                )
+            )
+            bx, by = float(setup["bx"]), float(setup["by"])
+            cleanup_box = (bx - 10, by - 10, bx + 12, by + 12)
+
+            await s.call("ai_spawn", agent_id="test_mb", name="混带测试AI", position={"x": bx, "y": by - 4.0})
+            _raw_rcon_exec(
+                '/silent-command local c = storage.__factorio_mcp_agents["test_mb"].entity '
+                'c.insert{name="transport-belt",count=20} '
+                'c.insert{name="inserter",count=8} '
+                'c.insert{name="assembling-machine-1",count=4} '
+                'c.insert{name="wooden-chest",count=4}'
+            )
+
+            # Build a 5-tile Eastbound belt at y = by (x = bx..bx+4)
+            p_belts = await s.call(
+                "ai_place",
+                agent_id="test_mb",
+                entities=[
+                    {"name": "transport-belt", "x": bx + i, "y": by, "direction": "east"}
+                    for i in range(5)
+                ],
+                auto_walk=True,
+            )
+            assert p_belts["placed_count"] == 5, f"belt place failed: {p_belts}"
+            assert not p_belts.get("mixed_belt_warning_count"), f"unexpected warning on empty belt: {p_belts}"
+
+            # Load clean dual-lane belt: lane 1 (North/left) = iron-plate, lane 2 (South/right) = coal
+            _raw_rcon_exec(
+                f'/silent-command local s = game.surfaces[1]; '
+                f'for i = 0, 4 do '
+                f'  local b = s.find_entity("transport-belt", {{{bx} + i, {by}}}); '
+                f'  if b then '
+                f'    b.get_transport_line(1).insert_at(0.25, {{name="iron-plate", count=1}}); '
+                f'    b.get_transport_line(2).insert_at(0.25, {{name="coal", count=1}}); '
+                f'  end '
+                f'end'
+            )
+
+            # 1) Legitimate matching drop (assembler producing coal? use wooden chest with coal -> drops on lane 2 = coal)
+            # Eastbound belt at y=by: inserter at y=by-1 facing north picks north (y=by-2) and drops south onto FAR side = lane 2 (South)!
+            p_ok_chest = await s.call("ai_place", agent_id="test_mb", name="wooden-chest", x=bx, y=by - 2, auto_walk=True)
+            ok_ch_u = p_ok_chest["placed"][0]["entity"]["unit_number"]
+            _raw_rcon_exec(
+                f'/silent-command local s = game.surfaces[1]; '
+                f'local ch = s.find_entity("wooden-chest", {{{bx}, {by - 2}}}); '
+                f'if ch then ch.insert{{name="coal", count=5}} end'
+            )
+            p_ok_ins = await s.call(
+                "ai_place",
+                agent_id="test_mb",
+                name="inserter",
+                x=bx,
+                y=by - 1,
+                direction="north",
+                auto_walk=True,
+            )
+            assert p_ok_ins["placed_count"] == 1
+            assert not p_ok_ins.get("mixed_belt_warning_count"), (
+                f"false-positive mixed_belt_warning on matching lane 2 coal drop: {p_ok_ins}"
+            )
+
+            # 2) Mismatched inserter drop: assembler making iron-gear-wheel at (bx+2, by-3) -> inserter at (bx+2, by-1) facing north
+            # drops iron-gear-wheel onto lane 2 (which carries coal!) -> MUST trigger mixed_belt_warning!
+            p_asm = await s.call(
+                "ai_place",
+                agent_id="test_mb",
+                name="assembling-machine-1",
+                x=bx + 2,
+                y=by - 3,
+                recipe="iron-gear-wheel",
+                auto_walk=True,
+            )
+            assert p_asm["placed_count"] == 1
+            p_bad_ins = await s.call(
+                "ai_place",
+                agent_id="test_mb",
+                name="inserter",
+                x=bx + 2,
+                y=by - 1,
+                direction="north",
+                auto_walk=True,
+            )
+            assert p_bad_ins["placed_count"] == 1
+            assert p_bad_ins.get("mixed_belt_warning_count", 0) >= 1, (
+                f"expected mixed_belt_warning on gear->coal lane drop: {p_bad_ins}"
+            )
+            mbw = p_bad_ins["placed"][0]["entity"].get("mixed_belt_warning") or {}
+            assert mbw.get("kind") == "inserter_drop_mixes_belt_lane", f"wrong warning kind: {mbw}"
+            assert "MIXED-BELT WARNING" in (p_bad_ins.get("mixed_belt_hint") or "")
+
+            # 3) Side-load belt conflict: place a Southbound belt at (bx+4, by-2) loaded with copper-plate,
+            # then place Southbound belt at (bx+4, by-1) side-loading into lane 1 (iron-plate!) of belt (bx+4, by)
+            p_up = await s.call("ai_place", agent_id="test_mb", name="transport-belt", x=bx + 4, y=by - 2, direction="south", auto_walk=True)
+            assert p_up["placed_count"] == 1, f"p_up failed: {p_up}"
+            _raw_rcon_exec(
+                f'/silent-command local s = game.surfaces[1]; '
+                f'local b = s.find_entity("transport-belt", {{{bx + 4}, {by - 2}}}); '
+                f'if b then b.get_transport_line(1).insert_at(0.5, {{name="copper-plate", count=1}}) end'
+            )
+            p_side = await s.call(
+                "ai_place",
+                agent_id="test_mb",
+                name="transport-belt",
+                x=bx + 4,
+                y=by - 1,
+                direction="south",
+                auto_walk=True,
+            )
+            assert p_side["placed_count"] == 1
+            assert p_side.get("mixed_belt_warning_count", 0) >= 1, (
+                f"expected mixed_belt_warning on copper side-loading into iron lane 1: {p_side}"
+            )
+            side_w = p_side["placed"][0]["entity"].get("mixed_belt_warning") or {}
+            assert side_w.get("kind") in ("sideload_mixes_downstream_lane", "belt_inputs_mix_same_lane"), (
+                f"unexpected side-load warning kind: {side_w}"
+            )
+
+            # 4) Global proactive mixed-belt detection in BOTH factory_snapshot AND factory_health_check
+            _raw_rcon_exec(
+                f'/silent-command local s = game.surfaces[1]; '
+                f'local b = s.find_entity("transport-belt", {{{bx + 1}, {by}}}); '
+                f'if b then b.get_transport_line(1).insert_at(0.75, {{name="copper-plate", count=1}}) end'
+            )
+
+            snap = await s.call("factory_snapshot")
+            fac = snap.get("factory") or {}
+            assert (fac.get("mixed_belts_count") or 0) >= 1, f"factory_snapshot missed mixed belt: {fac}"
+            assert any("MIXED-BELT WARNING" in h for h in (snap.get("hints") or [])), (
+                f"factory_snapshot missing MIXED-BELT WARNING hint: {snap.get('hints')}"
+            )
+            assert any(
+                o.get("category") == "mixed_belts" and o.get("priority") == "P1"
+                for o in (snap.get("optimization_queue") or [])
+            ), f"factory_snapshot missing P1 mixed_belts in optimization_queue: {snap.get('optimization_queue')}"
+
+            hc = await s.call("factory_health_check", area={"left_top": {"x": bx - 4, "y": by - 4}, "right_bottom": {"x": bx + 6, "y": by + 4}})
+            cb = hc.get("contaminated_belts") or {}
+            assert (cb.get("total") or 0) >= 1, f"factory_health_check missed mixed belt: {cb}"
+            assert any(
+                o.get("category") == "contaminated_belts" and "ai_flush_belt" in (o.get("action") or "")
+                for o in (hc.get("optimization_queue") or [])
+            ), f"factory_health_check missing ai_flush_belt action: {hc.get('optimization_queue')}"
+
+            # 5) Spatial Memo system (RFC 8035772374): tagging as `intentional_sushi` exempts deliberate sushi belts
+            #    from P1 contamination alarms AND auto-attaches `spatial_memos` on ai_place / ai_rotate!
+            mw = await s.call(
+                "memo_write",
+                id="test_sushi_zone",
+                x=bx + 2,
+                y=by,
+                radius=5,
+                tag="intentional_sushi",
+                note="Intentional sushi mall loop for testing",
+                warn_on_touch=True,
+            )
+            assert mw.get("ok") is True and mw["memo"]["id"] == "test_sushi_zone"
+
+            mq = await s.call("memo_query", tag="intentional_sushi")
+            assert mq.get("ok") is True and any(m["id"] == "test_sushi_zone" for m in (mq.get("memos") or []))
+
+            # Re-run factory_health_check in the sushi-tagged zone: intentional sushi is NOT flagged as contamination!
+            hc_sushi = await s.call("factory_health_check", area={"left_top": {"x": bx - 2, "y": by - 2}, "right_bottom": {"x": bx + 5, "y": by + 2}})
+            assert (hc_sushi.get("contaminated_belts") or {}).get("total", 0) == 0, (
+                f"expected 0 contamination alarms inside intentional_sushi memo zone: {hc_sushi.get('contaminated_belts')}"
+            )
+
+            # 6) In-place same-belt direction overwrite in ai_place (RFC 8035772374): 0 belt items consumed + spatial_memos attached!
+            st_pre = await s.call("ai_status", agent_id="test_mb")
+            belts_pre = st_pre["inventory"].get("transport-belt", 0)
+            p_rot = await s.call(
+                "ai_place",
+                agent_id="test_mb",
+                name="transport-belt",
+                x=bx,
+                y=by,
+                direction="west",
+                rotate_in_place=True,
+                auto_walk=True,
+            )
+            assert p_rot.get("placed_count") == 1, f"rotate_in_place failed: {p_rot}"
+            rot_item = p_rot["placed"][0]
+            assert rot_item.get("rotated_in_place") is True, f"expected rotated_in_place=True: {rot_item}"
+            assert rot_item["entity"]["direction"] == "west", f"expected direction=west: {rot_item}"
+            assert any(m["id"] == "test_sushi_zone" for m in (p_rot.get("spatial_memos") or [])), (
+                f"expected spatial_memos attached on ai_place inside memo zone: {p_rot}"
+            )
+            st_post = await s.call("ai_status", agent_id="test_mb")
+            assert st_post["inventory"].get("transport-belt", 0) == belts_pre, "rotate_in_place should consume 0 belt items"
+
+            md = await s.call("memo_delete", id="test_sushi_zone")
+            assert md.get("ok") is True and md.get("deleted") is True
+        finally:
+            await s.call("memo_delete", id="test_sushi_zone")
+            if cleanup_box:
+                _raw_rcon_exec(
+                    f'/silent-command local s = game.surfaces[1]; '
+                    f'for _, e in pairs(s.find_entities_filtered{{area={{{{{cleanup_box[0]},{cleanup_box[1]}}},{{{cleanup_box[2]},{cleanup_box[3]}}}}}}}) do '
+                    f'  if e.valid and e.type ~= "character" and e.type ~= "resource" then e.destroy() end '
+                    f'end'
+                )
+            await s.call("ai_spawn", agent_id="test_mb", dismiss=True)
 
 
 

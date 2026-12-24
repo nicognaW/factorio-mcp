@@ -3572,6 +3572,7 @@ if action == "place" then
     local other_seen = false
     local exact_existing = nil
     local wrong_dir_existing = nil
+    local wrong_dir_ent = nil
     pcall(function()
       local bb = proto.collision_box
       local ltx = bb and bb.left_top.x or -0.45
@@ -3713,6 +3714,7 @@ if action == "place" then
                 exact_existing = ex_info
               else
                 wrong_dir_existing = ex_info
+                wrong_dir_ent = e
               end
             end
           end
@@ -3797,6 +3799,45 @@ if action == "place" then
         natural_blocker = b
       end
     end
+    -- Native Factorio player UX (Issue #1 RFC 8035772374): when rotate_in_place=true, placing the exact same
+    -- transport-belt on an existing own-force tile with a different direction rotates it in-place for 0 items
+    -- consumed and 0 spilled items (default false preserves the wrong-direction safety guard).
+    local allow_rot_in_place = (ent.rotate_in_place == true) or (args.rotate_in_place == true)
+    if allow_rot_in_place and wrong_dir_ent and wrong_dir_ent.valid and proto.type == "transport-belt" and has_explicit_dir then
+      local before_d = wrong_dir_ent.direction
+      local rotated_ok = false
+      pcall(function()
+        if wrong_dir_ent.direction ~= dir then
+          wrong_dir_ent.direction = dir
+        end
+        rotated_ok = (wrong_dir_ent.direction == dir)
+      end)
+      if rotated_ok then
+        ensure_tick_pilot()
+        local rot_ent = {
+          name = wrong_dir_ent.name,
+          unit_number = wrong_dir_ent.unit_number,
+          position = MCP.P(wrong_dir_ent.position),
+          before_direction = MCP.dir(before_d),
+          direction = MCP.dir(wrong_dir_ent.direction),
+        }
+        local mb_warn = MCP.check_belt_contamination_risk(surface, force, wrong_dir_ent)
+        if mb_warn then rot_ent.mixed_belt_warning = mb_warn end
+        local memos = MCP.matching_spatial_memos(surface, wrong_dir_ent.position, true)
+        return {
+          ok = true,
+          rotated_in_place = true,
+          entity = rot_ent,
+          mixed_belt_warning = mb_warn,
+          spatial_memos = memos,
+          consumed = { item = chosen_item, count = 0, quality = quality },
+          remaining_in_inventory = ainv.get_item_count({ name = chosen_item, quality = quality }),
+          agent_position = MCP.P(c.position),
+          active_jobs = active_jobs_snapshot(agent_id, c),
+        }
+      end
+    end
+
     local tile_diag = MCP.diagnose_placement_failure(surface, force, proto, x, y, dir, blocked_by, true)
     if not near_free and tile_diag and tile_diag.valid_shore_candidates and type(tile_diag.valid_shore_candidates) == "table" and tile_diag.valid_shore_candidates[1] then
       near_free = tile_diag.valid_shore_candidates[1].position
@@ -3817,7 +3858,7 @@ if action == "place" then
         place_hint = string.format("Identical own-force entity already exists at (%.1f, %.1f) (unit_number=%s, direction=%s); skipped without consuming items. Use ai_configure to change recipe/filters/splitter settings in-place.", exact_existing.position.x, exact_existing.position.y, tostring(exact_existing.unit_number or ""), tostring(exact_existing.direction or "none"))
       end
     elseif wrong_dir_existing then
-      place_hint = string.format("Same entity already exists at (%.1f, %.1f) (unit_number=%s) facing '%s' instead of '%s'; call ai_rotate(unit_number=%s, direction='%s') in-place instead of mining.", wrong_dir_existing.position.x, wrong_dir_existing.position.y, tostring(wrong_dir_existing.unit_number or ""), tostring(wrong_dir_existing.direction or "unknown"), tostring(MCP.dir(dir)), tostring(wrong_dir_existing.unit_number or ""), tostring(MCP.dir(dir)))
+      place_hint = string.format("Same entity already exists at (%.1f, %.1f) (unit_number=%s) facing '%s' instead of '%s'; call ai_rotate(unit_number=%s, direction='%s') in-place (or pass rotate_in_place=true for transport-belt) instead of mining.", wrong_dir_existing.position.x, wrong_dir_existing.position.y, tostring(wrong_dir_existing.unit_number or ""), tostring(wrong_dir_existing.direction or "unknown"), tostring(MCP.dir(dir)), tostring(wrong_dir_existing.unit_number or ""), tostring(MCP.dir(dir)))
     elseif same_name_blocker then
       place_hint = "Same-name entity already exists here; use ai_configure to change chest bar, recipe, filters, or splitter priority in-place without mining, or ai_rotate to turn it."
     elseif minable_blocker then
@@ -4023,29 +4064,31 @@ if action == "place" then
     end)
   end
   local filter_warning = nil
+  local def_fq = ent.default_quality or args.default_quality
+  local def_fc = ent.default_comparator or args.default_comparator
   if created.type == "inserter" then
     if type(ent.filters) == "table" then
       pcall(function()
         local slot_count = created.filter_slot_count or 0
         local bad = {}
         local valid_f = {}
-        for _, fname in ipairs(ent.filters) do
-          local sname = tostring(fname)
-          if prototypes.item[sname] then
-            valid_f[#valid_f + 1] = sname
+        for _, raw_f in ipairs(ent.filters) do
+          local parsed, ferr, fval = MCP.parse_item_filter(raw_f, def_fq, def_fc)
+          if parsed then
+            valid_f[#valid_f + 1] = parsed
           else
-            bad[#bad + 1] = sname
+            bad[#bad + 1] = tostring(ferr) .. (fval and (":" .. tostring(fval)) or "")
           end
         end
         if #bad > 0 then
-          filter_warning = "unknown_item_filter: " .. table.concat(bad, ", ")
+          filter_warning = "invalid_item_filter: " .. table.concat(bad, ", ")
         elseif #valid_f > slot_count then
           filter_warning = string.format("too_many_filters: requested %d, max %d", #valid_f, slot_count)
         end
         if #valid_f > 0 and slot_count > 0 then
           created.use_filters = true
           for idx = 1, math.min(#valid_f, slot_count) do
-            created.set_filter(idx, { name = valid_f[idx] })
+            created.set_filter(idx, valid_f[idx])
           end
         end
       end)
@@ -4065,8 +4108,9 @@ if action == "place" then
   elseif type(ent.filters) == "table" then
     pcall(function()
       created.use_filters = true
-      for idx, fname in ipairs(ent.filters) do
-        if type(fname) == "string" and prototypes.item[fname] then created.set_filter(idx, { name = fname }) end
+      for idx, raw_f in ipairs(ent.filters) do
+        local parsed = MCP.parse_item_filter(raw_f, def_fq, def_fc)
+        if parsed then created.set_filter(idx, parsed) end
       end
     end)
   end
@@ -4082,8 +4126,13 @@ if action == "place" then
       end
       local raw_sf = ent.splitter_filter
       if raw_sf == nil then raw_sf = ent.filter end
-      if type(raw_sf) == "string" and raw_sf ~= "" and string.lower(raw_sf) ~= "none" and prototypes.item[raw_sf] then
-        created.splitter_filter = { name = raw_sf }
+      if raw_sf ~= nil and raw_sf ~= false and not (type(raw_sf) == "string" and (raw_sf == "" or string.lower(raw_sf) == "none")) then
+        local parsed, ferr, fval = MCP.parse_item_filter(raw_sf, def_fq, def_fc)
+        if parsed then
+          created.splitter_filter = parsed
+        else
+          filter_warning = tostring(ferr) .. (fval and (":" .. tostring(fval)) or "")
+        end
       end
     end)
   end
@@ -4139,8 +4188,12 @@ if action == "place" then
     pcall(function()
       ent_out.input_priority = created.splitter_input_priority
       ent_out.output_priority = created.splitter_output_priority
-      local sf = created.splitter_filter
-      if sf and sf.name then ent_out.splitter_filter = sf.name end
+      local sf = MCP.serialize_item_filter(created.splitter_filter)
+      if sf and sf.name then
+        ent_out.splitter_filter = sf.name
+        ent_out.splitter_filter_detail = sf
+      end
+      if filter_warning then ent_out.filter_warning = filter_warning end
     end)
   elseif created.type == "inserter" then
     pcall(function()
@@ -4148,12 +4201,17 @@ if action == "place" then
         ent_out.use_filters = true
         ent_out.filter_mode = created.inserter_filter_mode
         local flt = {}
+        local flt_det = {}
         local n = created.filter_slot_count or 0
         for idx = 1, n do
-          local f = created.get_filter(idx)
-          if f and f.name then flt[#flt + 1] = f.name end
+          local sf = MCP.serialize_item_filter(created.get_filter(idx), idx)
+          if sf and sf.name then
+            flt[#flt + 1] = sf.name
+            flt_det[#flt_det + 1] = sf
+          end
         end
         ent_out.filters = MCP.arr(flt)
+        ent_out.filter_details = MCP.arr(flt_det)
       end
       if (created.inserter_stack_size_override or 0) > 0 then
         ent_out.override_stack_size = created.inserter_stack_size_override
@@ -4187,33 +4245,17 @@ if action == "place" then
           end
         end
       end
-      -- Warn if an unfiltered inserter picks from a live mixed-item belt (prevents silent belt contamination!)
-      if not created.use_filters and created.pickup_position then
-        local ppos = created.pickup_position
-        local pbelts = surface.find_entities_filtered({
-          force = force,
-          type = { "transport-belt", "underground-belt", "splitter", "loader", "loader-1x1" },
-          position = ppos,
-          radius = 0.5,
-        })
-        for _, pb in ipairs(pbelts) do
-          if pb.valid then
-            local tl = MCP.read_transport_lines(pb)
-            if tl and tl.total_items then
-              local inames = {}
-              for k, _ in pairs(tl.total_items) do inames[#inames + 1] = k end
-              if #inames >= 2 then
-                table.sort(inames)
-                ent_out.mixed_belt_warning = {
-                  belt_unit_number = pb.unit_number,
-                  belt_items = MCP.arr(inames),
-                  hint = string.format("Unfiltered inserter picks from mixed belt (%s); pass filters=[...] or call ai_configure(unit_number=%s, filters=[...]) to avoid picking wrong items!", table.concat(inames, ", "), tostring(created.unit_number)),
-                }
-                break
-              end
-            end
-          end
-        end
+      -- Real-time mixed-belt contamination guard on inserter pickup/drop
+      local mb_warn = MCP.check_belt_contamination_risk(surface, force, created)
+      if mb_warn then
+        ent_out.mixed_belt_warning = mb_warn
+      end
+    end)
+  elseif created.type == "transport-belt" or created.type == "underground-belt" or created.type == "splitter" or created.type == "mining-drill" then
+    pcall(function()
+      local mb_warn = MCP.check_belt_contamination_risk(surface, force, created)
+      if mb_warn then
+        ent_out.mixed_belt_warning = mb_warn
       end
     end)
   end
@@ -4458,9 +4500,12 @@ if action == "place" then
     end
   end)
 
+  local place_memos = MCP.matching_spatial_memos(surface, created.position, true)
   return {
     ok = true,
     entity = ent_out,
+    mixed_belt_warning = ent_out.mixed_belt_warning,
+    spatial_memos = place_memos,
     applied_recipe = applied_recipe,
     recipe_warning = recipe_warning,
     auto_loaded_ammo = auto_loaded_ammo,
@@ -4835,12 +4880,27 @@ if action == "rotate" then
     end)
   end
 
+  local rot_mixed_warn = nil
+  pcall(function()
+    rot_mixed_warn = MCP.check_belt_contamination_risk(s, force, target)
+    if rot_mixed_warn then
+      rot_ent_out.mixed_belt_warning = rot_mixed_warn
+    end
+  end)
+  local combined_warn = shared_lane_warning
+  if rot_mixed_warn and rot_mixed_warn.hint then
+    combined_warn = combined_warn and (combined_warn .. " | " .. rot_mixed_warn.hint) or rot_mixed_warn.hint
+  end
+
+  local rot_memos = MCP.matching_spatial_memos(s, target.position, true)
   return {
     ok = true,
     rotated = rotations > 0,
     rotations = rotations,
     carried_by_lane = carried_by_lane,
-    warning = shared_lane_warning,
+    warning = combined_warn,
+    mixed_belt_warning = rot_mixed_warn,
+    spatial_memos = rot_memos,
     entity = rot_ent_out,
     agent_position = MCP.P(c.position),
   }
@@ -5133,29 +5193,31 @@ if action == "configure" then
       pcall(function() slot_count = target.filter_slot_count or 0 end)
       local flist = (args.clear_filters == true) and {} or args.filters
       if type(flist) ~= "table" then
-        return { ok = false, reason = "invalid_filters", hint = "filters must be an array of item names" }
+        return { ok = false, reason = "invalid_filters", hint = "filters must be an array of item names or {name, quality?, comparator?} objects" }
       end
-      for _, fname in ipairs(flist) do
-        local sname = tostring(fname)
-        if not prototypes.item[sname] then
-          return { ok = false, reason = "unknown_item_filter", item = sname }
+      local parsed_filters = {}
+      for _, raw_f in ipairs(flist) do
+        local pf, ferr, fval = MCP.parse_item_filter(raw_f, args.default_quality, args.default_comparator)
+        if not pf then
+          return { ok = false, reason = ferr or "unknown_item_filter", item = fval }
         end
+        parsed_filters[#parsed_filters + 1] = pf
       end
       for idx = 1, slot_count do
         pcall(function() target.set_filter(idx, nil) end)
       end
-      if #flist == 0 then
+      if #parsed_filters == 0 then
         pcall(function() target.use_filters = false end)
         changes[#changes + 1] = "clear_filters"
       else
-        if slot_count < #flist then
-          return { ok = false, reason = "too_many_filters", max_slots = slot_count, requested = #flist }
+        if slot_count < #parsed_filters then
+          return { ok = false, reason = "too_many_filters", max_slots = slot_count, requested = #parsed_filters }
         end
         pcall(function() target.use_filters = true end)
-        for idx, fname in ipairs(flist) do
-          target.set_filter(idx, { name = tostring(fname) })
+        for idx, pf in ipairs(parsed_filters) do
+          target.set_filter(idx, pf)
         end
-        changes[#changes + 1] = "filters(" .. tostring(#flist) .. ")"
+        changes[#changes + 1] = "filters(" .. tostring(#parsed_filters) .. ")"
       end
     end
     if has_filter_mode then
@@ -5187,17 +5249,20 @@ if action == "configure" then
       pcall(function()
         local hs = target.held_stack
         if hs and hs.valid_for_read and target.use_filters then
-          local active = {}
-          local n = target.filter_slot_count or 0
-          for idx = 1, n do
-            local f = target.get_filter(idx)
-            if f and f.name then active[f.name] = true end
-          end
           local fmode = target.inserter_filter_mode or "whitelist"
           local hname = hs.name
           local hcount = hs.count or 1
           local hqual = (hs.quality and hs.quality.name) or "normal"
-          local disallowed = (fmode == "blacklist") and (active[hname] == true) or (fmode ~= "blacklist" and active[hname] ~= true)
+          local matched = false
+          local n = target.filter_slot_count or 0
+          for idx = 1, n do
+            local f = target.get_filter(idx)
+            if f and MCP.item_matches_filter(hname, hqual, f) then
+              matched = true
+              break
+            end
+          end
+          local disallowed = (fmode == "blacklist") and matched or (fmode ~= "blacklist" and not matched)
           if disallowed then
             if args.clear_mismatched_held_stack ~= false then
               local ainv = c.get_main_inventory()
@@ -5252,16 +5317,17 @@ if action == "configure" then
     if has_sp_filter then
       local raw_sf = args.splitter_filter
       if raw_sf == nil then raw_sf = args.filter end
-      local sf_str = (raw_sf == false) and "" or tostring(raw_sf)
-      if sf_str == "" or string.lower(sf_str) == "none" then
+      local clear_sf = (raw_sf == false) or (type(raw_sf) == "string" and (raw_sf == "" or string.lower(raw_sf) == "none"))
+      if clear_sf then
         target.splitter_filter = nil
         changes[#changes + 1] = "clear_splitter_filter"
       else
-        if not prototypes.item[sf_str] then
-          return { ok = false, reason = "unknown_splitter_filter", item = sf_str }
+        local pf, ferr, fval = MCP.parse_item_filter(raw_sf, args.default_quality, args.default_comparator)
+        if not pf then
+          return { ok = false, reason = (ferr == "unknown_item_filter" and "unknown_splitter_filter") or ferr or "unknown_splitter_filter", item = fval }
         end
-        target.splitter_filter = { name = sf_str }
-        changes[#changes + 1] = "filter=" .. sf_str
+        target.splitter_filter = pf
+        changes[#changes + 1] = "filter=" .. pf.name .. (pf.quality and ("@" .. (pf.comparator or "=") .. pf.quality) or "")
       end
     end
   end
@@ -5542,13 +5608,11 @@ if action == "configure" then
             if iname == nil or iname == "" or iname == false then
               inv.set_filter(sl, nil)
             else
-              iname = tostring(iname)
-              if not prototypes.item[iname] then
-                return { ok = false, reason = "unknown_item_filter", item = iname }
+              local pf, ferr, fval = MCP.parse_item_filter(entry, args.default_quality, args.default_comparator)
+              if not pf then
+                return { ok = false, reason = ferr or "unknown_item_filter", item = fval }
               end
-              local flt = { name = iname }
-              if entry.quality and entry.quality ~= "normal" then flt.quality = tostring(entry.quality) end
-              inv.set_filter(sl, flt)
+              inv.set_filter(sl, pf)
             end
           end
         end
@@ -5561,13 +5625,14 @@ if action == "configure" then
         for k, _ in pairs(raw_sf) do names[#names + 1] = tostring(k) end
         table.sort(names)
         for _, iname in ipairs(names) do
-          if not prototypes.item[iname] then
-            return { ok = false, reason = "unknown_item_filter", item = iname }
+          local pf, ferr, fval = MCP.parse_item_filter(iname, args.default_quality, args.default_comparator)
+          if not pf then
+            return { ok = false, reason = ferr or "unknown_item_filter", item = fval }
           end
           local cnt = math.floor(tonumber(raw_sf[iname]) or 0)
           for _ = 1, cnt do
             if cursor > #inv then break end
-            inv.set_filter(cursor, { name = iname })
+            inv.set_filter(cursor, pf)
             cursor = cursor + 1
           end
         end
@@ -5814,23 +5879,31 @@ if action == "configure" then
       ent_out.filter_mode = target.inserter_filter_mode
       ent_out.override_stack_size = target.inserter_stack_size_override
       local flt = {}
+      local flt_det = {}
       local n = target.filter_slot_count or 0
       for idx = 1, n do
-        local f = target.get_filter(idx)
-        if f and f.name then flt[#flt + 1] = f.name end
+        local sf = MCP.serialize_item_filter(target.get_filter(idx), idx)
+        if sf and sf.name then
+          flt[#flt + 1] = sf.name
+          flt_det[#flt_det + 1] = sf
+        end
       end
       ent_out.filters = MCP.arr(flt)
+      ent_out.filter_details = MCP.arr(flt_det)
       local hs = target.held_stack
       if hs and hs.valid_for_read then
-        ent_out.held_stack = { name = hs.name, count = hs.count or 1 }
+        ent_out.held_stack = { name = hs.name, count = hs.count or 1, quality = hs.quality and hs.quality.name or nil }
       end
     end)
   elseif target.type == "splitter" or target.type == "lane-splitter" then
     pcall(function()
       ent_out.input_priority = target.splitter_input_priority
       ent_out.output_priority = target.splitter_output_priority
-      local sf = target.splitter_filter
-      if sf and sf.name then ent_out.splitter_filter = sf.name end
+      local sf = MCP.serialize_item_filter(target.splitter_filter)
+      if sf and sf.name then
+        ent_out.splitter_filter = sf.name
+        ent_out.splitter_filter_detail = sf
+      end
     end)
   elseif target.type == "train-stop" then
     pcall(function()
@@ -5845,8 +5918,10 @@ if action == "configure" then
       if inv and inv.valid and inv.supports_filters() then
         local sf = {}
         for i = 1, #inv do
-          local f = inv.get_filter(i)
-          if f and f.name then sf[#sf + 1] = { slot = i, name = f.name, quality = f.quality } end
+          local f = MCP.serialize_item_filter(inv.get_filter(i))
+          if f and f.name then
+            sf[#sf + 1] = { slot = i, name = f.name, quality = f.quality, comparator = f.comparator }
+          end
         end
         if #sf > 0 then ent_out.slot_filters = MCP.arr(sf) end
       end

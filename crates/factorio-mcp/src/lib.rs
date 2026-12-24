@@ -19,7 +19,9 @@ pub mod tools;
 pub use config::AppConfig;
 pub use error::{Error, Result};
 pub use stream_feed::{
-    BlueprintVisual, BomItemRow, BomVisual, CanvasEntity, HealthVisual, HelmodRecipeRow,
-    HelmodVisual, MapVisual, StreamEvent, StreamPhase, VisualPayload, blueprint_visual_from_obj,
+    AgentVisual, BlueprintVisual, BomItemRow, BomVisual, CanvasEntity, HealthVisual,
+    HelmodRecipeRow, HelmodVisual, LiveTelemetryPatch, LiveTelemetryState, MapVisual, MissionItem,
+    MissionStatus, MissionUpdate, PowerVisual, ProductionRow, ProductionVisual, ResearchVisual,
+    StreamEvent, StreamPhase, SwimlaneSpan, VisualPayload, blueprint_visual_from_obj,
 };
 pub use tools::{FactorioService, LogEvent, ToolCategory, ToolOutput, ToolSpec};

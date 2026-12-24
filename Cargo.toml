@@ -1,12 +1,14 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/factorio-mcp-telemetry",
     "crates/factorio-mcp",
+    "crates/factorio-mcp-obs-web",
     "crates/factorio-mcp-gui",
 ]
 
 [workspace.package]
-version = "0.9.13"
+version = "0.10.0"
 edition = "2024"
 license = "MIT"
 description = "Factorio 2.x MCP server and Rune desktop GUI (RCON + Lua, blueprints, Helmod & mods)"

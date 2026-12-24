@@ -12,7 +12,7 @@
 
 **English** · [简体中文](README.zh-CN.md)
 
-[Features](#highlights) · [Screenshots](#desktop-gui--livestream-stage) · [Quick Start](#quick-start) · [Tools (89)](#tool-reference-89-tools) · [Architecture](#architecture) · [Development](#development)
+[Features](#highlights) · [Screenshots](#desktop-gui--livestream-stage) · [Quick Start](#quick-start) · [Tools (100)](#tool-reference-100-tools) · [Architecture](#architecture) · [Development](#development)
 
 <br />
 
@@ -31,7 +31,7 @@
 - **Fair-Play Backpack Placement (`place_from_inventory`)** — Take 1–64 buildings directly from your own inventory and place them one by one in a single call, strictly deducting real items, respecting real `build_distance` reach, manual collisions, and unlocked recipes (with `-1` flying text, build sound & highlight rings).
 - **Sandboxed Code Mode (`code_mode`)** — Built-in pure-Rust Rhai SDK script engine so AI can scout, compute layouts with loops/math, narrate live (`say(...)`), generate blueprints, and call `place_batch(...)` in **one LLM turn** with zero raw Lua or cheat escapes.
 - **Native Rust + Rune Desktop Studio** — Ships with a 5-step beginner onboarding wizard, automatic `config.ini` patching, one-click Claude Desktop / Cursor configuration, an interactive 49-tool debugger, and an embedded Streamable HTTP MCP server.
-- **Broadcast-Ready Livestream Stage & Native OBS Browser Source (`--obs-port`)** — Live cross-process narration from external `stdio` AI clients, rotation-safe feed tailing, built-in auto-reconnecting HTTP/SSE Browser Source URLs (`http://127.0.0.1:<port>/obs` & transparent `/obs/widget` with polling-noise filter, immune to Wayland window-capture drops), pure-cosmetic in-game `LuaRendering` scan boxes, and **2D Blueprint CAD & Tactical Minimap canvases**.
+- **Single-Source Rune GPU Broadcast Overlay & Native OBS Browser Source (`--obs-port` / `--transparent`)** — One shared Rust Rune UI + `rune-fx` WGSL GPU shader engine compiled both natively (`factorio-mcp-gui`) and to WebAssembly (WebGPU + WebGL2 fallback) for OBS Browser Source: Radar Pulse beacon, Electric Power Core arc, Tri-Color Mission Aura, Holographic Shimmer, 5-Lane AI Execution Swimlane (`FX_SWIM_GLOW`), 5-Axis Tactical Radar, Dual-Series Power/Active trend curves, Live Production bars, and Latency ECG waveform. **Recommended for livestreaming or playing-while-watching**: use the default **Livestream Overlay Mode** (`http://127.0.0.1:<port>/obs` or `factorio-mcp-gui --transparent --always-on-top`), which renders true `alpha=0` floating glass telemetry wings with >80% unobstructed center gameplay (`?layout=dock` for a single slim bottom bar, `?bg=solid&layout=stage` for a full-screen studio deck).
 - **Deep Helmod Integration** — Read, plan, balance, and optimize Helmod production sheets directly from your AI assistant (or disable Helmod writes completely with `--read-only`).
 
 ---
@@ -54,7 +54,10 @@
 
 ## Desktop GUI & Livestream Stage
 
-`factorio-mcp-gui` is rendered natively on the GPU with [Rune](https://github.com/anomalyco/rune) — zero Electron overhead, zero external DLLs on Windows 10/11.
+`factorio-mcp-gui` is rendered natively on the GPU with [Rune](https://github.com/anomalyco/rune) — zero Electron overhead, zero external DLLs on Windows 10/11 — and the exact same Rune command deck compiles to WebAssembly (WebGPU with WebGL2 fallback) to power the built-in `--obs-port` OBS Browser Source.
+
+> [!TIP]
+> **Livestreaming or playing while watching AI?** Use **Livestream Overlay Mode** (enabled by default at `http://127.0.0.1:<port>/obs?layout=overlay`, or natively via `factorio-mcp-gui --transparent --always-on-top`). It keeps **>80% of the center Factorio gameplay unobstructed (`alpha=0`)** while framing the open margins with GPU WGSL shaders (Mission Aura, Electric Power Core, 5-Axis Tactical Radar, Dual Trend Curves, Production Bars, Latency ECG, and the 5-Lane AI Execution Swimlane). Switch to `?layout=dock` for a single slim bottom dock or `?bg=solid&layout=stage` for a full-screen second-monitor / intermission studio deck.
 
 <table>
   <tr>
@@ -213,7 +216,7 @@ cp -r skills/factorio-autonomous-engineer ~/.claude/skills/
 
 ---
 
-## Tool Reference (97 Tools)
+## Tool Reference (100 Tools)
 
 Tools marked `✏️` perform fair-play writes (AI Engineer actions, player backpack placement, or Helmod sheets) and are omitted in `--read-only` (61 tools). Use `--offline` for 13 guaranteed zero-RCON achievement-safe tools (blueprints, built-in black-box catalog, local library, `lookup_locale`, offline `code_mode`).
 
@@ -348,13 +351,16 @@ Tools marked `✏️` perform fair-play writes (AI Engineer actions, player back
 </details>
 
 <details>
-<summary><b>Mods, Map Tags, Screenshots &amp; MP Control (5 tools)</b></summary>
+<summary><b>Mods, Map Tags, Spatial Memos, Screenshots &amp; MP Control (8 tools)</b></summary>
 
 | Tool | Description |
 | :--- | :--- |
 | `list_mods` | List active mods, registered remote interfaces, and optional mod settings |
 | `read_mod_storage` | Read an installed mod's `storage` table (scenario `level` internals are blocked) |
 | `map_tags` | Read-only listing of chart tags/pins on a surface |
+| `memo_query` | Query persistent spatial engineering memos stored in save `storage` (filter by area/tag/query) |
+| `✏️ memo_write` | Persist a spatial engineering note (e.g. `tag="intentional_sushi"`, `"do_not_merge"`) that auto-attaches `spatial_memos` whenever `ai_place` or `ai_rotate` touches the zone |
+| `✏️ memo_delete` | Delete a persistent spatial memo by `id` |
 | `take_screenshot` | Capture a screenshot of an explored area at actual in-game daytime (client only) |
 | `✏️ prepare_mp_rejoin` | Cleanly detach dynamic `/sc` event hooks (`on_tick`, `on_script_path_request_finished`) on headless MP servers so rendering/spectator clients can rejoin without `multiplayer.script-event-mismatch` |
 

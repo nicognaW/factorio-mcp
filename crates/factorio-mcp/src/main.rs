@@ -182,7 +182,8 @@ async fn main() {
         {
             Ok(h) => {
                 eprintln!(
-                    "OBS Browser Source overlay listening at {} (transparent widget: {})",
+                    "OBS Browser Source (Rune WebGPU/WebGL2) listening at {} [recommended for livestream / play-while-watching: transparent overlay mode; full stage: {}?bg=solid&layout=stage; compact widget: {}]",
+                    h.stage_url(),
                     h.stage_url(),
                     h.widget_url()
                 );

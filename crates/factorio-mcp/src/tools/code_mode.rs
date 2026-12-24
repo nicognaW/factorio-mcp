@@ -1031,6 +1031,7 @@ pub async fn dispatch(svc: &FactorioService, name: &str, args: Map<String, Value
                     visual: None,
                     blueprint_string: None,
                     metrics: Vec::new(),
+                    telemetry: None,
                 };
                 let _ = svc.stream_events.send(ev.clone());
                 stream_feed::append_event(&ev);

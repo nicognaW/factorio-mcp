@@ -668,14 +668,14 @@ impl FactorioService {
         // - 30s TTL for static prototype/recipe lookups (`recipe_info`, `search_prototypes`)
         // - 6s adaptive TTL for unbounded full-map scans on large bases (`ms >= 100` or large entity/belt counts,
         //   or explicit `max_age_secs`) to prevent MP lockstep client stutter while keeping small bases instant & fresh
-        // - 2s TTL for high-frequency concurrent polling (`research_status`, `count_entities`)
+        // - 2s TTL for high-frequency concurrent polling (`research_status`, `count_entities`, `production_stats`)
         let cache_ttl_secs: Option<u64> = if bypass_cache {
             None
         } else {
             match name {
                 "recipe_info" | "search_prototypes" => Some(30),
                 _ if is_heavy_full_scan => Some(explicit_max_age_secs.unwrap_or(6)),
-                "research_status" | "count_entities" => Some(2),
+                "research_status" | "count_entities" | "production_stats" => Some(2),
                 _ => explicit_max_age_secs,
             }
         };
@@ -749,6 +749,9 @@ impl FactorioService {
                     | "ai_wait"
                     | "ai_cancel"
                     | "prepare_mp_rejoin"
+                    | "memo_write"
+                    | "memo_query"
+                    | "memo_delete"
                     | "lookup_locale"
             ) {
                 self.stream_pacing_ms.min(120)
@@ -785,7 +788,7 @@ impl FactorioService {
             if spec.write
                 && !matches!(
                     name,
-                    "ai_hud" | "ai_camera" | "ai_wait" | "ai_cancel" | "prepare_mp_rejoin"
+                    "ai_hud" | "ai_camera" | "ai_wait" | "ai_cancel" | "prepare_mp_rejoin" | "memo_write" | "memo_query" | "memo_delete"
                 )
                 && let Ok(mut guard) = self.last_physical_action.lock()
             {

@@ -10,6 +10,7 @@ name = "factorio-mcp"
 path = "src/main.rs"
 
 [dependencies]
+factorio-mcp-telemetry = { path = "../factorio-mcp-telemetry" }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "io-std", "sync", "time", "macros", "fs", "signal"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

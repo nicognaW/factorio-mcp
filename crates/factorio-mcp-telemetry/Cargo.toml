@@ -1,0 +1,9 @@
+[package]
+name = "factorio-mcp-telemetry"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure serde telemetry, visual payload, mission board, and swimlane models shared by factorio-mcp, desktop Rune GUI, and Rune WASM OBS overlay"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }

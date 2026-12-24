@@ -200,7 +200,9 @@ if action == "upgrade" then
   local cancel = (args.cancel == true)
   local limit = math.max(1, math.min(500, math.floor(tonumber(args.limit) or 200)))
   local mapping = {}
-  local raw_map = (type(args.mapping) == "table") and args.mapping or ((type(args.upgrade_map) == "table") and args.upgrade_map or nil)
+  local raw_map = (type(args.mapping) == "table") and args.mapping
+    or ((type(args.upgrade_map) == "table") and args.upgrade_map or nil)
+    or ((type(args.upgrades) == "table") and args.upgrades or nil)
   if raw_map then
     for k, v in pairs(raw_map) do
       if type(k) == "string" and type(v) == "string" and k ~= "" and v ~= "" then
@@ -208,8 +210,10 @@ if action == "upgrade" then
       end
     end
   end
-  if type(args.from) == "string" and args.from ~= "" and type(args.to) == "string" and args.to ~= "" then
-    mapping[args.from] = args.to
+  local from_name = args.from or args.from_entity or args.old or args.source
+  local to_name = args.to or args.to_entity or args.new or args.target
+  if type(from_name) == "string" and from_name ~= "" and type(to_name) == "string" and to_name ~= "" then
+    mapping[from_name] = to_name
   end
   if not cancel and next(mapping) == nil then
     MCP.err("provide `from` + `to`, `mapping: {old: new}`, or `upgrade_map: {old: new}` (or cancel=true)")

@@ -798,6 +798,22 @@ if agent_commute and agent_commute.warning then
   hints[#hints + 1] = agent_commute.warning
 end
 
+-- Fast 1-tick global mixed-belt lane scan so legacy or newly-created sushi belts are NEVER forgotten!
+local mixed_belt_scan = MCP.scan_mixed_belt_lanes(surface, force, nil, math.min(sample_limit, 6))
+local mixed_belts_count = mixed_belt_scan and mixed_belt_scan.clusters_count or 0
+local mixed_belts_tiles = mixed_belt_scan and mixed_belt_scan.contaminated_tiles or 0
+if mixed_belts_count > 0 then
+  local first_mb = mixed_belt_scan.clusters[1]
+  hints[#hints + 1] = string.format(
+    "MIXED-BELT WARNING: %d mixed-lane belt cluster(s) (%d tile(s)) detected (e.g. [%s] at %.1f, %.1f) — NEVER share one belt lane across different items! Stop upstream leak first, then flush in-place with ai_flush_belt(unit_number=%s, keep_items=[...])!",
+    mixed_belts_count,
+    mixed_belts_tiles,
+    table.concat(first_mb.items or {}, " + "),
+    first_mb.belt_position.x, first_mb.belt_position.y,
+    tostring(first_mb.belt_unit_number)
+  )
+end
+
 local opt_queue = {}
 local function push_opt(prio, cat, cnt, action, target)
   if #opt_queue >= 6 then return end
@@ -841,6 +857,16 @@ if low_ammo_turrets_count > 0 then
 end
 if jammed_inserters_count > 0 then
   push_opt("P1", "jammed_inserters", jammed_inserters_count, "Clear jammed inserter hand via ai_transfer(take_all=true) or ai_configure(filters=...)", nil)
+end
+if mixed_belts_count > 0 then
+  local first_mb = mixed_belt_scan.clusters[1]
+  push_opt(
+    "P1",
+    "mixed_belts",
+    mixed_belts_count,
+    first_mb and first_mb.fix_hint or "Fix mixed-lane belt contamination: stop upstream leak then run ai_flush_belt(unit_number=..., keep_items=[...])",
+    first_mb and first_mb.belt_position or nil
+  )
 end
 if (issues_by_status["no_input_fluid"] or 0) > 0 or (issues_by_status["fluid_ingredient_shortage"] or 0) > 0 then
   push_opt("P1", "fluid_shortage", (issues_by_status["no_input_fluid"] or 0) + (issues_by_status["fluid_ingredient_shortage"] or 0), "Inspect actionable_stalled[*].fluid_diagnosis and connect pipes or scale upstream oil-refinery/boiler/pump", nil)
@@ -903,6 +929,9 @@ return {
     stalled_count = #stalled_all,
     dangling_inserters_count = (dangling_inserters_count > 0) and dangling_inserters_count or nil,
     jammed_inserters_count = (jammed_inserters_count > 0) and jammed_inserters_count or nil,
+    mixed_belts_count = (mixed_belts_count > 0) and mixed_belts_count or nil,
+    mixed_belts_tiles = (mixed_belts_tiles > 0) and mixed_belts_tiles or nil,
+    mixed_belts = (mixed_belts_count > 0) and mixed_belt_scan.clusters or nil,
     unpowered_inserters_count = (unpowered_inserters_count > 0) and unpowered_inserters_count or nil,
     unpowered_inserters = (unpowered_inserters_count > 0) and MCP.arr(unpowered_inserter_list) or nil,
     unpowered_auxiliary_count = (unpowered_aux_count > 0) and unpowered_aux_count or nil,

@@ -899,6 +899,9 @@ pub fn create_blueprint(entities: &[Value], opts: CreateBlueprintOpts<'_>) -> Re
                         if let Some(q) = o.get("quality").and_then(Value::as_str) {
                             f.insert("quality".into(), json!(q));
                         }
+                        if let Some(c) = o.get("comparator").and_then(Value::as_str) {
+                            f.insert("comparator".into(), json!(c));
+                        }
                         Some(Value::Object(f))
                     })
                     .collect();

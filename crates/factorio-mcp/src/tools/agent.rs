@@ -66,20 +66,41 @@ pub fn specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "ai_hud",
-            title: "Update AI Engineer overhead HUD",
+            title: "Update AI Engineer HUD & Mission Board",
             category: ToolCategory::Agent,
-            description: "Update the compact overhead HUD badge shown above the AI Engineer character in-game: \
-                          a small Factorio status icon (thinking / script / working / idle) plus a short caption \
-                          describing what the AI Engineer is about to do next (clamped to ~28 chars, single line). \
-                          100% cosmetic livestream telemetry; zero gameplay side effects.",
+            description: "Update the compact overhead HUD badge shown above the AI Engineer character in-game \
+                          AND optionally publish the controller's high-level abstract mission / task checklist \
+                          to the livestream Command Deck Mission Board (`mission`/`objective`, `mission_status`, \
+                          `progress`, `detail`, `tasks`). 100% cosmetic livestream telemetry; zero gameplay side effects.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "text": { "type": "string", "description": "Short description of the next step (e.g. '去挖煤建石炉', '规划红瓶产线')." },
+                    "text": { "type": "string", "description": "Short overhead caption (e.g. '扩建铜板熔炼线', '规划红瓶产线')." },
                     "state": { "type": "string", "enum": ["thinking", "script", "working", "idle"], "default": "thinking", "description": "Status icon mode." },
                     "icon": { "type": "string", "description": "Optional Factorio sprite path (e.g. 'item/lab', 'item/stone-furnace', 'item/coal')." },
                     "ttl_secs": { "type": "number", "default": 90.0, "description": "How long the custom caption stays visible before clearing (5..300s)." },
                     "clear": { "type": "boolean", "default": false, "description": "Clear the custom caption." },
+                    "mission": { "type": "string", "description": "Optional high-level controller objective shown on the livestream Mission Board (defaults to `text` when set)." },
+                    "objective": { "type": "string", "description": "Alias for `mission`." },
+                    "category": { "type": "string", "description": "Optional high-level mission category badge (e.g. '产线扩建', '电力扩容', '科技冲刺', '防线巡检')." },
+                    "mission_status": { "type": "string", "enum": ["in_progress", "done", "blocked", "pending"], "description": "Status for the current high-level mission." },
+                    "progress": { "type": "number", "description": "Optional mission progress percentage (0..100)." },
+                    "detail": { "type": "string", "description": "Optional high-level phase summary shown under the active mission." },
+                    "tasks": {
+                        "type": "array",
+                        "description": "Optional structured high-level task list for the livestream Mission Board.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "title": { "type": "string" },
+                                "status": { "type": "string", "enum": ["in_progress", "done", "pending", "blocked"] },
+                                "category": { "type": "string" },
+                                "detail": { "type": "string" },
+                                "progress": { "type": "number" }
+                            },
+                            "required": ["title"]
+                        }
+                    },
                     "agent_id": { "type": "string", "default": "ai" }
                 }
             }),
@@ -232,13 +253,15 @@ pub fn specs() -> Vec<ToolSpec> {
                                 "recipe": { "type": "string" },
                                 "quality": { "type": "string" },
                                 "bar": { "type": "integer" },
-                                "filters": { "type": "array", "items": { "type": "string" } },
+                                "filters": { "type": "array", "description": "Optional inserter item filters: item name strings or Factorio 2.1 quality-aware objects {name, quality?, comparator?}." },
                                 "filter_mode": { "type": "string", "enum": ["whitelist", "blacklist"], "description": "Optional inserter filter mode." },
                                 "override_stack_size": { "type": "integer", "minimum": 0, "description": "Optional inserter stack size override." },
                                 "input_priority": { "type": "string", "enum": ["left", "right", "none"], "description": "Optional splitter input priority." },
                                 "output_priority": { "type": "string", "enum": ["left", "right", "none"], "description": "Optional splitter output priority." },
-                                "splitter_filter": { "type": "string", "description": "Optional splitter output filter item name." },
-                                "filter": { "type": "string", "description": "Alias for `splitter_filter` on splitters." },
+                                "splitter_filter": { "description": "Optional splitter output filter: item name string or {name, quality?, comparator?}." },
+                                "filter": { "description": "Alias for `splitter_filter` on splitters (string or {name, quality?, comparator?})." },
+                                "default_quality": { "type": "string", "description": "Optional default quality applied to plain-string filters on this entity (e.g. 'normal')." },
+                                "default_comparator": { "type": "string", "description": "Optional default quality comparator when default_quality is set (default '='; supports '=', '!=', '>', '<', '>=', '<=')." },
                                 "replace_existing": { "type": "boolean", "default": false, "description": "Fair-play own-force replacement: pick up blocking own-force minable entity (e.g. belt -> splitter/underground-belt) into backpack before placing." },
                                 "clear_obstacles": { "type": "boolean", "default": false, "description": "Fair-play auto-clear: if placement is blocked ONLY by minable natural obstacles (trees/rocks), physically hand-mine them via real ai_mine before retrying placement." },
                                 "auto_load_ammo": { "description": "For ammo-turrets (e.g. gun-turret): automatically load up to N magazines from AI backpack on placement (default 10; pass false or 0 to skip)." },
@@ -256,15 +279,18 @@ pub fn specs() -> Vec<ToolSpec> {
                     "recipe": { "type": "string" },
                     "quality": { "type": "string" },
                     "bar": { "type": "integer", "description": "Optional chest/container inventory slot limit (number of unlocked slots)." },
-                    "filters": { "type": "array", "items": { "type": "string" }, "description": "Optional inserter item filter list." },
+                    "filters": { "type": "array", "description": "Optional inserter item filters: item name strings or Factorio 2.1 quality-aware objects {name, quality?, comparator?}." },
                     "filter_mode": { "type": "string", "enum": ["whitelist", "blacklist"], "description": "Optional inserter filter mode." },
                     "override_stack_size": { "type": "integer", "minimum": 0, "description": "Optional inserter stack size override." },
                     "input_priority": { "type": "string", "enum": ["left", "right", "none"], "description": "Optional splitter input priority." },
                     "output_priority": { "type": "string", "enum": ["left", "right", "none"], "description": "Optional splitter output priority." },
-                    "splitter_filter": { "type": "string", "description": "Optional splitter output filter item name." },
-                    "filter": { "type": "string", "description": "Alias for `splitter_filter` on splitters." },
+                    "splitter_filter": { "description": "Optional splitter output filter: item name string or {name, quality?, comparator?}." },
+                    "filter": { "description": "Alias for `splitter_filter` on splitters (string or {name, quality?, comparator?})." },
+                    "default_quality": { "type": "string", "description": "Optional default quality applied to plain-string filters across all placed entities (e.g. 'normal' to prevent quality-module jams)." },
+                    "default_comparator": { "type": "string", "description": "Optional default quality comparator when default_quality is set (default '='; supports '=', '!=', '>', '<', '>=', '<=')." },
                     "replace_existing": { "type": "boolean", "default": false, "description": "Fair-play own-force replacement into backpack before placing. For in-place chest bar, recipe, filter, or splitter edits without mining, use `ai_configure`." },
                     "replace_belt": { "type": "boolean", "default": false, "description": "Fair-play belt-only replacement: picks up ONLY own-force plain `transport-belt` tiles under the footprint into the AI backpack before placing (e.g. inserting a 2x1 splitter or underground-belt over live belts without touching adjacent machines)." },
+                    "rotate_in_place": { "type": "boolean", "default": false, "description": "When placing the exact same `transport-belt` prototype onto an existing own-force tile with a different `direction`, rotate it in-place for 0 belt items consumed and 0 spilled items." },
                     "clear_obstacles": { "type": "boolean", "default": false, "description": "Fair-play auto-clear: if placement is blocked ONLY by minable natural obstacles (trees/rocks), physically hand-mine them via real ai_mine before retrying placement (real mining time & resource yield)." },
                     "auto_load_ammo": { "description": "For ammo-turrets: automatically load up to N real magazines from AI backpack on placement (default 10; pass false or 0 to skip)." },
                     "ammo_item": { "type": "string", "description": "Optional preferred magazine item name when auto-loading ammo-turrets." },
@@ -344,15 +370,17 @@ pub fn specs() -> Vec<ToolSpec> {
                     "recipe": { "type": "string", "description": "Unlocked force recipe name (or '' to clear)." },
                     "clear_recipe": { "type": "boolean", "default": false, "description": "Clear crafting machine recipe (refunds inputs to AI backpack)." },
                     "quality": { "type": "string", "description": "Optional recipe quality." },
-                    "filters": { "type": "array", "items": { "type": "string" }, "description": "Inserter item filter names ([] disables filters)." },
+                    "filters": { "type": "array", "description": "Inserter item filters: item name strings or Factorio 2.1 quality-aware objects {name, quality?, comparator?} ([] disables filters)." },
                     "clear_filters": { "type": "boolean", "default": false, "description": "Disable & clear inserter filters." },
                     "filter_mode": { "type": "string", "enum": ["whitelist", "blacklist"], "description": "Inserter filter mode." },
-                    "clear_mismatched_held_stack": { "type": "boolean", "default": true, "description": "When setting inserter filters/filter_mode, automatically transfer any held_stack item violating the new filter into the AI Engineer's backpack (100% fair-play conservation) to prevent hand deadlocks." },
+                    "clear_mismatched_held_stack": { "type": "boolean", "default": true, "description": "When setting inserter filters/filter_mode, automatically transfer any held_stack item violating the new filter (including quality mismatch) into the AI Engineer's backpack (100% fair-play conservation) to prevent hand deadlocks." },
                     "override_stack_size": { "type": "integer", "minimum": 0, "description": "Inserter stack size override (0 = default)." },
                     "input_priority": { "type": "string", "enum": ["left", "right", "none"], "description": "Splitter input priority." },
                     "output_priority": { "type": "string", "enum": ["left", "right", "none"], "description": "Splitter output priority." },
-                    "splitter_filter": { "type": "string", "description": "Splitter output filter item name ('' or 'none' to clear)." },
-                    "filter": { "type": "string", "description": "Alias for `splitter_filter` on splitters." },
+                    "splitter_filter": { "description": "Splitter output filter: item name string, {name, quality?, comparator?}, or ''/'none'/false to clear." },
+                    "filter": { "description": "Alias for `splitter_filter` on splitters (string or {name, quality?, comparator?})." },
+                    "default_quality": { "type": "string", "description": "Optional default quality applied to plain-string inserter/splitter/wagon filters (e.g. 'normal')." },
+                    "default_comparator": { "type": "string", "description": "Optional default quality comparator when default_quality is set (default '='; supports '=', '!=', '>', '<', '>=', '<=')." },
                     "circuit_enable_disable": { "type": "boolean", "description": "Enable/disable circuit network condition on pumps, inserters, belts, lamps, train-stops, etc." },
                     "circuit_condition": {
                         "type": "object",
@@ -1011,6 +1039,7 @@ pub fn specs() -> Vec<ToolSpec> {
                     "stop_on_inventory_full": { "type": "boolean", "default": true, "description": "Stop cleanly when AI Engineer backpack has 0 empty slots." },
                     "enemy_guard": { "type": "boolean", "default": true, "description": "Abort immediately if walking encounters enemy proximity brake or combat damage." },
                     "timeout_secs": { "type": "number", "default": 90.0, "description": "Overall sweep time budget in seconds (5..180)." },
+                    "max_duration_ms": { "type": "integer", "description": "Optional millisecond time-slice budget (1000..180000; overrides timeout_secs when set) so dense forest clearing can yield cleanly with `completed=false` and `remaining_count`." },
                     "hud": { "type": "string", "description": "Optional short overhead HUD caption." },
                     "agent_id": { "type": "string", "default": "ai" }
                 }
@@ -1834,12 +1863,54 @@ pub async fn dispatch(
             res
         }
         "ai_hud" => {
+            // Preserve optional high-level mission fields for livestream Mission Board telemetry
+            let mission = args
+                .remove("mission")
+                .or_else(|| args.remove("objective"))
+                .and_then(|v| v.as_str().map(ToOwned::to_owned));
+            let mission_category = args
+                .remove("category")
+                .and_then(|v| v.as_str().map(ToOwned::to_owned));
+            let mission_status = args
+                .remove("mission_status")
+                .and_then(|v| v.as_str().map(ToOwned::to_owned));
+            let mission_progress = args.remove("progress").and_then(|v| v.as_f64());
+            let mission_detail = args
+                .remove("detail")
+                .and_then(|v| v.as_str().map(ToOwned::to_owned));
+            let mission_tasks = args.remove("tasks");
+            // If controller set `mission` without `text`, mirror short caption onto overhead HUD too
+            if !args.contains_key("text")
+                && let Some(ref m) = mission
+            {
+                args.insert("text".into(), json!(m));
+            }
             args.insert("action".into(), json!("hud"));
             args.insert("agent_id".into(), json!(agent_id));
             args.entry("state").or_insert_with(|| json!("thinking"));
-            let res = svc.snip("ai_agent", args, None).await?;
+            let mut res = svc.snip("ai_agent", args, None).await?;
             if let Some(act) = res.get("active").and_then(Value::as_bool) {
                 svc.ai_agent_active.store(act, Ordering::Relaxed);
+            }
+            if let Some(obj) = res.as_object_mut() {
+                if let Some(m) = mission {
+                    obj.insert("mission".into(), json!(m));
+                }
+                if let Some(c) = mission_category {
+                    obj.insert("category".into(), json!(c));
+                }
+                if let Some(s) = mission_status {
+                    obj.insert("mission_status".into(), json!(s));
+                }
+                if let Some(p) = mission_progress {
+                    obj.insert("progress".into(), json!(p));
+                }
+                if let Some(d) = mission_detail {
+                    obj.insert("detail".into(), json!(d));
+                }
+                if let Some(t) = mission_tasks {
+                    obj.insert("tasks".into(), t);
+                }
             }
             res
         }
@@ -2595,8 +2666,11 @@ pub async fn dispatch(
                     "output_priority",
                     "splitter_filter",
                     "filter",
+                    "default_quality",
+                    "default_comparator",
                     "replace_existing",
                     "replace_belt",
+                    "rotate_in_place",
                     "clear_obstacles",
                     "auto_load_ammo",
                     "ammo_item",
@@ -2614,9 +2688,12 @@ pub async fn dispatch(
             let stop_on_error = bool_or(&args, "stop_on_error", false);
             let top_replace = bool_or(&args, "replace_existing", false);
             let top_replace_belt = bool_or(&args, "replace_belt", false);
+            let top_rotate_in_place = bool_or(&args, "rotate_in_place", false);
             let top_clear_obstacles = bool_or(&args, "clear_obstacles", false);
             let top_auto_load_ammo = args.get("auto_load_ammo").cloned();
             let top_ammo_item = args.get("ammo_item").cloned();
+            let top_default_quality = args.get("default_quality").cloned();
+            let top_default_comparator = args.get("default_comparator").cloned();
             let step_delay_ms = if svc.stream_pacing_ms == 0 {
                 0
             } else {
@@ -2633,6 +2710,9 @@ pub async fn dispatch(
             let mut bridge_hints: Vec<String> = Vec::new();
             let mut dangling_inserter_count: usize = 0;
             let mut mixed_belt_warning_count: usize = 0;
+            let mut mixed_belt_warning_samples: Vec<String> = Vec::new();
+            let mut spatial_memos_seen: std::collections::BTreeMap<String, Value> =
+                std::collections::BTreeMap::new();
             let mut unloaded_turrets_count: usize = 0;
             let mut obstacles_cleared_count: usize = 0;
             let mut no_recipe_count: usize = 0;
@@ -2655,11 +2735,20 @@ pub async fn dispatch(
                 if top_replace_belt {
                     call_args.insert("replace_belt".into(), json!(true));
                 }
+                if top_rotate_in_place {
+                    call_args.insert("rotate_in_place".into(), json!(true));
+                }
                 if let Some(ref al) = top_auto_load_ammo {
                     call_args.insert("auto_load_ammo".into(), al.clone());
                 }
                 if let Some(ref ai_item) = top_ammo_item {
                     call_args.insert("ammo_item".into(), ai_item.clone());
+                }
+                if let Some(ref dq) = top_default_quality {
+                    call_args.insert("default_quality".into(), dq.clone());
+                }
+                if let Some(ref dc) = top_default_comparator {
+                    call_args.insert("default_comparator".into(), dc.clone());
                 }
                 if let Some(ref h) = hud_note {
                     call_args.insert("hud".into(), json!(h));
@@ -2759,8 +2848,20 @@ pub async fn dispatch(
                     if res.pointer("/entity/inserter_warning").and_then(Value::as_str).is_some() {
                         dangling_inserter_count += 1;
                     }
-                    if res.pointer("/entity/mixed_belt_warning").is_some() {
+                    if let Some(mbw) = res.pointer("/entity/mixed_belt_warning") {
                         mixed_belt_warning_count += 1;
+                        if mixed_belt_warning_samples.len() < 3
+                            && let Some(h) = mbw.get("hint").and_then(Value::as_str)
+                        {
+                            mixed_belt_warning_samples.push(h.to_owned());
+                        }
+                    }
+                    if let Some(memos) = res.get("spatial_memos").and_then(Value::as_array) {
+                        for m in memos {
+                            if let Some(id) = m.get("id").and_then(Value::as_str) {
+                                spatial_memos_seen.entry(id.to_owned()).or_insert_with(|| m.clone());
+                            }
+                        }
                     }
                     if let Some(rw) = res.get("recipe_warning").and_then(Value::as_str) {
                         if rw == "no_recipe_set" {
@@ -2894,12 +2995,23 @@ pub async fn dispatch(
                 && let Some(obj) = summary.as_object_mut()
             {
                 obj.insert("mixed_belt_warning_count".into(), json!(mixed_belt_warning_count));
-                obj.insert(
-                    "mixed_belt_hint".into(),
-                    json!(format!(
-                        "{mixed_belt_warning_count} unfiltered inserter(s) pick from a mixed-item belt; pass `filters=[...]` or call `ai_configure` to prevent belt contamination."
-                    )),
-                );
+                let detail = if mixed_belt_warning_samples.is_empty() {
+                    format!(
+                        "MIXED-BELT WARNING: {mixed_belt_warning_count} placed entity/entities risk mixing items on the same belt lane — NEVER mix different items in one lane; re-route, add filters, or flush with ai_flush_belt!"
+                    )
+                } else {
+                    format!(
+                        "MIXED-BELT WARNING ({mixed_belt_warning_count} risk(s)): {}",
+                        mixed_belt_warning_samples.join(" | ")
+                    )
+                };
+                obj.insert("mixed_belt_hint".into(), json!(detail));
+            }
+            if !spatial_memos_seen.is_empty()
+                && let Some(obj) = summary.as_object_mut()
+            {
+                let memos: Vec<Value> = spatial_memos_seen.into_values().collect();
+                obj.insert("spatial_memos".into(), json!(memos));
             }
             if obstacles_cleared_count > 0
                 && let Some(obj) = summary.as_object_mut()
@@ -3862,7 +3974,21 @@ pub async fn dispatch(
                         } else if rot_steps != 0 {
                             out.insert("direction".into(), json!((rot_steps as i64) * 4));
                         }
-                        for k in ["type", "recipe", "quality", "bar", "filters", "input_priority", "output_priority"] {
+                        for k in [
+                            "type",
+                            "recipe",
+                            "quality",
+                            "bar",
+                            "filters",
+                            "filter_mode",
+                            "override_stack_size",
+                            "input_priority",
+                            "output_priority",
+                            "splitter_filter",
+                            "filter",
+                            "default_quality",
+                            "default_comparator",
+                        ] {
                             if let Some(v) = e.get(k) {
                                 out.insert(k.into(), v.clone());
                             }
@@ -4439,7 +4565,11 @@ pub async fn dispatch(
             let hud_note = str_opt(&args, "hud").map(ToOwned::to_owned);
             let stop_on_full = bool_or(&args, "stop_on_inventory_full", true);
             let enemy_guard = bool_or(&args, "enemy_guard", true);
-            let overall_timeout = f64_or(&args, "timeout_secs", 90.0).clamp(5.0, 180.0);
+            let overall_timeout = if let Some(ms) = args.get("max_duration_ms").and_then(Value::as_f64) {
+                (ms / 1000.0).clamp(1.0, 180.0)
+            } else {
+                f64_or(&args, "timeout_secs", 90.0).clamp(5.0, 180.0)
+            };
             let t0 = Instant::now();
             let deadline = t0 + Duration::from_secs_f64(overall_timeout);
 
@@ -4596,6 +4726,7 @@ pub async fn dispatch(
                 "cliff_count": plan.get("cliff_count"),
                 "cliff_explosives_needed": plan.get("cliff_explosives_needed"),
                 "backpack_full": backpack_full,
+                "completed": remaining_manual == 0 && walk_failure.is_none(),
                 "stopped_reason": stopped_reason.unwrap_or_else(|| "completed".into()),
                 "elapsed_secs": elapsed_secs,
                 "est_walk_secs": plan.get("est_walk_secs"),

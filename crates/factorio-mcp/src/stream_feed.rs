@@ -8,7 +8,6 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::Local;
-use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::blueprint as bp;
@@ -18,103 +17,7 @@ use crate::tools::ToolOutput;
 const MAX_FEED_BYTES: u64 = 512 * 1024;
 static SEQ: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StreamPhase {
-    Started,
-    Finished,
-    Failed,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CanvasEntity {
-    pub name: String,
-    pub x: f32,
-    pub y: f32,
-    pub w: f32,
-    pub h: f32,
-    pub dir: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub recipe: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BlueprintVisual {
-    pub label: String,
-    pub width: i64,
-    pub height: i64,
-    pub left: f32,
-    pub top: f32,
-    pub entities: Vec<CanvasEntity>,
-    pub bom: Vec<(String, u64)>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MapVisual {
-    pub surface: String,
-    pub origin_x: i64,
-    pub origin_y: i64,
-    pub width: usize,
-    pub height: usize,
-    /// Row-major single-char cells (parsed into Factorio minimap colors in Rune GUI).
-    pub rows: Vec<String>,
-    /// `(char, label)` legend entries.
-    pub legend: Vec<(String, String)>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HealthVisual {
-    pub surface: String,
-    pub total: i64,
-    pub working: i64,
-    pub stalled: i64,
-    pub ghosts: i64,
-    pub damaged: i64,
-    pub power_warnings: usize,
-    pub issues: Vec<(String, i64)>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BomItemRow {
-    pub item: String,
-    pub required: i64,
-    pub available: i64,
-    pub shortage: i64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BomVisual {
-    pub ready: bool,
-    pub missing: Vec<BomItemRow>,
-    pub sufficient: Vec<BomItemRow>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HelmodRecipeRow {
-    pub name: String,
-    pub machine: String,
-    pub count: f64,
-    pub power_kw: f64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HelmodVisual {
-    pub model_id: String,
-    pub time_unit: String,
-    pub total_power_kw: f64,
-    pub recipes: Vec<HelmodRecipeRow>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum VisualPayload {
-    Blueprint(BlueprintVisual),
-    Map(MapVisual),
-    Health(HealthVisual),
-    Bom(BomVisual),
-    Helmod(HelmodVisual),
-    Summary { items: Vec<(String, String)> },
-}
+pub use factorio_mcp_telemetry::*;
 
 /// Extract a 2D BlueprintVisual from a decoded Factorio blueprint JSON object.
 pub fn blueprint_visual_from_obj(obj: &Value) -> Option<BlueprintVisual> {
@@ -185,28 +88,6 @@ pub fn blueprint_visual_from_obj(obj: &Value) -> Option<BlueprintVisual> {
     })
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct StreamEvent {
-    pub id: u64,
-    pub timestamp: String,
-    pub phase: StreamPhase,
-    pub source: String,
-    pub tool: String,
-    pub category: String,
-    pub narration: String,
-    pub duration_ms: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub visual_kind: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub visual_text: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub visual: Option<VisualPayload>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub blueprint_string: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub metrics: Vec<(String, String)>,
-}
-
 pub fn live_events_path() -> PathBuf {
     AppConfig::config_file_path()
         .parent()
@@ -237,21 +118,6 @@ pub fn append_event(ev: &StreamEvent) {
     {
         let _ = writeln!(f, "{line}");
     }
-}
-
-/// Returns true for high-frequency internal polling tools that can be collapsed/hidden
-/// when the OBS overlay's viewer-friendly noise filter is enabled.
-pub fn is_polling_noise(tool: &str) -> bool {
-    matches!(
-        tool,
-        "ai_status"
-            | "find_entities"
-            | "factorio_status"
-            | "count_entities"
-            | "list_surfaces"
-            | "list_players"
-            | "alerts"
-    )
 }
 
 fn file_dev_ino(meta: &fs::Metadata) -> Option<(u64, u64)> {
@@ -453,6 +319,7 @@ pub fn build_start_event(source: &str, tool: &str, args: &Map<String, Value>) ->
         visual: None,
         blueprint_string: None,
         metrics: Vec::new(),
+        telemetry: None,
     }
 }
 
@@ -466,7 +333,7 @@ pub fn build_finish_event(
     let (category, _) = narrate_start(tool, args);
     match result {
         Ok(out) => {
-            let (narration, visual_kind, visual_text, visual, blueprint_string, metrics) =
+            let (narration, visual_kind, visual_text, visual, blueprint_string, metrics, telemetry) =
                 narrate_success(tool, out, duration_ms);
             StreamEvent {
                 id: next_event_id(),
@@ -482,6 +349,7 @@ pub fn build_finish_event(
                 visual,
                 blueprint_string,
                 metrics,
+                telemetry,
             }
         }
         Err(e) => StreamEvent {
@@ -498,6 +366,7 @@ pub fn build_finish_event(
             visual: None,
             blueprint_string: None,
             metrics: vec![("耗时".into(), format!("{duration_ms} ms"))],
+            telemetry: None,
         },
     }
 }
@@ -718,7 +587,93 @@ type SuccessInfo = (
     Option<VisualPayload>,
     Option<String>,
     Vec<(String, String)>,
+    Option<LiveTelemetryPatch>,
 );
+
+fn parse_prod_rows(arr: Option<&Vec<Value>>, max_rows: usize) -> Vec<ProductionRow> {
+    let Some(arr) = arr else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|r| {
+            let name = r.get("name")?.as_str()?.to_owned();
+            let p = r.get("produced_per_min").and_then(Value::as_f64).unwrap_or(0.0);
+            let c = r.get("consumed_per_min").and_then(Value::as_f64).unwrap_or(0.0);
+            let net = r.get("net_per_min").and_then(Value::as_f64).unwrap_or(p - c);
+            if p <= 0.0 && c <= 0.0 {
+                return None;
+            }
+            Some(ProductionRow {
+                name,
+                produced_per_min: p,
+                consumed_per_min: c,
+                net_per_min: net,
+            })
+        })
+        .take(max_rows)
+        .collect()
+}
+
+fn format_power_mw(mw: f64) -> String {
+    if mw >= 1000.0 {
+        format!("{:.2} GW", mw / 1000.0)
+    } else if mw >= 1.0 {
+        format!("{mw:.2} MW")
+    } else {
+        format!("{:.0} kW", mw * 1000.0)
+    }
+}
+
+fn parse_mission_status(s: &str) -> MissionStatus {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "done" | "completed" | "finished" => MissionStatus::Done,
+        "pending" | "queued" | "todo" => MissionStatus::Pending,
+        "blocked" | "failed" | "error" => MissionStatus::Blocked,
+        _ => MissionStatus::InProgress,
+    }
+}
+
+fn parse_mission_tasks(arr: Option<&Vec<Value>>) -> Option<Vec<MissionItem>> {
+    let arr = arr?;
+    let mut out = Vec::new();
+    for (idx, item) in arr.iter().take(24).enumerate() {
+        let Some(title) = item.get("title").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) else {
+            continue;
+        };
+        let status = item
+            .get("status")
+            .and_then(Value::as_str)
+            .map(parse_mission_status)
+            .unwrap_or(MissionStatus::Pending);
+        let category = item
+            .get("category")
+            .and_then(Value::as_str)
+            .unwrap_or("主控任务")
+            .to_owned();
+        let detail = item
+            .get("detail")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let progress_pct = item
+            .get("progress")
+            .or_else(|| item.get("progress_pct"))
+            .and_then(Value::as_f64)
+            .map(|p| p.clamp(0.0, 100.0).round() as u8);
+        out.push(MissionItem {
+            id: format!("t-{}", idx + 1),
+            title: title.trim().to_owned(),
+            category,
+            status,
+            detail,
+            progress_pct,
+            started_at: String::new(),
+            updated_at: None,
+            ops_count: 0,
+        });
+    }
+    (!out.is_empty()).then_some(out)
+}
 
 fn narrate_success(tool: &str, out: &ToolOutput, duration_ms: u64) -> SuccessInfo {
     let ToolOutput::Json(v) = out else {
@@ -729,6 +684,7 @@ fn narrate_success(tool: &str, out: &ToolOutput, duration_ms: u64) -> SuccessInf
             None,
             None,
             vec![("耗时".into(), format!("{duration_ms} ms"))],
+            None,
         );
     };
 
@@ -777,6 +733,445 @@ fn narrate_success(tool: &str, out: &ToolOutput, duration_ms: u64) -> SuccessInf
                 }),
                 None,
                 metrics,
+                Some(LiveTelemetryPatch {
+                    game_version: Some(ver.into()),
+                    play_time: Some(pt.into()),
+                    ..Default::default()
+                }),
+            )
+        }
+        "production_stats" => {
+            let surf = v["surface"].as_str().unwrap_or("nauvis").to_owned();
+            let window = v["window"].as_str().unwrap_or("one_minute").to_owned();
+            let items = parse_prod_rows(v["items"].as_array(), 10);
+            let fluids = parse_prod_rows(v["fluids"].as_array(), 5);
+            let alert = v
+                .get("action_nudge")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let mut deficits = Vec::new();
+            for row in items.iter().chain(fluids.iter()) {
+                if row.net_per_min < -5.0 {
+                    deficits.push(format!("{} {:.0}/m", row.name, row.net_per_min));
+                    if deficits.len() >= 4 {
+                        break;
+                    }
+                }
+            }
+            if let Some(top) = items.first() {
+                metrics.push((
+                    "主产线".into(),
+                    format!("{} +{:.0}/m", top.name, top.produced_per_min),
+                ));
+            }
+            metrics.push((
+                "产项".into(),
+                format!("{} 物品 · {} 流体", v["item_count"].as_u64().unwrap_or(items.len() as u64), v["fluid_count"].as_u64().unwrap_or(fluids.len() as u64)),
+            ));
+            if !deficits.is_empty() {
+                metrics.push(("缺口".into(), deficits[0].clone()));
+            }
+            metrics.push(("耗时".into(), format!("{duration_ms} ms")));
+            let narration = if let Some(ref a) = alert {
+                format!("产量告警：{}", a.chars().take(84).collect::<String>())
+            } else if let Some(top) = items.first() {
+                format!(
+                    "产能快照：{} +{:.0}/m（消耗 {:.0}/m），共追踪 {} 种物品",
+                    top.name,
+                    top.produced_per_min,
+                    top.consumed_per_min,
+                    v["item_count"].as_u64().unwrap_or(items.len() as u64)
+                )
+            } else {
+                format!("产能统计更新完成（{} ms）", duration_ms)
+            };
+            let patch = LiveTelemetryPatch {
+                surface: Some(surf.clone()),
+                top_production: Some(items.clone()),
+                top_fluids: Some(fluids.clone()),
+                deficits: Some(deficits.clone()),
+                alert_banner: alert.clone(),
+                clear_alert: if alert.is_none() { Some(true) } else { None },
+                ..Default::default()
+            };
+            (
+                narration,
+                Some("production".into()),
+                None,
+                Some(VisualPayload::Production(ProductionVisual {
+                    surface: surf,
+                    window,
+                    items,
+                    fluids,
+                    deficits,
+                    alert,
+                })),
+                None,
+                metrics,
+                Some(patch),
+            )
+        }
+        "power_networks" => {
+            let surf = v["surface"].as_str().unwrap_or("nauvis").to_owned();
+            let active_nets = v["active_network_count"].as_u64().unwrap_or(1) as usize;
+            let sat_ratio = v["primary_network_satisfaction"]
+                .as_f64()
+                .or_else(|| v["active_min_satisfaction"].as_f64())
+                .unwrap_or(1.0);
+            let sat_pct = (sat_ratio * 100.0).clamp(0.0, 100.0);
+            let load_pct = v["active_max_load_pct"].as_f64();
+            let headroom_pct = v["min_headroom_pct"].as_f64();
+            let stalled_boilers = v["stalled_boiler_count"].as_i64().unwrap_or(0);
+            let stalled_generators = v["stalled_generator_count"].as_i64().unwrap_or(0);
+            let alert = v
+                .get("action_nudge")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+
+            let mut prod_w = 0.0_f64;
+            let mut cons_w = 0.0_f64;
+            let mut max_prod_w = 0.0_f64;
+            let mut producers = Vec::new();
+            let mut consumers = Vec::new();
+            if let Some(nets) = v["networks"].as_array() {
+                for n in nets {
+                    if n["is_unlinked_island"].as_bool().unwrap_or(false)
+                        || n["is_unpowered_fragment"].as_bool().unwrap_or(false)
+                    {
+                        continue;
+                    }
+                    prod_w += n["production_watts"].as_f64().unwrap_or(0.0);
+                    cons_w += n["consumption_watts"].as_f64().unwrap_or(0.0);
+                    max_prod_w += n["max_production_watts"]
+                        .as_f64()
+                        .or_else(|| n.pointer("/last_tick/maximum_production_watts").and_then(Value::as_f64))
+                        .unwrap_or(0.0);
+                    if producers.is_empty()
+                        && let Some(arr) = n["producers"].as_array()
+                    {
+                        for p in arr.iter().take(5) {
+                            if let Some(name) = p["name"].as_str() {
+                                producers.push((name.to_owned(), p["watts"].as_f64().unwrap_or(0.0) / 1e6));
+                            }
+                        }
+                    }
+                    if consumers.is_empty()
+                        && let Some(arr) = n["consumers"].as_array()
+                    {
+                        for c in arr.iter().take(6) {
+                            if let Some(name) = c["name"].as_str() {
+                                consumers.push((name.to_owned(), c["watts"].as_f64().unwrap_or(0.0) / 1e6));
+                            }
+                        }
+                    }
+                }
+            }
+            let prod_mw = prod_w / 1e6;
+            let cons_mw = cons_w / 1e6;
+            let max_mw = max_prod_w / 1e6;
+            metrics.push(("发电".into(), format_power_mw(prod_mw)));
+            metrics.push(("满足率".into(), format!("{sat_pct:.1}%")));
+            if let Some(lp) = load_pct {
+                metrics.push(("负载率".into(), format!("{lp:.0}%")));
+            }
+            metrics.push(("耗时".into(), format!("{duration_ms} ms")));
+            let narration = if let Some(ref a) = alert {
+                format!("电网告警：{}", a.chars().take(84).collect::<String>())
+            } else {
+                format!(
+                    "电网实时读数：发电 {} / 满足率 {:.1}%（{} 张活动电网）",
+                    format_power_mw(prod_mw),
+                    sat_pct,
+                    active_nets
+                )
+            };
+            let patch = LiveTelemetryPatch {
+                surface: Some(surf.clone()),
+                power_mw: Some(prod_mw),
+                power_cons_mw: Some(cons_mw),
+                power_max_mw: (max_mw > 0.0).then_some(max_mw),
+                power_sat_pct: Some(sat_pct),
+                power_load_pct: load_pct,
+                stalled_boilers: Some(stalled_boilers),
+                power_producers: Some(producers.clone()),
+                power_consumers: Some(consumers.clone()),
+                alert_banner: alert.clone(),
+                clear_alert: if alert.is_none() { Some(true) } else { None },
+                ..Default::default()
+            };
+            (
+                narration,
+                Some("power".into()),
+                None,
+                Some(VisualPayload::Power(PowerVisual {
+                    surface: surf,
+                    production_mw: prod_mw,
+                    consumption_mw: cons_mw,
+                    max_production_mw: max_mw,
+                    satisfaction_pct: sat_pct,
+                    load_pct,
+                    headroom_pct,
+                    active_networks: active_nets,
+                    stalled_boilers,
+                    stalled_generators,
+                    producers,
+                    consumers,
+                    alert,
+                })),
+                None,
+                metrics,
+                Some(patch),
+            )
+        }
+        "research_status" => {
+            let current = v["current_research"].as_str().map(ToOwned::to_owned);
+            let pct = v["progress_percent"]
+                .as_f64()
+                .unwrap_or_else(|| v["research_progress"].as_f64().unwrap_or(0.0) * 100.0);
+            let rate = v["progress_delta_per_min"].as_f64().unwrap_or(0.0);
+            let done = v["researched_count"].as_i64().unwrap_or(0);
+            let total = v["technology_count"].as_i64().unwrap_or(0);
+            let queue: Vec<String> = v["queue"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .take(6)
+                        .map(ToOwned::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let active_labs = v.pointer("/pack_diagnosis/active_labs").and_then(Value::as_i64);
+            let total_labs = v.pointer("/pack_diagnosis/labs_total").and_then(Value::as_i64);
+            let alert = v
+                .get("action_nudge")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            if let Some(ref cr) = current {
+                metrics.push(("当前科技".into(), cr.clone()));
+                metrics.push(("进度".into(), format!("{pct:.1}%")));
+            }
+            metrics.push(("已解锁".into(), format!("{done} 项")));
+            metrics.push(("耗时".into(), format!("{duration_ms} ms")));
+            let narration = if let Some(ref cr) = current {
+                format!("科研进度：{cr} {pct:.1}%（已解锁 {done} 项科技）")
+            } else {
+                format!("当前无进行中科研（已解锁 {done} 项科技）")
+            };
+            let patch = LiveTelemetryPatch {
+                research_name: current.clone(),
+                research_pct: Some(pct),
+                research_rate: Some(rate),
+                research_done: Some(done),
+                research_total: (total > 0).then_some(total),
+                research_queue: Some(queue.clone()),
+                alert_banner: alert.clone(),
+                clear_alert: if alert.is_none() { Some(true) } else { None },
+                ..Default::default()
+            };
+            (
+                narration,
+                Some("research".into()),
+                None,
+                Some(VisualPayload::Research(ResearchVisual {
+                    current,
+                    progress_pct: pct,
+                    rate_pct_per_min: rate,
+                    researched_count: done,
+                    technology_count: total,
+                    queue,
+                    active_labs,
+                    total_labs,
+                    alert,
+                })),
+                None,
+                metrics,
+                Some(patch),
+            )
+        }
+        "ai_status" => {
+            let name = v["name"].as_str().unwrap_or("AI 工程师").to_owned();
+            let surf = v["surface"].as_str().unwrap_or("nauvis").to_owned();
+            let x = v.pointer("/position/x").and_then(Value::as_f64).unwrap_or(0.0);
+            let y = v.pointer("/position/y").and_then(Value::as_f64).unwrap_or(0.0);
+            let hp = v["health"].as_f64().unwrap_or(250.0);
+            let max_hp = v["max_health"].as_f64().unwrap_or(250.0).max(1.0);
+            let hud_state = v.pointer("/hud/state").and_then(Value::as_str).unwrap_or("idle").to_owned();
+            let hud_text = v
+                .pointer("/hud/text")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .or_else(|| v.pointer("/hud/auto_text").and_then(Value::as_str))
+                .unwrap_or("")
+                .to_owned();
+            let inv_used = v.pointer("/inventory_slots/used").and_then(Value::as_i64);
+            let inv_total = v.pointer("/inventory_slots/total").and_then(Value::as_i64);
+            let walking = v.pointer("/active_jobs/walking").and_then(Value::as_bool).unwrap_or(false);
+            let mining = v.pointer("/active_jobs/mining").and_then(Value::as_bool).unwrap_or(false);
+            let crafting_queue = v["crafting_queue_size"].as_i64().unwrap_or(0);
+            let mut top_items: Vec<(String, i64)> = v["inventory"]
+                .as_object()
+                .map(|m| {
+                    m.iter()
+                        .filter_map(|(k, n)| n.as_i64().map(|c| (k.clone(), c)))
+                        .collect()
+                })
+                .unwrap_or_default();
+            top_items.sort_by(|a, b| b.1.cmp(&a.1));
+            top_items.truncate(8);
+            let alert = v
+                .get("action_nudge")
+                .and_then(Value::as_str)
+                .filter(|s| s.contains("CRITICAL") || s.contains("[P0]"))
+                .map(ToOwned::to_owned);
+            metrics.push(("坐标".into(), format!("({x:.0}, {y:.0})")));
+            metrics.push(("生命".into(), format!("{hp:.0}/{max_hp:.0}")));
+            if let (Some(u), Some(t)) = (inv_used, inv_total) {
+                metrics.push(("背包".into(), format!("{u}/{t}")));
+            }
+            metrics.push(("耗时".into(), format!("{duration_ms} ms")));
+            let narration = if !hud_text.is_empty() {
+                format!("{name} @ ({x:.0}, {y:.0}) · {hud_text}")
+            } else {
+                format!("{name} @ ({x:.0}, {y:.0}) · HP {hp:.0}/{max_hp:.0}")
+            };
+            let mission_update = (!hud_text.is_empty()).then(|| MissionUpdate {
+                title: Some(hud_text.clone()),
+                category: Some("主控任务".into()),
+                status: Some(MissionStatus::InProgress),
+                detail: None,
+                progress_pct: None,
+                tasks: None,
+            });
+            let patch = LiveTelemetryPatch {
+                surface: Some(surf.clone()),
+                agent_name: Some(name.clone()),
+                agent_x: Some(x),
+                agent_y: Some(y),
+                agent_hp: Some(hp),
+                agent_max_hp: Some(max_hp),
+                agent_state: Some(hud_state.clone()),
+                agent_task: (!hud_text.is_empty()).then_some(hud_text.clone()),
+                inv_used,
+                inv_total,
+                top_backpack: Some(top_items.clone()),
+                alert_banner: alert.clone(),
+                mission_update,
+                ..Default::default()
+            };
+            (
+                narration,
+                Some("agent".into()),
+                None,
+                Some(VisualPayload::Agent(AgentVisual {
+                    name,
+                    surface: surf,
+                    x,
+                    y,
+                    hp,
+                    max_hp,
+                    hud_state,
+                    hud_text,
+                    inv_used,
+                    inv_total,
+                    walking,
+                    mining,
+                    crafting_queue,
+                    top_items,
+                    alert,
+                })),
+                None,
+                metrics,
+                Some(patch),
+            )
+        }
+        "factory_snapshot" => {
+            let surf = v["surface"].as_str().unwrap_or("nauvis").to_owned();
+            let total = v.pointer("/factory/machines_total").and_then(Value::as_i64).unwrap_or(0);
+            let working = v.pointer("/factory/machines_working").and_then(Value::as_i64).unwrap_or(0);
+            let stalled = v.pointer("/factory/stalled_count").and_then(Value::as_i64).unwrap_or(total - working);
+            let ghosts = v.pointer("/factory/ghosts").and_then(Value::as_i64).unwrap_or(0);
+            let mut issues: Vec<(String, i64)> = v
+                .pointer("/factory/issues_by_status")
+                .and_then(Value::as_object)
+                .map(|m| {
+                    m.iter()
+                        .filter_map(|(k, n)| n.as_i64().map(|c| (k.clone(), c)))
+                        .collect()
+                })
+                .unwrap_or_default();
+            issues.sort_by(|a, b| b.1.cmp(&a.1));
+            issues.truncate(8);
+
+            let top_items = parse_prod_rows(v.pointer("/economy/top_items_1m").and_then(Value::as_array), 8);
+            let res_name = v.pointer("/research/current").and_then(Value::as_str).map(ToOwned::to_owned);
+            let res_pct = v.pointer("/research/progress").and_then(Value::as_f64).map(|p| p * 100.0);
+            let res_done = v.pointer("/research/researched_count").and_then(Value::as_i64);
+            let res_q: Vec<String> = v
+                .pointer("/research/queue")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).take(6).map(ToOwned::to_owned).collect())
+                .unwrap_or_default();
+            let pw_mw = v.pointer("/economy/power/gen_kw").and_then(Value::as_f64).map(|kw| kw / 1000.0)
+                .or_else(|| v.pointer("/economy/power/production_mw").and_then(Value::as_f64))
+                .or_else(|| v.pointer("/economy/power/production_watts").and_then(Value::as_f64).map(|w| w / 1e6));
+            let pw_cons_mw = v.pointer("/economy/power/cons_kw").and_then(Value::as_f64).map(|kw| kw / 1000.0);
+            let pw_max_mw = v.pointer("/economy/power/max_production_kw").and_then(Value::as_f64).map(|kw| kw / 1000.0);
+            let pw_load = v.pointer("/economy/power/max_generator_load_pct").and_then(Value::as_f64);
+            let pw_sat = v.pointer("/economy/power/min_satisfaction").and_then(Value::as_f64).map(|s| s * 100.0)
+                .or_else(|| v.pointer("/economy/power/satisfaction").and_then(Value::as_f64).map(|s| s * 100.0));
+
+            metrics.push(("运行中".into(), format!("{working}/{total}")));
+            if let (Some(rn), Some(rp)) = (&res_name, res_pct) {
+                metrics.push(("科研".into(), format!("{rn} {rp:.0}%")));
+            }
+            if let Some(mw) = pw_mw {
+                metrics.push(("发电".into(), format_power_mw(mw)));
+            }
+            metrics.push(("耗时".into(), format!("{duration_ms} ms")));
+
+            let patch = LiveTelemetryPatch {
+                surface: Some(surf.clone()),
+                machines_working: Some(working),
+                machines_total: Some(total),
+                machines_stalled: Some(stalled),
+                ghosts: Some(ghosts),
+                health_issues: Some(issues.clone()),
+                top_production: (!top_items.is_empty()).then_some(top_items),
+                research_name: res_name,
+                research_pct: res_pct,
+                research_done: res_done,
+                research_queue: (!res_q.is_empty()).then_some(res_q),
+                power_mw: pw_mw,
+                power_cons_mw: pw_cons_mw,
+                power_max_mw: pw_max_mw,
+                power_load_pct: pw_load,
+                power_sat_pct: pw_sat,
+                agent_x: v.pointer("/agent/position/x").and_then(Value::as_f64),
+                agent_y: v.pointer("/agent/position/y").and_then(Value::as_f64),
+                agent_hp: v.pointer("/agent/health").and_then(Value::as_f64),
+                ..Default::default()
+            };
+            (
+                format!("全局简报刷新：运行 {working}/{total} 台，虚影 {ghosts} 个"),
+                Some("health".into()),
+                None,
+                Some(VisualPayload::Health(HealthVisual {
+                    surface: surf,
+                    total,
+                    working,
+                    stalled,
+                    ghosts,
+                    damaged: 0,
+                    power_warnings: 0,
+                    issues,
+                })),
+                None,
+                metrics,
+                Some(patch),
             )
         }
         "factory_health_check" => {
@@ -787,6 +1182,7 @@ fn narrate_success(tool: &str, out: &ToolOutput, duration_ms: u64) -> SuccessInf
             let ghosts = v["construction_backlog"]["ghosts"].as_i64().unwrap_or(0);
             let damaged = v["damaged"]["total"].as_i64().unwrap_or(0);
             let pw_warn = v["power_warnings"].as_array().map_or(0, Vec::len);
+            let no_fuel_boilers = v.pointer("/machines/no_fuel_boilers").and_then(Value::as_i64).unwrap_or(0);
             metrics.push(("运行中".into(), format!("{working}/{total}")));
             metrics.push(("停机设备".into(), format!("{stalled}")));
             metrics.push(("待建虚影".into(), format!("{ghosts}")));
@@ -800,6 +1196,31 @@ fn narrate_success(tool: &str, out: &ToolOutput, duration_ms: u64) -> SuccessInf
                     ));
                 }
             }
+            let p0_alert = v["optimization_queue"]
+                .as_array()
+                .and_then(|arr| arr.first())
+                .filter(|t| t["priority"].as_str() == Some("P0"))
+                .map(|t| {
+                    format!(
+                        "[P0] {}: {}",
+                        t["category"].as_str().unwrap_or("alert"),
+                        t["action"].as_str().unwrap_or("")
+                    )
+                });
+            let patch = LiveTelemetryPatch {
+                surface: Some(surf.clone()),
+                machines_working: Some(working),
+                machines_total: Some(total),
+                machines_stalled: Some(stalled),
+                ghosts: Some(ghosts),
+                damaged: Some(damaged),
+                power_warnings: Some(pw_warn),
+                stalled_boilers: Some(no_fuel_boilers),
+                health_issues: Some(issues.clone()),
+                alert_banner: p0_alert.clone(),
+                clear_alert: if p0_alert.is_none() { Some(true) } else { None },
+                ..Default::default()
+            };
             (
                 format!("工厂体检完成：运行 {working} 台，停机 {stalled} 台，受损 {damaged} 处"),
                 Some("health".into()),
@@ -816,6 +1237,7 @@ fn narrate_success(tool: &str, out: &ToolOutput, duration_ms: u64) -> SuccessInf
                 })),
                 None,
                 metrics,
+                Some(patch),
             )
         }
         "render_map" => {
@@ -858,19 +1280,26 @@ fn narrate_success(tool: &str, out: &ToolOutput, duration_ms: u64) -> SuccessInf
                 })),
                 None,
                 metrics,
+                None,
             )
         }
         "ai_walk_to" => {
             let arrived = v["arrived"].as_bool().unwrap_or(false);
+            let still_walking = !arrived
+                && (v["walking"].as_bool().unwrap_or(false)
+                    || v["status"].as_str() == Some("walking")
+                    || v.pointer("/active_jobs/walking").and_then(Value::as_bool).unwrap_or(false));
             let px = v.pointer("/position/x").and_then(Value::as_f64).unwrap_or(0.0);
             let py = v.pointer("/position/y").and_then(Value::as_f64).unwrap_or(0.0);
             let dist = v["distance"].as_f64().unwrap_or(0.0);
-            metrics.push(("状态".into(), if arrived { "已到达".into() } else { "停止".into() }));
+            metrics.push(("状态".into(), if arrived { "已到达".into() } else if still_walking { "后台行进".into() } else { "已暂停".into() }));
             metrics.push(("当前位置".into(), format!("({px:.1}, {py:.1})")));
             metrics.push(("耗时".into(), format!("{duration_ms} ms")));
             (
                 if arrived {
                     format!("AI 工程师已步行抵达 ({px:.1}, {py:.1})（耗时 {duration_ms} ms）")
+                } else if still_walking {
+                    format!("AI 工程师正在奔向目标（当前 {px:.1}, {py:.1}，剩 {dist:.1} 格）")
                 } else {
                     format!("AI 工程师暂停在 ({px:.1}, {py:.1})，距目标还有 {dist:.1} 格")
                 },
@@ -878,7 +1307,16 @@ fn narrate_success(tool: &str, out: &ToolOutput, duration_ms: u64) -> SuccessInf
                 None,
                 Some(VisualPayload::Summary {
                     items: vec![
-                        ("到达状态".into(), if arrived { "已抵达目标".into() } else { "中途停止/受阻".into() }),
+                        (
+                            "到达状态".into(),
+                            if arrived {
+                                "已抵达目标".into()
+                            } else if still_walking {
+                                "后台寻路行进中".into()
+                            } else {
+                                "中途停止/受阻".into()
+                            },
+                        ),
                         ("当前位置".into(), format!("({px:.1}, {py:.1})")),
                         ("剩余距离".into(), format!("{dist:.1} 格")),
                         ("步行耗时".into(), format!("{duration_ms} ms")),
@@ -886,6 +1324,176 @@ fn narrate_success(tool: &str, out: &ToolOutput, duration_ms: u64) -> SuccessInf
                 }),
                 None,
                 metrics,
+                Some(LiveTelemetryPatch {
+                    agent_x: Some(px),
+                    agent_y: Some(py),
+                    agent_state: Some(if arrived { "idle" } else { "walking" }.into()),
+                    ..Default::default()
+                }),
+            )
+        }
+        "ai_hud" => {
+            let st = v["state"].as_str().unwrap_or("thinking").to_owned();
+            let txt = v["text"].as_str().unwrap_or("").to_owned();
+            let mission_title = v
+                .get("mission")
+                .or_else(|| v.get("objective"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(ToOwned::to_owned)
+                .or_else(|| (!txt.trim().is_empty()).then(|| txt.trim().to_owned()));
+            let mission_cat = v
+                .get("category")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(ToOwned::to_owned)
+                .or_else(|| Some("主控任务".into()));
+            let mission_status = v
+                .get("mission_status")
+                .and_then(Value::as_str)
+                .map(parse_mission_status);
+            let mission_progress = v
+                .get("progress")
+                .and_then(Value::as_f64)
+                .map(|p| p.clamp(0.0, 100.0).round() as u8);
+            let mission_detail = v
+                .get("detail")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(ToOwned::to_owned);
+            let tasks = parse_mission_tasks(v.get("tasks").and_then(Value::as_array));
+            let mission_update = if mission_title.is_some() || tasks.is_some() || mission_status.is_some() {
+                Some(MissionUpdate {
+                    title: mission_title.clone(),
+                    category: mission_cat,
+                    status: mission_status,
+                    detail: mission_detail,
+                    progress_pct: mission_progress,
+                    tasks,
+                })
+            } else {
+                None
+            };
+            metrics.push(("状态".into(), st.clone()));
+            metrics.push(("耗时".into(), format!("{duration_ms} ms")));
+            (
+                if let Some(ref mt) = mission_title {
+                    format!("主控任务：{mt}")
+                } else {
+                    format!("AI 状态切换：{st}")
+                },
+                None,
+                None,
+                None,
+                None,
+                metrics,
+                Some(LiveTelemetryPatch {
+                    agent_state: Some(st),
+                    agent_task: mission_title.or_else(|| (!txt.is_empty()).then_some(txt)),
+                    mission_update,
+                    ..Default::default()
+                }),
+            )
+        }
+        "ai_research" => {
+            let tech = v
+                .get("technology")
+                .or_else(|| v.get("current_research"))
+                .and_then(Value::as_str)
+                .unwrap_or("科技研发");
+            metrics.push(("科技".into(), tech.into()));
+            metrics.push(("耗时".into(), format!("{duration_ms} ms")));
+            (
+                format!("已启动科技研发：{tech}"),
+                None,
+                None,
+                None,
+                None,
+                metrics,
+                Some(LiveTelemetryPatch {
+                    research_name: Some(tech.to_owned()),
+                    mission_update: Some(MissionUpdate {
+                        title: Some(format!("研发科技：{tech}")),
+                        category: Some("科技推进".into()),
+                        status: Some(MissionStatus::InProgress),
+                        detail: None,
+                        progress_pct: None,
+                        tasks: None,
+                    }),
+                    ..Default::default()
+                }),
+            )
+        }
+        "ai_maintenance_sweep" => {
+            metrics.push(("耗时".into(), format!("{duration_ms} ms")));
+            (
+                format!("完成全厂 P0/P1 急救巡检（{duration_ms} ms）"),
+                None,
+                None,
+                None,
+                None,
+                metrics,
+                Some(LiveTelemetryPatch {
+                    mission_update: Some(MissionUpdate {
+                        title: Some("全厂 P0/P1 急救巡检".into()),
+                        category: Some("运维排障".into()),
+                        status: Some(MissionStatus::Done),
+                        detail: Some("锅炉补煤 / 炮塔补弹 / 维修清理".into()),
+                        progress_pct: Some(100),
+                        tasks: None,
+                    }),
+                    ..Default::default()
+                }),
+            )
+        }
+        "ai_clear_area" => {
+            let cleared = v["cleared_count"].as_u64().unwrap_or(0);
+            metrics.push(("清障".into(), format!("{cleared} 处")));
+            metrics.push(("耗时".into(), format!("{duration_ms} ms")));
+            (
+                format!("区域清障完成：清理 {cleared} 处树木/岩石障碍"),
+                None,
+                None,
+                None,
+                None,
+                metrics,
+                Some(LiveTelemetryPatch {
+                    mission_update: Some(MissionUpdate {
+                        title: Some("场地清障与整备".into()),
+                        category: Some("基建整备".into()),
+                        status: Some(MissionStatus::Done),
+                        detail: Some(format!("已清理 {cleared} 处自然障碍")),
+                        progress_pct: Some(100),
+                        tasks: None,
+                    }),
+                    ..Default::default()
+                }),
+            )
+        }
+        "ai_build_blueprint" => {
+            let lbl = v["label"].as_str().unwrap_or("蓝图产线");
+            let placed = v["placed_count"].as_u64().unwrap_or(0);
+            let ghosts = v["ghosts_placed"].as_u64().unwrap_or(0);
+            metrics.push(("实建".into(), format!("{placed}")));
+            metrics.push(("虚影".into(), format!("{ghosts}")));
+            (
+                format!("蓝图「{lbl}」施工完成（实建 {placed} / 虚影 {ghosts}）"),
+                None,
+                None,
+                None,
+                None,
+                metrics,
+                Some(LiveTelemetryPatch {
+                    mission_update: Some(MissionUpdate {
+                        title: Some(format!("蓝图施工：{lbl}")),
+                        category: Some("蓝图工程".into()),
+                        status: Some(MissionStatus::Done),
+                        detail: Some(format!("实建 {placed} · 虚影 {ghosts}")),
+                        progress_pct: Some(100),
+                        tasks: None,
+                    }),
+                    ..Default::default()
+                }),
             )
         }
         "ai_mine" => {
@@ -907,6 +1515,7 @@ fn narrate_success(tool: &str, out: &ToolOutput, duration_ms: u64) -> SuccessInf
                 Some(VisualPayload::Summary { items }),
                 None,
                 metrics,
+                None,
             )
         }
         "ai_craft" => {
@@ -929,6 +1538,7 @@ fn narrate_success(tool: &str, out: &ToolOutput, duration_ms: u64) -> SuccessInf
                 }),
                 None,
                 metrics,
+                None,
             )
         }
         "ai_place" => {
@@ -953,6 +1563,7 @@ fn narrate_success(tool: &str, out: &ToolOutput, duration_ms: u64) -> SuccessInf
                 Some(VisualPayload::Summary { items }),
                 None,
                 metrics,
+                None,
             )
         }
         "ai_rotate" => {
@@ -972,6 +1583,7 @@ fn narrate_success(tool: &str, out: &ToolOutput, duration_ms: u64) -> SuccessInf
                     }),
                     None,
                     metrics,
+                    None,
                 )
             } else {
                 metrics.push(("朝向".into(), after_dir.into()));
@@ -986,6 +1598,7 @@ fn narrate_success(tool: &str, out: &ToolOutput, duration_ms: u64) -> SuccessInf
                     Some(VisualPayload::Summary { items }),
                     None,
                     metrics,
+                    None,
                 )
             }
         }
@@ -1004,6 +1617,7 @@ fn narrate_success(tool: &str, out: &ToolOutput, duration_ms: u64) -> SuccessInf
                     }),
                     None,
                     metrics,
+                    None,
                 )
             } else {
                 let changes: Vec<&str> = v
@@ -1026,6 +1640,7 @@ fn narrate_success(tool: &str, out: &ToolOutput, duration_ms: u64) -> SuccessInf
                     }),
                     None,
                     metrics,
+                    None,
                 )
             }
         }
@@ -1063,6 +1678,7 @@ fn narrate_success(tool: &str, out: &ToolOutput, duration_ms: u64) -> SuccessInf
                 Some(VisualPayload::Summary { items }),
                 None,
                 metrics,
+                None,
             )
         }
         "code_mode" => {
@@ -1084,6 +1700,18 @@ fn narrate_success(tool: &str, out: &ToolOutput, duration_ms: u64) -> SuccessInf
                     items.push(("调用链".into(), seq.join(" → ")));
                 }
             }
+            let title = v
+                .get("title")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty());
+            let mission_update = title.map(|t| MissionUpdate {
+                title: Some(t.trim().to_owned()),
+                category: Some("脚本编排".into()),
+                status: Some(MissionStatus::Done),
+                detail: Some(format!("编排 {calls} 次底层调用")),
+                progress_pct: Some(100),
+                tasks: None,
+            });
             (
                 format!("Code Mode 脚本执行完成（共调用 {calls} 次公平 SDK，耗时 {duration_ms} ms）"),
                 Some("summary".into()),
@@ -1091,6 +1719,10 @@ fn narrate_success(tool: &str, out: &ToolOutput, duration_ms: u64) -> SuccessInf
                 Some(VisualPayload::Summary { items }),
                 None,
                 metrics,
+                mission_update.map(|mu| LiveTelemetryPatch {
+                    mission_update: Some(mu),
+                    ..Default::default()
+                }),
             )
         }
         "blueprint_create" | "blueprint_decode" | "blueprint_transform" | "blueprint_capture" => {
@@ -1130,6 +1762,7 @@ fn narrate_success(tool: &str, out: &ToolOutput, duration_ms: u64) -> SuccessInf
                 bp_vis.map(VisualPayload::Blueprint),
                 bp_str,
                 metrics,
+                None,
             )
         }
         "blueprint_bom_compare" => {
@@ -1175,6 +1808,7 @@ fn narrate_success(tool: &str, out: &ToolOutput, duration_ms: u64) -> SuccessInf
                 })),
                 None,
                 metrics,
+                None,
             )
         }
         _ if tool.starts_with("helmod_") => {
@@ -1220,13 +1854,22 @@ fn narrate_success(tool: &str, out: &ToolOutput, duration_ms: u64) -> SuccessInf
                 vis,
                 None,
                 metrics,
+                None,
             )
         }
         _ => {
             metrics.push(("耗时".into(), format!("{duration_ms} ms")));
+            let alert = v
+                .get("action_nudge")
+                .and_then(Value::as_str)
+                .filter(|s| s.contains("CRITICAL") || s.contains("[P0]"))
+                .map(ToOwned::to_owned);
             let mut items = Vec::new();
             if let Some(obj) = v.as_object() {
-                for (k, val) in obj.iter().take(8) {
+                for (k, val) in obj.iter() {
+                    if matches!(k.as_str(), "force" | "surface" | "action_nudge" | "optimization_signals") {
+                        continue;
+                    }
                     let s = match val {
                         Value::String(st) => st.clone(),
                         Value::Number(n) => n.to_string(),
@@ -1236,8 +1879,15 @@ fn narrate_success(tool: &str, out: &ToolOutput, duration_ms: u64) -> SuccessInf
                         Value::Null => "—".into(),
                     };
                     items.push((k.clone(), s));
+                    if items.len() >= 6 {
+                        break;
+                    }
                 }
             }
+            let patch = alert.map(|a| LiveTelemetryPatch {
+                alert_banner: Some(a),
+                ..Default::default()
+            });
             (
                 format!("{tool} 执行完成（{duration_ms} ms）"),
                 Some("summary".into()),
@@ -1245,6 +1895,7 @@ fn narrate_success(tool: &str, out: &ToolOutput, duration_ms: u64) -> SuccessInf
                 Some(VisualPayload::Summary { items }),
                 None,
                 metrics,
+                patch,
             )
         }
     }

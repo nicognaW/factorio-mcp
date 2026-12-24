@@ -13,8 +13,8 @@ use factorio_mcp::config::{
 use factorio_mcp::library::{Entry as LibraryEntry, Library};
 use factorio_mcp::mcp::{HttpServerHandle, spawn_http_server};
 use factorio_mcp::stream_feed::{
-    self, BlueprintVisual, BomItemRow, BomVisual, StreamEvent, StreamPhase, VisualPayload,
-    blueprint_visual_from_obj,
+    self, BlueprintVisual, BomItemRow, BomVisual, LiveTelemetryState, StreamEvent, StreamPhase,
+    VisualPayload, blueprint_visual_from_obj, is_polling_noise,
 };
 use factorio_mcp::tools::{FactorioService, LogEvent, ToolCategory, ToolSpec};
 use rune::{AppHandle, TextEdit};
@@ -109,7 +109,6 @@ pub enum WorkerCmd {
     CaptureBlueprintAroundSpawn {
         cfg: AppConfig,
     },
-    RunStreamDemo(AppConfig),
 }
 
 pub struct AppState {
@@ -172,15 +171,17 @@ pub struct AppState {
     pub http_error: Option<String>,
     pub logs: VecDeque<LogEvent>,
 
-    // Livestream Stage (live process telemetry + OBS mode)
-    pub obs_compact_mode: bool,
-    pub stream_demo_busy: bool,
+    // Livestream Stage (zero-interaction broadcast telemetry + high-level Mission Board)
+    pub transparent_overlay: bool,
     pub stream_current: Option<StreamEvent>,
     pub stream_visual_kind: Option<String>,
     pub stream_visual: Option<VisualPayload>,
+    pub stream_stage_2d: Option<VisualPayload>,
+    pub stream_stage_2d_kind: Option<String>,
     pub stream_visual_text: String,
     pub stream_latest_blueprint: Option<String>,
     pub stream_history: VecDeque<StreamEvent>,
+    pub stream_telemetry: LiveTelemetryState,
 
     // Toast notification
     pub toast: Option<ToastMsg>,
@@ -267,14 +268,16 @@ impl AppState {
             http_addr: None,
             http_error: None,
             logs: VecDeque::with_capacity(200),
-            obs_compact_mode: false,
-            stream_demo_busy: false,
+            transparent_overlay: false,
             stream_current: None,
             stream_visual_kind: None,
             stream_visual: None,
+            stream_stage_2d: None,
+            stream_stage_2d_kind: None,
             stream_visual_text: String::new(),
             stream_latest_blueprint: None,
             stream_history: VecDeque::with_capacity(120),
+            stream_telemetry: LiveTelemetryState::default(),
             toast: None,
             toast_seq: 0,
             config,
@@ -651,14 +654,31 @@ impl AppState {
     }
 
     pub fn ingest_stream_event(&mut self, ev: StreamEvent) {
+        self.stream_telemetry.apply_event(&ev);
         if let Some(ref vis) = ev.visual {
-            self.stream_visual = Some(vis.clone());
-            self.stream_visual_kind = ev.visual_kind.clone();
-            self.stream_visual_text.clear();
+            if matches!(
+                vis,
+                VisualPayload::Blueprint(_)
+                    | VisualPayload::Map(_)
+                    | VisualPayload::Bom(_)
+                    | VisualPayload::Helmod(_)
+            ) {
+                self.stream_stage_2d = Some(vis.clone());
+                self.stream_stage_2d_kind = ev.visual_kind.clone();
+            }
+            // Keep rich charts/CAD/radar visuals sticky; never let noisy polling summaries wipe the stage!
+            let replace_visual = vis.is_stage_worthy()
+                || (!is_polling_noise(&ev.tool) && self.stream_visual.is_none())
+                || self.stream_visual.is_none();
+            if replace_visual {
+                self.stream_visual = Some(vis.clone());
+                self.stream_visual_kind = ev.visual_kind.clone();
+                self.stream_visual_text.clear();
+            }
         } else if let Some(ref vt) = ev.visual_text
             && !vt.is_empty()
+            && self.stream_visual.is_none()
         {
-            self.stream_visual = None;
             self.stream_visual_text = vt.clone();
             self.stream_visual_kind = ev.visual_kind.clone();
         }
@@ -671,14 +691,8 @@ impl AppState {
             }
             self.stream_history.push_front(ev.clone());
         }
-        self.stream_current = Some(ev);
-    }
-
-    pub fn run_stream_demo(&mut self) {
-        self.sync_config_from_edits();
-        self.stream_demo_busy = true;
-        if let Some(tx) = &self.worker {
-            let _ = tx.send(WorkerCmd::RunStreamDemo(self.config.clone()));
+        if !is_polling_noise(&ev.tool) || self.stream_current.is_none() {
+            self.stream_current = Some(ev);
         }
     }
 
@@ -730,7 +744,17 @@ pub fn spawn_worker(handle: AppHandle<AppState>) -> mpsc::UnboundedSender<Worker
                 // (Claude Desktop / Cursor / Claude Code) drive the Rune GUI Stream Stage without ever freezing!
                 let h_feed = handle.clone();
                 tokio::spawn(async move {
-                    let mut tailer = stream_feed::StreamFeedTailer::from_live_path(true);
+                    let feed_path = stream_feed::live_events_path();
+                    // Warm-hydrate live telemetry gauges immediately from recent events on startup!
+                    let initial_events = stream_feed::read_recent_events(&feed_path, 60);
+                    if !initial_events.is_empty() {
+                        h_feed.update(move |s, _| {
+                            for ev in initial_events {
+                                s.ingest_stream_event(ev);
+                            }
+                        });
+                    }
+                    let mut tailer = stream_feed::StreamFeedTailer::new(feed_path, true);
                     let mut tick = tokio::time::interval(std::time::Duration::from_millis(180));
                     loop {
                         tick.tick().await;
@@ -1086,71 +1110,6 @@ pub fn spawn_worker(handle: AppHandle<AppState>) -> mpsc::UnboundedSender<Worker
                                             s.notify("从游戏捕获蓝图失败", Some(e.to_string()), true);
                                         }
                                     }
-                                });
-                            });
-                        }
-                        WorkerCmd::RunStreamDemo(mut cfg) => {
-                            let h = handle.clone();
-                            tokio::spawn(async move {
-                                if cfg.stream_pacing_ms < 500 {
-                                    cfg.stream_pacing_ms = 650;
-                                }
-                                let svc = FactorioService::from_config(&cfg);
-                                let has_rcon = !cfg.rcon_password.trim().is_empty();
-                                let steps: Vec<(&str, Value)> = if has_rcon {
-                                    vec![
-                                        ("factorio_status", json!({})),
-                                        ("factory_health_check", json!({ "sample_limit": 8 })),
-                                        ("render_map", json!({ "position": { "x": 0, "y": 0 }, "radius": 10 })),
-                                        (
-                                            "blueprint_create",
-                                            json!({
-                                                "label": "直播演练 · 齿轮单元",
-                                                "entities": [
-                                                    {"name": "assembling-machine-2", "x": 1, "y": 1, "recipe": "iron-gear-wheel"},
-                                                    {"name": "fast-inserter", "x": 0, "y": 2, "direction": "west"},
-                                                    {"name": "fast-inserter", "x": 4, "y": 2, "direction": "west"},
-                                                    {"name": "transport-belt", "x": 0, "y": 0, "direction": "south"},
-                                                    {"name": "transport-belt", "x": 0, "y": 1, "direction": "south"},
-                                                    {"name": "transport-belt", "x": 4, "y": 3, "direction": "north"},
-                                                    {"name": "transport-belt", "x": 4, "y": 4, "direction": "north"},
-                                                    {"name": "medium-electric-pole", "x": 2, "y": 0}
-                                                ]
-                                            }),
-                                        ),
-                                    ]
-                                } else {
-                                    vec![
-                                        (
-                                            "blueprint_create",
-                                            json!({
-                                                "label": "离线演练 · 齿轮单元",
-                                                "entities": [
-                                                    {"name": "assembling-machine-2", "x": 1, "y": 1, "recipe": "iron-gear-wheel"},
-                                                    {"name": "fast-inserter", "x": 0, "y": 2, "direction": "west"},
-                                                    {"name": "fast-inserter", "x": 4, "y": 2, "direction": "west"},
-                                                    {"name": "transport-belt", "x": 0, "y": 0, "direction": "south"},
-                                                    {"name": "transport-belt", "x": 0, "y": 1, "direction": "south"},
-                                                    {"name": "transport-belt", "x": 4, "y": 3, "direction": "north"},
-                                                    {"name": "transport-belt", "x": 4, "y": 4, "direction": "north"},
-                                                    {"name": "medium-electric-pole", "x": 2, "y": 0}
-                                                ]
-                                            }),
-                                        ),
-                                        (
-                                            "blueprint_decode",
-                                            json!({ "blueprint_string": sample_blueprint_string(), "ascii": true }),
-                                        ),
-                                    ]
-                                };
-                                for (tool, args) in steps {
-                                    let _ = svc.call_tool("stream-demo", tool, args).await;
-                                    tokio::time::sleep(std::time::Duration::from_millis(450)).await;
-                                }
-                                svc.close().await;
-                                h.update(|s, _| {
-                                    s.stream_demo_busy = false;
-                                    s.notify("直播演练流程完成", None, false);
                                 });
                             });
                         }

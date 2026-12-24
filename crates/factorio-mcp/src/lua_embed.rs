@@ -62,6 +62,7 @@ fn raw_snippet(name: &str) -> Option<&'static str> {
         "inspect_rails" => include_str!("../../../lua/inspect_rails.lua"),
         "trace_item_flow" => include_str!("../../../lua/trace_item_flow.lua"),
         "obstacles" => include_str!("../../../lua/obstacles.lua"),
+        "spatial_memo" => include_str!("../../../lua/spatial_memo.lua"),
         _ => return None,
     })
 }
@@ -197,6 +198,7 @@ mod tests {
             "inspect_rails",
             "trace_item_flow",
             "obstacles",
+            "spatial_memo",
         ] {
             let s = load_snippet(name).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert!(!s.is_empty(), "{name} should not be empty");

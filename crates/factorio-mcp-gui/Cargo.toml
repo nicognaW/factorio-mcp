@@ -11,8 +11,11 @@ path = "src/main.rs"
 
 [dependencies]
 factorio-mcp = { path = "../factorio-mcp" }
+factorio-mcp-obs-web = { path = "../factorio-mcp-obs-web" }
 rune = { git = "https://github.com/anomalyco/rune", rev = "47cb857795c3b1dd5097c15d6161719ae738ddda", default-features = false, features = ["accessibility", "embedded-fonts", "metal-backend", "svg"] }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "47cb857795c3b1dd5097c15d6161719ae738ddda" }
+rune-fx = { git = "https://github.com/anomalyco/rune", rev = "47cb857795c3b1dd5097c15d6161719ae738ddda" }
+wgpu = { version = "30", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
 serde_json = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }

@@ -1445,13 +1445,54 @@ if #delivery_deadlocks > 0 then
   local dd = delivery_deadlocks[1]
   push_opt("P0", "delivery_deadlock:" .. tostring(dd.item), dd.backed_up_producers, dd.hint, dd.producer_position)
 end
+-- Direct 1-tick belt-network scan for same-lane mixed-belt contamination ("混带"),
+-- catching legacy/bus/mall mixed belts even when adjacent assemblers are full_output or not in the first 4 starved samples!
+local direct_mixed_scan = MCP.scan_mixed_belt_lanes(s, f, area, max_samples)
+local direct_mixed_tiles = direct_mixed_scan and direct_mixed_scan.contaminated_tiles or 0
+if direct_mixed_scan and direct_mixed_scan.clusters_count and direct_mixed_scan.clusters_count > 0 and type(direct_mixed_scan.clusters) == "table" then
+  for _, cl in ipairs(direct_mixed_scan.clusters) do
+    local key = tostring(cl.belt_unit_number or "") .. ":" .. tostring(cl.lane or "")
+    if not seen_contam_belt[key] and #contaminated_belts < max_samples then
+      seen_contam_belt[key] = true
+      contaminated_belts[#contaminated_belts + 1] = {
+        kind = cl.kind,
+        belt_unit_number = cl.belt_unit_number,
+        belt_name = cl.belt_name,
+        belt_position = cl.belt_position,
+        lane = cl.lane,
+        mixed_lanes = MCP.arr({ cl.lane }),
+        items = cl.items,
+        item_counts = cl.item_counts,
+        tile_count = cl.tile_count,
+        suspected_sources = cl.suspected_sources,
+        fix_hint = cl.fix_hint,
+      }
+      if args._stream_fx and #fx_stalled < 128 then
+        fx_stalled[#fx_stalled + 1] = {
+          pos = cl.belt_position,
+          label = "混带污染",
+          status = "contaminated_belt",
+        }
+      end
+    end
+  end
+end
+
 if #contaminated_belts > 0 then
   local cb = contaminated_belts[1]
-  local bad_items = {}
-  if type(cb.unexpected_items) == "table" then
-    for k, _ in pairs(cb.unexpected_items) do bad_items[#bad_items + 1] = k end
+  local action = cb.fix_hint
+  if not action then
+    local bad_items = {}
+    if type(cb.unexpected_items) == "table" then
+      for k, _ in pairs(cb.unexpected_items) do bad_items[#bad_items + 1] = k end
+    end
+    action = string.format(
+      "MIXED-BELT WARNING: Stop upstream leak and flush wrong belt items in-place via ai_flush_belt(unit_number=%s, keep_items=[...]) (unexpected: %s) — NEVER mix items on one belt lane or mine belts!",
+      tostring(cb.belt_unit_number or "?"),
+      (#bad_items > 0) and table.concat(bad_items, ", ") or "foreign items"
+    )
   end
-  push_opt("P1", "contaminated_belts", #contaminated_belts, string.format("Flush wrong belt items in-place via ai_transfer(types=['transport-belt','underground-belt','splitter'], items=[%s]) — do NOT mine belts", (#bad_items > 0) and ("'" .. table.concat(bad_items, "','") .. "'") or "'...'"), cb.belt_position)
+  push_opt("P1", "contaminated_belts", #contaminated_belts, action, cb.belt_position)
 end
 if unpaired_ug_total > 0 then
   local ug = unpaired_ug_samples[1]
@@ -1598,6 +1639,7 @@ return {
   } or nil,
   contaminated_belts = {
     total = #contaminated_belts,
+    contaminated_tiles = (direct_mixed_tiles > 0) and direct_mixed_tiles or nil,
     samples = MCP.arr(contaminated_belts),
   },
   delivery_deadlocks = (#delivery_deadlocks > 0) and MCP.arr(delivery_deadlocks) or nil,

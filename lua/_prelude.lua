@@ -1450,6 +1450,749 @@ function MCP.trace_belt_upstream(surface, force, start_belt, target_items, max_s
   return out
 end
 
+-- Exact Factorio 2.0/2.1 belt lane index (1 = left, 2 = right) for a world point relative to a belt.
+-- Facing North(0): right=(+1,0); East(4): right=(0,+1); South(8): right=(-1,0); West(12): right=(0,-1).
+function MCP.belt_lane_for_point(belt, pos)
+  if not belt or not belt.valid or not pos then return nil end
+  local d = belt.direction
+  local bp = belt.position
+  local dx = (pos.x or pos[1] or bp.x) - bp.x
+  local dy = (pos.y or pos[2] or bp.y) - bp.y
+  local dot = 0
+  if d == defines.direction.north then
+    dot = dx
+  elseif d == defines.direction.east then
+    dot = dy
+  elseif d == defines.direction.south then
+    dot = -dx
+  elseif d == defines.direction.west then
+    dot = -dy
+  else
+    return nil
+  end
+  if math.abs(dot) < 1e-4 then return nil end
+  return (dot > 0) and 2 or 1
+end
+
+-- Sample distinct item names carried on a specific lane (1 or 2) of a belt tile,
+-- walking up to `max_walk` straight-connected upstream/downstream tiles if the tile itself is sparse.
+function MCP.sample_belt_lane_items(belt, lane_idx, max_walk)
+  local found = {}
+  if not belt or not belt.valid or (lane_idx ~= 1 and lane_idx ~= 2) then return found end
+  local cap = max_walk or 4
+  local function read_lane(b)
+    local ok, tl = pcall(function() return b.get_transport_line(lane_idx) end)
+    if ok and tl and tl.valid then
+      local c = MCP.contents(tl)
+      if c then
+        for k, v in pairs(c) do
+          if (v or 0) > 0 then found[k] = (found[k] or 0) + v end
+        end
+      end
+    end
+  end
+  read_lane(belt)
+  if next(found) then return found end
+  -- Walk a few same-direction upstream & downstream tiles to detect items on sparse belts
+  local function walk(start_b, go_in)
+    local cur = start_b
+    for _ = 1, cap do
+      local nxt = nil
+      pcall(function()
+        local bn = cur.belt_neighbours
+        local list = bn and (go_in and bn.inputs or bn.outputs)
+        if list then
+          for _, nb in ipairs(list) do
+            if nb and nb.valid and nb.type == "transport-belt" and nb.direction == cur.direction then
+              nxt = nb
+              break
+            end
+          end
+        end
+      end)
+      if not nxt then break end
+      read_lane(nxt)
+      if next(found) then return end
+      cur = nxt
+    end
+  end
+  walk(belt, true)
+  if not next(found) then walk(belt, false) end
+  return found
+end
+
+local function _sorted_item_keys(tbl)
+  local arr = {}
+  if type(tbl) == "table" then
+    for k, v in pairs(tbl) do
+      if v and (type(v) ~= "number" or v > 0) then arr[#arr + 1] = k end
+    end
+  end
+  table.sort(arr)
+  return arr
+end
+
+local function _items_conflict(set_a, set_b)
+  local a_list = _sorted_item_keys(set_a)
+  local b_list = _sorted_item_keys(set_b)
+  if #a_list == 0 or #b_list == 0 then return false, a_list, b_list end
+  for _, ka in ipairs(a_list) do
+    for _, kb in ipairs(b_list) do
+      if ka ~= kb then return true, a_list, b_list end
+    end
+  end
+  return false, a_list, b_list
+end
+
+-- Query persistent spatial memos overlapping a point or area on `surface`.
+function MCP.matching_spatial_memos(surface, pos_or_area, only_warn)
+  if not surface or not pos_or_area then return nil end
+  local store = storage and storage.__factorio_mcp_memos
+  local by_id = store and store[surface.name]
+  if not by_id or not next(by_id) then return nil end
+  local x1, y1, x2, y2
+  if pos_or_area.left_top and pos_or_area.right_bottom then
+    x1 = pos_or_area.left_top.x or pos_or_area.left_top[1]
+    y1 = pos_or_area.left_top.y or pos_or_area.left_top[2]
+    x2 = pos_or_area.right_bottom.x or pos_or_area.right_bottom[1]
+    y2 = pos_or_area.right_bottom.y or pos_or_area.right_bottom[2]
+  else
+    local px = pos_or_area.x or pos_or_area[1]
+    local py = pos_or_area.y or pos_or_area[2]
+    if not (px and py) then return nil end
+    x1, y1, x2, y2 = px, py, px, py
+  end
+  local hits = {}
+  for _, m in pairs(by_id) do
+    if (not only_warn or m.warn_on_touch ~= false) and m.area then
+      local a = m.area
+      if not (a.right_bottom.x < x1 or a.left_top.x > x2 or a.right_bottom.y < y1 or a.left_top.y > y2) then
+        hits[#hits + 1] = {
+          id = m.id,
+          tag = m.tag,
+          note = m.note,
+          warn_on_touch = m.warn_on_touch,
+        }
+      end
+    end
+  end
+  if #hits == 0 then return nil end
+  table.sort(hits, function(a, b) return tostring(a.id) < tostring(b.id) end)
+  return MCP.arr(hits)
+end
+
+local function _entity_has_circuit_wire(e)
+  if not e or not e.valid then return false end
+  local wired = false
+  pcall(function()
+    local ids = defines.wire_connector_id
+    if ids then
+      for _, key in ipairs({ "circuit_red", "circuit_green" }) do
+        local cid = ids[key]
+        if cid then
+          local wc = e.get_wire_connector(cid, false)
+          if wc and (wc.connection_count or 0) > 0 then
+            wired = true
+            return
+          end
+        end
+      end
+    end
+  end)
+  return wired
+end
+
+-- Distinguish intentional sushi belts (circuit-controlled closed loop OR memo-tagged `intentional_sushi`/`sushi`/`allow_mixed`)
+-- from accidental belt contamination, so agents aren't nagged about deliberate sushi malls.
+function MCP.is_intentional_sushi_belt(surface, force, belt)
+  if not surface or not force or not belt or not belt.valid then return false, nil end
+  -- 1. Explicit spatial memo opt-in
+  local memos = MCP.matching_spatial_memos(surface, belt.position, false)
+  if type(memos) == "table" then
+    for _, m in ipairs(memos) do
+      local tag = string.lower(tostring(m.tag or ""))
+      if tag == "intentional_sushi" or tag == "sushi" or tag == "allow_mixed" then
+        return true, "memo:" .. tostring(m.id)
+      end
+    end
+  end
+  -- 2. Physical signature: closed belt loop (<= 96 tiles) with circuit wire control on belt or adjacent inserter
+  local is_loop = false
+  local has_circuit = _entity_has_circuit_wire(belt)
+  pcall(function()
+    local start_un = belt.unit_number
+    local cur = belt
+    local visited = {}
+    if start_un then visited[start_un] = true end
+    for step = 1, 96 do
+      if not has_circuit and _entity_has_circuit_wire(cur) then
+        has_circuit = true
+      end
+      local nxt = nil
+      local bn = cur.belt_neighbours
+      if bn and bn.outputs then
+        for _, out_b in ipairs(bn.outputs) do
+          if out_b and out_b.valid then
+            if start_un and out_b.unit_number == start_un and step >= 3 then
+              is_loop = true
+              return
+            end
+            if not nxt and (not out_b.unit_number or not visited[out_b.unit_number]) then
+              nxt = out_b
+            end
+          end
+        end
+      end
+      if not nxt and cur.type == "underground-belt" and cur.belt_to_ground_type == "input" then
+        local nb = cur.underground_belt_neighbour
+        if nb and nb.valid then
+          if start_un and nb.unit_number == start_un and step >= 3 then
+            is_loop = true
+            return
+          end
+          if not nb.unit_number or not visited[nb.unit_number] then
+            nxt = nb
+          end
+        end
+      end
+      if not nxt then break end
+      if nxt.unit_number then visited[nxt.unit_number] = true end
+      cur = nxt
+    end
+  end)
+  if is_loop and not has_circuit then
+    -- Check if nearby inserters controlling this loop are circuit-wired
+    pcall(function()
+      local ins = surface.find_entities_filtered({
+        force = force,
+        type = "inserter",
+        position = belt.position,
+        radius = 8,
+      })
+      for _, e in ipairs(ins) do
+        if _entity_has_circuit_wire(e) then
+          has_circuit = true
+          break
+        end
+      end
+    end)
+  end
+  if is_loop and has_circuit then
+    return true, "circuit_closed_loop"
+  end
+  return false, nil
+end
+
+-- Real-time mixed-belt contamination risk check for a newly placed or rotated entity
+-- (inserter, transport-belt, underground-belt, splitter, mining-drill). Strictly fair-play.
+function MCP.check_belt_contamination_risk(surface, force, ent)
+  if not surface or not force or not ent or not ent.valid then return nil end
+  local etype = ent.type
+
+  -- 1. Inserter: check DROP target lane contamination AND unfiltered PICKUP from mixed belt
+  if etype == "inserter" then
+    local warn = nil
+    pcall(function()
+      -- 1a. Determine items this inserter is expected to drop
+      local drop_items = {}
+      if ent.use_filters and ent.inserter_filter_mode ~= "blacklist" then
+        local n = ent.filter_slot_count or 0
+        for idx = 1, n do
+          local sf = MCP.serialize_item_filter(ent.get_filter(idx), idx)
+          if sf and sf.name then drop_items[sf.name] = true end
+        end
+      end
+      if not next(drop_items) then
+        local pt = ent.pickup_target
+        if not (pt and pt.valid) and ent.pickup_position then
+          local hits = surface.find_entities_filtered({ position = ent.pickup_position, force = force })
+          for _, h in ipairs(hits) do
+            if h.valid and h.unit_number ~= ent.unit_number and h.type ~= "character" and h.type ~= "entity-ghost" then
+              pt = h
+              break
+            end
+          end
+        end
+        if pt and pt.valid then
+          if pt.type == "assembling-machine" or pt.type == "furnace" or pt.type == "rocket-silo" then
+            local rok, rec = pcall(function() return pt.get_recipe() end)
+            if (not rok or not rec) and pt.type == "furnace" then
+              local pok, prev = pcall(function() return pt.previous_recipe end)
+              if pok and prev then
+                rec = (type(prev) == "table" and prev.name and prototypes.recipe[prev.name]) or prev
+              end
+            end
+            if rec and rec.products then
+              for _, pr in ipairs(rec.products) do
+                if pr.type ~= "fluid" and pr.name then drop_items[pr.name] = true end
+              end
+            end
+            local ook, oinv = pcall(function() return pt.get_output_inventory() end)
+            if ook and oinv and oinv.valid then
+              for k, v in pairs(MCP.contents(oinv) or {}) do
+                if v > 0 then drop_items[k] = true end
+              end
+            end
+          elseif _INSERTER_BELT_TYPES[pt.type] then
+            local tl = MCP.read_transport_lines(pt)
+            if tl and tl.total_items then
+              for k, v in pairs(tl.total_items) do
+                if v > 0 then drop_items[k] = true end
+              end
+            end
+          elseif pt.type == "container" or pt.type == "logistic-container" then
+            local cok, cinv = pcall(function() return pt.get_inventory(defines.inventory.chest) end)
+            if cok and cinv and cinv.valid then
+              for k, v in pairs(MCP.contents(cinv) or {}) do
+                if v > 0 then drop_items[k] = true end
+              end
+            end
+          elseif pt.type == "mining-drill" then
+            local mt = pt.mining_target
+            if mt and mt.valid then drop_items[mt.name] = true end
+          end
+        end
+      end
+
+      -- Compare expected drop items against the exact belt lane at drop_position
+      if next(drop_items) and ent.drop_position then
+        local dpos = ent.drop_position
+        local dbelt = nil
+        local dt = ent.drop_target
+        if dt and dt.valid and _INSERTER_BELT_TYPES[dt.type] then
+          dbelt = dt
+        else
+          local near_b = surface.find_entities_filtered({
+            force = force,
+            type = { "transport-belt", "underground-belt", "splitter" },
+            position = dpos,
+            radius = 0.5,
+          })
+          for _, b in ipairs(near_b) do
+            if b.valid then dbelt = b break end
+          end
+        end
+        if dbelt and dbelt.valid then
+          local is_sushi = MCP.is_intentional_sushi_belt(surface, force, dbelt)
+          if not is_sushi then
+          local lane = MCP.belt_lane_for_point(dbelt, dpos)
+          local lane_items = lane and MCP.sample_belt_lane_items(dbelt, lane, 4) or nil
+          if not lane_items or not next(lane_items) then
+            -- If splitter or centerline drop, inspect total belt items only if single-lane couldn't be determined
+            if not lane then
+              local tl = MCP.read_transport_lines(dbelt)
+              lane_items = tl and tl.total_items or {}
+            end
+          end
+          local conflict, d_list, e_list = _items_conflict(drop_items, lane_items or {})
+          if conflict then
+            warn = {
+              severity = "WARNING",
+              kind = "inserter_drop_mixes_belt_lane",
+              belt_unit_number = dbelt.unit_number,
+              belt_position = P(dbelt.position),
+              lane = lane,
+              dropping_items = MCP.arr(d_list),
+              existing_lane_items = MCP.arr(e_list),
+              hint = string.format(
+                "MIXED-BELT WARNING: Inserter #%s drops [%s] onto lane %s of belt #%s at (%.1f, %.1f) which already carries [%s]. Verify whether intentional (e.g. circuit sushi loop — tag via memo_write(tag='intentional_sushi')) or accidental leak (reposition/re-route).",
+                tostring(ent.unit_number),
+                table.concat(d_list, ", "),
+                tostring(lane or "?"),
+                tostring(dbelt.unit_number),
+                dbelt.position.x, dbelt.position.y,
+                table.concat(e_list, ", ")
+              ),
+            }
+          end
+          end
+        end
+      end
+
+      -- 1b. Also warn if an unfiltered inserter picks from a live multi-item belt
+      if not warn and not ent.use_filters and ent.pickup_position then
+        local ppos = ent.pickup_position
+        local pbelts = surface.find_entities_filtered({
+          force = force,
+          type = { "transport-belt", "underground-belt", "splitter", "loader", "loader-1x1" },
+          position = ppos,
+          radius = 0.5,
+        })
+        for _, pb in ipairs(pbelts) do
+          if pb.valid then
+            local tl = MCP.read_transport_lines(pb)
+            if tl and tl.total_items then
+              local inames = _sorted_item_keys(tl.total_items)
+              if #inames >= 2 then
+                warn = {
+                  severity = "WARNING",
+                  kind = "unfiltered_inserter_on_mixed_belt",
+                  belt_unit_number = pb.unit_number,
+                  belt_position = P(pb.position),
+                  belt_items = MCP.arr(inames),
+                  hint = string.format(
+                    "MIXED-BELT WARNING: Unfiltered inserter #%s picks from multi-item belt (%s); pass filters=[...] or call ai_configure(unit_number=%s, filters=[...]) to avoid picking wrong items!",
+                    tostring(ent.unit_number),
+                    table.concat(inames, ", "),
+                    tostring(ent.unit_number)
+                  ),
+                }
+                break
+              end
+            end
+          end
+        end
+      end
+    end)
+    return warn
+  end
+
+  -- 2. Transport belt / underground-belt / splitter: check same-lane merge & side-loading conflicts
+  if etype == "transport-belt" or etype == "underground-belt" or etype == "splitter" then
+    if MCP.is_intentional_sushi_belt(surface, force, ent) then
+      return nil
+    end
+    local warn = nil
+    pcall(function()
+      -- 2a. Check if this belt itself already has 2+ items on one lane
+      local self_tl = MCP.read_transport_lines(ent)
+      if self_tl and self_tl.mixed_lanes and #self_tl.mixed_lanes > 0 then
+        local li = self_tl.mixed_lanes[1]
+        local items = _sorted_item_keys(self_tl.lines and self_tl.lines[tostring(li)] or self_tl.total_items)
+        warn = {
+          severity = "WARNING",
+          kind = "same_lane_already_mixed",
+          belt_unit_number = ent.unit_number,
+          belt_position = P(ent.position),
+          lane = li,
+          items = MCP.arr(items),
+          hint = string.format(
+            "MIXED-BELT WARNING: Belt #%s at (%.1f, %.1f) lane %d ALREADY has mixed items [%s]! Remove upstream leak and flush in-place with ai_flush_belt(unit_number=%s, keep_items=['...']).",
+            tostring(ent.unit_number), ent.position.x, ent.position.y, li,
+            table.concat(items, ", "), tostring(ent.unit_number)
+          ),
+        }
+        return
+      end
+
+      -- Collect what items this belt receives from upstream inputs per lane (1 & 2)
+      local in_lane = { [1] = {}, [2] = {} }
+      local bn = ent.belt_neighbours
+      local function add_items(dst_set, src_set)
+        for k, v in pairs(src_set or {}) do
+          if v and (type(v) ~= "number" or v > 0) then dst_set[k] = true end
+        end
+      end
+      -- Seed from self lanes too
+      for li = 1, 2 do
+        add_items(in_lane[li], MCP.sample_belt_lane_items(ent, li, 0))
+      end
+      if bn and bn.inputs then
+        for _, inp in ipairs(bn.inputs) do
+          if inp and inp.valid then
+            if inp.direction == ent.direction then
+              add_items(in_lane[1], MCP.sample_belt_lane_items(inp, 1, 4))
+              add_items(in_lane[2], MCP.sample_belt_lane_items(inp, 2, 4))
+            else
+              -- Perpendicular side-load into ent: both lanes of inp funnel into ONE lane of ent!
+              local tgt_lane = MCP.belt_lane_for_point(ent, inp.position)
+              if tgt_lane then
+                add_items(in_lane[tgt_lane], MCP.sample_belt_lane_items(inp, 1, 4))
+                add_items(in_lane[tgt_lane], MCP.sample_belt_lane_items(inp, 2, 4))
+              end
+            end
+          end
+        end
+      end
+
+      -- 2b. Check if inputs funneling into the SAME lane of `ent` carry 2+ distinct items
+      for li = 1, 2 do
+        local keys = _sorted_item_keys(in_lane[li])
+        if #keys >= 2 then
+          warn = {
+            severity = "WARNING",
+            kind = "belt_inputs_mix_same_lane",
+            belt_unit_number = ent.unit_number,
+            belt_position = P(ent.position),
+            lane = li,
+            items = MCP.arr(keys),
+            hint = string.format(
+              "MIXED-BELT WARNING: Belt #%s at (%.1f, %.1f) merges [%s] into the SAME lane %d! NEVER merge different items onto one belt lane — use opposite-side T-junction, separate belt, or filtered splitter!",
+              tostring(ent.unit_number), ent.position.x, ent.position.y, table.concat(keys, ", "), li
+            ),
+          }
+          return
+        end
+      end
+
+      -- 2c. Check if `ent` merges or side-loads into a downstream belt lane carrying a DIFFERENT item
+      if bn and bn.outputs then
+        for _, out_b in ipairs(bn.outputs) do
+          if out_b and out_b.valid and out_b.type == "transport-belt" then
+            if ent.direction == out_b.direction then
+              for li = 1, 2 do
+                local dst_items = MCP.sample_belt_lane_items(out_b, li, 4)
+                local conflict, u_list, d_list = _items_conflict(in_lane[li], dst_items)
+                if conflict then
+                  warn = {
+                    severity = "WARNING",
+                    kind = "belt_merge_mixes_downstream_lane",
+                    belt_unit_number = out_b.unit_number,
+                    belt_position = P(out_b.position),
+                    lane = li,
+                    upstream_items = MCP.arr(u_list),
+                    downstream_items = MCP.arr(d_list),
+                    hint = string.format(
+                      "MIXED-BELT WARNING: Belt #%s feeds [%s] directly into downstream belt #%s lane %d at (%.1f, %.1f) which already carries [%s]! Do NOT connect mismatched belts!",
+                      tostring(ent.unit_number), table.concat(u_list, ", "),
+                      tostring(out_b.unit_number), li, out_b.position.x, out_b.position.y,
+                      table.concat(d_list, ", ")
+                    ),
+                  }
+                  return
+                end
+              end
+            else
+              -- `ent` side-loads perpendicular into `out_b`! Both lanes of `ent` enter `tgt_lane` of `out_b`!
+              local tgt_lane = MCP.belt_lane_for_point(out_b, ent.position)
+              if tgt_lane then
+                local all_src = {}
+                add_items(all_src, in_lane[1])
+                add_items(all_src, in_lane[2])
+                local src_keys = _sorted_item_keys(all_src)
+                if #src_keys >= 2 then
+                  warn = {
+                    severity = "WARNING",
+                    kind = "dual_lane_sideload_mixes_single_lane",
+                    belt_unit_number = out_b.unit_number,
+                    belt_position = P(out_b.position),
+                    lane = tgt_lane,
+                    upstream_items = MCP.arr(src_keys),
+                    hint = string.format(
+                      "MIXED-BELT WARNING: Dual-item belt #%s (%s) side-loads BOTH lanes into single lane %d of belt #%s at (%.1f, %.1f), creating instant sushi-belt contamination! Separate lanes with a filtered splitter first.",
+                      tostring(ent.unit_number), table.concat(src_keys, ", "),
+                      tgt_lane, tostring(out_b.unit_number), out_b.position.x, out_b.position.y
+                    ),
+                  }
+                  return
+                end
+                local dst_items = MCP.sample_belt_lane_items(out_b, tgt_lane, 4)
+                local conflict, u_list, d_list = _items_conflict(all_src, dst_items)
+                if conflict then
+                  warn = {
+                    severity = "WARNING",
+                    kind = "sideload_mixes_downstream_lane",
+                    belt_unit_number = out_b.unit_number,
+                    belt_position = P(out_b.position),
+                    lane = tgt_lane,
+                    upstream_items = MCP.arr(u_list),
+                    downstream_items = MCP.arr(d_list),
+                    hint = string.format(
+                      "MIXED-BELT WARNING: Belt #%s side-loads [%s] into lane %d of belt #%s at (%.1f, %.1f) which already carries [%s]! Side-load from the opposite side onto an empty lane, or run a separate belt!",
+                      tostring(ent.unit_number), table.concat(u_list, ", "),
+                      tgt_lane, tostring(out_b.unit_number), out_b.position.x, out_b.position.y,
+                      table.concat(d_list, ", ")
+                    ),
+                  }
+                  return
+                end
+              end
+            end
+          end
+        end
+      end
+    end)
+    return warn
+  end
+
+  -- 3. Mining drill: check if ore dropped onto belt lane mismatches existing belt lane item
+  if etype == "mining-drill" then
+    local warn = nil
+    pcall(function()
+      local mt = ent.mining_target
+      local dpos = ent.drop_position
+      local dt = ent.drop_target
+      if not (dt and dt.valid) and dpos then
+        local near_b = surface.find_entities_filtered({
+          force = force,
+          type = { "transport-belt", "underground-belt", "splitter" },
+          position = dpos,
+          radius = 0.5,
+        })
+        for _, b in ipairs(near_b) do
+          if b.valid then dt = b break end
+        end
+      end
+      if mt and mt.valid and dt and dt.valid and _INSERTER_BELT_TYPES[dt.type] then
+        local lane = MCP.belt_lane_for_point(dt, dpos or dt.position)
+        local dst_items = lane and MCP.sample_belt_lane_items(dt, lane, 4) or {}
+        local conflict, _, e_list = _items_conflict({ [mt.name] = true }, dst_items)
+        if conflict then
+          warn = {
+            severity = "WARNING",
+            kind = "drill_drop_mixes_belt_lane",
+            belt_unit_number = dt.unit_number,
+            belt_position = P(dt.position),
+            lane = lane,
+            dropping_items = MCP.arr({ mt.name }),
+            existing_lane_items = MCP.arr(e_list),
+            hint = string.format(
+              "MIXED-BELT WARNING: Mining drill #%s outputs [%s] onto lane %s of belt #%s at (%.1f, %.1f) already carrying [%s]! Route ore onto a dedicated belt.",
+              tostring(ent.unit_number), mt.name, tostring(lane or "?"),
+              tostring(dt.unit_number), dt.position.x, dt.position.y, table.concat(e_list, ", ")
+            ),
+          }
+        end
+      end
+    end)
+    return warn
+  end
+
+  return nil
+end
+
+-- Fast 1-tick surface/area scan for single-lane mixed-belt contamination ("混带").
+-- Detects both same-tile multi-item lanes and consecutive same-direction sparse mismatches,
+-- clusters nearby contaminated tiles into actionable belt-line incidents, and traces suspected upstream sources.
+function MCP.scan_mixed_belt_lanes(surface, force, area, max_clusters)
+  local cap = math.max(1, math.min(20, tonumber(max_clusters) or 8))
+  local flt = { force = force, type = { "transport-belt", "underground-belt", "splitter" } }
+  if area then flt.area = area end
+  local belts = surface.find_entities_filtered(flt)
+  local clusters = {}
+  local total_tiles = 0
+
+  local function find_or_add_cluster(b, lane_idx, items_list, items_map, kind)
+    total_tiles = total_tiles + 1
+    local bp = b.position
+    local sig = table.concat(items_list, "+")
+    -- Merge into an existing nearby cluster (<= 14 tiles) sharing same item signature
+    for _, cl in ipairs(clusters) do
+      if cl._sig == sig then
+        local dx = bp.x - cl._x
+        local dy = bp.y - cl._y
+        if dx * dx + dy * dy <= 196 then
+          cl.tile_count = cl.tile_count + 1
+          return
+        end
+      end
+    end
+    if #clusters < cap then
+      clusters[#clusters + 1] = {
+        _sig = sig,
+        _x = bp.x,
+        _y = bp.y,
+        _belt = b,
+        kind = kind,
+        belt_unit_number = b.unit_number,
+        belt_name = b.name,
+        belt_position = P(bp),
+        lane = lane_idx,
+        items = MCP.arr(items_list),
+        item_counts = items_map,
+        tile_count = 1,
+      }
+    end
+  end
+
+  for _, b in ipairs(belts) do
+    if b.valid then
+      local bp = b.position
+      if MCP.is_charted(surface, force, bp.x, bp.y) then
+        local max_li = (b.type == "splitter") and 4 or 2
+        local flagged_tile = false
+        for li = 1, max_li do
+          local ok, tl = pcall(function() return b.get_transport_line(li) end)
+          if ok and tl and tl.valid then
+            local c = MCP.contents(tl)
+            if c and next(c) then
+              local keys = _sorted_item_keys(c)
+              if #keys >= 2 then
+                find_or_add_cluster(b, li, keys, c, "same_tile_mixed_lane")
+                flagged_tile = true
+                break
+              elseif #keys == 1 and b.type == "transport-belt" and li <= 2 then
+                -- Sparse cross-tile same-lane check against straight-through downstream neighbour
+                local item_a = keys[1]
+                local ok_bn, bn = pcall(function() return b.belt_neighbours end)
+                if ok_bn and bn and bn.outputs then
+                  for _, front in ipairs(bn.outputs) do
+                    if front and front.valid and front.type == "transport-belt" and front.direction == b.direction then
+                      local ok_fl, fl = pcall(function() return front.get_transport_line(li) end)
+                      if ok_fl and fl and fl.valid then
+                        local fc = MCP.contents(fl)
+                        if fc and next(fc) then
+                          local fkeys = _sorted_item_keys(fc)
+                          if #fkeys == 1 and fkeys[1] ~= item_a then
+                            local pair = (item_a < fkeys[1]) and { item_a, fkeys[1] } or { fkeys[1], item_a }
+                            local merged = { [item_a] = c[item_a], [fkeys[1]] = fc[fkeys[1]] }
+                            find_or_add_cluster(b, li, pair, merged, "cross_tile_mixed_lane")
+                            flagged_tile = true
+                            break
+                          end
+                        end
+                      end
+                    end
+                  end
+                end
+                if flagged_tile then break end
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+
+  -- Attach bounded upstream source trace & concrete fix_hint to each cluster
+  -- Filter out intentional circuit-controlled closed-loop sushi belts (or memo-tagged sushi zones)
+  local actionable_clusters = {}
+  local intentional_sushi = {}
+  for _, cl in ipairs(clusters) do
+    local is_sushi, sushi_reason = false, nil
+    if cl._belt and cl._belt.valid then
+      is_sushi, sushi_reason = MCP.is_intentional_sushi_belt(surface, force, cl._belt)
+    end
+    if is_sushi then
+      total_tiles = math.max(0, total_tiles - (cl.tile_count or 1))
+      intentional_sushi[#intentional_sushi + 1] = {
+        belt_unit_number = cl.belt_unit_number,
+        belt_position = cl.belt_position,
+        items = cl.items,
+        tile_count = cl.tile_count,
+        reason = sushi_reason,
+      }
+    else
+      if #actionable_clusters < 3 and cl._belt and cl._belt.valid then
+        local tr = MCP.trace_belt_upstream(surface, force, cl._belt, cl.items, 20)
+        if tr and tr.suspected_sources and #tr.suspected_sources > 0 then
+          cl.suspected_sources = tr.suspected_sources
+        end
+      end
+      cl.fix_hint = string.format(
+        "MIXED-BELT [%s] on lane %d (%d tile(s) near %.1f, %.1f): verify whether accidental leak or intentional sushi belt; if accidental, stop upstream source (see suspected_sources) and flush in-place with ai_flush_belt(unit_number=%s, keep_items=['<intended_item>']) — if intentional sushi, tag with memo_write(tag='intentional_sushi').",
+        table.concat(cl.items, " + "),
+        cl.lane,
+        cl.tile_count,
+        cl.belt_position.x, cl.belt_position.y,
+        tostring(cl.belt_unit_number)
+      )
+      cl._sig = nil
+      cl._x = nil
+      cl._y = nil
+      cl._belt = nil
+      actionable_clusters[#actionable_clusters + 1] = cl
+    end
+  end
+
+  return {
+    clusters_count = #actionable_clusters,
+    contaminated_tiles = total_tiles,
+    clusters = MCP.arr(actionable_clusters),
+    intentional_sushi_loops = (#intentional_sushi > 0) and MCP.arr(intentional_sushi) or nil,
+  }
+end
+
 -- Fair-play bounded downstream belt tracer: walks own-force charted belt_neighbours.outputs
 -- (and paired underground-belt outputs) to locate the TRUE terminal end(s) of a belt line,
 -- active consumers picking from the belt, backed-up lane stalls, and orphan underground inputs.
@@ -3674,4 +4417,136 @@ function MCP.read_agent_equipment(c)
     end
   end)
   return out
+end
+
+-- Factorio 2.0/2.1 quality-aware item filter helpers (inserters, splitters, cargo-wagon slots)
+local VALID_FILTER_COMP = {
+  ["="] = "=", ["=="] = "=",
+  [">"] = ">", ["<"] = "<",
+  [">="] = ">=", ["≥"] = ">=",
+  ["<="] = "<=", ["≤"] = "<=",
+  ["!="] = "!=", ["≠"] = "!=",
+}
+
+local function normalize_filter_quality_name(q)
+  if q == nil then return nil end
+  if type(q) == "userdata" then
+    local ok, qn = pcall(function() return q.name end)
+    if ok and type(qn) == "string" then return qn end
+    return nil
+  end
+  if type(q) == "table" and type(q.name) == "string" then return q.name end
+  if type(q) == "string" then return q end
+  return nil
+end
+
+function MCP.parse_item_filter(raw, default_quality, default_comparator)
+  local name, qual, comp = nil, nil, nil
+  if type(raw) == "string" then
+    name = raw
+  elseif type(raw) == "table" then
+    name = raw.name or raw.item
+    if name ~= nil then name = tostring(name) end
+    if raw.quality ~= nil then qual = normalize_filter_quality_name(raw.quality) end
+    if raw.comparator ~= nil then comp = tostring(raw.comparator) end
+  else
+    return nil, "invalid_filter_entry"
+  end
+  if not name or name == "" then
+    return nil, "empty_item_filter"
+  end
+  if not prototypes.item[name] then
+    return nil, "unknown_item_filter", name
+  end
+  if qual == nil and type(default_quality) == "string" and default_quality ~= "" then
+    qual = default_quality
+  end
+  if qual ~= nil then
+    local ql = string.lower(qual)
+    if ql == "any" or ql == "" or ql == "*" then
+      qual = nil
+      comp = nil
+    else
+      local qprotos = prototypes.quality
+      if qprotos and not qprotos[qual] then
+        return nil, "unknown_quality", qual
+      end
+      if comp == nil or comp == "" then
+        comp = (type(default_comparator) == "string" and default_comparator ~= "") and default_comparator or "="
+      end
+      local norm_c = VALID_FILTER_COMP[comp]
+      if not norm_c then
+        return nil, "invalid_comparator", comp
+      end
+      comp = norm_c
+    end
+  elseif comp ~= nil and comp ~= "" then
+    local norm_c = VALID_FILTER_COMP[comp]
+    if not norm_c then
+      return nil, "invalid_comparator", comp
+    end
+    comp = norm_c
+  end
+  local flt = { name = name }
+  if qual ~= nil then
+    flt.quality = qual
+    flt.comparator = comp or "="
+  end
+  return flt, nil
+end
+
+function MCP.serialize_item_filter(f, slot_index)
+  if f == nil then return nil end
+  local name = nil
+  local qual = nil
+  local comp = nil
+  if type(f) == "string" then
+    name = f
+  elseif type(f) == "table" then
+    name = f.name
+    if type(name) == "userdata" then
+      pcall(function() name = name.name end)
+    end
+    qual = normalize_filter_quality_name(f.quality)
+    if f.comparator ~= nil then comp = tostring(f.comparator) end
+  else
+    pcall(function()
+      name = f.name
+      if type(name) == "userdata" then name = name.name end
+      qual = normalize_filter_quality_name(f.quality)
+      if f.comparator ~= nil then comp = tostring(f.comparator) end
+    end)
+  end
+  if not name then return nil end
+  local out = { name = tostring(name) }
+  if slot_index ~= nil then out.index = slot_index end
+  if qual ~= nil then out.quality = qual end
+  if comp ~= nil then out.comparator = comp end
+  return out
+end
+
+local function quality_level(qname)
+  local qn = normalize_filter_quality_name(qname) or "normal"
+  local lv = 0
+  pcall(function()
+    local qp = prototypes.quality and prototypes.quality[qn]
+    if qp and qp.level ~= nil then lv = qp.level end
+  end)
+  return lv, qn
+end
+
+function MCP.item_matches_filter(item_name, item_quality, f)
+  local sf = MCP.serialize_item_filter(f)
+  if not sf or sf.name ~= item_name then return false end
+  if not sf.quality then return true end
+  local ilv, iqn = quality_level(item_quality)
+  local flv, fqn = quality_level(sf.quality)
+  local comp = VALID_FILTER_COMP[sf.comparator or "="] or "="
+  if comp == "=" then return iqn == fqn end
+  if comp == "!=" then return iqn ~= fqn end
+  if comp == ">" then return ilv > flv end
+  if comp == "<" then return ilv < flv end
+  if comp == ">=" then return ilv >= flv end
+  if comp == "<=" then return ilv <= flv end
+  return iqn == fqn
 end

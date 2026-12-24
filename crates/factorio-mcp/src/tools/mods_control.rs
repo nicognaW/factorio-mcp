@@ -117,6 +117,72 @@ pub fn specs() -> Vec<ToolSpec> {
             destructive_hint: false,
             example_args: "{}",
         },
+        ToolSpec {
+            name: "memo_write",
+            title: "Write persistent spatial engineering memo",
+            category: ToolCategory::Control,
+            description: "Store a persistent spatial note in Factorio save `storage` (zero-cheat pure metadata; survives context compactions). Automatically attaches `spatial_memos` whenever `ai_place` or `ai_rotate` touches the zone. Tag `intentional_sushi` (or `sushi`/`allow_mixed`) to mark deliberate sushi-belt zones.",
+            input_schema: obj_schema(
+                json!({
+                    "id": { "type": "string", "description": "Optional stable memo ID to create/update (auto-generated if omitted)." },
+                    "surface": { "description": "surface name or index" },
+                    "area": { "description": "Bounding box `{left_top:{x,y}, right_bottom:{x,y}}` or `[[x1,y1],[x2,y2]]`." },
+                    "x": { "type": "number", "description": "Center X when `area` is omitted." },
+                    "y": { "type": "number", "description": "Center Y when `area` is omitted." },
+                    "position": { "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" } } },
+                    "radius": { "type": "number", "default": 4, "description": "Half-width in tiles when using x/y or position." },
+                    "tag": { "type": "string", "default": "note", "description": "Category tag, e.g. 'intentional_sushi', 'do_not_merge', 'reserved_bus', 'mall'." },
+                    "note": { "type": "string", "description": "Concise engineering intent note (<= 400 chars)." },
+                    "warn_on_touch": { "type": "boolean", "default": true, "description": "Auto-attach this memo when ai_place/ai_rotate touches its area." }
+                }),
+                &["note"],
+            ),
+            write: true,
+            read_only_hint: false,
+            destructive_hint: false,
+            example_args: r#"{"id": "mall_sushi", "x": 10, "y": -20, "radius": 8, "tag": "intentional_sushi", "note": "Circuit-controlled sushi mall loop; do not flush or reroute."}"#,
+        },
+        ToolSpec {
+            name: "memo_query",
+            title: "Query spatial engineering memos",
+            category: ToolCategory::Control,
+            description: "List persistent spatial memos stored in the save, optionally filtered by area, position+radius, tag, or substring query (read-only).",
+            input_schema: obj_schema(
+                json!({
+                    "surface": { "description": "surface name or index" },
+                    "area": { "description": "Optional bounding box filter." },
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "position": { "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" } } },
+                    "radius": { "type": "number", "default": 16 },
+                    "tag": { "type": "string" },
+                    "query": { "type": "string", "description": "Case-insensitive substring match against id/tag/note." },
+                    "limit": { "type": "integer", "default": 64 }
+                }),
+                &[],
+            ),
+            write: false,
+            read_only_hint: true,
+            destructive_hint: false,
+            example_args: "{}",
+        },
+        ToolSpec {
+            name: "memo_delete",
+            title: "Delete spatial engineering memo",
+            category: ToolCategory::Control,
+            description: "Remove a persistent spatial memo by `id` from save storage.",
+            input_schema: obj_schema(
+                json!({
+                    "surface": { "description": "surface name or index" },
+                    "id": { "type": "string", "description": "Memo ID to remove." }
+                }),
+                &["id"],
+            ),
+            write: true,
+            read_only_hint: false,
+            destructive_hint: true,
+            example_args: r#"{"id": "mall_sushi"}"#,
+        },
     ]
 }
 
@@ -323,6 +389,18 @@ pub async fn dispatch(
         "prepare_mp_rejoin" => {
             args.insert("action".into(), json!("prepare_mp_rejoin"));
             Ok(ToolOutput::Json(svc.snip("ai_agent", args, None).await?))
+        }
+        "memo_write" => {
+            args.insert("action".into(), json!("write"));
+            Ok(ToolOutput::Json(svc.snip("spatial_memo", args, None).await?))
+        }
+        "memo_query" => {
+            args.insert("action".into(), json!("query"));
+            Ok(ToolOutput::Json(svc.snip("spatial_memo", args, None).await?))
+        }
+        "memo_delete" => {
+            args.insert("action".into(), json!("delete"));
+            Ok(ToolOutput::Json(svc.snip("spatial_memo", args, None).await?))
         }
         _ => Err(Error::Tool(format!("unknown mod/control tool '{name}'"))),
     }

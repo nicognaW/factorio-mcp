@@ -12,7 +12,7 @@
 
 [English](README.md) · **简体中文**
 
-[核心特性](#核心特性) · [界面预览](#桌面工作台与直播演出看板) · [快速上手](#快速上手) · [工具清单 (89)](#工具清单共-89-个公平模式工具) · [技术架构](#技术架构) · [开发与测试](#开发与测试)
+[核心特性](#核心特性) · [界面预览](#桌面工作台与直播演出看板) · [快速上手](#快速上手) · [工具清单 (100)](#工具清单共-100-个公平模式工具) · [技术架构](#技术架构) · [开发与测试](#开发与测试)
 
 <br />
 
@@ -31,7 +31,7 @@
 - **背包直出建造（`place_from_inventory`）** — 单次函数调用即可从玩家真实背包逐个取出并放置 1–64 个建筑，严格扣减真实物品、遵守 `build_distance` 手部建造距离、手动碰撞与已解锁配方（附带 `-1` 飘字、建造音效与绿色准星）。
 - **公平模式 Code Mode（`code_mode`）** — 内置纯 Rust 沙盒脚本引擎（Rhai，零外部运行库），AI 可在**一次调用**中用 SDK 脚本完成侦察、坐标循环计算、实时舞台播报（`say(...)`）、蓝图设计与 `place_batch(...)` 建造，彻底告别来回多轮等待且绝无作弊逃逸口子。
 - **原生 Rust + Rune 桌面工作台** — 内置 5 步新手引导、Factorio `config.ini` 自动探测与一键写入（自动备份）、Claude Desktop / Cursor 一键合并配置、49 工具交互式调试台与内置 Streamable HTTP 服务。
-- **直播演出看板与内置 OBS 浏览器源（`--obs-port`）** — 抗日志截断/轮转的跨进程实时事件流，内置断线 1 秒内自动重连的 HTTP/SSE OBS 浏览器源（`http://127.0.0.1:<port>/obs` 完整演出看板与 `/obs/widget` 透明精简挂件，支持高频轮询过滤并彻底免疫 Wayland 窗口捕获重启黑屏）、游戏内纯视觉扫描框，以及 **2D 蓝图工程图与 2D 战术小地图**。
+- **同源 Rune GPU 直播叠层看板与内置 OBS 浏览器源（`--obs-port` / `--transparent`）** — 桌面端与 Web/OBS 共用同一套 Rust Rune UI 与 `rune-fx` WGSL GPU 着色器（编译至 WASM WebGPU，自动回退 WebGL2）：翡翠雷达脉冲、电网电弧边框、三色任务极光、进度条全息扫光、5 泳道 AI 协同执行时间轴（`FX_SWIM_GLOW`）、五维战力雷达、实时发电/运转双曲线、核心产耗双柱与延迟心电脉冲。**推荐开播或边玩边看时直接使用「直播叠层模式」**（`http://127.0.0.1:<port>/obs` 默认即开启，桌面端可启动 `factorio-mcp-gui --transparent --always-on-top`）：真 `alpha=0` 透底悬浮翼布局，中间 80%+ 游戏画面完全通透零遮挡；另支持 `?layout=dock` 底部一体化极简条与 `?bg=solid&layout=stage` 全屏导播大屏。
 - **深度联动 Helmod 产线计算器** — 支持列出、展开、自动补全上游配方链、批量配置机器/插件/信标与导入导出；开启 `--read-only` 后连 Helmod 写入也会一并禁止。
 
 ---
@@ -56,7 +56,13 @@
 
 ## 桌面工作台与直播演出看板
 
-`factorio-mcp-gui` 基于 [Rune](https://github.com/anomalyco/rune) 原生 GPU 渲染，无 Electron 内存开销，Windows 10/11 解压即用、零外部 DLL 依赖。
+`factorio-mcp-gui` 基于 [Rune](https://github.com/anomalyco/rune) 原生 GPU 渲染，无 Electron 内存开销，Windows 10/11 解压即用、零外部 DLL 依赖；同一套 Rune 看板与 WGSL 着色器还会直接编译为 WebAssembly（WebGPU / WebGL2），内置到 `factorio-mcp --obs-port` 的 OBS 浏览器源中。
+
+> [!TIP]
+> **如果你正在开直播，或者边玩边看 AI 打工厂，强烈建议使用「直播叠层模式」**：
+> - **OBS 浏览器源**：直接添加 `http://127.0.0.1:<port>/obs`（1920×1080，默认即启用 `?layout=overlay&bg=transparent`）。
+> - **桌面边玩边看**：运行 `factorio-mcp-gui --transparent --always-on-top`，将透明毛玻璃 HUD 直接悬浮在游戏窗口上方。
+> - **为什么推荐叠层模式**：它通过真 `alpha=0` 透明画布留出 **80%+ 中央游戏画面完全无遮挡**，精准避开原版左上表面栏与右上小地图，同时在顶部、右侧小地图下方与底部空档展示电弧电网核心、三色极光主线任务、五维战力雷达、双曲线趋势、产耗心电脉冲与 5 泳道 AI 协同执行时间轴。若需副屏全览或暖场画面，可切换至 `?bg=solid&layout=stage`；若只需单条底部栏，可使用 `?layout=dock`。
 
 <table>
   <tr>
@@ -215,7 +221,7 @@ cp -r skills/factorio-autonomous-engineer ~/.claude/skills/
 
 ---
 
-## 工具清单（共 97 个公平模式工具）
+## 工具清单（共 100 个公平模式工具）
 
 标注 `✏️` 的工具执行公平模式写入（AI 工程师行动、背包直出建造或 Helmod 产线表），开启 `--read-only` 时不会注册（剩余 61 个工具）；开启 `--offline` 时硬保证 0 RCON / 0 `/sc`（保留 13 个纯离线工具，含内置已验证黑盒蓝图库）。
 
@@ -350,13 +356,16 @@ cp -r skills/factorio-autonomous-engineer ~/.claude/skills/
 </details>
 
 <details>
-<summary><b>模组只读、地图标注、截图与联机重连（5 个）</b></summary>
+<summary><b>模组只读、地图标注、空间备忘录、截图与联机重连（8 个）</b></summary>
 
 | 工具名 | 功能说明 |
 | :--- | :--- |
 | `list_mods` | 列出已启用模组、已注册远程接口与可选模组设置 |
 | `read_mod_storage` | 只读查询已安装模组的 `storage` 表（已屏蔽 `level` 剧本内部数据） |
 | `map_tags` | 只读列出指定表面上的玩家地图标注 |
+| `memo_query` | 只读查询存档中持久化的空间工程备忘录（按区域/标签/关键字筛选） |
+| `✏️ memo_write` | 写入持久化空间工程备注（如 `tag="intentional_sushi"` 回环寿司带、`do_not_merge` 等），AI 后续触碰该区域时自动附带 `spatial_memos` 提醒，跨上下文压缩不遗忘 |
+| `✏️ memo_delete` | 按 `id` 删除持久化空间备忘录 |
 | `take_screenshot` | 在游戏实际昼夜光照下对已探索区域截图（仅渲染客户端可用） |
 | `✏️ prepare_mp_rejoin` | 临时安全卸载无头多人服的动态 `/sc` 事件钩子（`on_tick`、`on_script_path_request_finished`），让渲染/观战客户端无 `multiplayer.script-event-mismatch` 报错自由重连（下次 AI 动作自动锁步重挂） |
 
