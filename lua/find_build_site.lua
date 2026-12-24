@@ -55,6 +55,7 @@ if mode == "check" then
   local natural_obstacle_conflicts = 0
   local own_building_conflicts = 0
   local pole_checks = {}
+  local ug_pipe_checks = {}
   local function classify_blocker(e)
     local et = e.type
     if et == "tree" or et == "simple-entity" or et == "cliff" then
@@ -123,6 +124,23 @@ if mode == "check" then
           end)
           entry.max_wire_distance = MCP.round(reach, 2)
           pole_checks[#pole_checks + 1] = { entry = entry, name = name, x = x, y = y, reach = reach }
+        elseif proto.type == "pipe-to-ground" then
+          local max_dist, base_norm, base_ug = MCP.underground_pipe_proto_info(proto)
+          local surf_dir = (dir + base_norm) % 16
+          local ug_dir = (dir + base_ug) % 16
+          entry.surface_direction = MCP.dir(surf_dir)
+          entry.underground_direction = MCP.dir(ug_dir)
+          entry.max_underground_distance = max_dist
+          ug_pipe_checks[#ug_pipe_checks + 1] = {
+            entry = entry,
+            name = name,
+            x = x,
+            y = y,
+            dir = dir,
+            surf_dir = surf_dir,
+            ug_dir = ug_dir,
+            max_dist = max_dist,
+          }
         end
         results[#results + 1] = entry
       else
@@ -371,6 +389,135 @@ if mode == "check" then
       end
     end)
   end
+  -- Dry-run underground pipe pairing validation against existing charted pipes and other batch pipes
+  local unpaired_pipe_warnings = 0
+  if #ug_pipe_checks > 0 then
+    pcall(function()
+      local dir_vec = {
+        [0]  = { dx = 0,  dy = -1 },
+        [4]  = { dx = 1,  dy = 0  },
+        [8]  = { dx = 0,  dy = 1  },
+        [12] = { dx = -1, dy = 0  },
+      }
+      local existing_ug = {}
+      for _, pe in ipairs(surface.find_entities_filtered({ force = force, type = "pipe-to-ground" })) do
+        if pe.valid and (not fair or MCP.is_charted(surface, force, pe.position.x, pe.position.y)) then
+          local md, bn, bu = MCP.underground_pipe_proto_info(pe.prototype)
+          local pd = pe.direction or 0
+          existing_ug[#existing_ug + 1] = {
+            source = "existing",
+            name = pe.name,
+            unit_number = pe.unit_number,
+            x = pe.position.x,
+            y = pe.position.y,
+            dir = pd,
+            surf_dir = (pd + bn) % 16,
+            ug_dir = (pd + bu) % 16,
+            max_dist = md,
+          }
+        end
+      end
+      for idx, up in ipairs(ug_pipe_checks) do
+        local uvec = dir_vec[up.ug_dir]
+        if uvec then
+          local best_partner, best_d = nil, math.huge
+          local best_mis, best_mis_kind, best_mis_d = nil, nil, math.huge
+          local function consider(cand)
+            local dx = cand.x - up.x
+            local dy = cand.y - up.y
+            if math.abs(dx) > 0.15 and math.abs(dy) > 0.15 then return end
+            local dist = math.sqrt(dx * dx + dy * dy)
+            if dist < 0.9 then return end
+            local along = dx * uvec.dx + dy * uvec.dy
+            local perp = math.abs(dx * uvec.dy - dy * uvec.dx)
+            local eff_max = math.min(up.max_dist, cand.max_dist or up.max_dist)
+            local opposite = (cand.ug_dir == up.surf_dir)
+            if perp <= 0.15 and along >= 0.9 and along <= (eff_max + 0.15) and opposite then
+              if along < best_d then
+                best_d = along
+                best_partner = cand
+              end
+            elseif perp <= 0.15 and dist <= (eff_max + 4.15) then
+              local kind = nil
+              if along > (eff_max + 0.15) and opposite then
+                kind = "out_of_range"
+              elseif along >= 0.9 and along <= (eff_max + 0.15) and not opposite then
+                kind = "wrong_direction"
+              elseif along <= -0.9 and math.abs(along) <= (eff_max + 0.15) then
+                kind = "facing_away"
+              end
+              if kind and dist < best_mis_d then
+                best_mis_d = dist
+                best_mis = cand
+                best_mis_kind = kind
+              end
+            end
+          end
+          for _, ep in ipairs(existing_ug) do consider(ep) end
+          for j, bp in ipairs(ug_pipe_checks) do
+            if j ~= idx then
+              consider({
+                source = "batch",
+                batch_index = bp.entry.index,
+                name = bp.name,
+                x = bp.x,
+                y = bp.y,
+                dir = bp.dir,
+                surf_dir = bp.surf_dir,
+                ug_dir = bp.ug_dir,
+                max_dist = bp.max_dist,
+              })
+            end
+          end
+          local e = up.entry
+          e.will_pair = best_partner ~= nil
+          if best_partner then
+            e.paired_with = {
+              source = best_partner.source,
+              batch_index = best_partner.batch_index,
+              unit_number = best_partner.unit_number,
+              name = best_partner.name,
+              position = { x = MCP.round(best_partner.x, 2), y = MCP.round(best_partner.y, 2) },
+              direction = MCP.dir(best_partner.dir),
+              distance = MCP.round(best_d, 2),
+              gap_tiles = math.max(0, math.floor(best_d + 0.5) - 1),
+            }
+          elseif best_mis then
+            unpaired_pipe_warnings = unpaired_pipe_warnings + 1
+            e.warning = (best_mis_kind == "out_of_range") and "underground_pipe_out_of_range" or "underground_pipe_misaligned"
+            e.nearby_unpaired_pipe = {
+              source = best_mis.source,
+              batch_index = best_mis.batch_index,
+              unit_number = best_mis.unit_number,
+              name = best_mis.name,
+              position = { x = MCP.round(best_mis.x, 2), y = MCP.round(best_mis.y, 2) },
+              direction = MCP.dir(best_mis.dir),
+              distance = MCP.round(best_mis_d, 2),
+              issue = best_mis_kind,
+            }
+            if best_mis_kind == "out_of_range" then
+              e.hint = string.format(
+                "Pipe at (%.1f, %.1f) will NOT pair with %s at (%.1f, %.1f): distance %.1f > max_underground_distance %d (move %d tile(s) closer).",
+                up.x, up.y, best_mis.name, best_mis.x, best_mis.y, best_mis_d, up.max_dist, math.ceil(best_mis_d - up.max_dist)
+              )
+            elseif best_mis_kind == "wrong_direction" then
+              e.hint = string.format(
+                "Pipe at (%.1f, %.1f) (tunnel -> %s) will NOT pair with aligned %s at (%.1f, %.1f) facing '%s'; set partner direction='%s'. (In Factorio, pipe-to-ground direction is the ABOVE-GROUND stub; tunnel goes OPPOSITE.)",
+                up.x, up.y, tostring(MCP.dir(up.ug_dir)), best_mis.name, best_mis.x, best_mis.y,
+                tostring(MCP.dir(best_mis.dir)), tostring(MCP.dir(up.ug_dir))
+              )
+            else
+              e.hint = string.format(
+                "Pipe at (%.1f, %.1f) faces '%s' (tunnel goes '%s', away from %s at (%.1f, %.1f)). Flip this pipe to direction='%s' to pair underground.",
+                up.x, up.y, tostring(MCP.dir(up.surf_dir)), tostring(MCP.dir(up.ug_dir)),
+                best_mis.name, best_mis.x, best_mis.y, tostring(MCP.dir(up.ug_dir))
+              )
+            end
+          end
+        end
+      end
+    end)
+  end
   return {
     mode = "check",
     total = #ents,
@@ -379,6 +526,7 @@ if mode == "check" then
     natural_obstacle_conflicts = (natural_obstacle_conflicts > 0) and natural_obstacle_conflicts or nil,
     own_building_conflicts = (own_building_conflicts > 0) and own_building_conflicts or nil,
     isolated_pole_warnings = (isolated_pole_warnings > 0) and isolated_pole_warnings or nil,
+    unpaired_pipe_warnings = (unpaired_pipe_warnings > 0) and unpaired_pipe_warnings or nil,
     results = MCP.arr(results),
   }
 end

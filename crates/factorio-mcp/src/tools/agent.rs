@@ -196,7 +196,8 @@ pub fn specs() -> Vec<ToolSpec> {
             description: "[Prefer `code_mode` (`ai_place_batch` + `ai_sweep`) for multi-step build routines!] Place 1–64 buildings directly from the AI Engineer's real backpack within its real build_distance. \
                           If `auto_walk=true` (default), the AI Engineer physically walks into reach (and sidesteps if standing on the target tile) before placing. \
                           Supports `type: \"input\" | \"output\"` for underground belts & loaders, and automatically inherits `direction` / `type` / unlocked `recipe` from a same-tile blueprint ghost when omitted. \
-                          IMPORTANT — Inserter direction points toward the PICKUP side (opposite of item flow: pick West -> drop East = 'west'/12).",
+                          IMPORTANT — Inserter direction points toward the PICKUP side (pick West -> drop East = 'west'/12). \
+                          `pipe-to-ground` direction is the ABOVE-GROUND stub (underground tunnel goes OPPOSITE; max center-to-center = 10 tiles / 9 gap tiles; returns live `pipe_to_ground` pairing verification).",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -1092,17 +1093,28 @@ pub async fn dispatch(
                 let mut start = svc.snip("ai_agent", start_args.clone(), None).await?;
 
                 // If out of reach and auto_walk is enabled, physically walk into reach first!
+                let mut walk_failure: Option<Value> = None;
                 if start.get("reason").and_then(Value::as_str) == Some("out_of_reach") && auto_walk {
                     if let (Some(tx), Some(ty)) = (
                         start.pointer("/target_position/x").and_then(Value::as_f64),
                         start.pointer("/target_position/y").and_then(Value::as_f64),
                     ) {
                         let hud_note = str_opt(&args, "hud").map(ToOwned::to_owned);
-                        let _ = walk_loop(svc, &agent_id, tx, ty, 2.0, timeout * 0.6, hud_note.as_deref()).await?;
+                        let wres = walk_loop(svc, &agent_id, tx, ty, 2.0, timeout * 0.6, hud_note.as_deref()).await?;
+                        if wres.get("ok").and_then(Value::as_bool) == Some(false)
+                            || wres.get("timed_out").and_then(Value::as_bool) == Some(true)
+                        {
+                            walk_failure = Some(wres);
+                        }
                         start = svc.snip("ai_agent", start_args, None).await?;
                     }
                 }
                 if start.get("ok").and_then(Value::as_bool) != Some(true) {
+                    if let Some(wf) = walk_failure
+                        && let Some(obj) = start.as_object_mut()
+                    {
+                        obj.insert("walk_failure".into(), wf);
+                    }
                     return Ok(ToolOutput::Json(start));
                 }
 
@@ -1123,6 +1135,9 @@ pub async fn dispatch(
                 let before_total = sum_inventory_counts(&before_inv);
                 let deadline = Instant::now() + Duration::from_secs_f64(timeout);
                 let mut last_inv = before_inv.clone();
+                let mut timed_out = false;
+                let mut interrupted_reason: Option<String> = None;
+                let mut interrupted_dist: Option<f64> = None;
 
                 loop {
                     tokio::time::sleep(Duration::from_millis(220)).await;
@@ -1152,7 +1167,16 @@ pub async fn dispatch(
                     let gained = sum_inventory_counts(&last_inv) - before_total;
                     let still_mining = poll.get("mining").and_then(Value::as_bool).unwrap_or(false);
                     let single_done = poll.get("single_entity_done").and_then(Value::as_bool).unwrap_or(false);
-                    if single_done || (!single_entity && gained >= effective_target_count) || !still_mining || Instant::now() >= deadline {
+                    if let Some(ir) = poll.get("interrupted_reason").and_then(Value::as_str) {
+                        interrupted_reason = Some(ir.to_owned());
+                        interrupted_dist = poll.get("distance").and_then(Value::as_f64);
+                        break;
+                    }
+                    if single_done || (!single_entity && gained >= effective_target_count) || !still_mining {
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        timed_out = true;
                         break;
                     }
                 }
@@ -1190,8 +1214,14 @@ pub async fn dispatch(
                 }
                 let total_gained = sum_inventory_counts(&final_inv) - before_total;
                 let target_removed = stopped.get("target_removed").and_then(Value::as_bool);
+                let free_slots = stopped.get("free_slots").and_then(Value::as_u64);
+                let mined_ok = if single_entity {
+                    target_removed == Some(true)
+                } else {
+                    total_gained > 0 || target_removed == Some(true)
+                };
                 let mut out = json!({
-                    "ok": true,
+                    "ok": mined_ok,
                     "target": target_name,
                     "target_unit_number": target_unit_number,
                     "single_entity": single_entity,
@@ -1201,7 +1231,41 @@ pub async fn dispatch(
                     "position": stopped.get("position"),
                     "inventory": final_inv,
                 });
-                if target_removed == Some(true)
+                if !mined_ok
+                    && let Some(obj) = out.as_object_mut()
+                {
+                    let reason = if let Some(ref ir) = interrupted_reason {
+                        ir.as_str()
+                    } else if timed_out {
+                        "timed_out"
+                    } else if free_slots == Some(0) {
+                        "backpack_full"
+                    } else {
+                        "nothing_mined"
+                    };
+                    obj.insert("reason".into(), json!(reason));
+                    if timed_out {
+                        obj.insert("timed_out".into(), json!(true));
+                    }
+                    if let Some(d) = interrupted_dist {
+                        obj.insert("distance".into(), json!(d));
+                    }
+                    let hint = match reason {
+                        "interrupted_by_walk" | "interrupted_out_of_reach" => {
+                            "Mining was interrupted because the AI Engineer moved away or out of reach (check if another concurrent controller/daemon issued ai_walk_to)."
+                        }
+                        "backpack_full" => {
+                            "AI Engineer backpack has 0 empty slots; deposit items into a chest with ai_transfer before mining."
+                        }
+                        "timed_out" => {
+                            "Mining timed out before target was removed; ensure the character stays in reach and increase timeout_secs if mining a slow obstacle."
+                        }
+                        _ => {
+                            "Target entity was not removed and 0 items were harvested; verify reach, backpack space, and that no other controller interrupted mining."
+                        }
+                    };
+                    obj.insert("hint".into(), json!(hint));
+                } else if target_removed == Some(true)
                     && total_gained == 0
                     && let Some(obj) = out.as_object_mut()
                 {
@@ -1377,6 +1441,7 @@ pub async fn dispatch(
             let mut unpowered_island_nets: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
             let mut bridge_hints: Vec<String> = Vec::new();
             let mut dangling_inserter_count: usize = 0;
+            let mut unpaired_ug_pipes: BTreeMap<u64, Option<String>> = BTreeMap::new();
 
             let hud_note = str_opt(&args, "hud").map(ToOwned::to_owned);
             for (idx, ent) in entities.iter().enumerate() {
@@ -1434,6 +1499,19 @@ pub async fn dispatch(
                     }
                     if res.pointer("/entity/inserter_warning").and_then(Value::as_str).is_some() {
                         dangling_inserter_count += 1;
+                    }
+                    if let Some(ptg) = res.pointer("/entity/pipe_to_ground") {
+                        let paired = ptg.get("paired").and_then(Value::as_bool).unwrap_or(false);
+                        if paired {
+                            if let Some(pu) = ptg.pointer("/partner/unit_number").and_then(Value::as_u64) {
+                                unpaired_ug_pipes.remove(&pu);
+                            }
+                        } else if ptg.get("warning").is_some()
+                            && let Some(u) = res.pointer("/entity/unit_number").and_then(Value::as_u64)
+                        {
+                            let h = ptg.get("hint").and_then(Value::as_str).map(ToOwned::to_owned);
+                            unpaired_ug_pipes.insert(u, h);
+                        }
                     }
                     placed.push(res);
                     if step_delay_ms > 0 && idx + 1 < entities.len() {
@@ -1527,6 +1605,25 @@ pub async fn dispatch(
                     json!(format!(
                         "{dangling_inserter_count} placed inserter(s) have no pickup or drop target (pointing at empty ground); verify 1-tile alignment or place the adjacent belt/machine next."
                     )),
+                );
+            }
+            if !unpaired_ug_pipes.is_empty()
+                && let Some(obj) = summary.as_object_mut()
+            {
+                let cnt = unpaired_ug_pipes.len();
+                let hints: Vec<String> = unpaired_ug_pipes
+                    .into_values()
+                    .flatten()
+                    .take(2)
+                    .collect();
+                obj.insert("unpaired_pipe_count".into(), json!(cnt));
+                obj.insert(
+                    "pipe_to_ground_hint".into(),
+                    json!(if hints.is_empty() {
+                        format!("{cnt} placed pipe-to-ground entity/entities did not pair with an aligned underground partner; remember `direction` is the ABOVE-GROUND stub and the underground tunnel extends OPPOSITE (max 10 tiles).")
+                    } else {
+                        hints.join(" | ")
+                    }),
                 );
             }
             summary

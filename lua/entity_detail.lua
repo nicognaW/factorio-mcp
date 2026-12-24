@@ -73,6 +73,11 @@ local function serialize_entity(e)
       }
     end
   end)
+  try("pipe_to_ground", function()
+    if e.type == "pipe-to-ground" then
+      return MCP.inspect_underground_pipe(e.surface, e.force, e)
+    end
+  end)
   try("loader_type", function() if e.type == "loader" or e.type == "loader-1x1" then return e.loader_type end end)
   try("filters", function() if e.filter_slot_count and e.filter_slot_count > 0 then local f = {} for i = 1, e.filter_slot_count do local x = e.get_filter(i) if x then f[#f + 1] = MCP.S(x) end end if #f > 0 then return f end end end)
   try("fuel", function()
@@ -113,12 +118,13 @@ local function serialize_entity(e)
         local f = e.get_fluid(i)
         local cap
         pcall(function() cap = e.get_fluid_capacity(i) end)
-        local flt
+        local flt, seg_id
         pcall(function() flt = e.get_fluid_filter(i) end)
+        pcall(function() seg_id = e.get_fluid_segment_id(i) end)
         if f then
-          fl[i] = { name = f.name, amount = MCP.round(f.amount, 2), capacity = cap, temperature = f.temperature and MCP.round(f.temperature, 1), filter = flt }
+          fl[i] = { name = f.name, amount = MCP.round(f.amount, 2), capacity = cap, temperature = f.temperature and MCP.round(f.temperature, 1), filter = flt, segment_id = seg_id }
         else
-          fl[i] = { empty = true, capacity = cap, filter = flt }
+          fl[i] = { empty = true, capacity = cap, filter = flt, segment_id = seg_id }
         end
       end
       return fl

@@ -2607,6 +2607,212 @@ async def test_v0710_pole_connectivity_power_headroom_and_map_step(tmp_path):
             await s.call("ai_spawn", agent_id="test_v0710b", dismiss=True)
 
 
+@pytest.mark.anyio
+async def test_v0711_ai_mine_obstacles_pipe_pairing_and_stalled_generators(tmp_path):
+    """Live server verification of v0.7.11 features:
+    1) ai_mine on a discrete obstacle (`big-rock`) WITHOUT exact=True (even with count=1) auto-selects
+       single_entity=True, removes the rock, and never silently returns ok=True when mining fails/is blocked.
+    2) find_build_site(mode='check'), ai_place, ai_rotate & inspect_entity verify pipe-to-ground orientation,
+       pairing, fluid_segment_id, misaligned warnings, and out-of-range hints (without false positives on paired batches).
+    3) power_networks exposes per-network stalled generator counts/samples and stalled boiler counts/samples.
+    """
+    from mcp import Client
+
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        s = Session(client)
+        rcon_units: list[int] = []
+        placed_units: list[int] = []
+        try:
+            setup = json.loads(
+                _raw_rcon_exec(
+                    '/silent-command local s = game.surfaces[1] '
+                    'local base = s.find_non_colliding_position("rocket-silo", {135, 95}, 60, 1) '
+                    'local bx, by = math.floor(base.x) + 0.5, math.floor(base.y) + 0.5 '
+                    'local rock = s.create_entity{name="big-rock", position={bx - 4, by}, force="neutral"} '
+                    'local rock2 = s.create_entity{name="big-rock", position={bx - 8, by}, force="neutral"} '
+                    'local pole = s.create_entity{name="small-electric-pole", position={bx + 10, by}, force="player"} '
+                    'local eng = s.create_entity{name="steam-engine", position={bx + 12, by}, direction=defines.direction.east, force="player"} '
+                    'local boil = s.create_entity{name="boiler", position={bx + 12, by + 5}, direction=defines.direction.east, force="player"} '
+                    'local ox, oy = bx + 6, by '
+                    'for dx = -16, 16, 2 do '
+                    '  local cx = bx + dx '
+                    '  if math.abs(dx) >= 6 and s.can_place_entity{name="pipe-to-ground", position={cx, by}, direction=defines.direction.north, force="player"} '
+                    '     and s.can_place_entity{name="pipe-to-ground", position={cx, by + 12}, direction=defines.direction.south, force="player"} then '
+                    '    ox, oy = cx, by break '
+                    '  end '
+                    'end '
+                    'rcon.print(helpers.table_to_json({ '
+                    '  bx=bx, by=by, ox=ox, oy=oy, '
+                    '  rock_x=rock and rock.position.x, rock_y=rock and rock.position.y, '
+                    '  rock2_x=rock2 and rock2.position.x, rock2_y=rock2 and rock2.position.y, '
+                    '  pole_u=pole and pole.unit_number, eng_u=eng and eng.unit_number, boil_u=boil and boil.unit_number '
+                    '}))'
+                )
+            )
+            bx, by = float(setup["bx"]), float(setup["by"])
+            for k in ("pole_u", "eng_u", "boil_u"):
+                if setup.get(k):
+                    rcon_units.append(int(setup[k]))
+
+            await s.call("ai_spawn", agent_id="test_v0711", name="测试v0711", position={"x": bx, "y": by - 3.0})
+            _raw_rcon_exec(
+                '/silent-command local c = storage.__factorio_mcp_agents["test_v0711"].entity '
+                'c.insert{name="pipe-to-ground", count=6}'
+            )
+
+            # 1a) ai_mine on big-rock WITHOUT exact=True (with count=1) auto-selects single_entity & removes rock
+            rx, ry = float(setup["rock_x"]), float(setup["rock_y"])
+            mn_rock = await s.call(
+                "ai_mine",
+                agent_id="test_v0711",
+                x=rx,
+                y=ry,
+                name="big-rock",
+                count=1,
+                wait=True,
+                timeout_secs=15,
+            )
+            assert mn_rock.get("ok") is True, f"big-rock mine failed: {mn_rock}"
+            assert mn_rock.get("single_entity") is True, f"expected single_entity=True for big-rock: {mn_rock}"
+            assert mn_rock.get("target_removed") is True, f"expected target_removed=True for big-rock: {mn_rock}"
+
+            # 1b) When backpack is completely full (0 empty slots & no partial stone stack), ai_mine MUST return ok=False (never silent ok=True!)
+            r2x, r2y = float(setup["rock2_x"]), float(setup["rock2_y"])
+            _raw_rcon_exec(
+                '/silent-command local c = storage.__factorio_mcp_agents["test_v0711"].entity '
+                'local inv = c.get_main_inventory() inv.clear() '
+                'for i = 1, #inv do inv[i].set_stack{name="wooden-chest", count=50} end'
+            )
+            mn_full = await s.call(
+                "ai_mine",
+                agent_id="test_v0711",
+                x=r2x,
+                y=r2y,
+                name="big-rock",
+                count=1,
+                wait=True,
+                timeout_secs=3.5,
+            )
+            assert mn_full.get("ok") is False, f"expected ok=False when backpack full, got: {mn_full}"
+            assert mn_full.get("target_removed") is False
+            assert mn_full.get("reason") in ("backpack_full", "timed_out", "nothing_mined"), f"unexpected reason: {mn_full}"
+            # Clear temporary filler chests and restore pipe-to-ground items, and clean up rock2
+            _raw_rcon_exec(
+                '/silent-command local c = storage.__factorio_mcp_agents["test_v0711"].entity '
+                'local inv = c.get_main_inventory() inv.clear() '
+                'inv.insert{name="pipe-to-ground", count=6} '
+                f'for _, e in pairs(c.surface.find_entities_filtered{{name="big-rock", position={{{r2x}, {r2y}}}, radius=1.5}}) '
+                'do if e.valid then e.destroy() end end'
+            )
+
+            # 2a) find_build_site(mode='check') validates pipe-to-ground pairing (valid, reversed, out-of-range)
+            chk = await s.call(
+                "find_build_site",
+                mode="check",
+                entities=[
+                    # Valid N/S pair (distance 4 <= 10)
+                    {"name": "pipe-to-ground", "x": bx, "y": by, "direction": "north"},
+                    {"name": "pipe-to-ground", "x": bx, "y": by + 4, "direction": "south"},
+                    # Reversed pair facing away from each other
+                    {"name": "pipe-to-ground", "x": bx + 3, "y": by, "direction": "south"},
+                    {"name": "pipe-to-ground", "x": bx + 3, "y": by + 4, "direction": "north"},
+                    # Out-of-range pair (distance 12 > 10)
+                    {"name": "pipe-to-ground", "x": float(setup["ox"]), "y": float(setup["oy"]), "direction": "north"},
+                    {"name": "pipe-to-ground", "x": float(setup["ox"]), "y": float(setup["oy"]) + 12, "direction": "south"},
+                ],
+            )
+            assert chk.get("ok_count") == 6, f"check failed: {chk}"
+            assert (chk.get("unpaired_pipe_warnings") or 0) >= 4, f"expected unpaired_pipe_warnings >= 4: {chk}"
+            c0, c1, c2, c3, c4, c5 = chk["results"]
+            assert c0.get("will_pair") is True and c0.get("underground_direction") == "south"
+            assert c1.get("will_pair") is True and c1.get("paired_with", {}).get("gap_tiles") == 3
+            assert c2.get("will_pair") is False and c2.get("warning") == "underground_pipe_misaligned"
+            assert c3.get("will_pair") is False and c3.get("warning") == "underground_pipe_misaligned"
+            assert c4.get("will_pair") is False and c4.get("warning") == "underground_pipe_out_of_range"
+            assert c5.get("will_pair") is False and c5.get("warning") == "underground_pipe_out_of_range"
+
+            # 2b) ai_place valid pair in 1 batch -> paired=True, NO false-positive unpaired_pipe_count
+            pl_ok = await s.call(
+                "ai_place",
+                agent_id="test_v0711",
+                entities=[
+                    {"name": "pipe-to-ground", "x": bx, "y": by, "direction": "north"},
+                    {"name": "pipe-to-ground", "x": bx, "y": by + 4, "direction": "south"},
+                ],
+                auto_walk=True,
+            )
+            assert pl_ok.get("ok") is True and pl_ok.get("placed_count") == 2, f"pair place failed: {pl_ok}"
+            u0 = pl_ok["placed"][0]["entity"]["unit_number"]
+            u1 = pl_ok["placed"][1]["entity"]["unit_number"]
+            placed_units.extend([u0, u1])
+            ptg1 = pl_ok["placed"][1]["entity"].get("pipe_to_ground") or {}
+            assert ptg1.get("paired") is True and (ptg1.get("partner") or {}).get("unit_number") == u0, f"expected paired partner: {pl_ok}"
+            assert "unpaired_pipe_count" not in pl_ok, f"unexpected false-positive unpaired_pipe_count: {pl_ok}"
+
+            # 2c) inspect_entity exposes pipe_to_ground & fluid segment_id
+            det = await s.call("inspect_entity", unit_number=u0)
+            assert (det.get("pipe_to_ground") or {}).get("paired") is True, f"inspect missing pipe_to_ground: {det}"
+            assert det["pipe_to_ground"]["partner"]["unit_number"] == u1
+            assert det.get("fluids") and det["fluids"][0].get("segment_id") is not None
+
+            # 2d) ai_place misaligned pipe -> warning + unpaired_pipe_count=1, then ai_rotate fixes pairing!
+            pl_bad = await s.call(
+                "ai_place",
+                agent_id="test_v0711",
+                entities=[
+                    {"name": "pipe-to-ground", "x": bx + 3, "y": by, "direction": "north"},
+                    {"name": "pipe-to-ground", "x": bx + 3, "y": by + 4, "direction": "north"},
+                ],
+                auto_walk=True,
+            )
+            assert pl_bad.get("placed_count") == 2
+            u2 = pl_bad["placed"][0]["entity"]["unit_number"]
+            u3 = pl_bad["placed"][1]["entity"]["unit_number"]
+            placed_units.extend([u2, u3])
+            assert pl_bad.get("unpaired_pipe_count") == 1, f"expected 1 unpaired pipe warning: {pl_bad}"
+            assert "pipe_to_ground_hint" in pl_bad
+
+            rot_fix = await s.call("ai_rotate", agent_id="test_v0711", unit_number=u3, direction="south")
+            assert rot_fix.get("ok") is True
+            assert (rot_fix["entity"].get("pipe_to_ground") or {}).get("paired") is True, f"rotate did not report pairing: {rot_fix}"
+            assert rot_fix["entity"]["pipe_to_ground"]["partner"]["unit_number"] == u2
+
+            # 3) power_networks exposes stalled generator & boiler counts/samples + rated vs working capacity
+            pn = await s.call("power_networks")
+            assert (pn.get("stalled_generator_count") or 0) >= 1, f"expected stalled_generator_count >= 1: {pn}"
+            assert (pn.get("stalled_boiler_count") or 0) >= 1, f"expected stalled_boiler_count >= 1: {pn}"
+            stalled_net = next(
+                (n for n in pn.get("networks", []) if (n.get("generators") or {}).get("stalled", 0) >= 1),
+                None,
+            )
+            assert stalled_net is not None, f"expected network with stalled generators: {pn}"
+            ginfo = stalled_net["generators"]
+            assert (ginfo.get("stalled_by_status") or {}).get("no_input_fluid", 0) >= 1
+            assert (ginfo.get("rated_capacity_watts") or 0) >= 900_000, f"missing rated_capacity_watts: {ginfo}"
+            assert (ginfo.get("stalled_capacity_watts") or 0) >= 900_000, f"missing stalled_capacity_watts: {ginfo}"
+            assert (ginfo.get("working_capacity_watts") or 0) < ginfo["rated_capacity_watts"], f"expected working < rated: {ginfo}"
+
+            # 4) Factorio 1.1 -> 2.x legacy technology suggestions in research_status & ai_research
+            rs_legacy = await s.call_error("research_status", technology="gun-turret-damage-1")
+            assert "physical-projectile-damage-1" in rs_legacy, f"expected 2.x suggestion in research_status: {rs_legacy}"
+            ar_legacy = await s.call("ai_research", technology="gun-turret-damage-1")
+            assert ar_legacy.get("ok") is False and ar_legacy.get("reason") == "unknown_technology", f"unexpected: {ar_legacy}"
+            assert "physical-projectile-damage-1" in (ar_legacy.get("suggestions") or []), f"missing 2.x suggestions: {ar_legacy}"
+            assert "physical-projectile-damage-1" in (ar_legacy.get("hint") or ""), f"missing 2.x hint: {ar_legacy}"
+        finally:
+            all_kill = rcon_units + placed_units
+            if all_kill:
+                id_set = ",".join(f"[{u}]=true" for u in all_kill)
+                _raw_rcon_exec(
+                    f'/silent-command local s = game.surfaces[1] '
+                    f'local kill = {{{id_set}}} '
+                    'for _, e in pairs(s.find_entities_filtered{force="player"}) '
+                    'do if e.valid and e.unit_number and kill[e.unit_number] then e.destroy() end end'
+                )
+            await s.call("ai_spawn", agent_id="test_v0711", dismiss=True)
+
+
+
 
 
 

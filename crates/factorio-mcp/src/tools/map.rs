@@ -137,7 +137,7 @@ pub fn specs() -> Vec<ToolSpec> {
             name: "inspect_entity",
             title: "Inspect entity",
             category: ToolCategory::Map,
-            description: "Deep inspection of one entity (or up to 32 via `targets`): status, recipe & progress, inventories, fluids (with capacity/filter), energy, fuel, modules, beacons/effects, splitters, underground belts, transport belt lanes, circuit wires/signals, train info, inserter targets & jams.",
+            description: "Deep inspection of one entity (or up to 32 via `targets`): status, recipe & progress, inventories, fluids (with capacity/filter/segment_id), energy, fuel, modules, beacons/effects, splitters, underground belts & pipe-to-ground pairing, transport belt lanes, circuit wires/signals, train info, inserter targets & jams.",
             input_schema: obj_schema(
                 json!({
                     "unit_number": { "type": "integer", "description": "entity unit_number (from find_entities)" },
@@ -236,7 +236,7 @@ pub fn specs() -> Vec<ToolSpec> {
             name: "power_networks",
             title: "Power networks",
             category: ToolCategory::Map,
-            description: "Electric networks (including space platforms' global network): quality-aware average watts per entity, accumulator storage (joules), and real-time last-tick satisfaction.",
+            description: "Electric networks (including space platforms' global network): quality-aware average watts per entity, accumulator storage (joules), real-time last-tick satisfaction & generator load %, plus stalled generator/boiler visibility.",
             input_schema: obj_schema(
                 json!({
                     "surface": surface_prop(),
@@ -411,7 +411,7 @@ pub fn specs() -> Vec<ToolSpec> {
                           'area' (nearest clear WxH buildable rectangle + trees to clear), \
                           'offshore_pump' (exact shoreline {x, y, direction} + boiler space hint), \
                           'mining_drill' (non-overlapping drill spots on an ore patch + exact drop_position & direct_furnace_position), \
-                          'check' (dry-run batch validator returning ok / blocked_by / nearest_free_position for `entities`).",
+                          'check' (dry-run batch validator returning ok / blocked_by / nearest_free_position, electric-pole grid connectivity & bridge hints, and pipe-to-ground underground pairing checks for `entities`).",
             input_schema: obj_schema(
                 json!({
                     "mode": { "type": "string", "enum": ["area", "offshore_pump", "mining_drill", "check"], "default": "area" },

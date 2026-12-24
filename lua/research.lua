@@ -9,41 +9,9 @@ if args.technology then
   local t = force.technologies[args.technology]
   if not t then
     local req = tostring(args.technology)
-    local legacy_aliases = {
-      ["advanced-electronics"] = { "advanced-circuit" },
-      ["advanced-electronics-2"] = { "processing-unit" },
-      ["battery-2"] = { "battery", "battery-mk2-equipment" },
-      ["optics"] = { "lamp" },
-      ["rocket-control-unit"] = { "processing-unit", "rocket-silo" },
-    }
-    local suggestions = {}
-    local seen = {}
-    local function add_sug(name)
-      if name and force.technologies[name] and not seen[name] then
-        seen[name] = true
-        suggestions[#suggestions + 1] = name
-      end
-    end
-    if legacy_aliases[req] then
-      for _, cand in ipairs(legacy_aliases[req]) do add_sug(cand) end
-    end
-    local unlockers = {}
-    for tname, tech in pairs(force.technologies) do
-      for _, eff in pairs(tech.prototype.effects or {}) do
-        if eff.type == "unlock-recipe" and eff.recipe == req then
-          unlockers[#unlockers + 1] = tname
-        end
-      end
-    end
+    local suggestions, unlockers = MCP.suggest_technology(force, req)
     if #unlockers > 0 then
-      table.sort(unlockers)
       MCP.err("unknown technology '" .. req .. "' (it is a recipe unlocked by technology: " .. table.concat(unlockers, ", ") .. ")")
-    end
-    local stem = req:gsub("%-%d+$", "")
-    for tname, _ in pairs(force.technologies) do
-      if #suggestions < 6 and (tname:find(stem, 1, true) or stem:find(tname, 1, true)) then
-        add_sug(tname)
-      end
     end
     if #suggestions > 0 then
       MCP.err("unknown technology '" .. req .. "' (Factorio 2.x did you mean: " .. table.concat(suggestions, ", ") .. "?)")

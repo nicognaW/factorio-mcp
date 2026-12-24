@@ -125,11 +125,116 @@ else
       end
       if not already_seen then
         local st = (parent_net and parent_net.statistics) or p.electric_network_statistics
-        nets[#nets + 1] = summarize_stats(st, parent_net, id, { name = p.name, position = MCP.P(p.position) }, false)
+        local row = summarize_stats(st, parent_net, id, { name = p.name, position = MCP.P(p.position) }, false)
+        row._match_ids = { [id] = true }
+        if sub_id ~= nil then row._match_ids[sub_id] = true end
+        if parent_net then
+          pcall(function()
+            for _, s in pairs(parent_net.sub_networks or {}) do
+              if s.id ~= nil then row._match_ids[s.id] = true end
+            end
+          end)
+        end
+        nets[#nets + 1] = row
       end
     end
   end
 end
+
+-- Attach per-network generator health (e.g. stalled steam-engines with no_input_fluid) and surface boiler health
+local stalled_generator_count = 0
+local stalled_boiler_count = 0
+local stalled_boilers = {}
+pcall(function()
+  local ok_st = {
+    [defines.entity_status.working] = true,
+    [defines.entity_status.normal] = true,
+  }
+  local gen_by_net = {}
+  local gens = surface.find_entities_filtered({ force = force, type = { "generator", "fusion-generator" } })
+  for _, g in ipairs(gens) do
+    if g.valid then
+      local gnid = g.electric_network_id
+      local target_net = nil
+      if surface.has_global_electric_network then
+        target_net = nets[1]
+      elseif gnid ~= nil then
+        for _, n in ipairs(nets) do
+          if n._match_ids and n._match_ids[gnid] then target_net = n break end
+        end
+      end
+      local st = g.status
+      local is_ok = (st == nil or ok_st[st] == true)
+      if not is_ok then stalled_generator_count = stalled_generator_count + 1 end
+      local cap_w = 0
+      pcall(function()
+        local proto = g.prototype
+        local w_tick = proto.get_max_energy_production and proto.get_max_energy_production(g.quality) or proto.max_energy_production
+        if type(w_tick) == "number" and w_tick > 0 then cap_w = w_tick * 60 end
+      end)
+      if target_net then
+        local bucket = gen_by_net[target_net]
+        if not bucket then
+          bucket = { total = 0, working = 0, stalled = 0, rated_w = 0, working_w = 0, stalled_by_status = {}, stalled_samples = {} }
+          gen_by_net[target_net] = bucket
+        end
+        bucket.total = bucket.total + 1
+        bucket.rated_w = bucket.rated_w + cap_w
+        if is_ok then
+          bucket.working = bucket.working + 1
+          bucket.working_w = bucket.working_w + cap_w
+        else
+          bucket.stalled = bucket.stalled + 1
+          local sname = MCP.status_name(g) or tostring(st)
+          bucket.stalled_by_status[sname] = (bucket.stalled_by_status[sname] or 0) + 1
+          if #bucket.stalled_samples < 4 then
+            bucket.stalled_samples[#bucket.stalled_samples + 1] = {
+              name = g.name,
+              unit_number = g.unit_number,
+              position = MCP.P(g.position),
+              status = sname,
+            }
+          end
+        end
+      end
+    end
+  end
+  for n, b in pairs(gen_by_net) do
+    local ginfo = { total = b.total, working = b.working, stalled = b.stalled }
+    if b.rated_w > 0 then
+      ginfo.rated_capacity_watts = MCP.round(b.rated_w, 0)
+      ginfo.working_capacity_watts = MCP.round(b.working_w, 0)
+      if b.stalled > 0 then
+        ginfo.stalled_capacity_watts = MCP.round(math.max(0, b.rated_w - b.working_w), 0)
+      end
+    end
+    if b.stalled > 0 then
+      ginfo.stalled_by_status = b.stalled_by_status
+      ginfo.stalled_samples = MCP.arr(b.stalled_samples)
+    end
+    n.generators = ginfo
+  end
+  for _, n in ipairs(nets) do n._match_ids = nil end
+
+  local boilers = surface.find_entities_filtered({ force = force, type = "boiler" })
+  for _, b in ipairs(boilers) do
+    if b.valid then
+      local st = b.status
+      if st ~= nil and not ok_st[st] then
+        stalled_boiler_count = stalled_boiler_count + 1
+        if #stalled_boilers < 4 then
+          stalled_boilers[#stalled_boilers + 1] = {
+            name = b.name,
+            unit_number = b.unit_number,
+            position = MCP.P(b.position),
+            status = MCP.status_name(b) or tostring(st),
+          }
+        end
+      end
+    end
+  end
+end)
+for _, n in ipairs(nets) do n._match_ids = nil end
 table.sort(nets, function(a, b)
   if a.consumption_watts ~= b.consumption_watts then return a.consumption_watts > b.consumption_watts end
   if a.production_watts ~= b.production_watts then return a.production_watts > b.production_watts end
@@ -186,6 +291,9 @@ return {
   active_min_satisfaction = active_min_sat,
   active_max_load_pct = active_max_load_pct,
   high_load_networks = (#high_load_nets > 0) and MCP.arr(high_load_nets) or nil,
+  stalled_generator_count = (stalled_generator_count > 0) and stalled_generator_count or nil,
+  stalled_boiler_count = (stalled_boiler_count > 0) and stalled_boiler_count or nil,
+  stalled_boilers = (#stalled_boilers > 0) and MCP.arr(stalled_boilers) or nil,
   unlinked_island_count = (unlinked_islands > 0) and unlinked_islands or nil,
   truncated = total_nets > #out or nil,
   networks = MCP.arr(out),

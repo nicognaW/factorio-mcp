@@ -873,6 +873,34 @@ local function is_single_building(e, c)
   return false
 end
 
+local function is_discrete_obstacle(e)
+  if not e or not e.valid then return false end
+  local t = e.type
+  return t == "simple-entity" or t == "tree" or t == "fish"
+end
+
+local function can_mine_reach(c, target)
+  local rd = 10
+  pcall(function()
+    if target.type == "resource" and c.resource_reach_distance then
+      rd = c.resource_reach_distance
+    else
+      rd = c.reach_distance
+    end
+  end)
+  local dx, dy = target.position.x - c.position.x, target.position.y - c.position.y
+  local dist = math.sqrt(dx * dx + dy * dy)
+  local max_mine_dist = (target.type == "resource") and math.max(1.5, rd - 0.15) or (rd + 0.5)
+  local engine_ok = nil
+  pcall(function()
+    if type(c.can_reach_entity) == "function" then
+      engine_ok = c.can_reach_entity(target)
+    end
+  end)
+  local reachable = (dist <= max_mine_dist) and (engine_ok ~= false)
+  return reachable, dist, rd
+end
+
 local function is_zero_yield_entity(e)
   if not e or not e.valid then return false end
   if e.type == "resource" then return false end
@@ -2114,18 +2142,8 @@ if action == "mine_bg" then
   if not MCP.can_see(s, c.force, target) then
     return { ok = false, reason = "unexplored_fog_of_war" }
   end
-  local rd = 10
-  pcall(function()
-    if target.type == "resource" and c.resource_reach_distance then
-      rd = c.resource_reach_distance
-    else
-      rd = c.reach_distance
-    end
-  end)
-  local dx, dy = target.position.x - c.position.x, target.position.y - c.position.y
-  local dist = math.sqrt(dx * dx + dy * dy)
-  local max_mine_dist = (target.type == "resource") and math.max(1.5, rd - 0.15) or (rd + 0.5)
-  local need_walk = dist > max_mine_dist
+  local reachable, dist, rd = can_mine_reach(c, target)
+  local need_walk = not reachable
   if need_walk and args.auto_walk == false then
     return {
       ok = false,
@@ -2136,8 +2154,12 @@ if action == "mine_bg" then
       reach_distance = MCP.round(rd, 2),
     }
   end
-  local single_entity = (args.unit_number ~= nil) or exact or ((is_single_building(target, c) or is_zero_yield_entity(target)) and args._count_explicit ~= true)
-  local target_count = single_entity and 1 or math.max(1, math.min(50, math.floor(tonumber(args.count) or 5)))
+  local req_count = tonumber(args.count)
+  local single_entity = (args.unit_number ~= nil) or exact
+    or ((is_single_building(target, c) or is_zero_yield_entity(target)) and args._count_explicit ~= true)
+    or (is_discrete_obstacle(target) and (args._count_explicit ~= true or req_count == 1))
+    or (target.type ~= "resource" and req_count == 1)
+  local target_count = single_entity and 1 or math.max(1, math.min(50, math.floor(req_count or 5)))
   local max_ticks = math.max(120, math.floor((tonumber(args.timeout_secs) or 25) * 60))
   storage.__factorio_mcp_mines = storage.__factorio_mcp_mines or {}
   local cur_tot = inv_total_count(c)
@@ -2222,18 +2244,8 @@ if action == "mine_start" then
   if not MCP.can_see(s, c.force, target) then
     return { ok = false, reason = "unexplored_fog_of_war" }
   end
-  local rd = 10
-  pcall(function()
-    if target.type == "resource" and c.resource_reach_distance then
-      rd = c.resource_reach_distance
-    else
-      rd = c.reach_distance
-    end
-  end)
-  local dx, dy = target.position.x - c.position.x, target.position.y - c.position.y
-  local dist = math.sqrt(dx * dx + dy * dy)
-  local max_mine_dist = (target.type == "resource") and math.max(1.5, rd - 0.15) or (rd + 0.5)
-  if dist > max_mine_dist then
+  local reachable, dist, rd = can_mine_reach(c, target)
+  if not reachable then
     return {
       ok = false,
       reason = "out_of_reach",
@@ -2243,7 +2255,11 @@ if action == "mine_start" then
       reach_distance = MCP.round(rd, 2),
     }
   end
-  local single_entity = (args.unit_number ~= nil) or exact or ((is_single_building(target, c) or is_zero_yield_entity(target)) and args._count_explicit ~= true)
+  local req_count = tonumber(args.count)
+  local single_entity = (args.unit_number ~= nil) or exact
+    or ((is_single_building(target, c) or is_zero_yield_entity(target)) and args._count_explicit ~= true)
+    or (is_discrete_obstacle(target) and (args._count_explicit ~= true or req_count == 1))
+    or (target.type ~= "resource" and req_count == 1)
   c.walking_state = { walking = false }
   clear_path_fx(rec)
   c.selected = target
@@ -2275,7 +2291,11 @@ if action == "mine_poll" then
   local _, c = require_agent()
   local still_mining = false
   local single_done = false
+  local interrupted_reason = nil
+  local out_dist, out_rd = nil, nil
+  local is_walking = false
   pcall(function() still_mining = c.mining_state.mining end)
+  pcall(function() is_walking = c.walking_state.walking == true end)
   if args.single_entity == true then
     local un = tonumber(args.unit_number)
     local tx, ty = tonumber(args.x), tonumber(args.y)
@@ -2286,22 +2306,43 @@ if action == "mine_poll" then
       still_mining = false
       single_done = true
     elseif not still_mining then
-      c.selected = same
-      c.mining_state = { mining = true, position = same.position }
-      still_mining = true
+      local reachable, dist, rd = can_mine_reach(c, same)
+      if not reachable then
+        interrupted_reason = is_walking and "interrupted_by_walk" or "interrupted_out_of_reach"
+        out_dist, out_rd = MCP.round(dist, 2), MCP.round(rd, 2)
+      elseif is_walking then
+        interrupted_reason = "interrupted_by_walk"
+        out_dist, out_rd = MCP.round(dist, 2), MCP.round(rd, 2)
+      else
+        c.selected = same
+        c.mining_state = { mining = true, position = same.position }
+        still_mining = true
+      end
     end
   elseif not still_mining and args.x ~= nil and args.y ~= nil then
     local tx, ty = tonumber(args.x), tonumber(args.y)
     local picked = find_mine_target(c.surface, c, tx, ty, args.target_name, tonumber(args.radius) or 1.5)
     if picked then
-      c.selected = picked
-      c.mining_state = { mining = true, position = picked.position }
-      still_mining = true
+      local reachable, dist, rd = can_mine_reach(c, picked)
+      if not reachable then
+        interrupted_reason = is_walking and "interrupted_by_walk" or "interrupted_out_of_reach"
+        out_dist, out_rd = MCP.round(dist, 2), MCP.round(rd, 2)
+      elseif is_walking then
+        interrupted_reason = "interrupted_by_walk"
+        out_dist, out_rd = MCP.round(dist, 2), MCP.round(rd, 2)
+      else
+        c.selected = picked
+        c.mining_state = { mining = true, position = picked.position }
+        still_mining = true
+      end
     end
   end
   return {
     mining = still_mining,
     single_entity_done = single_done or nil,
+    interrupted_reason = interrupted_reason,
+    distance = out_dist,
+    reach_distance = out_rd,
     position = MCP.P(c.position),
     inventory = inv_snapshot(c),
   }
@@ -2321,10 +2362,16 @@ if action == "mine_stop" then
     local still = find_exact_entity(c.surface, c, tonumber(args.unit_number), tonumber(args.x), tonumber(args.y), args.target_name)
     target_removed = (still == nil)
   end
+  local free_slots = nil
+  pcall(function()
+    local ainv = c.get_main_inventory()
+    if ainv and ainv.valid then free_slots = ainv.count_empty_stacks() end
+  end)
   set_hud(rec, { state = "thinking", clear_icon = true })
   return {
     ok = true,
     target_removed = target_removed,
+    free_slots = free_slots,
     position = MCP.P(c.position),
     inventory = inv_snapshot(c),
     active_jobs = active_jobs_snapshot(agent_id, c),
@@ -2949,6 +2996,10 @@ if action == "place" then
         ent_out.underground_neighbour = { unit_number = nb.unit_number, position = MCP.P(nb.position) }
       end
     end)
+  elseif created.type == "pipe-to-ground" then
+    pcall(function()
+      ent_out.pipe_to_ground = MCP.inspect_underground_pipe(surface, force, created)
+    end)
   elseif created.type == "loader" or created.type == "loader-1x1" then
     pcall(function() ent_out.loader_type = created.loader_type end)
   elseif created.type == "inserter" then
@@ -3356,12 +3407,17 @@ if action == "rotate" then
   pcall(function() after_dir = target.direction end)
   local after_btype = read_btype()
   local nb_info = nil
+  local ug_pipe_info = nil
   if target.type == "underground-belt" then
     pcall(function()
       local nb = target.underground_belt_neighbour
       if nb and nb.valid then
         nb_info = { unit_number = nb.unit_number, position = MCP.P(nb.position) }
       end
+    end)
+  elseif target.type == "pipe-to-ground" then
+    pcall(function()
+      ug_pipe_info = MCP.inspect_underground_pipe(s, force, target)
     end)
   end
 
@@ -3418,6 +3474,7 @@ if action == "rotate" then
       before_belt_to_ground_type = before_btype,
       belt_to_ground_type = after_btype,
       underground_neighbour = nb_info,
+      pipe_to_ground = ug_pipe_info,
     },
     agent_position = MCP.P(c.position),
   }
@@ -4264,7 +4321,21 @@ if action == "research" then
   end
   local tech = force.technologies[tech_name]
   if not tech then
-    return { ok = false, reason = "unknown_technology", technology = tech_name }
+    local suggestions, unlockers = MCP.suggest_technology(force, tech_name)
+    local hint = "Call research_status() without arguments to list available technologies."
+    if #unlockers > 0 then
+      hint = string.format("'%s' is a recipe unlocked by technology: %s.", tech_name, table.concat(unlockers, ", "))
+    elseif #suggestions > 0 then
+      hint = string.format("Unknown technology '%s' (Factorio 2.x did you mean: %s?).", tech_name, table.concat(suggestions, ", "))
+    end
+    return {
+      ok = false,
+      reason = "unknown_technology",
+      technology = tech_name,
+      suggestions = (#suggestions > 0) and MCP.arr(suggestions) or nil,
+      unlocked_by = (#unlockers > 0) and MCP.arr(unlockers) or nil,
+      hint = hint,
+    }
   end
   if tech.researched then
     return { ok = false, reason = "already_researched", technology = tech_name }
@@ -4297,7 +4368,37 @@ if action == "research" then
   else
     local added = force.add_research(tech_name)
     if not added then
-      return { ok = false, reason = "cannot_queue_research", technology = tech_name }
+      local cur_q = {}
+      local already_in_q = false
+      for _, q in ipairs(force.research_queue or {}) do
+        cur_q[#cur_q + 1] = q.name
+        if q.name == tech_name then already_in_q = true end
+      end
+      if already_in_q then
+        return {
+          ok = false,
+          reason = "already_queued",
+          technology = tech_name,
+          queue = MCP.arr(cur_q),
+        }
+      end
+      if #cur_q >= 7 then
+        return {
+          ok = false,
+          reason = "queue_full",
+          technology = tech_name,
+          queue_len = #cur_q,
+          max_queue_len = 7,
+          queue = MCP.arr(cur_q),
+          hint = "Factorio's native research queue holds at most 7 technologies; wait for a slot to open or clear the queue first.",
+        }
+      end
+      return {
+        ok = false,
+        reason = "cannot_queue_research",
+        technology = tech_name,
+        queue = MCP.arr(cur_q),
+      }
     end
   end
   local qnames = {}

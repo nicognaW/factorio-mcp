@@ -1538,3 +1538,229 @@ function MCP.diagnose_research_packs(surface, force)
   end)
   return out
 end
+
+-- Factorio 2.0/2.1 underground pipe orientation & pairing helper.
+-- In Factorio, a `pipe-to-ground`'s `direction` is the ABOVE-GROUND pipe port;
+-- the underground tunnel extends in the OPPOSITE direction `(direction + 8) % 16`.
+local _UG_DIR_VEC = {
+  [0]  = { dx = 0,  dy = -1 }, -- north
+  [4]  = { dx = 1,  dy = 0  }, -- east
+  [8]  = { dx = 0,  dy = 1  }, -- south
+  [12] = { dx = -1, dy = 0  }, -- west
+}
+
+function MCP.underground_pipe_proto_info(proto)
+  local max_dist = 10
+  local normal_dir = 0
+  local ug_dir = 8
+  pcall(function()
+    local fbs = proto and proto.fluidbox_prototypes
+    local fb = fbs and fbs[1]
+    if fb and fb.pipe_connections then
+      for _, pc in ipairs(fb.pipe_connections) do
+        if pc.connection_type == "underground" then
+          if type(pc.max_underground_distance) == "number" and pc.max_underground_distance > 0 then
+            max_dist = pc.max_underground_distance
+          end
+          if type(pc.direction) == "number" then ug_dir = pc.direction end
+        elseif pc.connection_type == "normal" then
+          if type(pc.direction) == "number" then normal_dir = pc.direction end
+        end
+      end
+    end
+  end)
+  return max_dist, normal_dir, ug_dir
+end
+
+function MCP.inspect_underground_pipe(surface, force, e)
+  if not e or not e.valid or e.type ~= "pipe-to-ground" then return nil end
+  local out = nil
+  pcall(function()
+    local max_dist, base_norm, base_ug = MCP.underground_pipe_proto_info(e.prototype)
+    local d = e.direction or 0
+    local surf_dir = (d + base_norm) % 16
+    local ug_dir = (d + base_ug) % 16
+    local uvec = _UG_DIR_VEC[ug_dir]
+    local seg_id = nil
+    pcall(function() seg_id = e.get_fluid_segment_id(1) end)
+    local px, py = e.position.x, e.position.y
+
+    local partner = nil
+    local partner_dist = nil
+    local nearby_unpaired = nil
+    local nearby_unpaired_kind = nil
+
+    if surface and force and uvec then
+      local scan_r = max_dist + 4.5
+      local cands = surface.find_entities_filtered({
+        force = force,
+        type = "pipe-to-ground",
+        area = { { px - scan_r, py - scan_r }, { px + scan_r, py + scan_r } },
+      })
+      local best_d = math.huge
+      local best_mis_d = math.huge
+      for _, nb in ipairs(cands) do
+        if nb.valid and nb.unit_number ~= e.unit_number then
+          local dx = nb.position.x - px
+          local dy = nb.position.y - py
+          local aligned_x = math.abs(dx) <= 0.15
+          local aligned_y = math.abs(dy) <= 0.15
+          if aligned_x or aligned_y then
+            local along = dx * uvec.dx + dy * uvec.dy
+            local perp = math.abs(dx * uvec.dy - dy * uvec.dx)
+            local nb_d = nb.direction or 0
+            local nb_ug = (nb_d + base_ug) % 16
+            local opposite = (nb_ug == surf_dir)
+            local dist = math.sqrt(dx * dx + dy * dy)
+            if perp <= 0.15 and along >= 0.9 and along <= (max_dist + 0.15) and opposite then
+              local nb_seg = nil
+              pcall(function() nb_seg = nb.get_fluid_segment_id(1) end)
+              local seg_ok = (seg_id == nil or nb_seg == nil or seg_id == nb_seg)
+              if seg_ok and along < best_d then
+                best_d = along
+                partner = nb
+                partner_dist = along
+              end
+            elseif dist >= 0.9 and dist <= (max_dist + 4.15) then
+              -- Detect misaligned or slightly out-of-range aligned neighbor pipe-to-ground
+              local kind = nil
+              if perp <= 0.15 and along > (max_dist + 0.15) and opposite then
+                kind = "out_of_range"
+              elseif perp <= 0.15 and along >= 0.9 and along <= (max_dist + 0.15) and not opposite then
+                kind = "wrong_direction"
+              elseif perp <= 0.15 and along <= -0.9 and math.abs(along) <= (max_dist + 0.15) then
+                kind = "facing_away"
+              end
+              if kind and dist < best_mis_d then
+                best_mis_d = dist
+                nearby_unpaired = nb
+                nearby_unpaired_kind = kind
+              end
+            end
+          end
+        end
+      end
+    end
+
+    out = {
+      surface_direction = MCP.dir(surf_dir),
+      underground_direction = MCP.dir(ug_dir),
+      max_underground_distance = max_dist,
+      fluid_segment_id = seg_id,
+      paired = partner ~= nil,
+    }
+    if partner then
+      local gap = math.max(0, math.floor(partner_dist + 0.5) - 1)
+      out.partner = {
+        name = partner.name,
+        unit_number = partner.unit_number,
+        position = MCP.P(partner.position),
+        direction = MCP.dir(partner.direction),
+        distance = MCP.round(partner_dist, 2),
+        gap_tiles = gap,
+      }
+    elseif nearby_unpaired then
+      local ndist = math.sqrt((nearby_unpaired.position.x - px)^2 + (nearby_unpaired.position.y - py)^2)
+      out.warning = (nearby_unpaired_kind == "out_of_range") and "underground_pipe_out_of_range" or "underground_not_paired"
+      out.nearby_unpaired_pipe = {
+        name = nearby_unpaired.name,
+        unit_number = nearby_unpaired.unit_number,
+        position = MCP.P(nearby_unpaired.position),
+        direction = MCP.dir(nearby_unpaired.direction),
+        distance = MCP.round(ndist, 2),
+        issue = nearby_unpaired_kind,
+      }
+      if nearby_unpaired_kind == "out_of_range" then
+        out.hint = string.format(
+          "Nearest facing %s at (%.1f, %.1f) is %.1f tiles away (max_underground_distance=%d tiles, i.e. <= %d gap tiles). Move closer by %d tile(s).",
+          nearby_unpaired.name, nearby_unpaired.position.x, nearby_unpaired.position.y,
+          ndist, max_dist, max_dist - 1, math.ceil(ndist - max_dist)
+        )
+      elseif nearby_unpaired_kind == "wrong_direction" then
+        out.hint = string.format(
+          "Aligned %s at (%.1f, %.1f) is facing '%s' instead of '%s'. Note: pipe-to-ground `direction` is the ABOVE-GROUND stub; the underground tunnel extends OPPOSITE.",
+          nearby_unpaired.name, nearby_unpaired.position.x, nearby_unpaired.position.y,
+          tostring(MCP.dir(nearby_unpaired.direction)), tostring(MCP.dir(ug_dir))
+        )
+      else
+        out.hint = string.format(
+          "This pipe's underground tunnel goes '%s' (away from %s at (%.1f, %.1f)). To pair with it, rotate this pipe to direction='%s' (surface stub faces '%s', underground goes '%s').",
+          tostring(MCP.dir(ug_dir)), nearby_unpaired.name, nearby_unpaired.position.x, nearby_unpaired.position.y,
+          tostring(MCP.dir(ug_dir)), tostring(MCP.dir(ug_dir)), tostring(MCP.dir(surf_dir))
+        )
+      end
+    end
+  end)
+  return out
+end
+
+-- Factorio 1.1 -> 2.x technology rename / fuzzy suggestion helper (read-only, fair-play).
+-- Returns: suggestions (array of valid tech names), recipe_unlockers (array if req is a recipe name)
+function MCP.suggest_technology(force, req)
+  local suggestions = {}
+  local unlockers = {}
+  if not force or type(req) ~= "string" or req == "" then return suggestions, unlockers end
+  pcall(function()
+    local exact_aliases = {
+      ["advanced-electronics"] = { "advanced-circuit" },
+      ["advanced-electronics-2"] = { "processing-unit" },
+      ["battery-2"] = { "battery", "battery-mk2-equipment" },
+      ["optics"] = { "lamp" },
+      ["rocket-control-unit"] = { "processing-unit", "rocket-silo" },
+      ["stack-inserter"] = { "bulk-inserter", "stack-inserter" },
+      ["turrets"] = { "gun-turret" },
+      ["stone-walls"] = { "stone-wall" },
+      ["gates"] = { "gate" },
+      ["flamethrower-damage"] = { "refined-flammables-1" },
+    }
+    local numbered_aliases = {
+      ["gun-turret-damage"] = "physical-projectile-damage",
+      ["bullet-damage"] = "physical-projectile-damage",
+      ["shotgun-shell-damage"] = "physical-projectile-damage",
+      ["cannon-shell-damage"] = "physical-projectile-damage",
+      ["bullet-speed"] = "weapon-shooting-speed",
+      ["gun-turret-speed"] = "weapon-shooting-speed",
+      ["shotgun-shell-speed"] = "weapon-shooting-speed",
+      ["cannon-shell-speed"] = "weapon-shooting-speed",
+      ["rocket-speed"] = "weapon-shooting-speed",
+      ["rocket-damage"] = "stronger-explosives",
+      ["grenade-damage"] = "stronger-explosives",
+      ["land-mine-damage"] = "stronger-explosives",
+      ["flamethrower-damage"] = "refined-flammables",
+      ["laser-turret-damage"] = "laser-weapons-damage",
+      ["laser-turret-speed"] = "laser-shooting-speed",
+    }
+    local seen = {}
+    local function add_sug(name)
+      if name and force.technologies[name] and not seen[name] then
+        seen[name] = true
+        suggestions[#suggestions + 1] = name
+      end
+    end
+    if exact_aliases[req] then
+      for _, cand in ipairs(exact_aliases[req]) do add_sug(cand) end
+    end
+    local base, num = req:match("^(.-)%-(%d+)$")
+    if base and numbered_aliases[base] then
+      add_sug(numbered_aliases[base] .. "-" .. num)
+      add_sug(numbered_aliases[base] .. "-1")
+    elseif numbered_aliases[req] then
+      add_sug(numbered_aliases[req] .. "-1")
+    end
+    for tname, tech in pairs(force.technologies) do
+      for _, eff in pairs(tech.prototype.effects or {}) do
+        if eff.type == "unlock-recipe" and eff.recipe == req then
+          unlockers[#unlockers + 1] = tname
+        end
+      end
+    end
+    table.sort(unlockers)
+    local stem = req:gsub("%-%d+$", "")
+    for tname, _ in pairs(force.technologies) do
+      if #suggestions < 6 and (tname:find(stem, 1, true) or stem:find(tname, 1, true)) then
+        add_sug(tname)
+      end
+    end
+  end)
+  return suggestions, unlockers
+end
