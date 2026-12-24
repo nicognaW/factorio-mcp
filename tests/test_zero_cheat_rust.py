@@ -8874,5 +8874,38 @@ async def test_v0109_rocket_launch_deconstruct_ghost_and_pollution_alerts(tmp_pa
             await s.call("ai_spawn", agent_id="test_v0109_r", dismiss=True)
 
 
+@pytest.mark.anyio
+async def test_v01010_inspect_64_targets_and_hud_sanitization(tmp_path):
+    """Live server verification of v0.10.10 fixes:
+    1) inspect_entity supports up to 64 targets per batch call (fixes live 32-target limit error)
+    2) Lua ai_hud sanitizes 鬼影 -> 虚影, 输出/取货/电杆和插件 -> 机械臂, and blocks MCP / v0.10.x leakage
+    """
+    from mcp import Client
+
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        s = Session(client)
+        try:
+            await s.call("ai_spawn", agent_id="test_v01010", name="巡检v01010", position={"x": 0.0, "y": 0.0})
+
+            # 1) 40-target batch inspect_entity succeeds cleanly (previously rejected at >32)
+            targets = [{"x": 1000.0 + i, "y": 1000.0} for i in range(40)]
+            batch = await s.call("inspect_entity", targets=targets, allow_missing=True)
+            assert batch.get("count") == 40, f"expected 40 batch results: {batch}"
+            assert batch.get("found_count") == 0 and batch.get("missing_count") == 40
+
+            # 2) Lua overhead HUD sanitizer checks
+            h1 = await s.call("ai_hud", agent_id="test_v01010", state="building", text="P52G 仅用鬼影扩建并调整石墙取货插件")
+            txt1 = (h1.get("hud") or {}).get("text") or ""
+            assert "鬼影" not in txt1 and "虚影" in txt1, f"expected 鬼影->虚影: {h1}"
+            assert "取货插件" not in txt1 and "取货机械臂" in txt1, f"expected 取货插件->取货机械臂: {h1}"
+
+            h2 = await s.call("ai_hud", agent_id="test_v01010", state="thinking", text="确认 v0.10.9 MCP 工具状态")
+            txt2 = (h2.get("hud") or {}).get("text") or ""
+            assert "MCP" not in txt2 and "v0.10.9" not in txt2, f"leaked MCP/version in HUD: {h2}"
+        finally:
+            await s.call("ai_spawn", agent_id="test_v01010", dismiss=True)
+
+
+
 
 

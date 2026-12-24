@@ -434,6 +434,30 @@ pub fn classify_swimlane(tool: &str) -> u8 {
     }
 }
 
+/// Classify a full `StreamEvent` into one of 5 semantic broadcast swimlanes,
+/// promoting combat defense placements (`ai_place` / `ai_build_blueprint` of turrets, walls, gates, mines)
+/// into lane 4 (`防御清障`) so emergency defense responses register accurately on the HUD.
+pub fn classify_swimlane_event(ev: &StreamEvent) -> u8 {
+    if matches!(ev.tool.as_str(), "ai_place" | "ai_build_blueprint" | "ai_place_ghosts") {
+        let is_defense_text = |s: &str| {
+            s.contains("炮塔")
+                || s.contains("石墙")
+                || s.contains("城门")
+                || s.contains("地雷")
+                || s.contains("gun-turret")
+                || s.contains("laser-turret")
+                || s.contains("flamethrower-turret")
+                || s.contains("stone-wall")
+        };
+        if is_defense_text(&ev.narration)
+            || ev.metrics.iter().any(|(k, v)| is_defense_text(k) || is_defense_text(v))
+        {
+            return 4;
+        }
+    }
+    classify_swimlane(&ev.tool)
+}
+
 fn short_swimlane_label(ev: &StreamEvent) -> String {
     if let Some(m) = ev
         .telemetry
@@ -754,7 +778,7 @@ impl LiveTelemetryState {
             }
         }
         if !is_polling_noise(&ev.tool) {
-            let lane = classify_swimlane(&ev.tool);
+            let lane = classify_swimlane_event(ev);
             let label = short_swimlane_label(ev);
             match ev.phase {
                 StreamPhase::Started => {
@@ -1109,5 +1133,31 @@ mod tests {
         );
         assert_eq!(st.missions.len(), 1);
         assert_eq!(st.missions[0].title, "P52G 更新描述");
+    }
+
+    #[test]
+    fn turret_placement_classifies_into_defense_swimlane() {
+        let turret_ev = StreamEvent {
+            id: 1,
+            timestamp: "05:37:00".into(),
+            phase: StreamPhase::Finished,
+            source: "mcp".into(),
+            tool: "ai_place".into(),
+            category: "AI 建造".into(),
+            narration: "AI 工程师放置了 机枪炮塔 ×4（120 ms）".into(),
+            duration_ms: 120,
+            visual_kind: None,
+            visual_text: None,
+            visual: None,
+            blueprint_string: None,
+            metrics: vec![],
+            telemetry: None,
+        };
+        assert_eq!(classify_swimlane_event(&turret_ev), 4);
+        let belt_ev = StreamEvent {
+            narration: "AI 工程师放置了 传送带 ×8（45 ms）".into(),
+            ..turret_ev
+        };
+        assert_eq!(classify_swimlane_event(&belt_ev), 1);
     }
 }

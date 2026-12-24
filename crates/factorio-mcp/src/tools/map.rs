@@ -186,7 +186,7 @@ pub fn specs() -> Vec<ToolSpec> {
             name: "inspect_entity",
             title: "Inspect entity",
             category: ToolCategory::Map,
-            description: "Deep inspection of one entity (or up to 32 via `targets`): status, recipe & progress, inventories, fluids (with capacity/filter/segment_id), energy, fuel, modules, beacons/effects, splitters, underground belts & pipe-to-ground pairing, transport belt lanes (with mixed_lanes & optional upstream/downstream belt tracers), circuit wires/signals, train info, inserter targets & jams.",
+            description: "Deep inspection of one entity (or up to 64 via `targets`): status, recipe & progress, inventories, fluids (with capacity/filter/segment_id), energy, fuel, modules, beacons/effects, splitters, underground belts & pipe-to-ground pairing, transport belt lanes (with mixed_lanes & optional upstream/downstream belt tracers), circuit wires/signals, train info, inserter targets & jams.",
             input_schema: obj_schema(
                 json!({
                     "unit_number": { "type": "integer", "description": "entity unit_number (from find_entities)" },
@@ -1013,7 +1013,7 @@ pub async fn dispatch(
                 .filter(|v| !v.is_null());
             if let Some(bv) = batch_val {
                 let arr = bv.as_array().ok_or_else(|| {
-                    Error::Tool("targets/positions must be a non-empty array of up to 32 entries".into())
+                    Error::Tool("targets/positions must be a non-empty array of up to 64 entries".into())
                 })?;
                 if arr.is_empty() {
                     return Ok(ToolOutput::Json(json!({
@@ -1023,8 +1023,8 @@ pub async fn dispatch(
                         "results": []
                     })));
                 }
-                if arr.len() > 32 {
-                    return Err(Error::Tool("maximum 32 targets per inspect_entity call".into()));
+                if arr.len() > 64 {
+                    return Err(Error::Tool("maximum 64 targets per inspect_entity call".into()));
                 }
                 let mut normalized = Vec::with_capacity(arr.len());
                 for item in arr {

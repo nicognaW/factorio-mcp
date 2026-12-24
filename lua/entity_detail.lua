@@ -1,4 +1,4 @@
--- entity_detail: deep inspection of one entity (by unit_number or name+position) or batch `targets` (up to 32)
+-- entity_detail: deep inspection of one entity (by unit_number or name+position) or batch `targets` (up to 64)
 local function serialize_entity(e, spec)
   local r = { name = e.name, type = e.type, position = MCP.P(e.position), surface = e.surface.name }
   local function try(k, f) local ok, v = pcall(f) if ok and v ~= nil then r[k] = v end end
@@ -633,7 +633,7 @@ end
 if type(args.targets) == "table" then
   local targets = args.targets
   if #targets == 0 then MCP.err("targets array cannot be empty") end
-  if #targets > 32 then MCP.err("maximum 32 targets per inspect_entity call") end
+  if #targets > 64 then MCP.err("maximum 64 targets per inspect_entity call") end
   local default_allow_missing = (args.allow_missing ~= false)
   local unit_cache = {}
   local results = {}

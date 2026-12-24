@@ -603,7 +603,9 @@ impl FactorioService {
             }
             return self.library.get(p);
         }
-        Err(Error::Tool("give blueprint_string or library_path".into()))
+        Err(Error::Tool(
+            "give blueprint_string or library_path (build one via blueprint_create, use blueprint_catalog for builtin/* templates, or use ai_place for direct entities)".into(),
+        ))
     }
 
     pub async fn query_sizes(&self, names: &[String]) -> Option<HashMap<String, (i32, i32)>> {
@@ -698,6 +700,7 @@ impl FactorioService {
             && !map.contains_key("include_coverage");
 
         let is_short_inspect = name == "inspect_entity";
+        let is_short_find_entities = name == "find_entities";
 
         // In-process cache for repeated queries (auto-invalidated on any real world-mutating write tool):
         // - 30s TTL for static prototype/recipe lookups (`recipe_info`, `search_prototypes`)
@@ -705,10 +708,12 @@ impl FactorioService {
         //   or explicit `max_age_secs`): 15s for `factory_health_check`, 12s for belt/pipe/pollution/rail audits,
         //   8s for `factory_snapshot`/`trace_item_flow`/`diagnose_*` — eliminates MP lockstep frame hitches
         //   while keeping small bases instant & fresh (bypass anytime with `fresh=true`)
-        // - 5s TTL + single-flight coalescing for high-frequency polling (`research_status`, `production_stats`,
+        // - 5–6s TTL + single-flight coalescing for high-frequency polling (`research_status`, `production_stats`,
         //   `power_networks`, `logistic_networks`, `count_entities`, bounded `audit_belt_network`) so GUI + agent
         //   bursts never double-freeze Factorio ticks
-        // - 3s short TTL for repeated identical `inspect_entity` polls on mature bases (`ms >= 25`)
+        // - 4s short TTL for repeated identical `inspect_entity` polls (`ms >= 20`) and 2s short TTL for
+        //   identical `find_entities` storms on large/live bases (`ms >= 25`) — always busted immediately by
+        //   real world-mutating writes, while tiny test maps stay 100% real-time.
         let default_heavy_ttl = match name {
             "factory_health_check" => 15,
             "audit_belt_network"
@@ -725,9 +730,10 @@ impl FactorioService {
                 "recipe_info" | "search_prototypes" => Some(30),
                 _ if is_heavy_full_scan => Some(explicit_max_age_secs.unwrap_or(default_heavy_ttl)),
                 _ if is_bounded_belt_audit => Some(explicit_max_age_secs.unwrap_or(5)),
-                _ if is_short_inspect => Some(explicit_max_age_secs.unwrap_or(3)),
-                "research_status"
-                | "count_entities"
+                _ if is_short_inspect => Some(explicit_max_age_secs.unwrap_or(4)),
+                _ if is_short_find_entities => Some(explicit_max_age_secs.unwrap_or(2)),
+                "research_status" => Some(explicit_max_age_secs.unwrap_or(6)),
+                "count_entities"
                 | "production_stats"
                 | "power_networks"
                 | "logistic_networks" => Some(explicit_max_age_secs.unwrap_or(5)),
@@ -840,12 +846,8 @@ impl FactorioService {
 
         // Update cached_mods, cached_game_version, and static_cache on success
         if let Ok(ToolOutput::Json(ref val)) = res {
-            let is_non_world_mutating = matches!(
-                name,
-                "ai_hud" | "ai_camera" | "ai_wait" | "ai_cancel" | "prepare_mp_rejoin" | "memo_write" | "memo_query" | "memo_delete"
-            );
-            if spec.write
-                && !is_non_world_mutating
+            let mutated_world = spec.write && Self::did_mutate_world(name, val);
+            if mutated_world
                 && let Ok(mut guard) = self.last_physical_action.lock()
             {
                 *guard = Instant::now();
@@ -859,12 +861,11 @@ impl FactorioService {
             {
                 *g = Some((Instant::now(), directive.to_owned()));
             }
-            if spec.write
-                && !is_non_world_mutating
+            if mutated_world
                 && let Ok(mut guard) = self.static_cache.write()
             {
-                // Invalidate short-lived state caches whenever a world-mutating write tool runs
-                // (never bust caches on cosmetic `ai_hud` / `ai_camera` / `memo_*` / `ai_wait`!).
+                // Invalidate short-lived state caches whenever a real world-mutating write tool succeeds
+                // (never bust caches on cosmetic `ai_hud`/`ai_camera`/`memo_*`/`ai_wait` OR 0-op blueprint/place verifications!).
                 guard.retain(|k, _| k.starts_with("recipe_info:") || k.starts_with("search_prototypes:"));
             }
             let should_store_cache = if is_heavy_full_scan {
@@ -914,8 +915,16 @@ impl FactorioService {
                 if explicit_max_age_secs.is_some() {
                     explicit_max_age_secs.unwrap_or(0) > 0
                 } else {
-                    // Cache repeated identical `inspect_entity` polls on large/live bases (`ms >= 25`)
-                    // while keeping fast tiny test maps 100% real-time; any write tool invalidates immediately.
+                    // Cache repeated identical `inspect_entity` polls on large/live bases (`ms >= 20`)
+                    // while keeping fast tiny test maps 100% real-time; any real write invalidates immediately.
+                    ms >= 20
+                }
+            } else if is_short_find_entities {
+                if explicit_max_age_secs.is_some() {
+                    explicit_max_age_secs.unwrap_or(0) > 0
+                } else {
+                    // Cache repeated identical `find_entities` bursts on large/live bases (`ms >= 25`)
+                    // for 2s to curb 450+/window scan storms without impacting fast test maps.
                     ms >= 25
                 }
             } else if is_coalesced_summary {
@@ -1061,6 +1070,66 @@ impl FactorioService {
             }
         }
         res
+    }
+
+    /// Returns true only when a write tool actually changed world state (excluding cosmetic/meta
+    /// tools and 0-op verifications such as `ai_build_blueprint` with 0 placements/ghosts/wires),
+    /// so empty checks never bust read-only caches or mask idle spin-loops.
+    pub(crate) fn did_mutate_world(name: &str, val: &Value) -> bool {
+        if matches!(
+            name,
+            "ai_hud"
+                | "ai_camera"
+                | "ai_wait"
+                | "ai_cancel"
+                | "prepare_mp_rejoin"
+                | "memo_write"
+                | "memo_query"
+                | "memo_delete"
+        ) {
+            return false;
+        }
+        let u = |k: &str| val.get(k).and_then(Value::as_u64).unwrap_or(0);
+        match name {
+            "ai_build_blueprint" | "ai_place_ghosts" => {
+                u("placed_count")
+                    + u("ghosts_placed")
+                    + u("wires_connected")
+                    + u("cleared_count")
+                    + u("decon_span_count")
+                    > 0
+            }
+            "ai_place" => {
+                if val.get("already_placed").and_then(Value::as_bool) == Some(true) {
+                    return false;
+                }
+                if let Some(pc) = val.get("placed_count").and_then(Value::as_u64) {
+                    return pc > 0;
+                }
+                val.get("ok").and_then(Value::as_bool) != Some(false)
+            }
+            "ai_order_deconstruct" | "ai_order_upgrade" => {
+                u("ordered_count")
+                    + u("cancelled_count")
+                    + u("ghosts_removed")
+                    + u("updated_count")
+                    > 0
+            }
+            "ai_flush_belt" => u("picked_total") + u("belts_cleaned") > 0,
+            _ => {
+                if val.get("ok").and_then(Value::as_bool) == Some(false) {
+                    u("placed_count")
+                        + u("ghosts_placed")
+                        + u("wires_connected")
+                        + u("mined_count")
+                        + u("repaired_count")
+                        + u("transferred_count")
+                        > 0
+                } else {
+                    true
+                }
+            }
+        }
     }
 
     pub async fn close(&self) {
@@ -1241,5 +1310,34 @@ mod tests {
         assert_eq!(parsed["path"], "/tmp/factorio-mcp/shot-abc.png");
         assert_eq!(blocks[1]["type"], "image");
         assert_eq!(blocks[1]["mimeType"], "image/png");
+    }
+
+    #[test]
+    fn did_mutate_world_skips_cosmetic_and_zero_op_blueprint_checks() {
+        assert!(!FactorioService::did_mutate_world("ai_hud", &json!({"ok": true})));
+        assert!(!FactorioService::did_mutate_world(
+            "ai_build_blueprint",
+            &json!({"ok": true, "placed_count": 0, "ghosts_placed": 0, "wires_connected": 0, "already_built": 12})
+        ));
+        assert!(FactorioService::did_mutate_world(
+            "ai_build_blueprint",
+            &json!({"ok": true, "placed_count": 0, "ghosts_placed": 0, "wires_connected": 2})
+        ));
+        assert!(!FactorioService::did_mutate_world(
+            "ai_place",
+            &json!({"ok": true, "already_placed": true})
+        ));
+        assert!(FactorioService::did_mutate_world(
+            "ai_place",
+            &json!({"ok": true, "placed_count": 1})
+        ));
+        assert!(!FactorioService::did_mutate_world(
+            "ai_order_deconstruct",
+            &json!({"ok": true, "ordered_count": 0})
+        ));
+        assert!(FactorioService::did_mutate_world(
+            "ai_rotate",
+            &json!({"ok": true})
+        ));
     }
 }

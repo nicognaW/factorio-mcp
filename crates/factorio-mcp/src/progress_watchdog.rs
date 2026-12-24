@@ -70,6 +70,7 @@ pub struct ProgressWatchdog {
 
     // Persistent P0 survival crisis state
     no_fuel_boilers: i64,
+    no_fuel_boiler_samples: Vec<String>,
     power_sat_pct: f64,
     boiler_fuel_deficit: Option<String>,
     empty_turrets: i64,
@@ -81,6 +82,8 @@ pub struct ProgressWatchdog {
     consecutive_walk_calls: u64,
     consecutive_walk_tiles: f64,
     calls_since_physical_work: u64,
+    consecutive_empty_inspects: u64,
+    consecutive_noop_blueprints: u64,
 
     // Channel F: Core raw-material foundation deficit tracker (iron/copper/ore/coal/steel + depleted drills)
     foundation_deficits: Vec<String>,
@@ -142,6 +145,7 @@ impl ProgressWatchdog {
             rocket_executable_next_step: None,
             rocket_stalled_since: None,
             no_fuel_boilers: 0,
+            no_fuel_boiler_samples: Vec::new(),
             power_sat_pct: 100.0,
             boiler_fuel_deficit: None,
             empty_turrets: 0,
@@ -151,6 +155,8 @@ impl ProgressWatchdog {
             consecutive_walk_calls: 0,
             consecutive_walk_tiles: 0.0,
             calls_since_physical_work: 0,
+            consecutive_empty_inspects: 0,
+            consecutive_noop_blueprints: 0,
             foundation_deficits: Vec::new(),
             depleted_drills: 0,
             foundation_deficit_since: None,
@@ -451,6 +457,24 @@ impl ProgressWatchdog {
         }
 
         // 3. Persistent P0 survival crisis state (`power_networks`, `factory_health_check`, `factory_snapshot`)
+        let extract_boiler_samples = |arr: Option<&Vec<Value>>| -> Vec<String> {
+            arr.map(|items| {
+                items
+                    .iter()
+                    .filter_map(|b| {
+                        let x = b.pointer("/position/x").and_then(Value::as_f64)?;
+                        let y = b.pointer("/position/y").and_then(Value::as_f64)?;
+                        if let Some(u) = b.get("unit_number").and_then(Value::as_i64) {
+                            Some(format!("({x:.1},{y:.1})#{u}"))
+                        } else {
+                            Some(format!("({x:.1},{y:.1})"))
+                        }
+                    })
+                    .take(4)
+                    .collect()
+            })
+            .unwrap_or_default()
+        };
         let mut saw_survival = false;
         match tool {
             "power_networks" => {
@@ -459,6 +483,16 @@ impl ProgressWatchdog {
                     .get("no_fuel_boiler_count")
                     .and_then(Value::as_i64)
                     .unwrap_or(0);
+                let mut samples = extract_boiler_samples(val.get("stalled_boilers").and_then(Value::as_array));
+                if samples.is_empty() {
+                    samples = extract_boiler_samples(
+                        val.pointer("/boiler_health/low_fuel_samples")
+                            .and_then(Value::as_array),
+                    );
+                }
+                if !samples.is_empty() || self.no_fuel_boilers == 0 {
+                    self.no_fuel_boiler_samples = samples;
+                }
                 let sat = val
                     .get("primary_network_satisfaction")
                     .or_else(|| val.get("active_min_satisfaction"))
@@ -480,6 +514,14 @@ impl ProgressWatchdog {
                     .pointer("/machines/no_fuel_boilers")
                     .and_then(Value::as_i64)
                     .unwrap_or(0);
+                let samples = extract_boiler_samples(
+                    val.pointer("/machines/stalled_boilers")
+                        .or_else(|| val.get("stalled_boilers"))
+                        .and_then(Value::as_array),
+                );
+                if !samples.is_empty() || self.no_fuel_boilers == 0 {
+                    self.no_fuel_boiler_samples = samples;
+                }
                 self.empty_turrets = val
                     .pointer("/empty_turrets/total")
                     .and_then(Value::as_i64)
@@ -667,8 +709,21 @@ impl ProgressWatchdog {
             self.consecutive_walk_calls = 0;
             self.consecutive_walk_tiles = 0.0;
             self.calls_since_physical_work = 0;
+            self.consecutive_empty_inspects = 0;
+            self.consecutive_noop_blueprints = 0;
         } else if !Self::is_non_counting_meta_tool(tool) {
             self.calls_since_physical_work = self.calls_since_physical_work.saturating_add(1);
+            if tool == "inspect_entity" {
+                let is_empty = val.get("found_count").and_then(Value::as_u64) == Some(0)
+                    || val.get("found").and_then(Value::as_bool) == Some(false);
+                if is_empty {
+                    self.consecutive_empty_inspects = self.consecutive_empty_inspects.saturating_add(1);
+                } else {
+                    self.consecutive_empty_inspects = 0;
+                }
+            } else if tool == "ai_build_blueprint" {
+                self.consecutive_noop_blueprints = self.consecutive_noop_blueprints.saturating_add(1);
+            }
         }
 
         // 5. Channel F & G: Core raw-material/ore foundation deficits, depleted drills & empty roboport network
@@ -953,7 +1008,15 @@ impl ProgressWatchdog {
                 level = level.max(lv);
                 let mut parts = Vec::new();
                 if self.no_fuel_boilers > 0 {
-                    parts.push(format!("{} boiler(s) out of fuel", self.no_fuel_boilers));
+                    if self.no_fuel_boiler_samples.is_empty() {
+                        parts.push(format!("{} boiler(s) out of fuel", self.no_fuel_boilers));
+                    } else {
+                        parts.push(format!(
+                            "{} boiler(s) out of fuel at [{}]",
+                            self.no_fuel_boilers,
+                            self.no_fuel_boiler_samples.join(", ")
+                        ));
+                    }
                 }
                 if self.power_sat_pct < 95.0 {
                     parts.push(format!("power brownout {:.0}%", self.power_sat_pct));
@@ -971,7 +1034,14 @@ impl ProgressWatchdog {
                 );
                 if required_action.is_none() {
                     required_action = Some(if self.no_fuel_boilers > 0 || self.boiler_fuel_deficit.is_some() {
-                        "Restore boiler coal supply / expand coal mining IMMEDIATELY: check power_networks() boiler_health.low_fuel_samples + diagnose_product(item='coal'), refuel boilers and expand coal drills before side-quests!".into()
+                        if self.no_fuel_boiler_samples.is_empty() {
+                            "Restore boiler coal supply / expand coal mining IMMEDIATELY: check power_networks() boiler_health.low_fuel_samples + diagnose_product(item='coal'), refuel boilers and expand coal drills before side-quests!".into()
+                        } else {
+                            format!(
+                                "Restore boiler coal supply IMMEDIATELY at [{}]: inspect fuel belt/inserters feeding those dry boilers, refuel them via ai_transfer, and check diagnose_product(item='coal') BEFORE side-quests!",
+                                self.no_fuel_boiler_samples.join(", ")
+                            )
+                        }
                     } else if self.empty_turrets > 0 {
                         "Restock empty turrets immediately via ai_maintenance_sweep(min_turret_ammo=10).".into()
                     } else {
@@ -1079,11 +1149,12 @@ impl ProgressWatchdog {
                     PressureLevel::None
                 }
             } else if starved_labs {
-                if eff_secs >= 420 {
+                let severe_starved = self.missing_science_labs >= 8;
+                if (severe_starved && eff_secs >= 300) || eff_secs >= 420 {
                     PressureLevel::Critical
-                } else if eff_secs >= 240 {
+                } else if (severe_starved && eff_secs >= 180) || eff_secs >= 240 {
                     PressureLevel::Escalated
-                } else if eff_secs >= 120 {
+                } else if (severe_starved && eff_secs >= 90) || eff_secs >= 120 {
                     PressureLevel::Warning
                 } else {
                     PressureLevel::None
@@ -1142,11 +1213,12 @@ impl ProgressWatchdog {
         {
             let secs = now.saturating_duration_since(since).as_secs();
             let calls = self.calls_since_rocket_progress;
-            let lv = if secs >= 900 || calls >= 80 {
+            let zero_silos = self.silo_count == 0;
+            let lv = if (zero_silos && (secs >= 480 || calls >= 60)) || secs >= 900 || calls >= 80 {
                 PressureLevel::Critical
-            } else if secs >= 480 || calls >= 45 {
+            } else if (zero_silos && (secs >= 240 || calls >= 35)) || secs >= 480 || calls >= 45 {
                 PressureLevel::Escalated
-            } else if secs >= 180 || calls >= 20 {
+            } else if (zero_silos && (secs >= 60 || calls >= 15)) || secs >= 180 || calls >= 20 {
                 PressureLevel::Warning
             } else {
                 PressureLevel::None
@@ -1347,17 +1419,32 @@ impl ProgressWatchdog {
             }
         }
 
-        // Channel D3: Read-only / zero-op spin-loop detector (e.g. 40+ calls of find_entities/inspect_entity/research_status
-        // or 0-op ai_build_blueprint with ZERO actual placement, wiring, crafting, mining, or transfers)
-        if self.calls_since_physical_work >= 40 {
-            let lv = if self.calls_since_physical_work >= 80 {
+        // Channel D3: Read-only / zero-op spin-loop detector (e.g. 20+ calls of find_entities/inspect_entity/research_status,
+        // repeated 0/N empty inspect_entity probes, or repeated 0-op ai_build_blueprint re-verifications with ZERO physical work)
+        if self.calls_since_physical_work >= 20
+            || self.consecutive_empty_inspects >= 3
+            || self.consecutive_noop_blueprints >= 3
+        {
+            let lv = if self.calls_since_physical_work >= 60 {
                 PressureLevel::Critical
-            } else {
+            } else if self.calls_since_physical_work >= 35
+                || self.consecutive_empty_inspects >= 5
+                || self.consecutive_noop_blueprints >= 5
+            {
                 PressureLevel::Escalated
+            } else {
+                PressureLevel::Warning
             };
             level = level.max(lv);
+            let extra = if self.consecutive_empty_inspects >= 3 {
+                format!(" (including {} consecutive empty 0/N inspect_entity probes)", self.consecutive_empty_inspects)
+            } else if self.consecutive_noop_blueprints >= 3 {
+                format!(" (including {} consecutive 0-op ai_build_blueprint re-verifications)", self.consecutive_noop_blueprints)
+            } else {
+                String::new()
+            };
             blockers.push(format!(
-                "READ_ONLY_SPIN_LOOP ({} consecutive calls with 0 physical build/wire/transfer/craft/research ops): STOP re-querying find_entities/inspect_entity/research_status or stamping 0-op blueprints — execute a concrete physical action NOW!",
+                "READ_ONLY_SPIN_LOOP ({} consecutive calls with 0 physical build/wire/transfer/craft/research ops{extra}): STOP re-querying find_entities/inspect_entity/research_status or stamping 0-op blueprints — execute a concrete physical action NOW!",
                 self.calls_since_physical_work
             ));
             if required_action.is_none() {
@@ -1367,7 +1454,9 @@ impl ProgressWatchdog {
                         self.empty_roboport_count
                     )
                 } else if self.silo_researched && self.silo_count == 0 {
-                    "Stop spinning on read-only probes: craft/place your rocket-silo (or fix boiler coal/power) on your VERY NEXT turn!".into()
+                    self.rocket_executable_next_step.clone().unwrap_or_else(|| {
+                        "Stop spinning on read-only probes: craft/place your rocket-silo (or fix boiler coal/power) on your VERY NEXT turn!".into()
+                    })
                 } else {
                     "Stop spinning on read-only probes: execute a concrete physical action (`ai_place`, `ai_transfer`, `ai_wire`, `ai_mine`, or `code_mode`) on your VERY NEXT turn!".into()
                 });
@@ -1928,5 +2017,45 @@ mod tests {
             t0 + Duration::from_secs(46),
         );
         assert!(wd.maybe_pressure("inspect_entity", t0 + Duration::from_secs(47)).is_none());
+    }
+
+    #[test]
+    fn embeds_dry_boiler_coords_and_flags_empty_inspect_bursts() {
+        let t0 = Instant::now();
+        let mut wd = ProgressWatchdog::new_at(t0);
+        wd.observe(
+            "power_networks",
+            &json!({
+                "no_fuel_boiler_count": 3,
+                "primary_network_satisfaction": 1.0,
+                "stalled_boilers": [
+                    {"unit_number": 4101, "position": {"x": -42.5, "y": 18.0}, "status": "no_fuel"},
+                    {"unit_number": 4102, "position": {"x": -42.5, "y": 21.0}, "status": "no_fuel"}
+                ]
+            }),
+            t0,
+        );
+        let p = wd
+            .maybe_pressure("ai_status", t0 + Duration::from_secs(95))
+            .expect("expected ESCALATED boiler pressure with exact coordinates");
+        assert_eq!(p["level"], "ESCALATED");
+        let b0 = p["blockers"][0].as_str().unwrap();
+        assert!(b0.contains("(-42.5,18.0)#4101"), "missing boiler coords: {b0}");
+        assert!(p["required_action"].as_str().unwrap().contains("(-42.5,18.0)#4101"));
+
+        // 3 consecutive empty 0/N inspect_entity probes -> immediate READ_ONLY_SPIN_LOOP WARNING!
+        let mut wd2 = ProgressWatchdog::new_at(t0);
+        for i in 0..4 {
+            wd2.observe(
+                "inspect_entity",
+                &json!({"count": 2, "found_count": 0, "missing_count": 2, "results": []}),
+                t0 + Duration::from_secs(i),
+            );
+        }
+        let p2 = wd2
+            .maybe_pressure("inspect_entity", t0 + Duration::from_secs(5))
+            .expect("expected WARNING on repeated empty inspect_entity probes");
+        assert_eq!(p2["level"], "WARNING");
+        assert!(p2["blockers"][0].as_str().unwrap().contains("empty 0/N inspect_entity"));
     }
 }

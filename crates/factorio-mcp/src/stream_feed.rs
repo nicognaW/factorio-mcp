@@ -3022,6 +3022,7 @@ pub fn sanitize_obs_hud_text(raw: &str) -> String {
         .trim()
         .replace("商场", "商城")
         .replace("幽灵", "虚影")
+        .replace("鬼影", "虚影")
         .replace("化工包", "化学科技包")
         .replace("批准的冲洗", "传送带清杂")
         .replace("干线车道", "主干传送带")
@@ -3042,6 +3043,12 @@ pub fn sanitize_obs_hud_text(raw: &str) -> String {
         .replace("装弹插件", "装弹机械臂")
         .replace("弹药箱插件", "弹药箱机械臂")
         .replace("段的插件", "段的机械臂")
+        .replace("输出插件", "输出机械臂")
+        .replace("取货插件", "取货机械臂")
+        .replace("供料插件", "供料机械臂")
+        .replace("补料插件", "补料机械臂")
+        .replace("电杆和插件", "电杆和机械臂")
+        .replace("放置插件", "放置机械臂")
         .replace("长臂插件", "加长机械臂")
         .replace("长柄机械臂", "加长机械臂")
         .replace("长臂机械臂", "加长机械臂")
@@ -3144,6 +3151,8 @@ pub fn sanitize_obs_hud_text(raw: &str) -> String {
         || s.contains("远距离行走的拒绝")
         || s.contains("代码里的")
         || s.contains("v0.10.")
+        || s.contains("v0.11.")
+        || s.contains("MCP")
         || s.contains("归档旧任务")
         || s.contains("修复解构")
         || s.contains("守卫用例")
@@ -3872,5 +3881,11 @@ mod tests {
         ];
         let parsed_tasks = parse_mission_tasks(Some(&dup_tasks)).expect("tasks");
         assert_eq!(parsed_tasks.len(), 2, "duplicate P52G must be deduplicated: {parsed_tasks:?}");
+
+        // Verify v0.10.10 HUD fixes: 鬼影 -> 虚影, 输出/取货/电杆和插件 -> 机械臂 (preserving 速度插件), MCP / v0.10.x blocked.
+        assert_eq!(sanitize_obs_hud_text("P52G 仅用鬼影扩建"), "P52G 仅用虚影扩建");
+        assert_eq!(sanitize_obs_hud_text("石墙取货插件转向与电杆和插件"), "石墙取货机械臂转向与电杆和机械臂");
+        assert_eq!(sanitize_obs_hud_text("给组装机安装速度插件"), "给组装机安装速度插件");
+        assert_eq!(sanitize_obs_hud_text("现在读取消息确认 v0.10.9 MCP 状态"), "工厂自动化巡检");
     }
 }
