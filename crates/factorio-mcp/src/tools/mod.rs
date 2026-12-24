@@ -732,14 +732,14 @@ impl FactorioService {
                 "recipe_info" | "search_prototypes" => Some(30),
                 _ if is_heavy_full_scan => Some(explicit_max_age_secs.unwrap_or(default_heavy_ttl)),
                 _ if is_bounded_belt_audit => Some(explicit_max_age_secs.unwrap_or(5)),
-                _ if is_short_inspect => Some(explicit_max_age_secs.unwrap_or(4)),
-                _ if is_short_find_entities => Some(explicit_max_age_secs.unwrap_or(2)),
+                _ if is_short_inspect => Some(explicit_max_age_secs.unwrap_or(5)),
+                _ if is_short_find_entities => Some(explicit_max_age_secs.unwrap_or(4)),
                 _ if is_noop_blueprint_cacheable => Some(explicit_max_age_secs.unwrap_or(4)),
                 "research_status" => {
                     let is_tech_query = map.contains_key("technology") || map.contains_key("technologies");
                     Some(explicit_max_age_secs.unwrap_or(if is_tech_query { 20 } else { 15 }))
                 }
-                "trains" => Some(explicit_max_age_secs.unwrap_or(10)),
+                "trains" => Some(explicit_max_age_secs.unwrap_or(30)),
                 "count_entities"
                 | "production_stats"
                 | "power_networks"
@@ -759,7 +759,20 @@ impl FactorioService {
             && ts.elapsed() < Duration::from_secs(ttl)
         {
             self.emit_log(source, name, 0, true, "[cache hit]".into());
-            return Ok(ToolOutput::Json(cached_val.clone()));
+            let mut out_val = cached_val.clone();
+            if source != "gui-probe" && source != "cli"
+                && let Ok(mut wd) = self.progress_watchdog.lock()
+            {
+                let now = Instant::now();
+                wd.observe(name, &out_val, now);
+                if source != "code-mode"
+                    && let Value::Object(ref mut obj) = out_val
+                    && let Some(pressure) = wd.maybe_pressure(name, now)
+                {
+                    obj.insert("_progress_pressure".into(), pressure);
+                }
+            }
+            return Ok(ToolOutput::Json(out_val));
         }
 
         // Coalesce & pace concurrent unbounded full-map scans (and full summary scans) so multiple
@@ -773,7 +786,20 @@ impl FactorioService {
                 && ts.elapsed() < Duration::from_secs(ttl)
             {
                 self.emit_log(source, name, 0, true, "[coalesced cache hit]".into());
-                return Ok(ToolOutput::Json(cached_val.clone()));
+                let mut out_val = cached_val.clone();
+                if source != "gui-probe" && source != "cli"
+                    && let Ok(mut wd) = self.progress_watchdog.lock()
+                {
+                    let now = Instant::now();
+                    wd.observe(name, &out_val, now);
+                    if source != "code-mode"
+                        && let Value::Object(ref mut obj) = out_val
+                        && let Some(pressure) = wd.maybe_pressure(name, now)
+                    {
+                        obj.insert("_progress_pressure".into(), pressure);
+                    }
+                }
+                return Ok(ToolOutput::Json(out_val));
             }
             if is_heavy_full_scan && let Some(last_ts) = *g {
                 let min_gap = Duration::from_millis(100);
@@ -869,7 +895,8 @@ impl FactorioService {
                         .or_else(|| val.get("already_present"))
                         .or_else(|| val.get("already_placed"))
                         .and_then(Value::as_u64)
-                        .unwrap_or(0);
+                        .unwrap_or(0)
+                        + val.get("already_ghosted").and_then(Value::as_u64).unwrap_or(0);
                     already >= req
                 });
             if is_clean_noop_bp

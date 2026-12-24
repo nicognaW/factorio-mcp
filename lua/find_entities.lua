@@ -194,6 +194,8 @@ if type(args.fields) == "table" and #args.fields > 0 then
     pickup_target = true, drop_target = true, belt_items = true,
     status = true, amount = true, backer_name = true, health = true,
     max_health = true, ammo = true, ammo_count = true,
+    bar = true, bar_limited = true, usable_slots = true, inventory_size = true,
+    occupied_slots = true, free_unbarred_slots = true,
   }
   for fi = 1, #args.fields do
     local fk = args.fields[fi]
@@ -307,6 +309,32 @@ for i = 1, n do
           end
           if not want_field or want_field.ammo_count then r.ammo_count = tot end
           if (not want_field or want_field.ammo) and next(by_item) then r.ammo = by_item end
+        end
+      end)
+    end
+    if (not want_field or want_field.bar or want_field.bar_limited or want_field.usable_slots or want_field.inventory_size or want_field.occupied_slots or want_field.free_unbarred_slots)
+      and (e.type == "container" or e.type == "logistic-container" or e.type == "cargo-wagon") then
+      pcall(function()
+        local inv = (e.type == "cargo-wagon") and e.get_inventory(defines.inventory.cargo_wagon) or e.get_inventory(defines.inventory.chest)
+        if inv and inv.valid and inv.supports_bar() then
+          local sz = #inv
+          local b = inv.get_bar()
+          local limited = (b <= sz)
+          local usable = limited and (b - 1) or sz
+          local occ_total, occ_unbarred = 0, 0
+          for si = 1, sz do
+            local st = inv[si]
+            if st and st.valid_for_read then
+              occ_total = occ_total + 1
+              if si <= usable then occ_unbarred = occ_unbarred + 1 end
+            end
+          end
+          if not want_field or want_field.inventory_size then r.inventory_size = sz end
+          if not want_field or want_field.bar_limited then r.bar_limited = limited end
+          if not want_field or want_field.usable_slots then r.usable_slots = usable end
+          if (not want_field or want_field.bar) and limited then r.bar = b - 1 end
+          if not want_field or want_field.occupied_slots then r.occupied_slots = occ_total end
+          if not want_field or want_field.free_unbarred_slots then r.free_unbarred_slots = math.max(0, usable - occ_unbarred) end
         end
       end)
     end

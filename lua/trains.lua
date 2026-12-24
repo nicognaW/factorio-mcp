@@ -89,4 +89,5 @@ return {
   train_count = n,
   trains_truncated = n > #trains_out or nil,
   trains = MCP.arr(trains_out),
+  hint = (stop_total == 0 and n == 0) and "No train stops or trains exist yet — no need to poll trains() repeatedly until rail infrastructure is built." or nil,
 }

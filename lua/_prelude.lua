@@ -3790,6 +3790,31 @@ function MCP.diagnose_research_packs(surface, force)
       ready_names[i] = ready[i].name
     end
 
+    local alt_without_bottleneck = nil
+    local alt_names = {}
+    if lab_utilization_degraded and #bottleneck_packs > 0 then
+      local severe_bn = {}
+      local half_labs = math.max(1, math.ceil(lab_count * 0.5))
+      for _, bp in ipairs(bottleneck_packs) do
+        if (bp.labs_missing or 0) >= half_labs then
+          severe_bn[bp.name] = true
+        end
+      end
+      if next(severe_bn) == nil then
+        severe_bn[bottleneck_packs[1].name] = true
+      end
+      local healthy_present = {}
+      for pname, ok_p in pairs(present) do
+        if ok_p and not severe_bn[pname] then
+          healthy_present[pname] = true
+        end
+      end
+      alt_without_bottleneck = MCP.researchable_with_packs(force, healthy_present, cr.name, 6)
+      for i = 1, math.min(#alt_without_bottleneck, 3) do
+        alt_names[i] = alt_without_bottleneck[i].name
+      end
+    end
+
     local hint = nil
     if #unproduced_missing > 0 then
       local have = {}
@@ -3826,11 +3851,19 @@ function MCP.diagnose_research_packs(surface, force)
         bparts[#bparts + 1] = string.format("%s (missing in %d/%d labs, %.1f/m)", bp.name, bp.labs_missing, bp.total_labs, bp.prod_1m)
       end
       local top_pack = bottleneck_packs[1].name
-      hint = string.format(
-        "Research degraded: only %d/%d labs (%.0f%%) active for '%s' — bottleneck pack(s): %s -> call diagnose_product('%s') or trace_item_flow('%s')!",
-        active_labs, lab_count, (active_lab_ratio or 0) * 100, cr.name,
-        table.concat(bparts, ", "), top_pack, top_pack
-      )
+      if #alt_names > 0 then
+        hint = string.format(
+          "Research degraded: only %d/%d labs (%.0f%%) active for '%s' — bottleneck pack(s): %s -> switch immediately to non-bottleneck tech (%s) OR scale '%s' via diagnose_product('%s')!",
+          active_labs, lab_count, (active_lab_ratio or 0) * 100, cr.name,
+          table.concat(bparts, ", "), table.concat(alt_names, ", "), top_pack, top_pack
+        )
+      else
+        hint = string.format(
+          "Research degraded: only %d/%d labs (%.0f%%) active for '%s' — bottleneck pack(s): %s (0 alternative unlocked techs exist without '%s'!) -> MUST expand '%s' production now via diagnose_product('%s') / trace_item_flow('%s')!",
+          active_labs, lab_count, (active_lab_ratio or 0) * 100, cr.name,
+          table.concat(bparts, ", "), top_pack, top_pack, top_pack, top_pack
+        )
+      end
     end
 
     out = {
@@ -3846,6 +3879,7 @@ function MCP.diagnose_research_packs(surface, force)
       missing_in_labs = MCP.arr(missing_in_labs),
       unproduced_missing_packs = MCP.arr(unproduced_missing),
       bottleneck_packs = (#bottleneck_packs > 0) and MCP.arr(bottleneck_packs) or nil,
+      alternative_techs_without_bottleneck = alt_without_bottleneck and MCP.arr(alt_without_bottleneck) or nil,
       researchable_now = MCP.arr(ready_top),
       hint = hint,
     }

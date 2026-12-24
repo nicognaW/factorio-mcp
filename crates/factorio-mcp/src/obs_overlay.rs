@@ -2079,7 +2079,8 @@ body.mode-hud .swim-pane, body.mode-card .swim-pane, body.mode-ticker .swim-pane
     "steel-plate":"钢板","stone-brick":"石砖","copper-cable":"铜线","iron-gear-wheel":"铁齿轮","electronic-circuit":"绿板",
     "advanced-circuit":"红板","processing-unit":"蓝板","plastic-bar":"塑料","sulfur":"硫磺","battery":"电池",
     "engine-unit":"内燃机","electric-engine-unit":"电动机","low-density-structure":"轻质结构","rocket-fuel":"火箭燃料",
-    "water":"水","crude-oil":"原油","petroleum-gas":"石油气","light-oil":"轻油","heavy-oil":"重油","sulfuric-acid":"硫酸","lubricant":"润滑油",
+    "water":"水","steam":"蒸汽","solid-fuel":"固体燃料","concrete":"混凝土","refined-concrete":"钢筋混凝土","uranium-ore":"铀矿",
+    "crude-oil":"原油","crude":"原油","petroleum-gas":"石油气","petro":"石油气","light-oil":"轻油","light":"轻油","heavy-oil":"重油","heavy":"重油","sulfuric-acid":"硫酸","lubricant":"润滑油",
     "automation-science-pack":"红瓶","logistic-science-pack":"绿瓶","military-science-pack":"黑瓶","chemical-science-pack":"蓝瓶",
     "production-science-pack":"紫瓶","utility-science-pack":"黄瓶","space-science-pack":"白瓶"
   };

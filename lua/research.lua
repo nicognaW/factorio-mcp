@@ -297,9 +297,13 @@ pcall(function()
   end
 end)
 local function format_queue_example(list)
+  if type(list) ~= "table" then return nil end
   local pick = {}
-  for i = 1, math.min(#(list or {}), 3) do
-    pick[#pick + 1] = "'" .. tostring(list[i].name) .. "'"
+  for i = 1, math.min(#list, 3) do
+    local item = list[i]
+    if type(item) == "table" and item.name then
+      pick[#pick + 1] = "'" .. tostring(item.name) .. "'"
+    end
   end
   if #pick == 0 then return nil end
   return string.format("ai_research(op='start', technologies=[%s], require_available_packs=true)", table.concat(pick, ", "))
@@ -343,7 +347,12 @@ elseif r.pack_diagnosis and type(r.pack_diagnosis.unproduced_missing_packs) == "
   local tail = ready_cmd and (" -> switch immediately via " .. ready_cmd) or " — act immediately instead of sleeping."
   r.action_nudge = "RESEARCH BLOCKED: " .. tostring(r.pack_diagnosis.hint or "missing science packs") .. tail
 elseif r.pack_diagnosis and r.pack_diagnosis.lab_utilization_degraded == true then
-  r.action_nudge = "RESEARCH DEGRADED: " .. tostring(r.pack_diagnosis.hint or "most labs starved for science packs") .. " — fix bottleneck science pack supply now!"
+  local alt_cmd = format_queue_example(r.pack_diagnosis.alternative_techs_without_bottleneck)
+  if alt_cmd then
+    r.action_nudge = "RESEARCH DEGRADED: " .. tostring(r.pack_diagnosis.hint or "most labs starved for science packs") .. " -> switch now via " .. alt_cmd .. " OR scale bottleneck pack!"
+  else
+    r.action_nudge = "RESEARCH DEGRADED: " .. tostring(r.pack_diagnosis.hint or "most labs starved for science packs") .. " — fix bottleneck science pack supply now!"
+  end
 elseif cr ~= nil and (r.stalled_seconds or 0) >= 120 then
   r.action_nudge = string.format("RESEARCH STALLED: '%s' stuck at %.2f%% (HUD %d%%) for %.0fs with zero progress — fix science pack supply / upstream bottlenecks instead of sleeping!", cr.name, r.progress_percent or 0, r.hud_progress_percent or 0, r.stalled_seconds or 0)
 elseif #queue < 2 and #available > 1 then

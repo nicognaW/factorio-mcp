@@ -412,12 +412,16 @@ if action == "blueprint_plan" then
     corners_covered = c1 and c2
   end
 
-  -- Pre-filter already-built identical entities & detect blocking trees/rocks + required BOM
+  -- Pre-filter already-built identical entities, count already-ghosted entities (for ghost mode),
+  -- detect natural mineable trees/rocks in `obstacles`, and record non-mineable blockers in `blocking_entities`.
   local pending = {}
   local already_built = 0
+  local already_ghosted = 0
   local bom = {}
   local obstacles = {}
+  local blocking_entities = {}
   local seen_obs = {}
+  local seen_blk = {}
 
   for _, e in ipairs(ents) do
     local name = e.name
@@ -431,6 +435,7 @@ if action == "blueprint_plan" then
         if d ~= nil then dir = d end
       end
       local is_done = false
+      local is_ghost_done = false
       local want_btg = e.belt_to_ground_type or e.type
       local want_recipe = (type(e.recipe) == "string" and e.recipe ~= "") and e.recipe or nil
       local has_explicit_dir = (e.direction ~= nil)
@@ -463,14 +468,37 @@ if action == "blueprint_plan" then
               is_done = true
               break
             end
+          elseif ex.force == force and ex.type == "entity-ghost" and ex.ghost_name == name and math.abs(ex.position.x - x) < 0.55 and math.abs(ex.position.y - y) < 0.55 then
+            local dir_ok = (not proto.supports_direction)
+              or ex.direction == dir
+              or proto.type == "furnace"
+              or proto.type == "electric-pole"
+              or proto.type == "container"
+              or proto.type == "assembling-machine"
+            local btg_ok = true
+            if ex.ghost_type == "underground-belt" then
+              local cur_btg = nil
+              pcall(function() cur_btg = ex.belt_to_ground_type end)
+              local exp_btg = (want_btg == "output") and "output" or "input"
+              btg_ok = (cur_btg == exp_btg)
+            end
+            if dir_ok and btg_ok then
+              is_ghost_done = true
+            end
           elseif (ex.type == "tree" or ex.type == "simple-entity") and math.abs(ex.position.x - x) < 1.3 and math.abs(ex.position.y - y) < 1.3 then
             local ok_m = ex.prototype and ex.prototype.mineable_properties and ex.prototype.mineable_properties.minable
             if ok_m then
               local okey = string.format("%.1f:%.1f", ex.position.x, ex.position.y)
               if not seen_obs[okey] then
                 seen_obs[okey] = true
-                obstacles[#obstacles + 1] = { name = ex.name, x = MCP.round(ex.position.x, 2), y = MCP.round(ex.position.y, 2) }
+                obstacles[#obstacles + 1] = { name = ex.name, type = ex.type, x = MCP.round(ex.position.x, 2), y = MCP.round(ex.position.y, 2) }
               end
+            end
+          elseif ex.type == "cliff" and math.abs(ex.position.x - x) < 1.5 and math.abs(ex.position.y - y) < 1.5 then
+            local bkey = string.format("cliff:%.1f:%.1f", ex.position.x, ex.position.y)
+            if not seen_blk[bkey] then
+              seen_blk[bkey] = true
+              blocking_entities[#blocking_entities + 1] = { name = ex.name, type = "cliff", x = MCP.round(ex.position.x, 2), y = MCP.round(ex.position.y, 2) }
             end
           end
         end
@@ -478,6 +506,34 @@ if action == "blueprint_plan" then
       if is_done then
         already_built = already_built + 1
       else
+        if is_ghost_done then
+          already_ghosted = already_ghosted + 1
+        else
+          -- Diagnostic-only blocker scan (NEVER added to mineable `obstacles` so hand clear_obstacles never mines buildings!)
+          pcall(function()
+            if not surface.can_place_entity({ name = name, position = { x, y }, direction = dir, force = force }) then
+              local tile = surface.get_tile(math.floor(x), math.floor(y))
+              if tile and tile.valid and tile.collides_with and tile.collides_with("player") then
+                local bkey = string.format("tile:%.1f:%.1f", math.floor(x), math.floor(y))
+                if not seen_blk[bkey] then
+                  seen_blk[bkey] = true
+                  blocking_entities[#blocking_entities + 1] = { name = tile.name, type = "unbuildable-tile", x = MCP.round(x, 2), y = MCP.round(y, 2) }
+                end
+              else
+                for _, ex in ipairs(hits) do
+                  if ex.valid and ex.type ~= "character" and ex.type ~= "resource" and ex.type ~= "corpse" and ex.type ~= "item-entity" and ex.type ~= "tree" and ex.type ~= "simple-entity" and ex.type ~= "entity-ghost" and math.abs(ex.position.x - x) < 1.1 and math.abs(ex.position.y - y) < 1.1 then
+                    local bkey = string.format("ent:%.1f:%.1f", ex.position.x, ex.position.y)
+                    if not seen_blk[bkey] then
+                      seen_blk[bkey] = true
+                      blocking_entities[#blocking_entities + 1] = { name = ex.name, type = ex.type, x = MCP.round(ex.position.x, 2), y = MCP.round(ex.position.y, 2) }
+                    end
+                    break
+                  end
+                end
+              end
+            end
+          end)
+        end
         pending[#pending + 1] = e
         local reqs = proto.items_to_place_this
         if reqs and reqs[1] then
@@ -539,11 +595,13 @@ if action == "blueprint_plan" then
     ok = true,
     total_requested = #ents,
     already_built = already_built,
+    already_ghosted = already_ghosted,
     pending_count = #ordered,
     est_walk_tiles = MCP.round(est_tiles, 1),
     est_walk_secs = MCP.est_walk_secs(est_tiles, run_tps),
     ordered_entities = MCP.arr(ordered),
     obstacles = MCP.arr(obstacles),
+    blocking_entities = (#blocking_entities > 0) and MCP.arr(blocking_entities) or nil,
     bom = bom,
     missing_from_backpack = missing,
     construction_coverage = {

@@ -208,10 +208,32 @@ local function serialize_entity(e, spec)
       if inv.supports_bar() then
         local b = inv.get_bar()
         local limited = (b <= sz)
+        local usable = limited and (b - 1) or sz
+        local occ_total, occ_unbarred, beyond_items = 0, 0, 0
+        for si = 1, sz do
+          local st = inv[si]
+          if st and st.valid_for_read then
+            occ_total = occ_total + 1
+            if si <= usable then
+              occ_unbarred = occ_unbarred + 1
+            else
+              beyond_items = beyond_items + (st.count or 0)
+            end
+          end
+        end
         r.bar_limited = limited
-        r.usable_slots = limited and (b - 1) or sz
+        r.usable_slots = usable
+        r.occupied_slots = occ_total
+        r.free_unbarred_slots = math.max(0, usable - occ_unbarred)
         if limited then
           r.bar = b - 1
+        end
+        if limited and beyond_items > 0 then
+          r.items_beyond_bar = beyond_items
+          r.bar_note = string.format(
+            "bar=%d is active (inserters stop at slot %d), with %d existing item(s) still in barred slots until consumed/removed.",
+            b - 1, b - 1, beyond_items
+          )
         end
       end
     end

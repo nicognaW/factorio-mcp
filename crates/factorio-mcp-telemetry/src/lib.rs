@@ -947,7 +947,43 @@ impl LiveTelemetryState {
                     next.push(cloned);
                 }
             }
-            self.missions = next;
+            // Preserve deterministic order for already-Done tasks so concurrent syncs never flip-flop
+            // completed milestones (e.g. P52G / P99 swapping positions every minute).
+            let prev_done_rank: std::collections::HashMap<String, usize> = self
+                .missions
+                .iter()
+                .filter(|m| m.status == MissionStatus::Done)
+                .enumerate()
+                .map(|(i, m)| (mission_dedupe_key(&m.title), i))
+                .collect();
+            let status_rank = |st: MissionStatus| -> u8 {
+                match st {
+                    MissionStatus::InProgress => 0,
+                    MissionStatus::Pending => 1,
+                    MissionStatus::Blocked => 2,
+                    MissionStatus::Done => 3,
+                }
+            };
+            let mut indexed: Vec<(usize, MissionItem)> = next.into_iter().enumerate().collect();
+            indexed.sort_by(|(ia, a), (ib, b)| {
+                let sa = status_rank(a.status);
+                let sb = status_rank(b.status);
+                if sa != sb {
+                    return sa.cmp(&sb);
+                }
+                if a.status == MissionStatus::Done {
+                    let ra = prev_done_rank.get(&mission_dedupe_key(&a.title));
+                    let rb = prev_done_rank.get(&mission_dedupe_key(&b.title));
+                    match (ra, rb) {
+                        (Some(xa), Some(xb)) => return xa.cmp(xb),
+                        (Some(_), None) => return std::cmp::Ordering::Less,
+                        (None, Some(_)) => return std::cmp::Ordering::Greater,
+                        (None, None) => {}
+                    }
+                }
+                ia.cmp(ib)
+            });
+            self.missions = indexed.into_iter().map(|(_, m)| m).collect();
         }
 
         if let Some(ref title) = upd.title {
@@ -1286,8 +1322,25 @@ mod tests {
             },
             "05:46:00",
         );
+        assert_eq!(st.missions[0].title, "P95B 为炼油厂准备齿轮");
+        assert_eq!(st.missions[1].title, "P94 商城39台组装机升二级");
+        assert_eq!(st.missions[2].title, "P95C 炼油厂一次性装料");
+        assert_eq!(st.missions[3].title, "P0D 清理东北弹药线挡路树木");
+
+        // Reversing Done task order in a later sync must NOT flip-flop previously established order
+        st.apply_mission_update(
+            &MissionUpdate {
+                tasks: Some(vec![
+                    mk("1", "P0D 清理东北弹药线挡路树木", MissionStatus::Done),
+                    mk("2", "P95C 炼油厂一次性装料", MissionStatus::Done),
+                    mk("3", "P94 商城39台组装机升二级", MissionStatus::Done),
+                ]),
+                ..Default::default()
+            },
+            "05:47:00",
+        );
+        assert_eq!(st.missions[0].title, "P94 商城39台组装机升二级");
         assert_eq!(st.missions[1].title, "P95C 炼油厂一次性装料");
         assert_eq!(st.missions[2].title, "P0D 清理东北弹药线挡路树木");
-        assert_eq!(st.missions[3].title, "P95B 为炼油厂准备齿轮");
     }
 }

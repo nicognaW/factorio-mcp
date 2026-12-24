@@ -277,6 +277,10 @@ local function sanitize_hud_text(raw)
   local s = raw:gsub("[%c\r\n]+", " "):gsub("[%[%]]", ""):gsub("^%s+", ""):gsub("%s+$", "")
   if s == "" then return "" end
   -- Fix common Chinese mall typo ("商场" -> "商城"), ghost/lane/science-pack terminology, and inserter mistranslations
+  s = s:gsub("建筑师库存箱", "商城物资箱"):gsub("首页区域", "主基地区域"):gsub("加装栏杆", "设置箱格上限"):gsub("加限量栏", "设置箱格上限")
+  s = s:gsub("为北东", "为东北"):gsub("处理器前端", "处理器上游"):gsub("取料插件", "取料机械臂")
+  s = s:gsub("进钢插件", "进钢机械臂"):gsub("进铁插件", "进铁机械臂"):gsub("进铜插件", "进铜机械臂"):gsub("进煤插件", "进煤机械臂"):gsub("进料插件", "进料机械臂")
+  s = s:gsub("改拆插件", "改拆机械臂"):gsub("拆插件", "拆机械臂"):gsub("拆掉插件", "拆掉机械臂")
   s = s:gsub("商场", "商城"):gsub("家区", "主基地"):gsub("幽灵", "虚影"):gsub("鬼影", "虚影"):gsub("化工包", "化学科技包"):gsub("批准的冲洗", "传送带清杂")
   s = s:gsub("干线车道", "主干传送带"):gsub("主干车道", "主干传送带"):gsub("传送车道", "传送带")
   s = s:gsub("科研车道", "科研传送带"):gsub("实验室车道", "实验室传送带"):gsub("铁板车道", "铁板传送带")
@@ -6829,12 +6833,41 @@ if action == "configure" then
     if inv and inv.valid and inv.supports_bar() then
       local sz = #inv
       local b = inv.get_bar()
+      local limited = (b <= sz)
+      local usable = limited and (b - 1) or sz
+      local occ_total, occ_unbarred, beyond_items = 0, 0, 0
+      for si = 1, sz do
+        local st = inv[si]
+        if st and st.valid_for_read then
+          occ_total = occ_total + 1
+          if si <= usable then
+            occ_unbarred = occ_unbarred + 1
+          else
+            beyond_items = beyond_items + (st.count or 0)
+          end
+        end
+      end
       ent_out.inventory_size = sz
-      ent_out.bar_limited = (b <= sz)
-      ent_out.usable_slots = (b <= sz) and (b - 1) or sz
-      ent_out.bar = (b <= sz) and (b - 1) or nil
+      ent_out.bar_limited = limited
+      ent_out.usable_slots = usable
+      ent_out.occupied_slots = occ_total
+      ent_out.free_unbarred_slots = math.max(0, usable - occ_unbarred)
+      ent_out.bar = limited and (b - 1) or nil
       if bar_changed then
         ent_out.previous_bar = previous_bar
+        ent_out.applied_bar = limited and (b - 1) or nil
+      end
+      if limited and beyond_items > 0 then
+        ent_out.items_beyond_bar = beyond_items
+        ent_out.bar_note = string.format(
+          "bar=%d IS active (inserters stop once slots 1..%d are full), but %d existing item(s) still occupy barred slots beyond slot %d until consumed or removed.",
+          b - 1, b - 1, beyond_items, b - 1
+        )
+      elseif limited and target.name == "storage-chest" then
+        ent_out.bar_note = string.format(
+          "bar=%d IS active for inserters, but note that Factorio construction/logistic robots ignore inventory bar when depositing deconstructed/trash items into storage-chests.",
+          b - 1
+        )
       end
     end
   end)
@@ -8682,13 +8715,16 @@ if action == "place_ghosts" then
         wires_before = count_wires_in_area(wire_area)
       end
     end)
-    -- Strictly ghosts only (build_mode.normal, NEVER instant/revive!)
+    -- Strictly ghosts only (build_mode.normal by default, or Shift+Click build_mode.forced when clear_obstacles/force_build=true; NEVER instant/revive!)
+    local bmode = (args.clear_obstacles == true or args.force_build == true)
+      and defines.build_mode.forced
+      or defines.build_mode.normal
     local ghosts = st.build_blueprint({
       surface = surface,
       force = force,
       position = pos,
       direction = dir,
-      build_mode = defines.build_mode.normal,
+      build_mode = bmode,
     })
     if wire_area then
       local wires_after = count_wires_in_area(wire_area)

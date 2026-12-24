@@ -9033,6 +9033,166 @@ async def test_v01011_diagnose_downstream_demand_off_network_damage_and_hud(tmp_
             await s.call("ai_spawn", agent_id="test_v01011", dismiss=True)
 
 
+@pytest.mark.anyio
+async def test_v01012_degraded_research_alternatives_trains_hint_and_hud(tmp_path):
+    """Real-server regression for v0.10.12 fixes:
+    1) When labs are degraded (<50% active) on a multi-pack tech (e.g. 1/3 labs has logistic-science-pack
+       while all 3 have automation-science-pack), `research_status` computes
+       `pack_diagnosis.alternative_techs_without_bottleneck` (red-only unlocked techs) and surfaces
+       the exact `ai_research` switch command in `action_nudge`.
+    2) `trains()` on a 0-train / 0-stop map includes a concise anti-polling `hint`.
+    3) Lua `ai_hud` sanitizer fixes `建筑师库存箱`, `加装栏杆`, `为北东`, `处理器前端`, `取料插件`.
+    """
+    from mcp import Client
+
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        s = Session(client)
+        rcon_units: list[int] = []
+        saved_state = None
+        try:
+            # 1) trains() hint on 0-train map (when no stops/trains exist)
+            tr = await s.call("trains", fresh=True)
+            if tr.get("train_count") == 0 and tr.get("stop_count") == 0:
+                assert tr.get("hint") and "trains()" in tr["hint"], f"expected zero-train hint: {tr}"
+
+            # 2) Degraded 3-lab setup: research a 2-pack tech while 1/3 labs has green pack and 3/3 have red pack
+            setup = json.loads(
+                _raw_rcon_exec(
+                    '/silent-command '
+                    'local s = game.surfaces[1] local f = game.forces["player"] '
+                    'local prev_q = {} for _, t in pairs(f.research_queue or {}) do prev_q[#prev_q+1] = t.name end '
+                    'local prev_ls = f.technologies["logistic-science-pack"] and f.technologies["logistic-science-pack"].researched or false '
+                    'local prev_auto = f.technologies["automation"] and f.technologies["automation"].researched or false '
+                    'local prev_auto2 = f.technologies["automation-2"] and f.technologies["automation-2"].researched or false '
+                    'local prev_gt = f.technologies["gun-turret"] and f.technologies["gun-turret"].researched or false '
+                    'if f.technologies["logistic-science-pack"] then f.technologies["logistic-science-pack"].researched = true end '
+                    'if f.technologies["automation"] then f.technologies["automation"].researched = true end '
+                    'if f.technologies["automation-2"] then f.technologies["automation-2"].researched = false end '
+                    'if f.technologies["gun-turret"] then f.technologies["gun-turret"].researched = false end '
+                    'f.research_queue = {"automation-2"} '
+                    'local base = s.find_non_colliding_position("rocket-silo", {80, -80}, 80, 1) '
+                    'local bx, by = math.floor(base.x), math.floor(base.y) '
+                    'f.chart(s, {{bx-16, by-16}, {bx+16, by+16}}) '
+                    'for _, e in pairs(s.find_entities_filtered{area={{bx-10, by-10}, {bx+12, by+10}}, type={"tree","simple-entity","cliff"}}) do if e.valid then e.destroy() end end '
+                    'local eei = s.create_entity{name="electric-energy-interface", position={bx-4, by}, force=f} '
+                    'local pole = s.create_entity{name="substation", position={bx, by}, force=f} '
+                    'local l1 = s.create_entity{name="lab", position={bx-3, by+4}, force=f} '
+                    'local l2 = s.create_entity{name="lab", position={bx, by+4}, force=f} '
+                    'local l3 = s.create_entity{name="lab", position={bx+3, by+4}, force=f} '
+                    'l1.get_inventory(defines.inventory.lab_input).insert{name="automation-science-pack", count=10} '
+                    'l1.get_inventory(defines.inventory.lab_input).insert{name="logistic-science-pack", count=10} '
+                    'l2.get_inventory(defines.inventory.lab_input).insert{name="automation-science-pack", count=10} '
+                    'l3.get_inventory(defines.inventory.lab_input).insert{name="automation-science-pack", count=10} '
+                    'local units = {} '
+                    'for _, e in ipairs({eei, pole, l1, l2, l3}) do if e and e.valid and e.unit_number then units[#units+1] = e.unit_number end end '
+                    'rcon.print(helpers.table_to_json({bx=bx, by=by, units=units, prev_q=prev_q, prev_ls=prev_ls, prev_auto=prev_auto, prev_auto2=prev_auto2, prev_gt=prev_gt}))'
+                )
+            )
+            saved_state = setup
+            rcon_units.extend(setup["units"])
+            await asyncio.sleep(0.5)
+
+            rs = await s.call("research_status", fresh=True)
+            pd = rs.get("pack_diagnosis") or {}
+            assert pd.get("lab_utilization_degraded") is True, f"expected lab_utilization_degraded=True: {rs}"
+            alts = pd.get("alternative_techs_without_bottleneck") or []
+            alt_names = [a.get("name") for a in alts]
+            assert "gun-turret" in alt_names, f"expected red-only tech 'gun-turret' in alternative_techs_without_bottleneck: {pd}"
+            assert "switch" in (rs.get("action_nudge") or "").lower(), f"expected switch guidance in action_nudge: {rs.get('action_nudge')}"
+
+            # 3) Lua ai_hud sanitizer fixes new 06:18-06:57 mistranslations
+            await s.call("ai_spawn", agent_id="test_v01012", name="巡检v01012", position={"x": setup["bx"], "y": setup["by"] - 4.0})
+            h = await s.call("ai_hud", agent_id="test_v01012", state="working", text="给建筑师库存箱加装栏杆，为北东处理器前端补取料插件")
+            htxt = (h.get("hud") or {}).get("text") or ""
+            assert (
+                "商城物资箱" in htxt
+                and "设置箱格上限" in htxt
+                and "为东北" in htxt
+                and "处理器上游" in htxt
+                and "取料机械臂" in htxt
+            ), f"expected sanitized Chinese terms in HUD: {h}"
+            h2 = await s.call("ai_hud", agent_id="test_v01012", state="working", text="拆掉进钢插件断供，改拆插件断供")
+            h2txt = (h2.get("hud") or {}).get("text") or ""
+            assert "进钢机械臂" in h2txt and "改拆机械臂" in h2txt, f"expected sanitized inserter terms in HUD: {h2}"
+
+            # 4) Chest bar / free_unbarred_slots / items_beyond_bar across ai_configure, inspect_entity, find_entities(details=True)
+            chest_setup = json.loads(
+                _raw_rcon_exec(
+                    f'/silent-command local s=game.surfaces[1] local f=game.forces["player"] '
+                    f'local ch = s.create_entity{{name="steel-chest", position={{{setup["bx"] + 2.5}, {setup["by"] - 4.5}}}, force=f}} '
+                    f'ch.get_inventory(defines.inventory.chest).insert{{name="steel-plate", count=200}} '
+                    f'rcon.print(helpers.table_to_json({{unit=ch.unit_number, x=ch.position.x, y=ch.position.y}}))'
+                )
+            )
+            rcon_units.append(chest_setup["unit"])
+            cfg = await s.call("ai_configure", agent_id="test_v01012", unit_number=chest_setup["unit"], bar=1, auto_walk=True)
+            assert cfg.get("ok") is True, f"ai_configure bar=1 failed: {cfg}"
+            cent = cfg.get("entity") or {}
+            assert cent.get("applied_bar") == 1 and cent.get("bar") == 1 and cent.get("bar_limited") is True, f"expected bar=1 readback: {cfg}"
+            assert cent.get("free_unbarred_slots") == 0 and cent.get("items_beyond_bar") == 100 and cent.get("bar_note"), f"expected items_beyond_bar & bar_note: {cfg}"
+
+            insp_ch = await s.call("inspect_entity", unit_number=chest_setup["unit"], fresh=True)
+            assert insp_ch.get("bar") == 1 and insp_ch.get("free_unbarred_slots") == 0 and insp_ch.get("items_beyond_bar") == 100, f"inspect_entity bar fields missing: {insp_ch}"
+
+            fe_ch = await s.call(
+                "find_entities",
+                name="steel-chest",
+                area=[[chest_setup["x"] - 1.5, chest_setup["y"] - 1.5], [chest_setup["x"] + 1.5, chest_setup["y"] + 1.5]],
+                details=True,
+                fresh=True,
+            )
+            ch_rows = [e for e in (fe_ch.get("entities") or []) if e.get("unit_number") == chest_setup["unit"]]
+            assert ch_rows and ch_rows[0].get("bar") == 1 and ch_rows[0].get("bar_limited") is True and ch_rows[0].get("free_unbarred_slots") == 0, (
+                f"find_entities(details=True) missing container bar fields: {fe_ch}"
+            )
+
+            # 5) ai_build_blueprint(mode='ghosts') recognizes already_ghosted and does NOT false-flag blocked_count!
+            gx, gy = setup["bx"] - 2.5, setup["by"] - 6.5
+            bp1 = await s.call(
+                "ai_build_blueprint",
+                agent_id="test_v01012",
+                mode="ghosts",
+                entities=[{"name": "transport-belt", "x": gx, "y": gy, "direction": "east"}],
+            )
+            assert bp1.get("ok") is True and bp1.get("ghosts_placed", 0) >= 1, f"1st ghost blueprint failed: {bp1}"
+            bp2 = await s.call(
+                "ai_build_blueprint",
+                agent_id="test_v01012",
+                mode="ghosts",
+                entities=[{"name": "transport-belt", "x": gx, "y": gy, "direction": "east"}],
+                fresh=True,
+            )
+            assert bp2.get("ok") is True and bp2.get("already_ghosted") == 1 and bp2.get("blocked_count") is None, (
+                f"2nd ghost blueprint must recognize already_ghosted instead of false blocked_count: {bp2}"
+            )
+            # Clean up test ghost
+            _raw_rcon_exec(
+                f'/silent-command local s=game.surfaces[1] '
+                f'for _, e in pairs(s.find_entities_filtered{{area={{{{{gx-1},{gy-1}}},{{{gx+1},{gy+1}}}}}, type="entity-ghost"}}) do '
+                'if e.valid then e.destroy() end end'
+            )
+        finally:
+            if rcon_units:
+                id_set = ",".join(f"[{u}]=true" for u in rcon_units)
+                _raw_rcon_exec(
+                    f'/silent-command local s=game.surfaces[1] local kill={{{id_set}}} '
+                    'for _, e in pairs(s.find_entities_filtered{force="player"}) do '
+                    'if e.valid and e.unit_number and kill[e.unit_number] then e.destroy() end end'
+                )
+            if saved_state is not None:
+                pq = ",".join(f'"{x}"' for x in (saved_state.get("prev_q") or []))
+                _raw_rcon_exec(
+                    f'/silent-command local f=game.forces["player"] '
+                    f'f.research_queue = {{{pq}}} '
+                    f'if f.technologies["logistic-science-pack"] then f.technologies["logistic-science-pack"].researched = {"true" if saved_state["prev_ls"] else "false"} end '
+                    f'if f.technologies["automation"] then f.technologies["automation"].researched = {"true" if saved_state["prev_auto"] else "false"} end '
+                    f'if f.technologies["automation-2"] then f.technologies["automation-2"].researched = {"true" if saved_state["prev_auto2"] else "false"} end '
+                    f'if f.technologies["gun-turret"] then f.technologies["gun-turret"].researched = {"true" if saved_state["prev_gt"] else "false"} end'
+                )
+            await s.call("ai_spawn", agent_id="test_v01012", dismiss=True)
+
+
+
 
 
 

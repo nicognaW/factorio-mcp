@@ -1097,10 +1097,10 @@ fn localize_deficit_cn(def: &str) -> String {
         "concrete" => "混凝土",
         "refined-concrete" => "钢筋混凝土",
         "uranium-ore" => "铀矿",
-        "crude-oil" => "原油",
-        "petroleum-gas" => "石油气",
-        "light-oil" => "轻油",
-        "heavy-oil" => "重油",
+        "crude-oil" | "crude" => "原油",
+        "petroleum-gas" | "petro" => "石油气",
+        "light-oil" | "light" => "轻油",
+        "heavy-oil" | "heavy" => "重油",
         "sulfuric-acid" => "硫酸",
         "lubricant" => "润滑油",
         "automation-science-pack" => "红瓶",
@@ -2012,13 +2012,32 @@ fn fmt_item_short_zh(name: &str) -> String {
         "copper-ore" => "铜矿".into(),
         "stone" => "石矿".into(),
         "stone-brick" => "石砖".into(),
+        "concrete" => "混凝土".into(),
+        "refined-concrete" => "钢混".into(),
+        "uranium-ore" => "铀矿".into(),
+        "solid-fuel" => "固燃".into(),
         "plastic-bar" => "塑料".into(),
+        "sulfur" => "硫磺".into(),
+        "battery" => "电池".into(),
+        "engine-unit" => "内燃机".into(),
+        "electric-engine-unit" => "电动机".into(),
+        "low-density-structure" => "轻结构".into(),
+        "rocket-fuel" => "火箭燃".into(),
+        "water" => "水".into(),
+        "steam" => "蒸汽".into(),
+        "crude-oil" | "crude" => "原油".into(),
+        "petroleum-gas" | "petro" => "石油气".into(),
+        "light-oil" | "light" => "轻油".into(),
+        "heavy-oil" | "heavy" => "重油".into(),
+        "sulfuric-acid" => "硫酸".into(),
+        "lubricant" => "润滑油".into(),
         "automation-science-pack" => "红瓶".into(),
         "logistic-science-pack" => "绿瓶".into(),
         "military-science-pack" => "黑瓶".into(),
         "chemical-science-pack" => "蓝瓶".into(),
         "production-science-pack" => "紫瓶".into(),
         "utility-science-pack" => "黄瓶".into(),
+        "space-science-pack" => "白瓶".into(),
         other => other.chars().take(6).collect(),
     }
 }
@@ -2475,19 +2494,34 @@ fn overlay_swimlane_pod(t: &LiveTelemetryState, glass: bool) -> El {
         .map(|m| format!("下步: {}", m.title))
         .unwrap_or_else(|| format!("MCP 可用率 {:.1}% · 协同 {} 次", t.success_rate_pct(), t.total_calls));
 
+    // Prioritize the worst negative deficits (across items & fluids) so bottom swimlane pills
+    // stay aligned with the top-bar worst deficit readout instead of only showing the first 2 rows.
+    let mut chip_rows: Vec<&factorio_mcp_telemetry::ProductionRow> = t
+        .top_production
+        .iter()
+        .chain(t.top_fluids.iter())
+        .filter(|r| r.net_per_min < -0.5)
+        .collect();
+    chip_rows.sort_by(|a, b| a.net_per_min.total_cmp(&b.net_per_min));
+    chip_rows.truncate(2);
+    if chip_rows.len() < 2 {
+        for r in &t.top_production {
+            if !chip_rows.iter().any(|c| c.name == r.name) {
+                chip_rows.push(r);
+                if chip_rows.len() >= 2 {
+                    break;
+                }
+            }
+        }
+    }
     let mut prod_chips = row().gap(5.0).center_y();
-    for item in t.top_production.iter().take(2) {
-        let short_n = match item.name.as_str() {
-            "iron-plate" => "铁",
-            "copper-plate" => "铜",
-            "copper-cable" => "铜线",
-            "electronic-circuit" => "绿板",
-            "coal" => "煤",
-            other => other,
-        };
+    for item in chip_rows {
+        let short_n = fmt_item_short_zh(&item.name);
         let sign = if item.net_per_min >= 0.0 { "+" } else { "" };
         let (bg, bd, fg) = if item.net_per_min < -20.0 {
             (rgb("#2a1015"), rgb("#ef4444"), rgb("#fca5a5"))
+        } else if item.net_per_min < -0.5 {
+            (rgb("#291a10"), rgb("#f59e0b"), rgb("#fcd34d"))
         } else if item.net_per_min > 10.0 {
             (rgb("#0a241d"), rgb("#10b981"), rgb("#6ee7b7"))
         } else {

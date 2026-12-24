@@ -4592,6 +4592,9 @@ pub async fn dispatch(
                 gh_args.insert("blueprint_string".into(), json!(final_bp));
                 gh_args.insert("x".into(), json!(gx));
                 gh_args.insert("y".into(), json!(gy));
+                if clear_obstacles {
+                    gh_args.insert("clear_obstacles".into(), json!(true));
+                }
                 if let Some(d) = args.get("direction") {
                     gh_args.insert("direction".into(), d.clone());
                 }
@@ -4600,25 +4603,32 @@ pub async fn dispatch(
                 let wires_conn = gh.get("wires_connected").and_then(Value::as_u64).unwrap_or(0);
                 let total_req = plan.get("total_requested").and_then(Value::as_u64).unwrap_or(0);
                 let already_b = plan.get("already_built").and_then(Value::as_u64).unwrap_or(0);
-                let blocked_cnt = total_req.saturating_sub(already_b.saturating_add(placed_gh));
+                let already_g = plan.get("already_ghosted").and_then(Value::as_u64).unwrap_or(0);
+                let blocked_cnt = total_req.saturating_sub(already_b.saturating_add(already_g).saturating_add(placed_gh));
+                let is_fully_blocked = blocked_cnt > 0 && placed_gh == 0 && wires_conn == 0;
                 let mut out = json!({
-                    "ok": gh.get("ok").and_then(Value::as_bool).unwrap_or(false),
-                    "mode_used": "ghosts_for_construction_robots",
+                    "ok": gh.get("ok").and_then(Value::as_bool).unwrap_or(false) && !is_fully_blocked,
+                    "mode_used": if clear_obstacles { "ghosts_forced_for_construction_robots" } else { "ghosts_for_construction_robots" },
                     "total_requested": plan.get("total_requested"),
                     "ghosts_placed": gh.get("ghosts_placed"),
                     "already_built": plan.get("already_built"),
+                    "already_ghosted": already_g,
                     "bom": plan.get("bom"),
                     "construction_coverage": plan.get("construction_coverage"),
                 });
-                if blocked_cnt > 0 && placed_gh == 0 && wires_conn == 0 && let Some(obj) = out.as_object_mut() {
+                if is_fully_blocked && let Some(obj) = out.as_object_mut() {
+                    obj.insert("reason".into(), json!("blueprint_blocked"));
                     obj.insert("blocked_count".into(), json!(blocked_cnt));
                     if let Some(obs) = plan.get("obstacles").filter(|v| v.as_array().is_some_and(|a| !a.is_empty())) {
                         obj.insert("obstacles".into(), obs.clone());
                     }
+                    if let Some(blks) = plan.get("blocking_entities").filter(|v| v.as_array().is_some_and(|a| !a.is_empty())) {
+                        obj.insert("blocking_entities".into(), blks.clone());
+                    }
                     obj.insert(
                         "action_nudge".into(),
                         json!(format!(
-                            "BLOCKED BLUEPRINT: 0 ghosts placed ({blocked_cnt}/{total_req} entities blocked by trees, rocks, colliding entities, or unbuildable tiles in normal ghost mode) — clear obstacles first via ai_order_deconstruct/ai_mine or pick a clear anchor via find_build_site; do NOT retry ai_build_blueprint on the same blocked anchor!"
+                            "BLOCKED BLUEPRINT: 0 ghosts placed ({blocked_cnt}/{total_req} entities blocked by trees, rocks, colliding entities, or unbuildable tiles) — pass clear_obstacles=true (vanilla Shift+Click forced ghost mode to auto-mark trees/rocks for deconstruction), or inspect `obstacles`/`blocking_entities` and clear/relocate via ai_order_deconstruct/find_build_site; do NOT retry the exact same blocked call!"
                         )),
                     );
                 }

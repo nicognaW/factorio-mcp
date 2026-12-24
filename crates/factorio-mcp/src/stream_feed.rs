@@ -451,23 +451,31 @@ fn narrate_start(tool: &str, args: &Map<String, Value>) -> (&'static str, String
             ("批量核验", format!("正在按区块一次核验 {cnt} 个预期建筑的落位、朝向与配方..."))
         }
         "inspect_entity" => {
-            if let Some(arr) = args.get("targets").and_then(Value::as_array) {
+            if let Some(arr) = args
+                .get("targets")
+                .or_else(|| args.get("unit_numbers"))
+                .or_else(|| args.get("positions"))
+                .and_then(Value::as_array)
+            {
                 ("设备检查", format!("正在深度检查 {} 个设备的配方、库存、流体与电路信号...", arr.len()))
             } else {
                 let target = if let Some(n) = args.get("unit_number").and_then(Value::as_i64) {
-                    format!("#{n}")
+                    Some(format!("#{n}"))
                 } else if let Some(nm) = args.get("name").and_then(Value::as_str) {
                     let p = pos_label(args);
                     if p == "当前视口" {
-                        localize_entity_name(nm)
+                        Some(localize_entity_name(nm))
                     } else {
-                        format!("{} {p}", localize_entity_name(nm))
+                        Some(format!("{} {p}", localize_entity_name(nm)))
                     }
                 } else {
                     let p = pos_label(args);
-                    if p == "当前视口" { "目标设备".into() } else { p }
+                    (p != "当前视口").then_some(p)
                 };
-                ("设备检查", format!("正在深度检查设备 {target} 的配方、库存、流体与电路信号..."))
+                match target {
+                    Some(t) => ("设备检查", format!("正在深度检查设备 {t} 的配方、库存、流体与电路信号...")),
+                    None => ("设备检查", "正在深度检查设备配方、库存、流体与电路信号...".into()),
+                }
             }
         }
         "production_stats" => ("产量统计", "正在分析物品与流体的实时产能与消耗曲线...".into()),
@@ -865,20 +873,21 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
                         a
                     }
                 });
+            let mut deficit_rows: Vec<&ProductionRow> = items
+                .iter()
+                .chain(fluids.iter())
+                .filter(|r| r.net_per_min < -5.0)
+                .collect();
+            deficit_rows.sort_by(|a, b| a.net_per_min.total_cmp(&b.net_per_min));
             let mut deficits = Vec::new();
             let mut first_deficit_cn: Option<String> = None;
-            for row in items.iter().chain(fluids.iter()) {
-                if row.net_per_min < -5.0 {
-                    // Keep telemetry.deficits in canonical ASCII `<slug> <net>/m` format so external
-                    // HUD consumers (e.g. factorio-mcp-gui) parse item slugs & rates cleanly without `?/m`.
-                    if first_deficit_cn.is_none() {
-                        first_deficit_cn = Some(format!("{} {:.0}/m", localize_entity_name(&row.name), row.net_per_min));
-                    }
-                    deficits.push(format!("{} {:.0}/m", row.name, row.net_per_min));
-                    if deficits.len() >= 4 {
-                        break;
-                    }
+            for row in deficit_rows.into_iter().take(4) {
+                // Keep telemetry.deficits in canonical ASCII `<slug> <net>/m` format so external
+                // HUD consumers (e.g. factorio-mcp-gui) parse item slugs & rates cleanly without `?/m`.
+                if first_deficit_cn.is_none() {
+                    first_deficit_cn = Some(format!("{} {:.0}/m", localize_entity_name(&row.name), row.net_per_min));
                 }
+                deficits.push(format!("{} {:.0}/m", row.name, row.net_per_min));
             }
             if let Some(top) = items.first() {
                 metrics.push((
@@ -895,10 +904,11 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
             }
             metrics.push(("耗时".into(), format!("{duration_ms} ms")));
             let narration = if let Some(ref a) = alert {
-                a.chars().take(84).collect::<String>()
+                let short: String = a.chars().take(74).collect();
+                format!("{short}（{duration_ms} ms）")
             } else if let Some(top) = items.first() {
                 format!(
-                    "产能快照：{} +{:.0}/m（消耗 {:.0}/m），共追踪 {} 种物品",
+                    "产能快照：{} +{:.0}/m（消耗 {:.0}/m），共追踪 {} 种物品（{duration_ms} ms）",
                     top.name,
                     top.produced_per_min,
                     top.consumed_per_min,
@@ -1250,9 +1260,13 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
             issues.truncate(8);
 
             let top_items = parse_prod_rows(v.pointer("/economy/top_items_1m").and_then(Value::as_array), 8);
-            let snap_deficits: Vec<String> = top_items
+            let mut snap_def_rows: Vec<&ProductionRow> = top_items
                 .iter()
                 .filter(|r| r.net_per_min < -5.0)
+                .collect();
+            snap_def_rows.sort_by(|a, b| a.net_per_min.total_cmp(&b.net_per_min));
+            let snap_deficits: Vec<String> = snap_def_rows
+                .into_iter()
                 .take(4)
                 .map(|r| format!("{} {:.0}/m", r.name, r.net_per_min))
                 .collect();
@@ -1503,16 +1517,16 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
             } else if still_walking {
                 if let (Some(gx), Some(gy)) = (tx, ty) {
                     if dist > 0.15 {
-                        format!("AI 工程师启程前往 ({gx:.0}, {gy:.0})（全程 {dist:.1} 格）")
+                        format!("AI 工程师启程前往 ({gx:.0}, {gy:.0})（全程 {dist:.1} 格，{duration_ms} ms）")
                     } else {
-                        format!("AI 工程师启程前往 ({gx:.0}, {gy:.0})")
+                        format!("AI 工程师启程前往 ({gx:.0}, {gy:.0})（{duration_ms} ms）")
                     }
                 } else if valid_pos && dist > 0.15 {
-                    format!("AI 工程师正在奔向目标（当前 {px:.1}, {py:.1}，全程 {dist:.1} 格）")
+                    format!("AI 工程师正在奔向目标（当前 {px:.1}, {py:.1}，全程 {dist:.1} 格，{duration_ms} ms）")
                 } else if valid_pos {
-                    format!("AI 工程师正在奔向目标（当前 {px:.1}, {py:.1}）")
+                    format!("AI 工程师正在奔向目标（当前 {px:.1}, {py:.1}，{duration_ms} ms）")
                 } else {
-                    "AI 工程师正在寻路前进".to_owned()
+                    format!("AI 工程师正在寻路前进（{duration_ms} ms）")
                 }
             } else if let Some(r) = reason_str {
                 let why = match r {
@@ -1528,11 +1542,11 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
                     _ => "寻路暂停，等待下一步指令",
                 };
                 if valid_pos && dist > 0.15 {
-                    format!("AI 工程师在 ({px:.1}, {py:.1}) {why}（距目标 {dist:.1} 格）")
+                    format!("AI 工程师在 ({px:.1}, {py:.1}) {why}（距目标 {dist:.1} 格，{duration_ms} ms）")
                 } else if valid_pos {
-                    format!("AI 工程师在 ({px:.1}, {py:.1}) {why}")
+                    format!("AI 工程师在 ({px:.1}, {py:.1}) {why}（{duration_ms} ms）")
                 } else {
-                    format!("AI 工程师{why}")
+                    format!("AI 工程师{why}（{duration_ms} ms）")
                 }
             } else if valid_pos && dist > 0.15 {
                 format!("AI 工程师暂停在 ({px:.1}, {py:.1})，距目标还有 {dist:.1} 格")
@@ -2394,12 +2408,19 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
                 .and_then(Value::as_str)
                 .map(localize_entity_name)
                 .unwrap_or_else(|| "建筑".into());
+            let pos_suffix = match (
+                v.pointer("/entity/position/x").and_then(Value::as_f64),
+                v.pointer("/entity/position/y").and_then(Value::as_f64),
+            ) {
+                (Some(x), Some(y)) => format!(" ({x:.0}, {y:.0})"),
+                _ => String::new(),
+            };
             let cnt = v.get("configured_count").and_then(Value::as_u64);
             metrics.push(("耗时".into(), format!("{duration_ms} ms")));
             if let Some(n) = cnt {
                 metrics.push(("已配置".into(), format!("{n} 个")));
                 (
-                    format!("AI 工程师原地批量配置了 {n} 个建筑"),
+                    format!("AI 工程师原地批量配置了 {n} 个建筑（{duration_ms} ms）"),
                     Some("summary".into()),
                     None,
                     Some(VisualPayload::Summary {
@@ -2427,11 +2448,11 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
                 };
                 metrics.push(("配置".into(), desc.clone()));
                 (
-                    format!("AI 工程师已原地配置 {ename}（{desc}）"),
+                    format!("AI 工程师已原地配置 {ename}{pos_suffix}（{desc}，{duration_ms} ms）"),
                     Some("summary".into()),
                     None,
                     Some(VisualPayload::Summary {
-                        items: vec![("建筑".into(), ename), ("更改".into(), desc)],
+                        items: vec![("建筑".into(), format!("{ename}{pos_suffix}")), ("更改".into(), desc)],
                     }),
                     None,
                     metrics,
@@ -2858,8 +2879,8 @@ pub fn localize_entity_name(slug: &str) -> String {
         "uranium-ore" => "铀矿",
         "crude-oil" | "crude" => "原油",
         "petroleum-gas" | "petro" => "石油气",
-        "light-oil" => "轻油",
-        "heavy-oil" => "重油",
+        "light-oil" | "light" => "轻油",
+        "heavy-oil" | "heavy" => "重油",
         "sulfuric-acid" => "硫酸",
         "lubricant" => "润滑油",
         "water" => "水",
@@ -3074,6 +3095,21 @@ pub fn sanitize_obs_hud_text(raw: &str) -> String {
         .replace('\r', " ")
         .replace('\n', " ")
         .trim()
+        .replace("建筑师库存箱", "商城物资箱")
+        .replace("首页区域", "主基地区域")
+        .replace("加装栏杆", "设置箱格上限")
+        .replace("加限量栏", "设置箱格上限")
+        .replace("为北东", "为东北")
+        .replace("处理器前端", "处理器上游")
+        .replace("取料插件", "取料机械臂")
+        .replace("进钢插件", "进钢机械臂")
+        .replace("进铁插件", "进铁机械臂")
+        .replace("进铜插件", "进铜机械臂")
+        .replace("进煤插件", "进煤机械臂")
+        .replace("进料插件", "进料机械臂")
+        .replace("改拆插件", "改拆机械臂")
+        .replace("拆掉插件", "拆掉机械臂")
+        .replace("拆插件", "拆机械臂")
         .replace("商场", "商城")
         .replace("家区", "主基地")
         .replace("幽灵", "虚影")
@@ -3498,7 +3534,7 @@ pub fn sanitize_obs_alert(raw: &str) -> Option<String> {
     if low.contains("no_fuel")
         || (low.contains("boiler") && (low.contains("fuel") || low.contains("coal") || low.contains("dry")))
     {
-        return Some("能源告警：锅炉燃料告急，正在优先恢复供煤/供能".into());
+        return Some("能源告警：检测到锅炉燃料告急，待补充供煤或扩产".into());
     }
     if low.contains("empty_turret") || low.contains("empty turret") || low.contains("low_ammo") {
         return Some("防线告警：部分炮塔弹药告急，正在安排紧急补弹".into());
@@ -3972,5 +4008,44 @@ mod tests {
         let ev_al = build_finish_event("mcp", "alerts", &Map::new(), 65, &Ok(al_red));
         assert!(ev_al.narration.contains("防线红警"), "got: {}", ev_al.narration);
         assert!(ev_al.telemetry.as_ref().and_then(|p| p.alert_banner.as_deref()).unwrap_or("").contains("防线告警"));
+
+        // Verify v0.10.12 fixes: worst-deficit sorting, production_stats & ai_walk_to durations,
+        // no literal `目标设备` placeholder, factual power_networks alert, and new HUD mistranslation guards.
+        let prod_sort_out = ToolOutput::Json(serde_json::json!({
+            "surface": "nauvis",
+            "window": "one_minute",
+            "items": [
+                {"name": "iron-ore", "produced_per_min": 500.0, "consumed_per_min": 506.0, "net_per_min": -6.0},
+                {"name": "copper-cable", "produced_per_min": 200.0, "consumed_per_min": 242.0, "net_per_min": -42.0},
+                {"name": "iron-plate", "produced_per_min": 400.0, "consumed_per_min": 416.0, "net_per_min": -16.0}
+            ],
+            "fluids": [],
+            "action_nudge": "CRITICAL BOILER FUEL DEFICIT [P0]: coal (-9/m)"
+        }));
+        let ev_ps = build_finish_event("mcp", "production_stats", &Map::new(), 77, &Ok(prod_sort_out));
+        let defs_sorted = ev_ps.telemetry.as_ref().and_then(|t| t.deficits.as_ref()).expect("deficits");
+        assert_eq!(defs_sorted[0], "copper-cable -42/m");
+        assert_eq!(defs_sorted[1], "iron-plate -16/m");
+        assert_eq!(defs_sorted[2], "iron-ore -6/m");
+        assert!(ev_ps.narration.contains("77 ms"), "production_stats must include duration: {}", ev_ps.narration);
+        assert!(ev_walk.narration.contains("85 ms"), "ai_walk_to must include duration: {}", ev_walk.narration);
+        let (_, empty_insp_narr) = narrate_start("inspect_entity", &Map::new());
+        assert!(!empty_insp_narr.contains("目标设备"), "must not leak placeholder: {empty_insp_narr}");
+        assert!(!ev_pw.narration.contains("正在优先恢复"), "read-only power_networks must not claim active recovery: {}", ev_pw.narration);
+        assert_eq!(localize_entity_name("light"), "轻油");
+        assert_eq!(sanitize_obs_hud_text("给建筑师库存箱加装栏杆，为北东处理器前端补取料插件"), "给商城物资箱设置箱格上限，为东北处理器上游补取料机械臂");
+        assert_eq!(sanitize_obs_hud_text("拆掉进钢插件断供，改拆插件断供"), "拆掉进钢机械臂断供，改拆机械臂断供");
+        let cfg_pos_out = ToolOutput::Json(serde_json::json!({
+            "ok": true,
+            "entity": {"name": "passive-provider-chest", "position": {"x": 76.5, "y": 58.5}},
+            "changes": ["bar=1"]
+        }));
+        let ev_cfg_pos = build_finish_event("mcp", "ai_configure", &Map::new(), 41, &Ok(cfg_pos_out));
+        assert!(
+            ev_cfg_pos.narration.contains("(76, 58)") || ev_cfg_pos.narration.contains("(77, 59)"),
+            "ai_configure must include coordinates: {}",
+            ev_cfg_pos.narration
+        );
+        assert!(ev_cfg_pos.narration.contains("41 ms"), "ai_configure must include duration: {}", ev_cfg_pos.narration);
     }
 }

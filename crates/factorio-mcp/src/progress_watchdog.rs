@@ -46,6 +46,7 @@ pub struct ProgressWatchdog {
     research_progress_last_moved_at: Option<Instant>,
     research_observed_stalled_secs: u64,
     stalled_research_packs: Vec<String>,
+    alternative_research_techs: Vec<String>,
     active_labs: Option<i64>,
     total_labs: Option<i64>,
     missing_science_labs: i64,
@@ -83,6 +84,7 @@ pub struct ProgressWatchdog {
     recent_ops: VecDeque<(Instant, u64)>,
     consecutive_walk_calls: u64,
     consecutive_walk_tiles: f64,
+    last_physical_work_at: Instant,
     calls_since_physical_work: u64,
     consecutive_empty_inspects: u64,
     consecutive_noop_blueprints: u64,
@@ -135,6 +137,7 @@ impl ProgressWatchdog {
             research_progress_last_moved_at: None,
             research_observed_stalled_secs: 0,
             stalled_research_packs: Vec::new(),
+            alternative_research_techs: Vec::new(),
             active_labs: None,
             total_labs: None,
             missing_science_labs: 0,
@@ -166,6 +169,7 @@ impl ProgressWatchdog {
             recent_ops: VecDeque::new(),
             consecutive_walk_calls: 0,
             consecutive_walk_tiles: 0.0,
+            last_physical_work_at: now,
             calls_since_physical_work: 0,
             consecutive_empty_inspects: 0,
             consecutive_noop_blueprints: 0,
@@ -193,6 +197,7 @@ impl ProgressWatchdog {
     fn mark_macro_progress(&mut self, now: Instant) {
         self.last_macro_progress_at = now;
         self.calls_since_macro_progress = 0;
+        self.last_physical_work_at = now;
         self.calls_since_physical_work = 0;
     }
 
@@ -328,6 +333,17 @@ impl ProgressWatchdog {
                                     .collect();
                             }
                             self.stalled_research_packs = packs;
+                            self.alternative_research_techs = pd
+                                .get("alternative_techs_without_bottleneck")
+                                .and_then(Value::as_array)
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|it| it.get("name").and_then(Value::as_str))
+                                        .take(3)
+                                        .map(ToOwned::to_owned)
+                                        .collect()
+                                })
+                                .unwrap_or_default();
                         } else if tool == "factory_snapshot" {
                             let ms = val
                                 .pointer("/factory/issues_by_status/missing_science_packs")
@@ -350,6 +366,7 @@ impl ProgressWatchdog {
                         self.research_progress_last_moved_at = None;
                         self.research_observed_stalled_secs = 0;
                         self.stalled_research_packs.clear();
+                        self.alternative_research_techs.clear();
                         self.lab_utilization_degraded = false;
                         self.labs_degraded_since = None;
                         self.missing_science_labs = 0;
@@ -748,6 +765,7 @@ impl ProgressWatchdog {
             self.recent_ops.push_back((now, prod_ops));
             self.consecutive_walk_calls = 0;
             self.consecutive_walk_tiles = 0.0;
+            self.last_physical_work_at = now;
             self.calls_since_physical_work = 0;
             self.consecutive_empty_inspects = 0;
             self.consecutive_noop_blueprints = 0;
@@ -1323,15 +1341,37 @@ impl ProgressWatchdog {
                     let cmd = format!(
                         "diagnose_product(item='{first_pack}') + trace_item_flow(item='{first_pack}')"
                     );
-                    blockers.push(format!(
-                        "RESEARCH_PROGRESS_STALLED ({}m stalled/degraded at {:.1}% on '{tech}'{lab_desc}): bottleneck pack(s) [{plist}] — run {cmd} to restore lab feed immediately!",
-                        eff_secs / 60,
-                        pct
-                    ));
-                    if required_action.is_none() {
-                        required_action = Some(format!(
-                            "Unblock starved science pack '{first_pack}' via {cmd} so '{tech}' ({pct:.1}%) finishes!"
+                    if !self.alternative_research_techs.is_empty() {
+                        let qalts: Vec<String> = self
+                            .alternative_research_techs
+                            .iter()
+                            .map(|t| format!("'{t}'"))
+                            .collect();
+                        let sw_cmd = format!(
+                            "ai_research(op='start', technologies=[{}], require_available_packs=true)",
+                            qalts.join(", ")
+                        );
+                        blockers.push(format!(
+                            "RESEARCH_PROGRESS_STALLED ({}m stalled/degraded at {:.1}% on '{tech}'{lab_desc}): bottleneck pack(s) [{plist}] — switch immediately via {sw_cmd} OR scale '{first_pack}' via {cmd}!",
+                            eff_secs / 60,
+                            pct
                         ));
+                        if required_action.is_none() {
+                            required_action = Some(format!(
+                                "Either switch immediately to a non-bottleneck tech ({sw_cmd}) OR unblock/scale '{first_pack}' via {cmd}!"
+                            ));
+                        }
+                    } else {
+                        blockers.push(format!(
+                            "RESEARCH_PROGRESS_STALLED ({}m stalled/degraded at {:.1}% on '{tech}'{lab_desc}): bottleneck pack(s) [{plist}] (0 non-bottleneck alternatives available) — run {cmd} and expand '{first_pack}' production immediately!",
+                            eff_secs / 60,
+                            pct
+                        ));
+                        if required_action.is_none() {
+                            required_action = Some(format!(
+                                "Unblock/expand starved science pack '{first_pack}' via {cmd} so '{tech}' ({pct:.1}%) finishes!"
+                            ));
+                        }
                     }
                 } else {
                     blockers.push(format!(
@@ -1575,15 +1615,23 @@ impl ProgressWatchdog {
             }
         }
 
-        // Channel D3: Read-only / zero-op spin-loop detector (e.g. 20+ calls of find_entities/inspect_entity/research_status,
-        // repeated 0/N empty inspect_entity probes, or repeated 0-op ai_build_blueprint re-verifications with ZERO physical work)
+        // Channel D3: Read-only / zero-op spin-loop & passive waiting detector (20+ read-only calls,
+        // >=3m elapsed with >=12 read-only calls & 0 physical work, repeated 0/N empty inspect_entity probes,
+        // or repeated 0-op ai_build_blueprint re-verifications with ZERO physical work)
+        let no_work_secs = now
+            .saturating_duration_since(self.last_physical_work_at)
+            .as_secs();
         if self.calls_since_physical_work >= 20
+            || (no_work_secs >= 180 && self.calls_since_physical_work >= 12)
             || self.consecutive_empty_inspects >= 3
             || self.consecutive_noop_blueprints >= 3
         {
-            let lv = if self.calls_since_physical_work >= 60 {
+            let lv = if self.calls_since_physical_work >= 60
+                || (no_work_secs >= 360 && self.calls_since_physical_work >= 20)
+            {
                 PressureLevel::Critical
             } else if self.calls_since_physical_work >= 35
+                || (no_work_secs >= 180 && self.calls_since_physical_work >= 12)
                 || self.consecutive_empty_inspects >= 5
                 || self.consecutive_noop_blueprints >= 5
             {
@@ -1596,6 +1644,8 @@ impl ProgressWatchdog {
                 format!(" (including {} consecutive empty 0/N inspect_entity probes)", self.consecutive_empty_inspects)
             } else if self.consecutive_noop_blueprints >= 3 {
                 format!(" (including {} consecutive 0-op ai_build_blueprint re-verifications)", self.consecutive_noop_blueprints)
+            } else if no_work_secs >= 180 {
+                format!(" ({}m elapsed standing idle without building/fixing)", no_work_secs / 60)
             } else {
                 String::new()
             };
@@ -2275,5 +2325,61 @@ mod tests {
         assert_eq!(p3["level"], "CRITICAL");
         assert!(p3["blockers"][0].as_str().unwrap().contains("BASE_UNDER_ATTACK"));
         assert!(p3["blockers"][0].as_str().unwrap().contains("gun-turret@(88,-44)"));
+    }
+
+    #[test]
+    fn escalates_time_based_standing_idle_and_degraded_research_alternatives() {
+        let t0 = Instant::now();
+        // 1) Time-based standing idle: 12 read-only calls across >180s -> ESCALATED; 20 calls across >360s -> CRITICAL
+        let mut wd = ProgressWatchdog::new_at(t0);
+        for i in 0..12 {
+            wd.observe("find_entities", &json!({"entities": []}), t0 + Duration::from_secs(i * 16));
+        }
+        let p_esc = wd
+            .maybe_pressure("find_entities", t0 + Duration::from_secs(195))
+            .expect("expected ESCALATED pressure for >3m standing idle");
+        assert_eq!(p_esc["level"], "ESCALATED");
+        assert!(p_esc["blockers"][0].as_str().unwrap().contains("READ_ONLY_SPIN_LOOP"));
+
+        for i in 12..20 {
+            wd.observe("find_entities", &json!({"entities": []}), t0 + Duration::from_secs(200 + i * 10));
+        }
+        let p_crit = wd
+            .maybe_pressure("find_entities", t0 + Duration::from_secs(370))
+            .expect("expected CRITICAL pressure for >6m standing idle");
+        assert_eq!(p_crit["level"], "CRITICAL");
+
+        // 2) Degraded research with alternative_techs_without_bottleneck injects immediate switch command!
+        let mut wd2 = ProgressWatchdog::new_at(t0);
+        wd2.observe(
+            "research_status",
+            &json!({
+                "researched_count": 99,
+                "current_research": "physical-projectile-damage-4",
+                "research_progress": 0.649,
+                "stalled_seconds": 200.0,
+                "pack_diagnosis": {
+                    "lab_count": 12,
+                    "active_labs": 2,
+                    "missing_pack_labs": 10,
+                    "lab_utilization_degraded": true,
+                    "bottleneck_packs": [{"name": "military-science-pack", "labs_missing": 10}],
+                    "alternative_techs_without_bottleneck": [
+                        {"name": "electric-energy-distribution-2"}
+                    ]
+                }
+            }),
+            t0,
+        );
+        let p_alt = wd2
+            .maybe_pressure("ai_status", t0 + Duration::from_secs(5))
+            .expect("expected research stall pressure with non-bottleneck alternative");
+        assert!(
+            p_alt["required_action"]
+                .as_str()
+                .unwrap()
+                .contains("electric-energy-distribution-2"),
+            "missing non-bottleneck tech switch suggestion: {p_alt}"
+        );
     }
 }
