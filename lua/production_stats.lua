@@ -95,6 +95,55 @@ local items, ni = collect_items(force.get_item_production_statistics(surface))
 local fluids, nf = collect_fluids(force.get_fluid_production_statistics(surface))
 r.items, r.item_count = items, ni
 r.fluids, r.fluid_count = fluids, nf
+
+-- Lightweight continuous-optimization signals: flag active supply deficits and unused/backed-up lines
+local deficits = {}
+local unused_outputs = {}
+pcall(function()
+  local function scan_rows(rows)
+    for i = 1, #rows do
+      local row = rows[i]
+      local p = tonumber(row.produced_per_min) or 0
+      local c = tonumber(row.consumed_per_min) or 0
+      if c >= 5 and c > p * 1.05 then
+        deficits[#deficits + 1] = {
+          name = row.name,
+          produced_per_min = p,
+          consumed_per_min = c,
+          deficit_per_min = MCP.round(c - p, 2),
+        }
+      elseif p >= 5 and c == 0 and row.name ~= "science" then
+        unused_outputs[#unused_outputs + 1] = {
+          name = row.name,
+          produced_per_min = p,
+        }
+      end
+    end
+  end
+  scan_rows(items)
+  scan_rows(fluids)
+  table.sort(deficits, function(a, b) return a.deficit_per_min > b.deficit_per_min end)
+  table.sort(unused_outputs, function(a, b) return a.produced_per_min > b.produced_per_min end)
+  local top_def, top_un = {}, {}
+  for i = 1, math.min(#deficits, 5) do top_def[i] = deficits[i] end
+  for i = 1, math.min(#unused_outputs, 5) do top_un[i] = unused_outputs[i] end
+  if #top_def > 0 or #top_un > 0 then
+    r.optimization_signals = {
+      deficits = (#top_def > 0) and MCP.arr(top_def) or nil,
+      zero_consumption_products = (#top_un > 0) and MCP.arr(top_un) or nil,
+    }
+    if #top_def > 0 then
+      local parts = {}
+      for i = 1, math.min(#top_def, 3) do
+        parts[#parts + 1] = string.format("%s (-%.1f/m)", top_def[i].name, top_def[i].deficit_per_min)
+      end
+      r.action_nudge = "SUPPLY DEFICIT: " .. table.concat(parts, ", ") .. " -> expand upstream production immediately instead of idling/sleeping."
+    else
+      r.action_nudge = string.format("ZERO-CONSUMPTION OUTPUT: %s (%.1f/m produced, 0 consumed) -> verify downstream belt/inserter/filter connection instead of idling.", top_un[1].name, top_un[1].produced_per_min)
+    end
+  end
+end)
+
 if args.include_kills then
   local k = force.get_kill_count_statistics(surface)
   r.kills = top_map(k.input_quality_counts, args.limit or 50)

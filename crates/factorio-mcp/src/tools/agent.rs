@@ -219,6 +219,8 @@ pub fn specs() -> Vec<ToolSpec> {
                                 "quality": { "type": "string" },
                                 "bar": { "type": "integer" },
                                 "filters": { "type": "array", "items": { "type": "string" } },
+                                "filter_mode": { "type": "string", "enum": ["whitelist", "blacklist"], "description": "Optional inserter filter mode." },
+                                "override_stack_size": { "type": "integer", "minimum": 0, "description": "Optional inserter stack size override." },
                                 "input_priority": { "type": "string", "enum": ["left", "right", "none"], "description": "Optional splitter input priority." },
                                 "output_priority": { "type": "string", "enum": ["left", "right", "none"], "description": "Optional splitter output priority." },
                                 "splitter_filter": { "type": "string", "description": "Optional splitter output filter item name." },
@@ -238,6 +240,8 @@ pub fn specs() -> Vec<ToolSpec> {
                     "quality": { "type": "string" },
                     "bar": { "type": "integer", "description": "Optional chest/container inventory slot limit (number of unlocked slots)." },
                     "filters": { "type": "array", "items": { "type": "string" }, "description": "Optional inserter item filter list." },
+                    "filter_mode": { "type": "string", "enum": ["whitelist", "blacklist"], "description": "Optional inserter filter mode." },
+                    "override_stack_size": { "type": "integer", "minimum": 0, "description": "Optional inserter stack size override." },
                     "input_priority": { "type": "string", "enum": ["left", "right", "none"], "description": "Optional splitter input priority." },
                     "output_priority": { "type": "string", "enum": ["left", "right", "none"], "description": "Optional splitter output priority." },
                     "splitter_filter": { "type": "string", "description": "Optional splitter output filter item name." },
@@ -298,7 +302,7 @@ pub fn specs() -> Vec<ToolSpec> {
                           (zero cheats, NO mining/re-placing needed, auto-walks into reach when `auto_walk=true`). \
                           Supports: (1) container/chest/wagon inventory slot limit (`bar`: unlocked slot count, or `clear_bar: true` / `bar: -1` to uncap — never dumps chest contents!), \
                           (2) crafting machine `recipe` (strictly unlocked force recipes; refunded ingredients/products return to AI backpack or spill at feet with 100% item conservation) or `clear_recipe: true`, \
-                          (3) inserter `filters` / `clear_filters` / `filter_mode` ('whitelist'|'blacklist') / `override_stack_size`, \
+                          (3) inserter `filters` / `clear_filters` / `filter_mode` ('whitelist'|'blacklist') / `override_stack_size` (automatically transfers any mismatched `held_stack` into the AI Engineer's backpack within reach so setting a filter never deadlocks the hand, unless `clear_mismatched_held_stack=false`), \
                           (4) splitter `input_priority` / `output_priority` ('left'|'right'|'none') / `splitter_filter` (or `filter`). \
                           Supports single target or batch `targets: [...]` (up to 32).",
             input_schema: json!({
@@ -317,6 +321,7 @@ pub fn specs() -> Vec<ToolSpec> {
                     "filters": { "type": "array", "items": { "type": "string" }, "description": "Inserter item filter names ([] disables filters)." },
                     "clear_filters": { "type": "boolean", "default": false, "description": "Disable & clear inserter filters." },
                     "filter_mode": { "type": "string", "enum": ["whitelist", "blacklist"], "description": "Inserter filter mode." },
+                    "clear_mismatched_held_stack": { "type": "boolean", "default": true, "description": "When setting inserter filters/filter_mode, automatically transfer any held_stack item violating the new filter into the AI Engineer's backpack (100% fair-play conservation) to prevent hand deadlocks." },
                     "override_stack_size": { "type": "integer", "minimum": 0, "description": "Inserter stack size override (0 = default)." },
                     "input_priority": { "type": "string", "enum": ["left", "right", "none"], "description": "Splitter input priority." },
                     "output_priority": { "type": "string", "enum": ["left", "right", "none"], "description": "Splitter output priority." },
@@ -379,26 +384,27 @@ pub fn specs() -> Vec<ToolSpec> {
             name: "ai_transfer",
             title: "AI Engineer load/unload/sweep entity items",
             category: ToolCategory::Agent,
-            description: "Transfer real items between the AI Engineer's backpack and friendly machines/furnaces/chests/inserters \
-                          within real reach_distance (strictly uses `get_output_inventory()`, NEVER steals fuel from furnaces! Also supports clearing a jammed inserter's `held_stack` via `take_all=true` or `take={...}`). \
+            description: "Transfer real items between the AI Engineer's backpack and friendly machines/furnaces/chests/inserters/belts \
+                          within real reach_distance (strictly uses `get_output_inventory()`, NEVER steals fuel from furnaces! Also supports clearing a jammed inserter's `held_stack` and fair-play selective belt cleanup on `transport-belt`/`underground-belt`/`splitter` via `take_all=true`, `items=[...]`, or `take={...}`, optionally restricted to `lane: 1|2`). \
                           Supports 3 fair-play modes:\n\
-                          1. Single target (`unit_number` or `x, y`): put fuel/ingredients and/or take outputs.\n\
-                          2. Batch sweep (`targets: [...]`, up to 32): sweep multiple machines with minimal walking (covers all machines within 10-tile reach per stop!).\n\
-                          3. Area harvest & auto-refuel (`radius`: 4..128 + `take_all`/`items` and/or `refuel: {item, min_fuel, put_each}`): equivalent to holding Ctrl+Click down a smelter row — collects finished plates AND tops up hungry burners along a nearest-neighbor route in ONE call!",
+                          1. Single target (`unit_number` or `x, y`): put fuel/ingredients and/or take outputs/belt items.\n\
+                          2. Batch sweep (`targets: [...]`, up to 64): sweep multiple machines or polluted belt tiles with minimal walking (covers all targets within 10-tile reach per stop!).\n\
+                          3. Area harvest, belt flush & auto-refuel (`radius`: 4..128 + `take_all`/`items` and/or `refuel: {item, min_fuel, put_each}`): collects finished plates, tops up hungry burners, or selectively cleans unwanted items off belts when belt types are passed in `types` (e.g. `types: [\"transport-belt\", \"underground-belt\", \"splitter\"]`, `items: [\"iron-plate\"]`) along a nearest-neighbor route in ONE call!",
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "unit_number": { "type": "integer", "description": "Single target machine/chest unit_number (full-surface lookup)." },
+                    "unit_number": { "type": "integer", "description": "Single target machine/chest/belt unit_number (full-surface lookup)." },
                     "x": { "type": "number", "description": "Single target X or area sweep center X." },
                     "y": { "type": "number", "description": "Single target Y or area sweep center Y." },
                     "position": { "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" } }, "description": "Optional area sweep center." },
-                    "radius": { "type": "number", "description": "Area sweep radius (4..128) to auto-harvest outputs and/or refuel hungry burners along a nearest-neighbor route." },
-                    "types": { "type": "array", "items": { "type": "string" }, "description": "Optional entity type filter for area sweep (e.g. ['furnace', 'container'])." },
+                    "radius": { "type": "number", "description": "Area sweep radius (4..128) to auto-harvest outputs, flush polluted belts (pass belt types in `types`), and/or refuel hungry burners along a nearest-neighbor route." },
+                    "types": { "type": "array", "items": { "type": "string" }, "description": "Optional entity type filter for area sweep (e.g. ['furnace', 'container'] or ['transport-belt', 'underground-belt', 'splitter'] to sweep unwanted items off belts without dismantling)." },
                     "items": { "type": "array", "items": { "type": "string" }, "description": "Optional item whitelist to collect in area/single mode (e.g. ['iron-plate', 'copper-plate'])." },
-                    "targets": { "type": "array", "maxItems": 32, "items": { "type": "object" }, "description": "Batch list of {unit_number?, x?, y?, put?, take?, take_all?, items?, refuel?}." },
+                    "lane": { "type": "integer", "enum": [1, 2], "description": "Optional belt lane filter when picking up from transport belts (1 = left lane, 2 = right lane; omit for both lanes)." },
+                    "targets": { "type": "array", "maxItems": 64, "items": { "type": "object" }, "description": "Batch list of {unit_number?, x?, y?, put?, take?, take_all?, items?, lane?, refuel?}." },
                     "put": { "type": "object", "description": "Items to insert from AI backpack into entity, e.g. {\"coal\": 10, \"iron-ore\": 20}." },
-                    "take": { "type": "object", "description": "Specific items to take from entity output/chest into AI backpack." },
-                    "take_all": { "type": "boolean", "default": false, "description": "Take all output/chest items (never steals fuel or modules!)." },
+                    "take": { "type": "object", "description": "Specific items to take from entity output/chest/belt into AI backpack." },
+                    "take_all": { "type": "boolean", "default": false, "description": "Take all output/chest/belt items (never steals fuel or modules!)." },
                     "refuel": {
                         "type": "object",
                         "description": "Optional auto-refuel config for burners: {\"item\": \"coal\", \"min_fuel\": 5, \"put_each\": 10}.",
@@ -412,7 +418,7 @@ pub fn specs() -> Vec<ToolSpec> {
                         "type": "object",
                         "description": "Optional auto-restock config keyed by entity name or type, e.g. {\"lab\": {\"automation-science-pack\": 10}, \"stone-furnace\": {\"iron-ore\": 20}}."
                     },
-                    "limit": { "type": "integer", "default": 24, "description": "Max entities in area sweep (1..32)." },
+                    "limit": { "type": "integer", "default": 24, "description": "Max entities in area sweep (1..64)." },
                     "auto_walk": { "type": "boolean", "default": true },
                     "hud": { "type": "string", "description": "Optional short overhead HUD caption." },
                     "agent_id": { "type": "string", "default": "ai" }
@@ -1464,6 +1470,8 @@ pub async fn dispatch(
                     "quality",
                     "bar",
                     "filters",
+                    "filter_mode",
+                    "override_stack_size",
                     "input_priority",
                     "output_priority",
                     "splitter_filter",
@@ -1874,7 +1882,7 @@ pub async fn dispatch(
                         .cloned()
                         .unwrap_or_default()
                         .into_iter()
-                        .take(32)
+                        .take(64)
                         .collect()
                 } else {
                     let mut plan_args = args.clone();
@@ -1957,7 +1965,7 @@ pub async fn dispatch(
                 let mut pack_diag_src: Option<Value> = None;
                 let mut remaining_oor: Vec<Value> = Vec::new();
 
-                for _ in 0..16 {
+                for _ in 0..24 {
                     if pending.is_empty() {
                         break;
                     }
@@ -2187,7 +2195,7 @@ pub async fn dispatch(
                         .cloned()
                         .unwrap_or_default()
                         .into_iter()
-                        .take(32)
+                        .take(64)
                         .collect()
                 } else {
                     let mut plan_args = args.clone();
@@ -2218,6 +2226,9 @@ pub async fn dispatch(
                             if let Some(v) = args.get("items") {
                                 spec.insert("items".into(), v.clone());
                             }
+                            if let Some(v) = args.get("lane") {
+                                spec.insert("lane".into(), v.clone());
+                            }
                             if let Some(v) = args.get("refuel") {
                                 spec.insert("refuel".into(), v.clone());
                             }
@@ -2239,7 +2250,7 @@ pub async fn dispatch(
                 let mut last_inv = Value::Null;
                 let mut remaining_oor: Vec<Value> = Vec::new();
 
-                for _ in 0..16 {
+                for _ in 0..24 {
                     if pending.is_empty() {
                         break;
                     }

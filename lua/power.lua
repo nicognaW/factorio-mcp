@@ -282,6 +282,16 @@ if total_nets > net_limit then
   out = {}
   for i = 1, net_limit do out[i] = nets[i] end
 end
+local power_nudge = nil
+if active_min_sat ~= nil and active_min_sat < 0.95 then
+  power_nudge = string.format("CRITICAL BROWNOUT (satisfaction %.0f%%): Expand boilers/steam-engines/solar or restore boiler coal IMMEDIATELY — do not idle!", active_min_sat * 100)
+elseif stalled_boiler_count > 0 then
+  power_nudge = string.format("CRITICAL: %d boiler(s) stalled (power collapse risk) -> restore coal/water feed immediately via ai_transfer or belt fix!", stalled_boiler_count)
+elseif #high_load_nets > 0 then
+  power_nudge = string.format("POWER HEADROOM LOW (generator load %.0f%% >= 85%%): Expand power generation now before adding new factory load!", active_max_load_pct or 85)
+elseif stalled_generator_count > 0 then
+  power_nudge = string.format("POWER CAPACITY STALLED: %d generator(s) idle/starved -> inspect upstream boilers/pipes now instead of idling.", stalled_generator_count)
+end
 return {
   surface = surface.name,
   force = force.name,
@@ -295,6 +305,7 @@ return {
   stalled_boiler_count = (stalled_boiler_count > 0) and stalled_boiler_count or nil,
   stalled_boilers = (#stalled_boilers > 0) and MCP.arr(stalled_boilers) or nil,
   unlinked_island_count = (unlinked_islands > 0) and unlinked_islands or nil,
+  action_nudge = power_nudge,
   truncated = total_nets > #out or nil,
   networks = MCP.arr(out),
 }

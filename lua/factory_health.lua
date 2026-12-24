@@ -26,6 +26,7 @@ local ents = s.find_entities_filtered(flt)
 
 local total_machines = #ents
 local working = 0
+local no_fuel_boilers = 0
 local issues_by_status = {}
 local samples_by_status = {}
 local unpowered_by_net = {}
@@ -36,7 +37,7 @@ local fx_x1, fx_y1, fx_x2, fx_y2 = nil, nil, nil, nil
 
 local STATUS_CN = {
   no_fuel = "缺燃料",
-  no_ingredients = "缺原料",
+  no_ingredients = "无原料",
   no_input_fluid = "缺流体",
   full_output = "输出已满",
   waiting_for_space_in_destination = "输出堵塞",
@@ -46,8 +47,8 @@ local STATUS_CN = {
   low_power = "电力不足",
   no_minable_resources = "矿已采尽",
   no_recipe = "未设配方",
-  fluid_ingredient_shortage = "流体不足",
-  item_ingredient_shortage = "原料不足",
+  fluid_ingredient_shortage = "缺流体原料",
+  item_ingredient_shortage = "缺物品原料",
   marked_for_deconstruction = "待拆除",
   disabled_by_control_behavior = "电路禁用",
 }
@@ -75,9 +76,11 @@ for _, e in pairs(ents) do
       end)
     end
     local is_fluid_issue = (sname == "no_input_fluid" or sname == "fluid_ingredient_shortage")
+    local is_boiler_no_fuel = (sname == "no_fuel") and (e.type == "boiler" or e.type == "reactor" or e.type == "burner-generator")
+    if is_boiler_no_fuel then no_fuel_boilers = no_fuel_boilers + 1 end
     local arr = samples_by_status[sname]
     if not arr then arr = {}; samples_by_status[sname] = arr end
-    local need_sample = (#arr < max_samples)
+    local need_sample = (#arr < max_samples) or is_boiler_no_fuel
     local need_fx = (args._stream_fx and #fx_stalled < 128)
     local fluids, fluid_diag = nil, nil
     if need_sample or (need_fx and is_fluid_issue) then
@@ -85,17 +88,21 @@ for _, e in pairs(ents) do
     end
     if need_fx then
       local cn = STATUS_CN[sname] or sname
-      if is_fluid_issue and fluid_diag and fluid_diag.likely_cause then
+      local fx_status = sname
+      if is_boiler_no_fuel then
+        cn = "锅炉缺煤"
+        fx_status = "boiler_no_fuel"
+      elseif is_fluid_issue and fluid_diag and fluid_diag.likely_cause then
         if fluid_diag.likely_cause == "disconnected_no_pipe_attached" then
           cn = "缺流体(未接管)"
         elseif fluid_diag.likely_cause:sub(1, 17) == "upstream_stalled:" then
           cn = "缺流体(上游停机)"
         else
-          cn = "缺流体(上游空)"
+          cn = "缺流体(供液不足)"
         end
       end
       local p = e.position
-      fx_stalled[#fx_stalled + 1] = { e = e, status = sname, cn = cn, x = p.x, y = p.y }
+      fx_stalled[#fx_stalled + 1] = { e = e, status = fx_status, cn = cn, x = p.x, y = p.y }
     end
     if need_sample then
       local rec = nil
@@ -140,7 +147,7 @@ for _, e in pairs(ents) do
           end
         end
       end
-      arr[#arr + 1] = {
+      local sample_entry = {
         name = e.name,
         unit_number = e.unit_number,
         position = MCP.P(e.position),
@@ -153,6 +160,12 @@ for _, e in pairs(ents) do
         input_belt_items = starved_diag and starved_diag.input_belt_items or nil,
         contaminated_belts = starved_diag and starved_diag.contaminated_belts or nil,
       }
+      if is_boiler_no_fuel then
+        table.insert(arr, 1, sample_entry)
+        while #arr > max_samples do table.remove(arr) end
+      else
+        arr[#arr + 1] = sample_entry
+      end
     end
   end
 end
@@ -445,6 +458,7 @@ if args._stream_fx then
   MCP.fx_clear_group("health_clusters")
   local STATUS_PRIORITY = {
     no_power = 100,
+    boiler_no_fuel = 98,
     low_power = 95,
     empty_turret = 92,
     no_input_fluid = 90,
@@ -551,6 +565,9 @@ if args._stream_fx then
   elseif worst_load_pct ~= nil then
     extra_tail = extra_tail .. string.format(" / 电力负载 %.0f%%", worst_load_pct)
   end
+  if no_fuel_boilers > 0 then
+    extra_tail = extra_tail .. string.format(" / 锅炉缺煤 %d", no_fuel_boilers)
+  end
   if dangling_total > 0 then
     extra_tail = extra_tail .. string.format(" / 悬空臂 %d", dangling_total)
   end
@@ -616,13 +633,114 @@ if args._stream_fx then
   MCP.fx_banner(f, banner_txt, { r = 1.0, g = 0.78, b = 0.22, a = 0.96 }, 150)
 end
 
+local opt_queue = {}
+local function push_opt(prio, cat, cnt, action, target)
+  if #opt_queue >= 6 then return end
+  opt_queue[#opt_queue + 1] = {
+    priority = prio,
+    category = cat,
+    count = cnt,
+    action = action,
+    target = target,
+  }
+end
+
+if no_fuel_boilers > 0 then
+  local sample = (samples_by_status["no_fuel"] and samples_by_status["no_fuel"][1]) or nil
+  push_opt("P0", "boiler_no_fuel", no_fuel_boilers, "Restore coal feed or run ai_transfer(types=['boiler'], refuel={item:'coal', min_fuel:5, put_each:10}) immediately", sample and sample.position or nil)
+end
+if #power_warnings > 0 then
+  local pw1 = power_warnings[1]
+  push_opt("P0", "power_" .. tostring(pw1.reason or "warning"), #power_warnings, tostring(pw1.hint or "Fix power brownout / expand boilers & steam-engines immediately"), pw1.sample_pole)
+end
+if (issues_by_status["no_power"] or 0) > 0 then
+  local sample = (samples_by_status["no_power"] and samples_by_status["no_power"][1]) or nil
+  push_opt("P0", "no_power", issues_by_status["no_power"], "Place electric poles linking unpowered machines to the main power grid", sample and sample.position or nil)
+end
+if empty_turrets_total > 0 then
+  local sample = empty_turrets_samples[1]
+  push_opt("P0", "empty_turrets", empty_turrets_total, "Restock magazines into empty turrets via ai_transfer", sample and sample.position or nil)
+end
+if damaged_total > 0 then
+  local sample = damaged[1]
+  push_opt("P0", "damaged_buildings", damaged_total, "Repair damaged buildings via ai_repair(radius=32)", sample and sample.position or nil)
+end
+if #contaminated_belts > 0 then
+  local cb = contaminated_belts[1]
+  local bad_items = {}
+  if type(cb.unexpected_items) == "table" then
+    for k, _ in pairs(cb.unexpected_items) do bad_items[#bad_items + 1] = k end
+  end
+  push_opt("P1", "contaminated_belts", #contaminated_belts, string.format("Flush wrong belt items in-place via ai_transfer(types=['transport-belt','underground-belt','splitter'], items=[%s]) — do NOT mine belts", (#bad_items > 0) and ("'" .. table.concat(bad_items, "','") .. "'") or "'...'"), cb.belt_position)
+end
+if jammed_total > 0 then
+  local js = jammed_samples[1]
+  push_opt("P1", "jammed_inserters", jammed_total, "Clear jammed inserter hand via ai_transfer(unit_number=..., take_all=true) or ai_configure(filters=...)", js and js.position or nil)
+end
+if (issues_by_status["no_input_fluid"] or 0) > 0 or (issues_by_status["fluid_ingredient_shortage"] or 0) > 0 then
+  local n_fl = (issues_by_status["no_input_fluid"] or 0) + (issues_by_status["fluid_ingredient_shortage"] or 0)
+  local sample = (samples_by_status["no_input_fluid"] and samples_by_status["no_input_fluid"][1]) or (samples_by_status["fluid_ingredient_shortage"] and samples_by_status["fluid_ingredient_shortage"][1]) or nil
+  push_opt("P1", "fluid_shortage", n_fl, "Inspect fluid_diagnosis and connect pipes or scale upstream oil-refinery/boiler/pump", sample and sample.position or nil)
+end
+if (issues_by_status["no_research_in_progress"] or 0) > 0 or (issues_by_status["missing_science_packs"] or 0) > 0 then
+  local n_res = (issues_by_status["no_research_in_progress"] or 0) + (issues_by_status["missing_science_packs"] or 0)
+  push_opt("P1", "stalled_labs", n_res, (research_diag and research_diag.hint) or "Queue a ready technology via ai_research or deliver missing science packs so labs never idle", nil)
+end
+local non_boiler_no_fuel = (issues_by_status["no_fuel"] or 0) - no_fuel_boilers
+if non_boiler_no_fuel > 0 then
+  local sample = (samples_by_status["no_fuel"] and samples_by_status["no_fuel"][#samples_by_status["no_fuel"]]) or nil
+  push_opt("P1", "no_fuel", non_boiler_no_fuel, "Refuel or automate coal feed for fuel-starved burners via ai_transfer(refuel=...)", sample and sample.position or nil)
+end
+if (issues_by_status["item_ingredient_shortage"] or 0) > 0 or (issues_by_status["no_ingredients"] or 0) > 0 then
+  local n_ing = (issues_by_status["item_ingredient_shortage"] or 0) + (issues_by_status["no_ingredients"] or 0)
+  local sample = (samples_by_status["item_ingredient_shortage"] and samples_by_status["item_ingredient_shortage"][1]) or (samples_by_status["no_ingredients"] and samples_by_status["no_ingredients"][1]) or nil
+  push_opt("P2", "ingredient_shortage", n_ing, "Scale upstream smelting/supply for starved assemblers", sample and sample.position or nil)
+end
+if dangling_total > 0 then
+  local ds = dangling_samples[1]
+  push_opt("P2", "dangling_inserters", dangling_total, "Fix 1-tile alignment or remove unused dangling inserters", ds and ds.position or nil)
+end
+if (issues_by_status["no_minable_resources"] or 0) > 0 then
+  local sample = (samples_by_status["no_minable_resources"] and samples_by_status["no_minable_resources"][1]) or nil
+  push_opt("P2", "depleted_drills", issues_by_status["no_minable_resources"], "Relocate depleted mining drills to fresh ore tiles via ai_mine + find_build_site", sample and sample.position or nil)
+end
+if (issues_by_status["no_recipe"] or 0) > 0 then
+  local sample = (samples_by_status["no_recipe"] and samples_by_status["no_recipe"][1]) or nil
+  push_opt("P2", "no_recipe", issues_by_status["no_recipe"], "Assign recipe in-place via ai_configure", sample and sample.position or nil)
+end
+if #opt_queue == 0 then
+  push_opt("P2", "expand_throughput", 1, "All critical alarms clear — scale next science pack tier, smelting throughput, or mall reserves instead of idling", nil)
+end
+
+local top_opt = opt_queue[1]
+local anti_idle = string.format(
+  "DO NOT SLEEP/IDLE (%d/%d machines working): execute [%s] %s (%dx) now -> %s",
+  working, total_machines, top_opt.priority, top_opt.category, top_opt.count, top_opt.action
+)
+pcall(function()
+  if not area then
+    local cache_tasks = {}
+    for i = 1, math.min(#opt_queue, 3) do cache_tasks[i] = opt_queue[i] end
+    storage.__factorio_mcp_pressure = {
+      tick = game.tick,
+      source = "factory_health_check",
+      working = working,
+      total = total_machines,
+      tasks = cache_tasks,
+    }
+  end
+end)
+
 return {
   surface = s.name,
   force = f.name,
+  anti_idle_directive = anti_idle,
+  optimization_queue = MCP.arr(opt_queue),
   machines = {
     total = total_machines,
     working = working,
     stalled = total_machines - working,
+    no_fuel_boilers = (no_fuel_boilers > 0) and no_fuel_boilers or nil,
     by_issue = MCP.arr(status_summary),
   },
   construction_backlog = backlog,

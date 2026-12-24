@@ -754,6 +754,9 @@ local function set_hud(rec, opts)
   if type(opts.state) == "string" and HUD_COLORS[opts.state] then
     hud.state = opts.state
   end
+  if is_action_call or hud.state == "working" or hud.state == "script" then
+    rec.last_active_tick = now
+  end
   if opts.hold_secs ~= nil then
     local hold = math.max(0, math.min(120, tonumber(opts.hold_secs) or 0))
     hud.busy_until_tick = now + math.floor(hold * 60)
@@ -3011,11 +3014,51 @@ if action == "place" then
       if cinv and cinv.supports_bar() then cinv.set_bar(math.floor(tonumber(ent.bar)) + 1) end
     end)
   end
-  if type(ent.filters) == "table" then
+  local filter_warning = nil
+  if created.type == "inserter" then
+    if type(ent.filters) == "table" then
+      pcall(function()
+        local slot_count = created.filter_slot_count or 0
+        local bad = {}
+        local valid_f = {}
+        for _, fname in ipairs(ent.filters) do
+          local sname = tostring(fname)
+          if prototypes.item[sname] then
+            valid_f[#valid_f + 1] = sname
+          else
+            bad[#bad + 1] = sname
+          end
+        end
+        if #bad > 0 then
+          filter_warning = "unknown_item_filter: " .. table.concat(bad, ", ")
+        elseif #valid_f > slot_count then
+          filter_warning = string.format("too_many_filters: requested %d, max %d", #valid_f, slot_count)
+        end
+        if #valid_f > 0 and slot_count > 0 then
+          created.use_filters = true
+          for idx = 1, math.min(#valid_f, slot_count) do
+            created.set_filter(idx, { name = valid_f[idx] })
+          end
+        end
+      end)
+    end
+    if type(ent.filter_mode) == "string" then
+      local fm = string.lower(ent.filter_mode)
+      if fm == "whitelist" or fm == "blacklist" then
+        pcall(function() created.inserter_filter_mode = fm end)
+      end
+    end
+    if ent.override_stack_size ~= nil then
+      local oss = math.floor(tonumber(ent.override_stack_size) or -1)
+      if oss >= 0 then
+        pcall(function() created.inserter_stack_size_override = oss end)
+      end
+    end
+  elseif type(ent.filters) == "table" then
     pcall(function()
       created.use_filters = true
       for idx, fname in ipairs(ent.filters) do
-        if type(fname) == "string" then created.set_filter(idx, { name = fname }) end
+        if type(fname) == "string" and prototypes.item[fname] then created.set_filter(idx, { name = fname }) end
       end
     end)
   end
@@ -3079,6 +3122,23 @@ if action == "place" then
       if sf and sf.name then ent_out.splitter_filter = sf.name end
     end)
   elseif created.type == "inserter" then
+    pcall(function()
+      if created.use_filters then
+        ent_out.use_filters = true
+        ent_out.filter_mode = created.inserter_filter_mode
+        local flt = {}
+        local n = created.filter_slot_count or 0
+        for idx = 1, n do
+          local f = created.get_filter(idx)
+          if f and f.name then flt[#flt + 1] = f.name end
+        end
+        ent_out.filters = MCP.arr(flt)
+      end
+      if (created.inserter_stack_size_override or 0) > 0 then
+        ent_out.override_stack_size = created.inserter_stack_size_override
+      end
+      if filter_warning then ent_out.filter_warning = filter_warning end
+    end)
     pcall(function()
       local ins_info = MCP.inspect_inserter_targets(surface, force, created)
       if ins_info then
@@ -3660,6 +3720,8 @@ if action == "configure" then
   local changes = {}
   local refunded = {}
   local spilled_overflow = {}
+  local cleared_held_stack = nil
+  local mismatched_held_stack = nil
 
   -- 1. Container inventory bar limit (strictly container/wagon/vehicle inventories — NEVER furnace fuel!)
   if has_bar then
@@ -3872,6 +3934,47 @@ if action == "configure" then
       end
       changes[#changes + 1] = "stack=" .. tostring(oss)
     end
+    -- Fair-play deadlock prevention: if updating filters/filter_mode leaves a mismatched item stuck in
+    -- target.held_stack, transfer it directly into the AI Engineer's backpack (already verified within reach,
+    -- 100% item conservation) unless caller explicitly sets clear_mismatched_held_stack=false.
+    if has_filters or has_filter_mode then
+      pcall(function()
+        local hs = target.held_stack
+        if hs and hs.valid_for_read and target.use_filters then
+          local active = {}
+          local n = target.filter_slot_count or 0
+          for idx = 1, n do
+            local f = target.get_filter(idx)
+            if f and f.name then active[f.name] = true end
+          end
+          local fmode = target.inserter_filter_mode or "whitelist"
+          local hname = hs.name
+          local hcount = hs.count or 1
+          local hqual = (hs.quality and hs.quality.name) or "normal"
+          local disallowed = (fmode == "blacklist") and (active[hname] == true) or (fmode ~= "blacklist" and active[hname] ~= true)
+          if disallowed then
+            if args.clear_mismatched_held_stack ~= false then
+              local ainv = c.get_main_inventory()
+              local ins = (ainv and ainv.valid) and ainv.insert({ name = hname, count = hcount, quality = hqual }) or 0
+              if ins > 0 then
+                if ins >= hcount then
+                  hs.clear()
+                else
+                  hs.count = hcount - ins
+                end
+                cleared_held_stack = { name = hname, count = ins }
+                changes[#changes + 1] = "cleared_held_stack=" .. hname .. "x" .. tostring(ins)
+              end
+              if ins < hcount then
+                mismatched_held_stack = { name = hname, count = hcount - ins, warning = "backpack_full" }
+              end
+            else
+              mismatched_held_stack = { name = hname, count = hcount, warning = "held_stack_violates_filter" }
+            end
+          end
+        end
+      end)
+    end
   end
 
   -- 4. Splitter input_priority / output_priority / splitter_filter
@@ -3957,6 +4060,10 @@ if action == "configure" then
         if f and f.name then flt[#flt + 1] = f.name end
       end
       ent_out.filters = MCP.arr(flt)
+      local hs = target.held_stack
+      if hs and hs.valid_for_read then
+        ent_out.held_stack = { name = hs.name, count = hs.count or 1 }
+      end
     end)
   elseif target.type == "splitter" or target.type == "lane-splitter" then
     pcall(function()
@@ -3984,10 +4091,32 @@ if action == "configure" then
     ok = true,
     changes = MCP.arr(changes),
     entity = ent_out,
+    cleared_held_stack = cleared_held_stack,
+    mismatched_held_stack = mismatched_held_stack,
     refunded_items = next(refunded) and refunded or nil,
     spilled_overflow = next(spilled_overflow) and spilled_overflow or nil,
     agent_position = MCP.P(c.position),
   }
+end
+
+local BELT_ENTITY_TYPES = {
+  ["transport-belt"] = true,
+  ["underground-belt"] = true,
+  ["splitter"] = true,
+  ["lane-splitter"] = true,
+  ["linked-belt"] = true,
+  ["loader"] = true,
+  ["loader-1x1"] = true,
+}
+
+local function is_belt_entity(e)
+  return e ~= nil and BELT_ENTITY_TYPES[e.type] == true
+end
+
+local function belt_line_matches_lane(line_idx, want_lane)
+  if want_lane == 1 then return (line_idx % 2) == 1 end
+  if want_lane == 2 then return (line_idx % 2) == 0 end
+  return true
 end
 
 local function do_single_transfer(c, ainv, target, spec)
@@ -4147,6 +4276,66 @@ local function do_single_transfer(c, ainv, target, spec)
     end)
   end
 
+  -- Fair-play belt item pickup (equivalent to holding F selectively along a belt within reach, 100% conservation)
+  if is_belt_entity(target) and (spec.take_all == true or item_filter or type(spec.take) == "table") then
+    pcall(function()
+      local want_lane = tonumber(spec.lane)
+      if want_lane ~= 1 and want_lane ~= 2 then want_lane = nil end
+      local take_rem = nil
+      if type(spec.take) == "table" then
+        take_rem = {}
+        for iname, req_cnt in pairs(spec.take) do
+          local n = math.floor(tonumber(req_cnt) or 0)
+          if n > 0 then take_rem[tostring(iname)] = n end
+        end
+      end
+      local max_lines = target.get_max_transport_line_index() or 0
+      for idx = 1, max_lines do
+        if belt_line_matches_lane(idx, want_lane) then
+          local tl = target.get_transport_line(idx)
+          if tl and tl.valid then
+            for k, v in pairs(tl.get_contents() or {}) do
+              local iname, icount, iqual
+              if type(v) == "table" and v.name then
+                iname = v.name
+                icount = v.count or 0
+                iqual = v.quality or "normal"
+              elseif type(k) == "string" and type(v) == "number" then
+                iname = k
+                icount = v
+                iqual = "normal"
+              end
+              if iname and icount > 0 then
+                local want_n = 0
+                if spec.take_all == true or (item_filter and item_filter[iname]) then
+                  want_n = icount
+                elseif take_rem and (take_rem[iname] or 0) > 0 then
+                  want_n = math.min(icount, take_rem[iname])
+                end
+                if want_n > 0 then
+                  local ins = ainv.insert({ name = iname, count = want_n, quality = iqual })
+                  if ins > 0 then
+                    local removed = tl.remove_item({ name = iname, count = ins, quality = iqual }) or 0
+                    if removed < ins then
+                      ainv.remove({ name = iname, count = ins - removed, quality = iqual })
+                    end
+                    if removed > 0 then
+                      take_done[iname] = (take_done[iname] or 0) + removed
+                      if take_rem and take_rem[iname] then
+                        take_rem[iname] = take_rem[iname] - removed
+                      end
+                    end
+                  end
+                  if ins < want_n then backpack_full = true end
+                end
+              end
+            end
+          end
+        end
+      end
+    end)
+  end
+
   local remaining = {}
   for _, tinv in ipairs(out_invs) do
     for _, it in pairs(tinv.get_contents()) do
@@ -4158,6 +4347,22 @@ local function do_single_transfer(c, ainv, target, spec)
       local hs = target.held_stack
       if hs and hs.valid_for_read then
         remaining[hs.name] = (remaining[hs.name] or 0) + (hs.count or 1)
+      end
+    end)
+  elseif is_belt_entity(target) then
+    pcall(function()
+      local max_lines = target.get_max_transport_line_index() or 0
+      for idx = 1, max_lines do
+        local tl = target.get_transport_line(idx)
+        if tl and tl.valid then
+          for k, v in pairs(tl.get_contents() or {}) do
+            if type(v) == "table" and v.name then
+              remaining[v.name] = (remaining[v.name] or 0) + (v.count or 0)
+            elseif type(k) == "string" and type(v) == "number" then
+              remaining[k] = (remaining[k] or 0) + v
+            end
+          end
+        end
       end
     end)
   end
@@ -4192,7 +4397,10 @@ if action == "transfer_plan" then
   local refuel = type(args.refuel) == "table" and args.refuel or nil
   local restock = type(args.restock) == "table" and args.restock or nil
   local min_fuel = refuel and math.max(1, math.floor(tonumber(refuel.min_fuel) or 5)) or 0
-  local max_targets = math.max(1, math.min(32, math.floor(tonumber(args.limit) or 24)))
+  local max_targets = math.max(1, math.min(64, math.floor(tonumber(args.limit) or 24)))
+  local want_lane = tonumber(args.lane)
+  if want_lane ~= 1 and want_lane ~= 2 then want_lane = nil end
+  local take_map = (type(args.take) == "table") and args.take or nil
 
   local ents = s.find_entities_filtered({
     force = force,
@@ -4211,6 +4419,29 @@ if action == "transfer_plan" then
             end
           end
           if has_out then break end
+        end
+        if not has_out and is_belt_entity(e) then
+          pcall(function()
+            local max_lines = e.get_max_transport_line_index() or 0
+            for idx = 1, max_lines do
+              if belt_line_matches_lane(idx, want_lane) then
+                local tl = e.get_transport_line(idx)
+                if tl and tl.valid then
+                  for k, v in pairs(tl.get_contents() or {}) do
+                    local iname = (type(v) == "table" and v.name) or (type(k) == "string" and k) or nil
+                    local icount = (type(v) == "table" and (v.count or 0)) or (type(v) == "number" and v) or 0
+                    if iname and icount > 0 then
+                      if args.take_all == true or (item_filter and item_filter[iname]) or (take_map and (tonumber(take_map[iname]) or 0) > 0) then
+                        has_out = true
+                        break
+                      end
+                    end
+                  end
+                end
+              end
+              if has_out then break end
+            end
+          end)
         end
       end
       local needs_fuel = false

@@ -47,6 +47,21 @@ MANDATORY EXECUTION POLICY — BATCH WITH `code_mode`, DO NOT MICRO-STEP:
 - Multitask like a real human engineer: fire `ai_craft_async` + `ai_walk_async` (or `wait=false`)
   so the AI Engineer walks and hand-crafts simultaneously while you plan, then sync with `ai_wait`.
 
+ANTI-IDLE & CONTINUOUS OPTIMIZATION POLICY — NEVER SIT IDLE:
+- NEVER run long blind `sleep 60..300` waits just watching a belt fill or a background build finish.
+  While one line ramps up, IMMEDIATELY work through the highest-priority item in `optimization_queue` /
+  `action_nudge` / `optimization_signals` returned by `factory_snapshot`, `factory_health_check`,
+  `ai_status`, `production_stats`, `research_status`, and `power_networks`!
+- Continuous work priority loop (keep the AI Engineer productively busy every minute):
+  P0 (CRITICAL): Refuel/belt coal to `no_fuel` boilers, expand power whenever generator load >= 80% or
+                 brownout occurs, connect `no_power` machines, restock `empty_turrets`, repair `damaged`.
+  P1 (HIGH):     Flush `contaminated_belts` in-place via `ai_transfer(types=['transport-belt','underground-belt','splitter'], items=[...])`
+                 (no dismantling needed!), clear `jammed_inserters`, fix `no_input_fluid`/`fluid_ingredient_shortage`
+                 by scaling refineries/boilers/pumps, keep labs researching continuously (`ai_research`), refuel `no_fuel` burners.
+  P2 (SCALE):    Eliminate `production_stats` deficits (e.g., coal/copper/iron/steel consumed > produced),
+                 fix `dangling_inserters`, relocate depleted drills, assign `no_recipe` machines, and scale up
+                 the next science pack tier / smelting / mall throughput until rocket launch.
+
 Strict Zero-Cheat Rules:
 - Fog-of-war is strictly enforced: unexplored chunks and out-of-vision mobile
   enemies are hidden; only your own force's data is accessible.
@@ -775,7 +790,7 @@ impl FactorioService {
                          2. Spawn your AI Engineer character via `ai_spawn(handover_from_player=true)` if not active, and scout nearby resources in ONE `code_mode` call.\n\
                          3. Batch multi-step actions (mine -> craft -> place -> refuel -> research) inside `code_mode` Rhai scripts (`#{{}}` maps, `tool(...)` not `call(...)`, `say(...)` for livestream narration).\n\
                          4. Remember Factorio 2.x inserter `direction` points toward the PICKUP side (opposite of item flow).\n\
-                         5. Avoid polling loops: check `factory_health_check` between milestones, refuel `no_fuel` machines via `ai_transfer`, and queue legal research with `ai_research`."
+                         5. NEVER sit idle or run long sleep loops: immediately act on `optimization_queue` / `action_nudge` from `factory_snapshot`, `factory_health_check`, `ai_status`, and `production_stats` — fix boiler fuel, power headroom, empty turrets, contaminated belts (`ai_transfer` on belts), production deficits, and keep research queued via `ai_research`."
                     ),
                 )
             }

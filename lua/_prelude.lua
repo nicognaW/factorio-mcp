@@ -856,10 +856,132 @@ function MCP.read_fluids(surface, force, e, diagnose)
         end)
       end
 
+      local dir_vecs = { [0] = { 0, -1 }, [4] = { 1, 0 }, [8] = { 0, 1 }, [12] = { -1, 0 } }
+      local function _normal_pipe_ports(ent, only_input)
+        local ports = {}
+        pcall(function()
+          local ep = ent.position
+          local ed = math.floor((ent.direction or 0) / 4) * 4 % 16
+          local didx = math.floor(ed / 4) + 1
+          local mir = false
+          pcall(function() mir = ent.mirroring == true end)
+          local fb_protos = ent.prototype.fluidbox_prototypes
+          if not fb_protos then return end
+          for fb_idx, fbp in ipairs(fb_protos) do
+            local pt = fbp.production_type
+            local want = (not only_input) or (pt == nil or pt == "input" or pt == "input-output" or pt == "none")
+            if want and fbp.pipe_connections then
+              for _, pc in ipairs(fbp.pipe_connections) do
+                if pc.connection_type == nil or pc.connection_type == "normal" then
+                  local rel = nil
+                  if pc.positions and pc.positions[didx] then
+                    rel = pc.positions[didx]
+                  elseif pc.position then
+                    local px, py = pc.position.x or 0, pc.position.y or 0
+                    if ed == 0 then rel = { x = px, y = py }
+                    elseif ed == 4 then rel = { x = -py, y = px }
+                    elseif ed == 8 then rel = { x = -px, y = -py }
+                    else rel = { x = py, y = -px } end
+                  end
+                  if rel then
+                    local rx, ry = rel.x or 0, rel.y or 0
+                    local out_dir = ((pc.direction or 0) + ed) % 16
+                    if mir then
+                      if ed == 0 or ed == 8 then
+                        rx = -rx
+                        if out_dir == 4 then out_dir = 12 elseif out_dir == 12 then out_dir = 4 end
+                      else
+                        ry = -ry
+                        if out_dir == 0 then out_dir = 8 elseif out_dir == 8 then out_dir = 0 end
+                      end
+                    end
+                    local dv = dir_vecs[out_dir]
+                    if dv then
+                      ports[#ports + 1] = {
+                        fb_idx = fb_idx,
+                        px = ep.x + rx,
+                        py = ep.y + ry,
+                        tx = ep.x + rx + dv[1],
+                        ty = ep.y + ry + dv[2],
+                        out_dir = out_dir,
+                      }
+                    end
+                  end
+                end
+              end
+            end
+          end
+        end)
+        return ports
+      end
+
+      local required_fluid_inputs = 0
+      pcall(function()
+        local r = e.get_recipe()
+        if r and r.ingredients then
+          for _, ing in pairs(r.ingredients) do
+            if ing.type == "fluid" then required_fluid_inputs = required_fluid_inputs + 1 end
+          end
+        end
+      end)
+
       local connected = {}
+      local connected_seen = {}
+      local connected_input_fbs = {}
       local upstream_stalled = nil
+      local function _record_neighbor(nb, fb_idx)
+        if fb_idx then connected_input_fbs[fb_idx] = true end
+        local key = nb.unit_number or (nb.name .. ":" .. tostring(nb.position.x) .. "," .. tostring(nb.position.y))
+        if not connected_seen[key] then
+          connected_seen[key] = true
+          if #connected < 4 then
+            connected[#connected + 1] = nb.name
+          end
+          if not upstream_stalled and (nb.type == "boiler" or nb.type == "offshore-pump" or nb.type == "pump" or nb.type == "assembling-machine" or nb.type == "mining-drill") then
+            local nst = MCP.status_name(nb)
+            if nst and nst ~= "working" and nst ~= "normal" then
+              upstream_stalled = nb.name .. ":" .. tostring(nst)
+            end
+          end
+        end
+      end
+
+      -- 1. Exact Factorio 2.1 + 2.0 pipe-connection geometry check (works even for assembling-machine /
+      --    chemical-plant / oil-refinery whose internal fluid storages have no fluid_segment_id in 2.1).
+      local my_ports = _normal_pipe_ports(e, true)
+      for _, mp in ipairs(my_ports) do
+        local opp_dir = (mp.out_dir + 8) % 16
+        local cands = surface.find_entities_filtered({
+          force = force,
+          area = { { mp.tx - 0.4, mp.ty - 0.4 }, { mp.tx + 0.4, mp.ty + 0.4 } },
+        })
+        for _, nb in ipairs(cands) do
+          if nb.valid and nb.unit_number ~= e.unit_number then
+            local nb_has_fluid = false
+            pcall(function() nb_has_fluid = (nb.fluids_count or 0) > 0 end)
+            if not nb_has_fluid then
+              pcall(function() nb_has_fluid = nb.fluidbox ~= nil and #nb.fluidbox > 0 end)
+            end
+            if nb_has_fluid then
+              local nb_ports = _normal_pipe_ports(nb, false)
+              local matched = false
+              for _, np in ipairs(nb_ports) do
+                if np.out_dir == opp_dir and math.abs(np.px - mp.tx) <= 0.45 and math.abs(np.py - mp.ty) <= 0.45 then
+                  matched = true
+                  break
+                end
+              end
+              if matched then
+                _record_neighbor(nb, mp.fb_idx)
+              end
+            end
+          end
+        end
+      end
+
+      -- 2. Segment-ID fallback (covers shared pipe segments & direct boiler -> generator coupling)
       local bb = e.bounding_box
-      if bb then
+      if bb and (next(input_segs) ~= nil or e.type == "generator") then
         local nearby = surface.find_entities_filtered({
           force = force,
           area = {
@@ -868,7 +990,7 @@ function MCP.read_fluids(surface, force, e, diagnose)
           },
         })
         for _, nb in ipairs(nearby) do
-          if nb.unit_number ~= e.unit_number then
+          if nb.valid and nb.unit_number ~= e.unit_number then
             local nb_n = 0
             pcall(function() nb_n = nb.fluids_count or 0 end)
             if nb_n > 0 then
@@ -880,7 +1002,6 @@ function MCP.read_fluids(surface, force, e, diagnose)
                   break
                 end
               end
-              -- Direct boiler -> generator coupling: boiler output fluidbox has no segment ID of its own
               local direct_upstream = false
               if not shares_seg and e.type == "generator" and (nb.type == "boiler" or nb.type == "reactor" or nb.type == "pipe" or nb.type == "pipe-to-ground") then
                 local nbb = nb.bounding_box
@@ -893,23 +1014,20 @@ function MCP.read_fluids(surface, force, e, diagnose)
                 end
               end
               if shares_seg or direct_upstream then
-                if #connected < 4 then
-                  connected[#connected + 1] = nb.name
-                end
-                if not upstream_stalled and (nb.type == "boiler" or nb.type == "offshore-pump" or nb.type == "pump") then
-                  local nst = MCP.status_name(nb)
-                  if nst and nst ~= "working" and nst ~= "normal" then
-                    upstream_stalled = nb.name .. ":" .. tostring(nst)
-                  end
-                end
+                _record_neighbor(nb, nil)
               end
             end
           end
         end
       end
 
+      local connected_input_ports = 0
+      for _ in pairs(connected_input_fbs) do connected_input_ports = connected_input_ports + 1 end
+      local req_n = (required_fluid_inputs > 0) and required_fluid_inputs or 1
+      local missing_pipe_port = (#connected == 0) or (required_fluid_inputs > 0 and connected_input_ports < required_fluid_inputs)
+
       local cause
-      if #connected == 0 then
+      if missing_pipe_port then
         cause = "disconnected_no_pipe_attached"
       elseif upstream_stalled then
         cause = "upstream_stalled:" .. upstream_stalled
@@ -919,6 +1037,8 @@ function MCP.read_fluids(surface, force, e, diagnose)
       diag = {
         missing_fluids = MCP.arr(missing),
         connected_neighbors = MCP.arr(connected),
+        connected_input_ports = connected_input_ports,
+        required_fluid_inputs = req_n,
         likely_cause = cause,
       }
     end

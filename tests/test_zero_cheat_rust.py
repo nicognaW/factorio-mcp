@@ -2954,6 +2954,293 @@ async def test_v0712_configure_verification_craft_consumed_place_no_recipe_and_m
             await s.call("ai_spawn", agent_id="test_v0712", dismiss=True)
 
 
+@pytest.mark.anyio
+async def test_v0713_filter_held_stack_belt_cleanup_and_boiler_no_fuel(tmp_path):
+    """Live server verification of v0.7.13 fixes:
+    1) ai_place inserter filters/filter_mode/override_stack_size readback
+    2) ai_configure setting filters/filter_mode auto-clears mismatched held_stack into AI backpack (100% conservation)
+    3) ai_transfer fair-play selective belt item sweep (items filter + lane filter, zero dismantling, 100% conservation)
+    4) factory_health_check & factory_snapshot CRITICAL boiler no_fuel escalation
+    """
+    from mcp import Client
+
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        s = Session(client)
+        rcon_units: list[int] = []
+        try:
+            setup = json.loads(
+                _raw_rcon_exec(
+                    '/silent-command local s = game.surfaces[1] '
+                    'local base = s.find_non_colliding_position("rocket-silo", {-60, -60}, 64, 1) '
+                    'local bx, by = math.floor(base.x) + 0.5, math.floor(base.y) + 0.5 '
+                    'rcon.print(helpers.table_to_json({bx=bx, by=by}))'
+                )
+            )
+            bx, by = setup["bx"], setup["by"]
+
+            sp = await s.call("ai_spawn", agent_id="test_v0713", x=bx - 2.0, y=by)
+            assert sp.get("spawned") is True, f"ai_spawn failed: {sp}"
+            _raw_rcon_exec(
+                '/silent-command local rec = storage.__factorio_mcp_agents["test_v0713"] '
+                'local inv = rec.entity.get_main_inventory() inv.clear() '
+                'inv.insert({name="inserter", count=2}) '
+                'inv.insert({name="transport-belt", count=4}) '
+                'rcon.print("ok")'
+            )
+
+            # 1) ai_place inserter with filters + filter_mode + override_stack_size returns verified config
+            pl_ins = await s.call(
+                "ai_place",
+                agent_id="test_v0713",
+                name="inserter",
+                x=bx,
+                y=by,
+                direction="west",
+                filters=["steel-plate"],
+                filter_mode="whitelist",
+                override_stack_size=1,
+                auto_walk=True,
+            )
+            assert pl_ins.get("ok") is True, f"ai_place inserter failed: {pl_ins}"
+            ins1 = pl_ins["placed"][0]["entity"]
+            rcon_units.append(ins1["unit_number"])
+            assert ins1.get("use_filters") is True and ins1.get("filters") == ["steel-plate"], f"filters readback missing: {ins1}"
+            assert ins1.get("filter_mode") == "whitelist" and ins1.get("override_stack_size") == 1, f"mode/stack readback missing: {ins1}"
+
+            # 2) Place a 2nd inserter, put an iron-plate in its held_stack via RCON, then set filter=['steel-plate']
+            pl_ins2 = await s.call("ai_place", agent_id="test_v0713", name="inserter", x=bx + 2.0, y=by, direction="west", auto_walk=True)
+            assert pl_ins2.get("ok") is True
+            ins2_u = pl_ins2["placed"][0]["entity"]["unit_number"]
+            rcon_units.append(ins2_u)
+
+            _raw_rcon_exec(
+                f'/silent-command local s = game.surfaces[1] '
+                f'for _, e in pairs(s.find_entities_filtered{{force="player", type="inserter"}}) do '
+                f'if e.unit_number == {ins2_u} then e.held_stack.set_stack({{name="iron-plate", count=1}}) end end '
+                'rcon.print("ok")'
+            )
+            iron_before = (await s.call("ai_status", agent_id="test_v0713"))["inventory"].get("iron-plate", 0)
+
+            # 2a) With clear_mismatched_held_stack=False, mismatched hand is preserved & flagged
+            cfg_keep = await s.call(
+                "ai_configure",
+                agent_id="test_v0713",
+                unit_number=ins2_u,
+                filters=["steel-plate"],
+                clear_mismatched_held_stack=False,
+                auto_walk=True,
+            )
+            assert cfg_keep.get("ok") is True
+            assert (cfg_keep.get("mismatched_held_stack") or {}).get("name") == "iron-plate", f"expected mismatch warning: {cfg_keep}"
+            assert (cfg_keep["entity"].get("held_stack") or {}).get("name") == "iron-plate", f"expected held_stack readback: {cfg_keep}"
+
+            # 2b) Default clear_mismatched_held_stack=True auto-clears iron-plate into AI backpack with 100% conservation!
+            cfg_clear = await s.call(
+                "ai_configure",
+                agent_id="test_v0713",
+                unit_number=ins2_u,
+                filters=["steel-plate"],
+                auto_walk=True,
+            )
+            assert cfg_clear.get("ok") is True, f"ai_configure clear failed: {cfg_clear}"
+            assert (cfg_clear.get("cleared_held_stack") or {}).get("name") == "iron-plate", f"expected cleared_held_stack: {cfg_clear}"
+            assert cfg_clear["entity"].get("held_stack") is None, f"held_stack should be empty: {cfg_clear}"
+            iron_after = (await s.call("ai_status", agent_id="test_v0713"))["inventory"].get("iron-plate", 0)
+            assert iron_after == iron_before + 1, f"iron-plate conservation failed: {iron_before} -> {iron_after}"
+
+            # 3) Selective fair-play belt item cleanup via ai_transfer (items filter + lane filter)
+            belt_setup = json.loads(
+                _raw_rcon_exec(
+                    f'/silent-command local s = game.surfaces[1] local f = game.forces["player"] '
+                    f'local units = {{}} '
+                    f'for i = 0, 2 do '
+                    f'  local b = s.create_entity{{name="transport-belt", position={{{bx} + i, {by + 2.0}}}, direction=defines.direction.east, force=f}} '
+                    f'  b.get_transport_line(1).insert_at(0.5, {{name="iron-plate", count=1}}) '
+                    f'  b.get_transport_line(2).insert_at(0.5, {{name="steel-plate", count=1}}) '
+                    f'  units[#units+1] = b.unit_number '
+                    f'end '
+                    f'rcon.print(helpers.table_to_json({{units=units}}))'
+                )
+            )
+            belt_units = belt_setup["units"]
+            rcon_units.extend(belt_units)
+
+            inv_pre = (await s.call("ai_status", agent_id="test_v0713"))["inventory"]
+            iron_pre, steel_pre = inv_pre.get("iron-plate", 0), inv_pre.get("steel-plate", 0)
+
+            # Sweep ONLY iron-plate off the 3 belt tiles via radius + types=['transport-belt'] + items=['iron-plate']
+            tr_belt = await s.call(
+                "ai_transfer",
+                agent_id="test_v0713",
+                x=bx + 1.0,
+                y=by + 2.0,
+                radius=5,
+                types=["transport-belt"],
+                items=["iron-plate"],
+                limit=64,
+                auto_walk=True,
+            )
+            assert tr_belt.get("ok") is True, f"belt sweep failed: {tr_belt}"
+            assert (tr_belt.get("taken") or {}).get("iron-plate") == 3, f"expected 3 iron-plates swept: {tr_belt}"
+            assert (tr_belt.get("taken") or {}).get("steel-plate", 0) == 0, f"steel-plate must stay on belt: {tr_belt}"
+            inv_mid = (await s.call("ai_status", agent_id="test_v0713"))["inventory"]
+            assert inv_mid.get("iron-plate", 0) == iron_pre + 3, f"belt iron conservation failed: {iron_pre} -> {inv_mid.get('iron-plate', 0)}"
+            assert inv_mid.get("steel-plate", 0) == steel_pre, f"steel should not be taken yet"
+
+            # Verify lane=2 single-target pickup takes steel-plate cleanly from belt_units[0]
+            tr_lane = await s.call(
+                "ai_transfer",
+                agent_id="test_v0713",
+                unit_number=belt_units[0],
+                take_all=True,
+                lane=2,
+                auto_walk=True,
+            )
+            assert tr_lane.get("ok") is True and (tr_lane.get("taken") or {}).get("steel-plate", 0) >= 1, (
+                f"lane=2 pickup failed: {tr_lane}"
+            )
+
+            # 4) Boiler no_fuel CRITICAL escalation in factory_health_check & factory_snapshot
+            boiler_setup = json.loads(
+                _raw_rcon_exec(
+                    f'/silent-command local s = game.surfaces[1] local f = game.forces["player"] '
+                    f'local fur = s.create_entity{{name="stone-furnace", position={{{bx - 1.0}, {by - 3.0}}}, force=f}} '
+                    f'local blr = s.create_entity{{name="boiler", position={{{bx + 3.0}, {by - 3.0}}}, force=f}} '
+                    f'rcon.print(helpers.table_to_json({{fur=fur.unit_number, blr=blr.unit_number}}))'
+                )
+            )
+            rcon_units.extend([boiler_setup["fur"], boiler_setup["blr"]])
+            await asyncio.sleep(0.25)
+
+            hc = await s.call(
+                "factory_health_check",
+                area={
+                    "left_top": {"x": bx - 6, "y": by - 8},
+                    "right_bottom": {"x": bx + 8, "y": by + 6},
+                },
+                sample_limit=10,
+            )
+            assert (hc["machines"].get("no_fuel_boilers") or 0) >= 1, f"health missed no_fuel_boilers: {hc['machines']}"
+            nf_entry = next((x for x in hc["machines"]["by_issue"] if x["status"] == "no_fuel"), None)
+            assert nf_entry and nf_entry["samples"][0]["name"] == "boiler", f"boiler must be first in no_fuel samples: {nf_entry}"
+
+            snap = await s.call("factory_snapshot")
+            assert any("CRITICAL:" in h and "boiler" in h for h in snap["hints"]), (
+                f"snapshot missed CRITICAL boiler no_fuel hint: {snap['hints']}"
+            )
+
+            # 5) Continuous optimization pressure / anti-idle system across health, snapshot, ai_status & research
+            assert snap.get("anti_idle_directive") and "DO NOT SLEEP/IDLE" in snap["anti_idle_directive"], (
+                f"snapshot missing anti_idle_directive: {snap}"
+            )
+            oq_snap = snap.get("optimization_queue") or []
+            assert oq_snap and oq_snap[0].get("priority") == "P0" and oq_snap[0].get("category") == "boiler_no_fuel", (
+                f"snapshot optimization_queue must rank P0 boiler_no_fuel first: {oq_snap}"
+            )
+            oq_hc = hc.get("optimization_queue") or []
+            assert hc.get("anti_idle_directive") and oq_hc and oq_hc[0].get("category") == "boiler_no_fuel", (
+                f"health missing P0 optimization_queue / anti_idle_directive: {hc}"
+            )
+
+            st_idle = await s.call("ai_status", agent_id="test_v0713")
+            assert isinstance(st_idle.get("idle_seconds"), (int, float)), f"ai_status missing idle_seconds: {st_idle}"
+            assert st_idle.get("action_nudge") and "boiler_no_fuel" in st_idle["action_nudge"], (
+                f"ai_status missing live cached P0 action_nudge: {st_idle}"
+            )
+            assert (st_idle.get("pending_optimizations") or [])[0].get("category") == "boiler_no_fuel", (
+                f"ai_status missing pending_optimizations: {st_idle}"
+            )
+
+            rs_chk = await s.call("research_status")
+            assert rs_chk.get("action_nudge") is None or isinstance(rs_chk.get("action_nudge"), str)
+            assert isinstance(rs_chk.get("progress_percent"), (int, float)), f"research_status missing progress_percent: {rs_chk}"
+            assert isinstance(rs_chk.get("hud_progress_percent"), int), f"research_status missing hud_progress_percent: {rs_chk}"
+            ps_chk = await s.call("production_stats")
+            assert "items" in ps_chk and "fluids" in ps_chk
+
+            # 6) Factorio 2.1 chemical-plant pipe-connection diagnosis:
+            #    disconnected -> disconnected_no_pipe_attached; backwards pipe-to-ground -> still disconnected;
+            #    properly connected empty pipe -> connected_but_upstream_empty (never false-positive '未接管'!)
+            cp_setup = json.loads(
+                _raw_rcon_exec(
+                    f'/silent-command local s = game.surfaces[1] local f = game.forces["player"] '
+                    f'local cp = s.create_entity{{name="chemical-plant", position={{{bx + 8.0}, {by + 4.0}}}, direction=defines.direction.north, force=f, recipe="plastic-bar"}} '
+                    f'local pole = s.create_entity{{name="small-electric-pole", position={{{bx + 6.0}, {by + 4.0}}}, force=f}} '
+                    f'local eei = s.create_entity{{name="electric-energy-interface", position={{{bx + 4.0}, {by + 4.0}}}, force=f}} '
+                    f'cp.get_inventory(defines.inventory.crafter_input).insert({{name="coal", count=2}}) '
+                    f'rcon.print(helpers.table_to_json({{cp=cp.unit_number, pole=pole.unit_number, eei=eei.unit_number, x=cp.position.x, y=cp.position.y}}))'
+                )
+            )
+            rcon_units.extend([cp_setup["cp"], cp_setup["pole"], cp_setup["eei"]])
+            cpx, cpy = cp_setup["x"], cp_setup["y"]
+            await asyncio.sleep(0.25)
+
+            cp_area = {
+                "left_top": {"x": cpx - 4, "y": cpy - 4},
+                "right_bottom": {"x": cpx + 4, "y": cpy + 4},
+            }
+
+            def _find_cp_sample(health_res):
+                for bucket in health_res["machines"]["by_issue"]:
+                    for smp in bucket.get("samples") or []:
+                        if smp.get("unit_number") == cp_setup["cp"]:
+                            return bucket["status"], smp
+                return None, None
+
+            # 6a) No pipe attached -> disconnected_no_pipe_attached
+            hc_unpiped = await s.call("factory_health_check", area=cp_area, sample_limit=10)
+            st_a, smp_a = _find_cp_sample(hc_unpiped)
+            assert st_a in ("fluid_ingredient_shortage", "no_input_fluid"), f"unexpected cp status: {st_a} {smp_a}"
+            fd_a = smp_a.get("fluid_diagnosis") or {}
+            assert fd_a.get("likely_cause") == "disconnected_no_pipe_attached", f"expected disconnected: {fd_a}"
+            assert fd_a.get("connected_input_ports") == 0 and fd_a.get("required_fluid_inputs") == 1, f"bad counts: {fd_a}"
+
+            # 6b) Backwards pipe-to-ground at north input (facing north = away from cp) -> still disconnected!
+            ug_bad = json.loads(
+                _raw_rcon_exec(
+                    f'/silent-command local s = game.surfaces[1] local f = game.forces["player"] '
+                    f'local p = s.create_entity{{name="pipe-to-ground", position={{{cpx - 1.0}, {cpy - 2.0}}}, direction=defines.direction.north, force=f}} '
+                    f'rcon.print(helpers.table_to_json({{u=p.unit_number}}))'
+                )
+            )["u"]
+            rcon_units.append(ug_bad)
+            await asyncio.sleep(0.2)
+            hc_bad_ug = await s.call("factory_health_check", area=cp_area, sample_limit=10)
+            st_b, smp_b = _find_cp_sample(hc_bad_ug)
+            assert st_b in ("fluid_ingredient_shortage", "no_input_fluid"), f"unexpected cp status (6b): {st_b} {smp_b}"
+            fd_b = smp_b.get("fluid_diagnosis") or {}
+            assert fd_b.get("likely_cause") == "disconnected_no_pipe_attached", f"backwards pipe-to-ground must be disconnected: {fd_b}"
+
+            # 6c) Replace with normal pipe at north input -> connected_but_upstream_empty!
+            p_good = json.loads(
+                _raw_rcon_exec(
+                    f'/silent-command local s = game.surfaces[1] local f = game.forces["player"] '
+                    f'for _, e in pairs(s.find_entities_filtered{{force=f, type="pipe-to-ground"}}) do if e.unit_number == {ug_bad} then e.destroy() end end '
+                    f'local p = s.create_entity{{name="pipe", position={{{cpx - 1.0}, {cpy - 2.0}}}, force=f}} '
+                    f'rcon.print(helpers.table_to_json({{u=p.unit_number}}))'
+                )
+            )["u"]
+            rcon_units.append(p_good)
+            await asyncio.sleep(0.2)
+            hc_piped = await s.call("factory_health_check", area=cp_area, sample_limit=10)
+            st_c, smp_c = _find_cp_sample(hc_piped)
+            assert st_c in ("fluid_ingredient_shortage", "no_input_fluid"), f"unexpected cp status (6c): {st_c} {smp_c}"
+            fd_c = smp_c.get("fluid_diagnosis") or {}
+            assert fd_c.get("likely_cause") == "connected_but_upstream_empty", f"connected chemical-plant must NOT say disconnected: {fd_c}"
+            assert fd_c.get("connected_input_ports", 0) >= 1 and "pipe" in (fd_c.get("connected_neighbors") or []), f"missing pipe neighbor: {fd_c}"
+        finally:
+            if rcon_units:
+                id_set = ",".join(f"[{u}]=true" for u in rcon_units)
+                _raw_rcon_exec(
+                    f'/silent-command local s = game.surfaces[1] '
+                    f'local kill = {{{id_set}}} '
+                    'for _, e in pairs(s.find_entities_filtered{force="player"}) '
+                    'do if e.valid and e.unit_number and kill[e.unit_number] then e.destroy() end end'
+                )
+            await s.call("ai_spawn", agent_id="test_v0713", dismiss=True)
+
+
+
 
 
 

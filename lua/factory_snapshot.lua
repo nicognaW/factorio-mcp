@@ -112,6 +112,7 @@ local ok_statuses = {
 }
 local machines = surface.find_entities_filtered({ force = force, type = prod_types })
 local working = 0
+local no_fuel_boilers = 0
 local issues_by_status = {}
 local stalled_all = {}
 local entity_counts = {}
@@ -123,12 +124,17 @@ for _, e in ipairs(machines) do
   else
     local sname = status_names[st] or tostring(st)
     issues_by_status[sname] = (issues_by_status[sname] or 0) + 1
+    local is_boiler_no_fuel = (sname == "no_fuel") and (e.type == "boiler" or e.type == "reactor" or e.type == "burner-generator")
+    if is_boiler_no_fuel then no_fuel_boilers = no_fuel_boilers + 1 end
     local p = e.position
     local d = math.sqrt((p.x - ref_x)^2 + (p.y - ref_y)^2)
-    stalled_all[#stalled_all + 1] = { e = e, status = sname, dist = d }
+    stalled_all[#stalled_all + 1] = { e = e, status = sname, dist = d, crit = is_boiler_no_fuel and 1 or 0 }
   end
 end
-table.sort(stalled_all, function(a, b) return a.dist < b.dist end)
+table.sort(stalled_all, function(a, b)
+  if a.crit ~= b.crit then return a.crit > b.crit end
+  return a.dist < b.dist
+end)
 local actionable = {}
 local fluid_unpiped_n, fluid_upstream_n = 0, 0
 for i = 1, math.min(#stalled_all, sample_limit) do
@@ -506,7 +512,13 @@ if (issues_by_status["no_power"] or 0) > 0 then
     issues_by_status["no_power"]
   )
 end
-if (issues_by_status["no_fuel"] or 0) > 0 then
+if no_fuel_boilers > 0 then
+  hints[#hints + 1] = string.format(
+    "CRITICAL: %d boiler/power-burner(s) out of fuel (power collapse risk! total no_fuel=%d) -> restore coal belt or run ai_transfer(radius=32, types=['boiler'], refuel={item:'coal', min_fuel:5, put_each:10})",
+    no_fuel_boilers,
+    issues_by_status["no_fuel"] or no_fuel_boilers
+  )
+elseif (issues_by_status["no_fuel"] or 0) > 0 then
   hints[#hints + 1] = string.format(
     "%d burner(s) out of fuel -> run ai_transfer(radius=32, take_all=true, refuel={item:'coal', min_fuel:5, put_each:10})",
     issues_by_status["no_fuel"]
@@ -567,9 +579,88 @@ if (issues_by_status["full_output"] or 0) > 0 or (issues_by_status["waiting_for_
   hints[#hints + 1] = "output backed up -> run ai_transfer(radius=32, take_all=true) to sweep finished products"
 end
 
+local opt_queue = {}
+local function push_opt(prio, cat, cnt, action, target)
+  if #opt_queue >= 6 then return end
+  opt_queue[#opt_queue + 1] = {
+    priority = prio,
+    category = cat,
+    count = cnt,
+    action = action,
+    target = target,
+  }
+end
+
+if no_fuel_boilers > 0 then
+  push_opt("P0", "boiler_no_fuel", no_fuel_boilers, "Restore coal feed or run ai_transfer(types=['boiler'], refuel={item:'coal', min_fuel:5, put_each:10}) immediately", actionable[1] and actionable[1].position or nil)
+end
+if (power_summary.min_satisfaction or 1.0) < 0.95 then
+  push_opt("P0", "power_brownout", 1, string.format("Power brownout (%.0f%% satisfaction) -> expand boilers/steam-engines/solar immediately", (power_summary.min_satisfaction or 0) * 100), nil)
+elseif power_summary.max_generator_load_pct and power_summary.max_generator_load_pct >= 85 then
+  push_opt("P0", "power_high_load", 1, string.format("Generator load %.0f%% (>=85%%) -> expand power generation before adding new factory load", power_summary.max_generator_load_pct), nil)
+end
+if (issues_by_status["no_power"] or 0) > 0 then
+  push_opt("P0", "no_power", issues_by_status["no_power"], "Place electric poles linking unpowered machines to the main power grid", nil)
+end
+if empty_turrets_count > 0 then
+  push_opt("P0", "empty_turrets", empty_turrets_count, "Restock ammo into empty turrets via ai_transfer (see factory_health_check().empty_turrets)", nil)
+end
+if jammed_inserters_count > 0 then
+  push_opt("P1", "jammed_inserters", jammed_inserters_count, "Clear jammed inserter hand via ai_transfer(take_all=true) or ai_configure(filters=...)", nil)
+end
+if (issues_by_status["no_input_fluid"] or 0) > 0 or (issues_by_status["fluid_ingredient_shortage"] or 0) > 0 then
+  push_opt("P1", "fluid_shortage", (issues_by_status["no_input_fluid"] or 0) + (issues_by_status["fluid_ingredient_shortage"] or 0), "Inspect actionable_stalled[*].fluid_diagnosis and connect pipes or scale upstream oil-refinery/boiler/pump", nil)
+end
+if (issues_by_status["missing_science_packs"] or 0) > 0 or cr == nil then
+  push_opt("P1", "stalled_labs", issues_by_status["missing_science_packs"] or 1, (pack_diag and pack_diag.hint) or "Queue a ready technology via ai_research so labs never idle", nil)
+end
+local non_boiler_no_fuel = (issues_by_status["no_fuel"] or 0) - no_fuel_boilers
+if non_boiler_no_fuel > 0 then
+  push_opt("P1", "no_fuel", non_boiler_no_fuel, "Refuel or belt coal to fuel-starved burners via ai_transfer(refuel=...)", nil)
+end
+-- Surface active 1m supply deficits directly in optimization_queue
+for i = 1, #top_items do
+  local it = top_items[i]
+  if (it.cons_1m or 0) >= 5 and (it.cons_1m or 0) > (it.prod_1m or 0) * 1.05 then
+    push_opt("P2", "supply_deficit:" .. tostring(it.name), 1, string.format("%s deficit (prod %.1f/m < cons %.1f/m) -> expand upstream production", tostring(it.name), it.prod_1m or 0, it.cons_1m or 0), nil)
+    break
+  end
+end
+if (issues_by_status["item_ingredient_shortage"] or 0) > 0 or (issues_by_status["no_ingredients"] or 0) > 0 then
+  push_opt("P2", "ingredient_shortage", (issues_by_status["item_ingredient_shortage"] or 0) + (issues_by_status["no_ingredients"] or 0), "Scale upstream supply for starved assemblers", nil)
+end
+if dangling_inserters_count > 0 then
+  push_opt("P2", "dangling_inserters", dangling_inserters_count, "Fix 1-tile alignment or remove unused dangling inserters", nil)
+end
+if (issues_by_status["no_minable_resources"] or 0) > 0 then
+  push_opt("P2", "depleted_drills", issues_by_status["no_minable_resources"], "Relocate depleted mining drills to fresh ore tiles", nil)
+end
+if #opt_queue == 0 then
+  push_opt("P2", "expand_throughput", 1, "All critical alarms clear — scale next science pack tier, smelting throughput, or mall reserves instead of idling", nil)
+end
+
+local top_opt = opt_queue[1]
+local anti_idle = string.format(
+  "DO NOT SLEEP/IDLE (%d/%d machines working): execute [%s] %s (%dx) now -> %s",
+  working, #machines, top_opt.priority, top_opt.category, top_opt.count, top_opt.action
+)
+pcall(function()
+  local cache_tasks = {}
+  for i = 1, math.min(#opt_queue, 3) do cache_tasks[i] = opt_queue[i] end
+  storage.__factorio_mcp_pressure = {
+    tick = game.tick,
+    source = "factory_snapshot",
+    working = working,
+    total = #machines,
+    tasks = cache_tasks,
+  }
+end)
+
 return {
   tick = game.tick,
   surface = surface.name,
+  anti_idle_directive = anti_idle,
+  optimization_queue = MCP.arr(opt_queue),
   hints = MCP.arr(hints),
   agent = agent_out,
   factory = {

@@ -30,9 +30,39 @@ if args.technology then
 end
 local r = { force = force.name }
 local cr = force.current_research
+local raw_prog = force.research_progress or 0
 r.current_research = cr and cr.name
-r.research_progress = MCP.round(force.research_progress, 4)
+r.research_progress = MCP.round(raw_prog, 4)
+r.progress_percent = MCP.round(raw_prog * 100, 2)
+r.hud_progress_percent = math.floor(raw_prog * 100)
 if cr then
+  pcall(function()
+    if type(storage.__factorio_mcp_research_track) ~= "table" then
+      storage.__factorio_mcp_research_track = {}
+    end
+    local tr = storage.__factorio_mcp_research_track[force.name]
+    local now_tick = game.tick
+    if not tr or tr.tech ~= cr.name or raw_prog + 1e-6 < (tr.progress or 0) then
+      tr = {
+        tech = cr.name,
+        progress = raw_prog,
+        tick = now_tick,
+        last_change_tick = now_tick,
+        rate_pct_per_min = 0,
+      }
+      storage.__factorio_mcp_research_track[force.name] = tr
+    elseif raw_prog > (tr.progress or 0) + 1e-6 then
+      local dt_min = math.max(1 / 60, (now_tick - (tr.last_change_tick or now_tick)) / 3600)
+      tr.rate_pct_per_min = MCP.round(((raw_prog - tr.progress) * 100) / dt_min, 2)
+      tr.progress = raw_prog
+      tr.last_change_tick = now_tick
+      tr.tick = now_tick
+    else
+      tr.tick = now_tick
+    end
+    r.stalled_seconds = MCP.round(math.max(0, (now_tick - (tr.last_change_tick or now_tick)) / 60), 1)
+    r.progress_delta_per_min = tr.rate_pct_per_min or 0
+  end)
   pcall(function() r.current_ingredients = ing(cr) end)
   pcall(function()
     local surf = MCP.surface(args)
@@ -73,6 +103,15 @@ r.researched_count = researched
 r.technology_count = total
 r.available_count = #available
 r.available = MCP.arr(avail_out)
+if cr == nil and #available > 0 then
+  r.action_nudge = string.format("IDLE LABS: No active research (%d technologies ready)! Queue research immediately via ai_research instead of idling.", #available)
+elseif r.pack_diagnosis and type(r.pack_diagnosis.unproduced_missing_packs) == "table" and #r.pack_diagnosis.unproduced_missing_packs > 0 then
+  r.action_nudge = "RESEARCH BLOCKED: " .. tostring(r.pack_diagnosis.hint or "missing science packs") .. " — act immediately instead of sleeping."
+elseif cr ~= nil and (r.stalled_seconds or 0) >= 120 then
+  r.action_nudge = string.format("RESEARCH STALLED: '%s' stuck at %.2f%% (HUD %d%%) for %.0fs with zero progress — fix science pack supply / upstream bottlenecks instead of sleeping!", cr.name, r.progress_percent or 0, r.hud_progress_percent or 0, r.stalled_seconds or 0)
+elseif #queue < 2 and #available > 1 then
+  r.action_nudge = "Research queue has <2 technologies — pre-queue your next milestone tech via ai_research so labs never stall."
+end
 if args.list_researched then
   local l = {}
   for name, t in pairs(force.technologies) do if t.researched then l[#l + 1] = name end end
