@@ -2073,6 +2073,21 @@ body.mode-hud .swim-pane, body.mode-card .swim-pane, body.mode-ticker .swim-pane
     svg.innerHTML = `<defs><linearGradient id="spg" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#22d3ee" stop-opacity="0.38"/><stop offset="100%" stop-color="#22d3ee" stop-opacity="0.02"/></linearGradient></defs><path d="${area}" fill="url(#spg)"/><path d="${line}" fill="none" stroke="#22d3ee" stroke-width="1.6" stroke-linejoin="round"/>`;
   }
 
+  const DEF_CN = {
+    "iron-ore":"铁矿","copper-ore":"铜矿","coal":"煤炭","stone":"石矿","iron-plate":"铁板","copper-plate":"铜板",
+    "steel-plate":"钢板","stone-brick":"石砖","copper-cable":"铜线","iron-gear-wheel":"铁齿轮","electronic-circuit":"绿板",
+    "advanced-circuit":"红板","processing-unit":"蓝板","plastic-bar":"塑料","sulfur":"硫磺","battery":"电池",
+    "engine-unit":"内燃机","electric-engine-unit":"电动机","low-density-structure":"轻质结构","rocket-fuel":"火箭燃料",
+    "water":"水","crude-oil":"原油","petroleum-gas":"石油气","light-oil":"轻油","heavy-oil":"重油","sulfuric-acid":"硫酸","lubricant":"润滑油",
+    "automation-science-pack":"红瓶","logistic-science-pack":"绿瓶","military-science-pack":"黑瓶","chemical-science-pack":"蓝瓶",
+    "production-science-pack":"紫瓶","utility-science-pack":"黄瓶","space-science-pack":"白瓶"
+  };
+  function locDef(d) {
+    if (LANG === "en" || !d) return d;
+    const m = String(d).match(/^([a-z0-9-]+)(\s+.+)$/);
+    return (m && DEF_CN[m[1]]) ? (DEF_CN[m[1]] + m[2]) : d;
+  }
+
   function renderAnalytics(t) {
     // 1. Dual Trend Chart (Power MW + Active %)
     const tsvg = $("trend-svg");
@@ -2148,7 +2163,7 @@ body.mode-hud .swim-pane, body.mode-card .swim-pane, body.mode-ticker .swim-pane
       }
       html += `</div>`;
       if (defs.length) {
-        html += `<div class="ff-pills" style="margin-top:5px">` + defs.map((d) => `<span class="ff-chip warn">▼ ${esc(d)}</span>`).join("") + `</div>`;
+        html += `<div class="ff-pills" style="margin-top:5px">` + defs.map((d) => `<span class="ff-chip warn">▼ ${esc(locDef(d))}</span>`).join("") + `</div>`;
       }
       bn.innerHTML = issues.length || defs.length ? html : `<span style="color:#34d399;font-size:11px;font-weight:700;text-align:center">✓ 产线运行健康</span>`;
     }
@@ -2217,7 +2232,7 @@ body.mode-hud .swim-pane, body.mode-card .swim-pane, body.mode-ticker .swim-pane
     const ft = $("feed-footer");
     if (ft) {
       const q = (telemetry.research_queue || []).slice(0, 2).map((n, i) => `<span class="ff-chip">#${i + 1} ${esc(n)}</span>`).join("");
-      const defs = (telemetry.deficits || []).slice(0, 2).map((d) => `<span class="ff-chip warn">▼ ${esc(d)}</span>`).join("");
+      const defs = (telemetry.deficits || []).slice(0, 2).map((d) => `<span class="ff-chip warn">▼ ${esc(locDef(d))}</span>`).join("");
       const calls = telemetry.total_calls || 0;
       const lat = telemetry.last_duration_ms != null ? `${telemetry.last_duration_ms}ms` : "--";
       ft.innerHTML = `<div class="ff-pills">${q || `<span class="ff-chip">MCP ${calls} calls · ${lat}</span>`}${defs}</div>`;

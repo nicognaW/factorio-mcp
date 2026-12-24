@@ -8355,3 +8355,114 @@ async def test_v0105_flush_belt_batch_product_clusters_defense_spares_and_hud_fi
                 )
             await s.call("ai_spawn", agent_id="test_v0105", dismiss=True)
 
+
+@pytest.mark.anyio
+async def test_v0106_batch_mine_zero_bot_ghost_warn_and_hud_filters(tmp_path):
+    """Live E2E test for v0.10.6:
+    1) Fair-play batch ai_mine(area=..., names=[...]) dismantles a belt column in ONE call with real
+       item conservation, and rejects unfiltered area calls to prevent accidental mass demolition.
+    2) ai_build_blueprint(mode='ghosts') warns loudly when bots == 0 (empty_roboport_warning + action_nudge).
+    3) power_networks deduplicates seen_pole before p.electric_network lookup and returns valid networks.
+    4) ai_hud strips newly spotted host/code-edit leak phrases & fixes inserter mistranslations.
+    """
+    from mcp import Client
+
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        s = Session(client)
+        rcon_units: list[int] = []
+        try:
+            setup = json.loads(
+                _raw_rcon_exec(
+                    '/silent-command local s=game.surfaces[1] local f=game.forces["player"] '
+                    'local base=s.find_non_colliding_position("rocket-silo", {-140, 145}, 80, 1) '
+                    'local bx, by = math.floor(base.x)+0.5, math.floor(base.y)+0.5 '
+                    'for _, e in pairs(s.find_entities_filtered{area={{bx-10,by-10},{bx+12,by+10}}, type={"tree","simple-entity"}}) do if e.valid then e.destroy() end end '
+                    'local units={} '
+                    'for i=0,3 do '
+                    '  local b=s.create_entity{name="transport-belt", position={bx+i, by}, direction=defines.direction.east, force=f} '
+                    '  if b then units[#units+1]=b.unit_number end '
+                    'end '
+                    'local ch=s.create_entity{name="iron-chest", position={bx+1, by+2}, force=f} '
+                    'if ch then units[#units+1]=ch.unit_number end '
+                    'rcon.print(helpers.table_to_json({bx=bx, by=by, units=units, chest=ch and ch.unit_number or nil}))'
+                )
+            )
+            bx, by = setup["bx"], setup["by"]
+            rcon_units.extend(setup["units"])
+
+            await s.call("ai_spawn", agent_id="test_v0106", name="批拆测试AI", position={"x": bx + 1.5, "y": by - 2.0})
+
+            # 1a) Unfiltered area batch ai_mine MUST be rejected cleanly
+            bad_area = await s.call(
+                "ai_mine",
+                agent_id="test_v0106",
+                area={"left_top": {"x": bx - 1, "y": by - 1}, "right_bottom": {"x": bx + 5, "y": by + 3}},
+            )
+            assert bad_area.get("ok") is False and bad_area.get("reason") == "area_requires_filter", f"expected filter guard: {bad_area}"
+
+            # 1b) Filtered area batch ai_mine tears down all 4 belts in ONE call while leaving iron-chest intact!
+            bm = await s.call(
+                "ai_mine",
+                agent_id="test_v0106",
+                area={"left_top": {"x": bx - 1, "y": by - 1}, "right_bottom": {"x": bx + 5, "y": by + 3}},
+                names=["transport-belt"],
+            )
+            assert bm.get("ok") is True and bm.get("batch") is True, f"batch ai_mine failed: {bm}"
+            assert bm.get("mined_count") == 4 and (bm.get("gained") or {}).get("transport-belt") == 4, f"unexpected batch result: {bm}"
+            # Verify iron-chest was NOT touched
+            ch_chk = await s.call("inspect_entity", unit_number=setup["chest"])
+            assert ch_chk.get("name") == "iron-chest", f"chest should survive filtered batch mine: {ch_chk}"
+
+            # 2) ai_build_blueprint(mode='ghosts') warns when construction_robots == 0
+            bp = await s.call(
+                "blueprint_create",
+                label="Zero Bot Warn",
+                entities=[
+                    {"name": "transport-belt", "x": 0, "y": 0, "direction": "east"},
+                    {"name": "transport-belt", "x": 1, "y": 0, "direction": "east"},
+                ],
+            )
+            gh_res = await s.call(
+                "ai_build_blueprint",
+                agent_id="test_v0106",
+                blueprint_string=bp["blueprint_string"],
+                x=bx + 1.0,
+                y=by - 4.0,
+                mode="ghosts",
+            )
+            assert gh_res.get("ok") is True and gh_res.get("ghosts_placed", 0) >= 2, f"ghost placement failed: {gh_res}"
+            assert gh_res.get("empty_roboport_warning") is True and "0 construction-robots" in (gh_res.get("action_nudge") or ""), (
+                f"expected empty_roboport_warning: {gh_res}"
+            )
+            # Track ghosts for cleanup
+            _raw_rcon_exec(
+                f'/silent-command local s=game.surfaces[1] for _, e in pairs(s.find_entities_filtered{{area={{{{ {bx-3}, {by-7} }},{{ {bx+5}, {by-2} }}}}, type="entity-ghost"}}) do if e.valid then e.destroy() end end'
+            )
+
+            # 3) power_networks fast pole dedup returns clean payload
+            pw = await s.call("power_networks", fresh=True)
+            assert isinstance(pw.get("networks"), list), f"power_networks broken: {pw}"
+
+            # 4) ai_hud strips host/code-edit leaks & fixes inserter mistranslations
+            h1 = await s.call("ai_hud", agent_id="test_v0106", state="thinking", text="已交给架构师处理，接下来核对守护进程状态")
+            assert "架构师" not in ((h1.get("hud") or {}).get("text") or "") and "守护进程" not in ((h1.get("hud") or {}).get("text") or "")
+            h2 = await s.call("ai_hud", agent_id="test_v0106", state="working", text="第五段的插入机补齐")
+            assert "机械臂" in ((h2.get("hud") or {}).get("text") or ""), f"expected 机械臂 normalization: {h2}"
+            h3 = await s.call("ai_hud", agent_id="test_v0106", state="thinking", text="[M1,P0-AMMO] P73 mined the 3 AMF surface belts")
+            assert "M1" not in ((h3.get("hud") or {}).get("text") or "") and "mined" not in ((h3.get("hud") or {}).get("text") or ""), f"raw tag/english leaked: {h3}"
+            h4 = await s.call("ai_hud", agent_id="test_v0106", state="thinking", text="守卫逻辑已加好，重启运行器后生效")
+            assert "运行器" not in ((h4.get("hud") or {}).get("text") or ""), f"runner leak: {h4}"
+
+            # 5) ai_status exposes fair-play under_attack field cleanly
+            st = await s.call("ai_status", agent_id="test_v0106")
+            assert st.get("active") is True and st.get("under_attack") is False, f"unexpected ai_status: {st}"
+        finally:
+            if rcon_units:
+                id_set = ",".join(f"[{u}]=true" for u in rcon_units)
+                _raw_rcon_exec(
+                    f'/silent-command local s=game.surfaces[1] local kill={{{id_set}}} '
+                    'for _, e in pairs(s.find_entities_filtered{force="player"}) do '
+                    'if e.valid and e.unit_number and kill[e.unit_number] then e.destroy() end end'
+                )
+            await s.call("ai_spawn", agent_id="test_v0106", dismiss=True)
+

@@ -1065,6 +1065,50 @@ fn unified_visual_grid(s: &DeckView<'_>, k: &Kit, t: &LiveTelemetryState, glass:
         .child(col_right)
 }
 
+fn localize_deficit_cn(def: &str) -> String {
+    let Some((slug, rest)) = def.split_once(' ') else {
+        return def.to_owned();
+    };
+    let cn = match slug {
+        "iron-ore" => "铁矿",
+        "copper-ore" => "铜矿",
+        "coal" => "煤炭",
+        "stone" => "石矿",
+        "iron-plate" => "铁板",
+        "copper-plate" => "铜板",
+        "steel-plate" => "钢板",
+        "stone-brick" => "石砖",
+        "copper-cable" => "铜线",
+        "iron-gear-wheel" => "铁齿轮",
+        "electronic-circuit" => "绿板",
+        "advanced-circuit" => "红板",
+        "processing-unit" => "蓝板",
+        "plastic-bar" => "塑料",
+        "sulfur" => "硫磺",
+        "battery" => "电池",
+        "engine-unit" => "内燃机",
+        "electric-engine-unit" => "电动机",
+        "low-density-structure" => "轻质结构",
+        "rocket-fuel" => "火箭燃料",
+        "water" => "水",
+        "crude-oil" => "原油",
+        "petroleum-gas" => "石油气",
+        "light-oil" => "轻油",
+        "heavy-oil" => "重油",
+        "sulfuric-acid" => "硫酸",
+        "lubricant" => "润滑油",
+        "automation-science-pack" => "红瓶",
+        "logistic-science-pack" => "绿瓶",
+        "military-science-pack" => "黑瓶",
+        "chemical-science-pack" => "蓝瓶",
+        "production-science-pack" => "紫瓶",
+        "utility-science-pack" => "黄瓶",
+        "space-science-pack" => "白瓶",
+        _ => return def.to_owned(),
+    };
+    format!("{cn} {rest}")
+}
+
 /// Bottom-left card: real-time machine bottleneck breakdown & supply deficits (eliminates void).
 fn bottleneck_diagnostics_card(t: &LiveTelemetryState, glass: bool) -> El {
     let mut body = col()
@@ -1174,7 +1218,7 @@ fn bottleneck_diagnostics_card(t: &LiveTelemetryState, glass: bool) -> El {
     } else {
         for def in t.deficits.iter().take(3) {
             chips = chips.child(pill(
-                &format!("↓ {def}"),
+                &format!("↓ {}", localize_deficit_cn(def)),
                 rgb("#2a1015"),
                 rgb("#ef4444"),
                 rgb("#fca5a5"),
@@ -2298,7 +2342,7 @@ fn overlay_top_strip(t: &LiveTelemetryState, glass: bool) -> El {
         ("虚影".into(), ghosts.max(0) as f64, rgb("#38bdf8")),
     ];
     let health_sub = if let Some(first_def) = t.deficits.first() {
-        format!("↓ {first_def}")
+        format!("↓ {}", localize_deficit_cn(first_def))
     } else {
         format!("运转 {work}/{tot} · 平衡")
     };

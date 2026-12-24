@@ -276,21 +276,25 @@ local function sanitize_hud_text(raw)
   if type(raw) ~= "string" then return "" end
   local s = raw:gsub("[%c\r\n]+", " "):gsub("[%[%]]", ""):gsub("^%s+", ""):gsub("%s+$", "")
   if s == "" then return "" end
-  -- Fix common Chinese mall typo ("商场" -> "商城")
+  -- Fix common Chinese mall typo ("商场" -> "商城") and inserter mistranslations
   s = s:gsub("商场", "商城")
+  s = s:gsub("插入机", "机械臂"):gsub("插入器", "机械臂")
+  s = s:gsub("装弹插件", "装弹机械臂"):gsub("弹药箱插件", "弹药箱机械臂"):gsub("段的插件", "段的机械臂")
+  s = s:gsub("长臂插件", "长臂机械臂"):gsub("抽取插件", "抓取机械臂"):gsub("多余插件", "多余机械臂")
   -- Strip leading orchestrator tag blocks & wrapper prefixes:
-  -- `{M1,P1,SOUTH} Architect: ...`, `(M1,P2,WEST) ...`, `[M1,P1,NORTH] ...`, truncated `(M1,P1,FAR`,
+  -- `{M1,P1,SOUTH} Architect: ...`, `(M1,P2,WEST) ...`, `[M1,P0-AMMO] ...`, `[P0] ...`, truncated `(M1,P1,FAR`,
   -- `P0 (audit 09:13): ...`, `P0 USER URGENT (09:5x): ...`, `USER instruction (relayed...`, `RP cell: ...`
   s = s:gsub("^%{[^%}]+%}%s*", "")
   s = s:gsub("^%([A-Za-z]%d+[^%)]*%)%s*", "")
   s = s:gsub("^%([A-Za-z]%d+,[^%)]*$", "")
   s = s:gsub("^%([%-]?%d+%s*,%s*[%-]?%d+%)%s*", "")
-  s = s:gsub("^[A-Za-z]%d+,[A-Za-z0-9_,]+%s+", "")
+  s = s:gsub("^[A-Za-z]%d+,[A-Za-z0-9_,%-]+%s+", "")
   if s == "" then return "执行工厂自动规划" end
   s = s:gsub("^[Pp]%d+%s*%([Aa]udit[^%)]*%)%s*:?%s*", "巡检修复：")
   s = s:gsub("^[Aa]udit[or]*%s*[^:]*:%s*", "巡检修复：")
   s = s:gsub("^[Pp]%d+%s+[Uu][Ss][Ee][Rr]%s+[^:]+:%s*", "优先任务：")
   s = s:gsub("^[Pp]%d+%s+[Uu][Ss][Ee][Rr]%s+.*$", "执行工厂自动规划")
+  s = s:gsub("^[Pp]%d+%s+", "")
   s = s:gsub("^[Uu][Ss][Ee][Rr]%s+[Tt][Oo][Pp]%s+[Pp][Rr][Ii][Oo][Rr][Ii][Tt][Yy]%s*:%s*", "优先任务：")
   s = s:gsub("^[Uu][Ss][Ee][Rr]%s+[^:]+:%s*", "规则执行：")
   s = s:gsub("^[Uu][Ss][Ee][Rr]%s+.*$", "执行工厂自动规划")
@@ -359,7 +363,15 @@ local function sanitize_hud_text(raw)
   s = s:gsub("[%w_%-]+%.json", function(fn) return humanize_snake_words(fn) or "蓝图方案" end)
   -- Humanize leaked daemon stage IDs such as `I6e_turrets`, `P30f_chain_feed`, `MIL2C5_inserters`, `PUO_18.5_-134.5`, `ABn1_poles`
   s = s:gsub("%f[%w][A-Z][A-Za-z0-9]*_[%w_%-%.]+%f[%W]", humanize_stage_id)
-  if s:find("单元测试") or s:find("单测") or s:find("守护进程") or s:find("修复解构") or s:find("热重启") or s:find("写进代码") then
+  if s:find("单元测试") or s:find("单测") or s:find("守护进程") or s:find("架构师")
+      or s:find("新版工具") or s:find("新版模块") or s:find("拆除红叉闸门")
+      or s:find("回复评审") or s:find("跑测试确认") or s:find("正在读取消息")
+      or s:find("代码里的") or s:find("v0%.10%.") or s:find("修复解构")
+      or s:find("热重启") or s:find("写进代码")
+      or s:find("运行器") or s:find("走位代码") or s:find("守卫逻辑")
+      or s:find("规划方") or s:find("规划员") or s:find("交给规划")
+      or s:find("盯消息") or s:find("刚读完消息") or s:find("家用矿区")
+      or s:find("找守卫") or s:find("敌情守卫") then
     return "工厂自动化巡检"
   end
   local ls = string.lower(s)
@@ -367,6 +379,10 @@ local function sanitize_hud_text(raw)
     return "阶段施工任务"
   end
   s = MCP.localize_cn(s)
+  -- Block raw ASCII-only internal debug notes (e.g. "P73 mined the 3 AMF surface belts...", "death")
+  if not s:find("[\128-\255]") and s:match("[A-Za-z]") then
+    return "执行工厂自动规划"
+  end
   return utf8_truncate(s, 28)
 end
 
@@ -1428,7 +1444,39 @@ __factorio_mcp_tick_fn = function(ev)
         pcall(function() cur_hp = c.health end)
         if job.abort_on_damage ~= false and cur_hp and job.start_hp and cur_hp < (job.start_hp - 0.5) then
           job.damage_taken = MCP.round(job.start_hp - cur_hp, 1)
+          local en = find_nearby_charted_enemy(c.surface, c.force, c.position.x, c.position.y, 32)
+          if en then job.nearest_enemy = en end
+          rec.under_attack_tick = ev.tick
+          rec.last_damage_taken = job.damage_taken
+          rec.last_attacker = en
+          rec.last_hp = cur_hp
           abort_walk("took_damage")
+          -- Fair-play immediate footstep evasion away from visible attacker instead of freezing in spitter acid
+          if rec.auto_evade ~= false and en and en.position then
+            local p = c.position
+            local sp = c.force.get_spawn_position(c.surface)
+            local rdx, rdy = p.x - en.position.x, p.y - en.position.y
+            local rlen = math.sqrt(rdx * rdx + rdy * rdy)
+            if rlen > 0.1 then
+              rdx, rdy = rdx / rlen, rdy / rlen
+              local sdx, sdy = sp.x - p.x, sp.y - p.y
+              local slen = math.sqrt(sdx * sdx + sdy * sdy)
+              if slen > 1.0 then
+                rdx = rdx * 0.72 + (sdx / slen) * 0.28
+                rdy = rdy * 0.72 + (sdy / slen) * 0.28
+                local nlen = math.sqrt(rdx * rdx + rdy * rdy)
+                if nlen > 0.05 then rdx, rdy = rdx / nlen, rdy / nlen end
+              end
+              rec.combat_evade = {
+                tx = p.x + rdx * 26.0,
+                ty = p.y + rdy * 26.0,
+                ex = en.position.x,
+                ey = en.position.y,
+                start_tick = ev.tick,
+                expire_tick = ev.tick + 150,
+              }
+            end
+          end
         elseif ev.tick >= (job.expire_tick or (ev.tick + 1)) then
           job.timed_out = true
           abort_walk("timed_out")
@@ -1593,12 +1641,88 @@ __factorio_mcp_tick_fn = function(ev)
     end
   end
 
+  -- Fair-play combat self-preservation evasion reflex (10 Hz damage watch, 60 Hz footstep retreat):
+  -- prevents the AI Engineer from standing still in spitter acid for 25s while read-only tools run.
+  -- 100% fair play: uses only visible enemies (MCP.can_see) and real c.walking_state footsteps.
+  if agents and next(agents) then
+    for aid, rec in pairs(agents) do
+      local c = rec and rec.entity
+      if c and c.valid then
+        local wj = walks and walks[aid]
+        local busy_walk = (wj ~= nil and wj.active == true)
+        if ev.tick % 10 == 0 then
+          local cur_hp = nil
+          pcall(function() cur_hp = c.health end)
+          if cur_hp then
+            if rec.last_hp and cur_hp < (rec.last_hp - 0.5) then
+              local dmg = MCP.round(rec.last_hp - cur_hp, 1)
+              rec.under_attack_tick = ev.tick
+              rec.last_damage_taken = dmg
+              local p = c.position
+              local en = find_nearby_charted_enemy(c.surface, c.force, p.x, p.y, 32)
+              if en then rec.last_attacker = en end
+              if not busy_walk and rec.auto_evade ~= false and en and en.position then
+                local mj = mines and mines[aid]
+                if mj and mj.active then
+                  pcall(function() c.mining_state = { mining = false } end)
+                  mj.active = false
+                end
+                local sp = c.force.get_spawn_position(c.surface)
+                local edx, edy = p.x - en.position.x, p.y - en.position.y
+                local elen = math.sqrt(edx * edx + edy * edy)
+                if elen > 0.1 then
+                  local rdx, rdy = edx / elen, edy / elen
+                  local sdx, sdy = sp.x - p.x, sp.y - p.y
+                  local slen = math.sqrt(sdx * sdx + sdy * sdy)
+                  if slen > 1.0 then
+                    rdx = rdx * 0.72 + (sdx / slen) * 0.28
+                    rdy = rdy * 0.72 + (sdy / slen) * 0.28
+                  end
+                  local rlen = math.sqrt(rdx * rdx + rdy * rdy)
+                  if rlen > 0.05 then
+                    rdx, rdy = rdx / rlen, rdy / rlen
+                    rec.combat_evade = {
+                      tx = p.x + rdx * 26.0,
+                      ty = p.y + rdy * 26.0,
+                      ex = en.position.x,
+                      ey = en.position.y,
+                      start_tick = ev.tick,
+                      expire_tick = ev.tick + 150,
+                    }
+                  end
+                end
+              end
+            end
+            rec.last_hp = cur_hp
+          end
+        end
+        if rec.combat_evade then
+          if busy_walk then
+            rec.combat_evade = nil
+          else
+            local evd = rec.combat_evade
+            local p = c.position
+            local rem = math.sqrt((evd.tx - p.x)^2 + (evd.ty - p.y)^2)
+            local far_from_en = evd.ex and evd.ey and (math.sqrt((p.x - evd.ex)^2 + (p.y - evd.ey)^2) >= 28.0)
+            if rem <= 1.5 or far_from_en or ev.tick >= (evd.expire_tick or 0) then
+              c.walking_state = { walking = false }
+              rec.combat_evade = nil
+            else
+              local edir = dir_8way_belt_comp(c, evd.tx - p.x, evd.ty - p.y, 0)
+              c.walking_state = { walking = true, direction = edir }
+            end
+          end
+        end
+      end
+    end
+  end
+
   -- Fair-play idle anti-belt-sweep reflex (60 Hz while stepping off, 10 Hz belt check while standing still):
   -- prevents belts under the AI Engineer's feet from carrying it away while thinking, crafting, or after placing belts.
   if agents and next(agents) then
     for aid, rec in pairs(agents) do
       local c = rec and rec.entity
-      if c and c.valid and rec.step_off_belt ~= false then
+      if c and c.valid and rec.step_off_belt ~= false and rec.combat_evade == nil then
         local wj = walks and walks[aid]
         local mj = mines and mines[aid]
         local busy_walk = (wj ~= nil and wj.active == true)
@@ -2624,7 +2748,7 @@ if action == "walk_poll" then
       if #bl > 0 then blockers = MCP.arr(bl) end
     end
     local retreat_pos = nil
-    if ab_reason == "enemy_proximity_brake" and near_en and near_en.position then
+    if (ab_reason == "enemy_proximity_brake" or ab_reason == "took_damage") and near_en and near_en.position then
       local rdx, rdy = p.x - near_en.position.x, p.y - near_en.position.y
       local rlen = math.sqrt(rdx * rdx + rdy * rdy)
       if rlen > 0.1 then
@@ -3112,6 +3236,104 @@ if action == "mine_bg" then
 end
 
 -- ==================== MINE ====================
+if action == "mine_batch_plan" then
+  local rec, c = require_agent()
+  local s = c.surface
+  local f = c.force
+  local max_t = math.max(1, math.min(40, math.floor(tonumber(args.max_targets) or 40)))
+  local found = {}
+  local seen = {}
+  local function add_ent(e)
+    if not e or not e.valid or e == c then return end
+    if e.type == "resource" or e.type == "character" then return end
+    local is_own = (e.force == f)
+    local is_obs = (e.type == "tree" or e.type == "simple-entity")
+    if not is_own and not is_obs then return end
+    if not MCP.can_see(s, f, e) then return end
+    local k = e.unit_number and ("u:" .. tostring(e.unit_number))
+      or string.format("p:%.2f,%.2f:%s", e.position.x, e.position.y, e.name)
+    if seen[k] then return end
+    seen[k] = true
+    found[#found + 1] = {
+      unit_number = e.unit_number,
+      name = e.name,
+      x = MCP.round(e.position.x, 2),
+      y = MCP.round(e.position.y, 2),
+    }
+  end
+
+  if type(args.targets) == "table" and #args.targets > 0 then
+    for i = 1, math.min(#args.targets, max_t) do
+      local t = args.targets[i]
+      if type(t) == "table" then
+        local e = nil
+        if t.unit_number then
+          e = find_entity_by_unit_number(s, c, tonumber(t.unit_number))
+        end
+        if not e and t.x ~= nil and t.y ~= nil then
+          e = find_mine_target(s, c, tonumber(t.x), tonumber(t.y), t.name, 0.9)
+        end
+        add_ent(e)
+      end
+    end
+  elseif args.area ~= nil then
+    local has_names = (type(args.names) == "table" and #args.names > 0)
+    local has_types = (type(args.types) == "table" and #args.types > 0)
+    if not has_names and not has_types then
+      return {
+        ok = false,
+        reason = "area_requires_filter",
+        hint = "Batch ai_mine(area=...) requires non-empty `names` (e.g. ['transport-belt', 'inserter']) or `types` to prevent accidental mass demolition.",
+      }
+    end
+    local area = MCP.area(args, nil)
+    if not area then
+      return { ok = false, reason = "invalid_area" }
+    end
+    local flt = { area = area, force = f }
+    if has_names then flt.name = args.names end
+    if has_types then flt.type = args.types end
+    local ents = s.find_entities_filtered(flt)
+    for i = 1, #ents do
+      add_ent(ents[i])
+    end
+  else
+    return { ok = false, reason = "missing_targets_or_area" }
+  end
+
+  local total_found = #found
+  -- Nearest-neighbor TSP starting from agent's current position
+  local ordered = {}
+  local used = {}
+  local cx, cy = c.position.x, c.position.y
+  local take = math.min(#found, max_t)
+  for _ = 1, take do
+    local best_i, best_d2 = nil, 1e18
+    for i = 1, #found do
+      if not used[i] then
+        local dx, dy = found[i].x - cx, found[i].y - cy
+        local d2 = dx * dx + dy * dy
+        if d2 < best_d2 then
+          best_d2 = d2
+          best_i = i
+        end
+      end
+    end
+    if not best_i then break end
+    used[best_i] = true
+    local pick = found[best_i]
+    ordered[#ordered + 1] = pick
+    cx, cy = pick.x, pick.y
+  end
+  return {
+    ok = true,
+    total_found = total_found,
+    truncated = (total_found > #ordered) or nil,
+    targets = MCP.arr(ordered),
+    agent_position = MCP.P(c.position),
+  }
+end
+
 if action == "mine_start" then
   local rec, c = require_agent()
   rec.belt_escape = nil

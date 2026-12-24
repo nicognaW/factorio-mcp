@@ -44,6 +44,7 @@ pub struct ProgressWatchdog {
     current_research: Option<String>,
     research_progress: f64,
     research_progress_last_moved_at: Option<Instant>,
+    research_observed_stalled_secs: u64,
     stalled_research_packs: Vec<String>,
     active_labs: Option<i64>,
     total_labs: Option<i64>,
@@ -85,6 +86,11 @@ pub struct ProgressWatchdog {
     empty_roboport_ghosts: i64,
     empty_roboport_unit: Option<i64>,
     empty_roboport_since: Option<Instant>,
+
+    // Channel H: Immediate combat survival alert (AI Engineer actively taking damage / ambushed)
+    under_attack_until: Option<Instant>,
+    under_attack_detail: Option<String>,
+    under_attack_retreat: Option<(f64, f64)>,
 }
 
 impl Default for ProgressWatchdog {
@@ -106,6 +112,7 @@ impl ProgressWatchdog {
             current_research: None,
             research_progress: 0.0,
             research_progress_last_moved_at: None,
+            research_observed_stalled_secs: 0,
             stalled_research_packs: Vec::new(),
             active_labs: None,
             total_labs: None,
@@ -137,6 +144,9 @@ impl ProgressWatchdog {
             empty_roboport_ghosts: 0,
             empty_roboport_unit: None,
             empty_roboport_since: None,
+            under_attack_until: None,
+            under_attack_detail: None,
+            under_attack_retreat: None,
         }
     }
 
@@ -212,6 +222,15 @@ impl ProgressWatchdog {
                         }
                         if !same_tech || prog >= self.research_progress + 0.005 || self.research_progress_last_moved_at.is_none() {
                             self.research_progress_last_moved_at = Some(now);
+                            self.research_observed_stalled_secs = 0;
+                        }
+                        if let Some(st_s) = ro.get("stalled_seconds").and_then(Value::as_f64) {
+                            let s_u64 = st_s.max(0.0) as u64;
+                            if same_tech && prog < self.research_progress + 0.005 {
+                                self.research_observed_stalled_secs = self.research_observed_stalled_secs.max(s_u64);
+                            } else {
+                                self.research_observed_stalled_secs = s_u64;
+                            }
                         }
                         self.current_research = cur;
                         self.research_progress = prog;
@@ -221,7 +240,8 @@ impl ProgressWatchdog {
                         if let Some(pd) = ro.get("pack_diagnosis").filter(|v| v.is_object()) {
                             self.active_labs = pd.get("active_labs").and_then(Value::as_i64);
                             self.total_labs = pd
-                                .get("labs_total")
+                                .get("lab_count")
+                                .or_else(|| pd.get("labs_total"))
                                 .or_else(|| pd.get("total_labs"))
                                 .and_then(Value::as_i64);
                             self.missing_science_labs = pd
@@ -240,7 +260,9 @@ impl ProgressWatchdog {
                                 .map(|arr| {
                                     arr.iter()
                                         .filter_map(|it| {
-                                            it.as_str().or_else(|| it.get("pack").and_then(Value::as_str))
+                                            it.as_str()
+                                                .or_else(|| it.get("name").and_then(Value::as_str))
+                                                .or_else(|| it.get("pack").and_then(Value::as_str))
                                         })
                                         .take(3)
                                         .map(ToOwned::to_owned)
@@ -273,6 +295,7 @@ impl ProgressWatchdog {
                         self.current_research = None;
                         self.research_progress = 0.0;
                         self.research_progress_last_moved_at = None;
+                        self.research_observed_stalled_secs = 0;
                         self.stalled_research_packs.clear();
                         self.lab_utilization_degraded = false;
                         self.missing_science_labs = 0;
@@ -419,7 +442,8 @@ impl ProgressWatchdog {
                 if let Some(rd) = val.get("research_diagnosis").filter(|v| v.is_object()) {
                     self.active_labs = rd.get("active_labs").and_then(Value::as_i64);
                     self.total_labs = rd
-                        .get("labs_total")
+                        .get("lab_count")
+                        .or_else(|| rd.get("labs_total"))
                         .or_else(|| rd.get("total_labs"))
                         .and_then(Value::as_i64);
                     self.missing_science_labs = rd
@@ -437,7 +461,11 @@ impl ProgressWatchdog {
                         .and_then(Value::as_array)
                         .map(|arr| {
                             arr.iter()
-                                .filter_map(|it| it.as_str().or_else(|| it.get("pack").and_then(Value::as_str)))
+                                .filter_map(|it| {
+                                    it.as_str()
+                                        .or_else(|| it.get("name").and_then(Value::as_str))
+                                        .or_else(|| it.get("pack").and_then(Value::as_str))
+                                })
                                 .take(3)
                                 .map(ToOwned::to_owned)
                                 .collect()
@@ -608,8 +636,19 @@ impl ProgressWatchdog {
             let mut cb = 0i64;
             if let Some(nets) = val.get("networks").and_then(Value::as_array) {
                 for n in nets {
-                    rp += n.get("cells_count").or_else(|| n.get("roboports")).and_then(Value::as_i64).unwrap_or(0);
-                    cb += n.get("all_construction_robots").or_else(|| n.get("construction_robots")).and_then(Value::as_i64).unwrap_or(0);
+                    rp += n
+                        .get("cells_count")
+                        .or_else(|| n.get("roboports"))
+                        .or_else(|| n.get("cells").and_then(Value::as_array).map(|a| a.len() as i64).as_ref().map(|_| &Value::Null).and_then(|_| None))
+                        .and_then(Value::as_i64)
+                        .or_else(|| n.get("cells").and_then(Value::as_array).map(|a| a.len() as i64))
+                        .unwrap_or(0);
+                    cb += n
+                        .get("all_construction_robots")
+                        .or_else(|| n.get("construction_robots"))
+                        .or_else(|| n.pointer("/robots/construction_total"))
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0);
                 }
             }
             if cb > 0 || rp == 0 {
@@ -617,12 +656,22 @@ impl ProgressWatchdog {
                 self.empty_roboport_ghosts = 0;
                 self.empty_roboport_unit = None;
                 self.empty_roboport_since = None;
+            } else {
+                self.empty_roboport_count = rp;
+                if self.empty_roboport_since.is_none() {
+                    self.empty_roboport_since = Some(now);
+                }
             }
         } else if tool == "factory_snapshot" {
             self.depleted_drills = val
                 .pointer("/factory/issues_by_status/no_minable_resources")
                 .and_then(Value::as_i64)
                 .unwrap_or(0);
+            if self.empty_roboport_count > 0
+                && let Some(g) = val.pointer("/factory/ghosts").and_then(Value::as_i64)
+            {
+                self.empty_roboport_ghosts = g;
+            }
             saw_foundation = true;
         }
         if saw_foundation {
@@ -632,6 +681,43 @@ impl ProgressWatchdog {
                 }
             } else {
                 self.foundation_deficit_since = None;
+            }
+        }
+
+        // 6. Channel H: Immediate combat survival alert (AI Engineer under attack / taking damage)
+        if tool == "ai_status" {
+            if val.get("under_attack").and_then(Value::as_bool) == Some(true) {
+                let hp = val.get("health").and_then(Value::as_f64).unwrap_or(0.0);
+                let max_hp = val.get("max_health").and_then(Value::as_f64).unwrap_or(250.0);
+                self.under_attack_until = Some(now + Duration::from_secs(25));
+                self.under_attack_detail = Some(format!("AI Engineer taking enemy damage (hp {hp:.0}/{max_hp:.0})"));
+                self.under_attack_retreat = val
+                    .pointer("/combat_alert/retreat_position")
+                    .and_then(|rp| Some((rp.get("x")?.as_f64()?, rp.get("y")?.as_f64()?)));
+            } else if let (Some(hp), Some(max_hp)) = (
+                val.get("health").and_then(Value::as_f64),
+                val.get("max_health").and_then(Value::as_f64),
+            ) && hp >= max_hp - 0.5
+            {
+                self.under_attack_until = None;
+                self.under_attack_detail = None;
+                self.under_attack_retreat = None;
+            }
+        } else if tool == "ai_walk_to" {
+            let ab = val
+                .get("aborted_reason")
+                .or_else(|| val.get("reason"))
+                .and_then(Value::as_str);
+            if matches!(ab, Some("took_damage" | "enemy_proximity_brake")) {
+                let hp = val.get("health").and_then(Value::as_f64).unwrap_or(200.0);
+                self.under_attack_until = Some(now + Duration::from_secs(20));
+                self.under_attack_detail = Some(format!(
+                    "ai_walk_to aborted by {} (hp {hp:.0})",
+                    ab.unwrap_or("combat")
+                ));
+                self.under_attack_retreat = val
+                    .get("retreat_position")
+                    .and_then(|rp| Some((rp.get("x")?.as_f64()?, rp.get("y")?.as_f64()?)));
             }
         }
     }
@@ -646,6 +732,29 @@ impl ProgressWatchdog {
         let mut level = PressureLevel::None;
         let mut blockers: Vec<String> = Vec::new();
         let mut required_action: Option<String> = None;
+
+        // Channel H (highest urgency): AI Engineer actively taking damage / ambushed!
+        if let Some(until) = self.under_attack_until {
+            if now < until {
+                level = PressureLevel::Critical;
+                let detail = self
+                    .under_attack_detail
+                    .as_deref()
+                    .unwrap_or("AI Engineer under attack");
+                blockers.push(format!(
+                    "AI_ENGINEER_UNDER_ATTACK: {detail} — STOP read-only scanning and retreat to safety NOW!"
+                ));
+                required_action = Some(if let Some((rx, ry)) = self.under_attack_retreat {
+                    format!("Retreat immediately via ai_walk_to(x={rx:.1}, y={ry:.1}, avoid_enemy_detour=false) or back to turret cover before resuming work!")
+                } else {
+                    "Retreat immediately toward base turret cover via ai_walk_to(...) and do NOT stand idle in spitter range!".into()
+                });
+            } else {
+                self.under_attack_until = None;
+                self.under_attack_detail = None;
+                self.under_attack_retreat = None;
+            }
+        }
 
         // Channel A: Persistent P0 survival crisis (boilers out of fuel / brownout / empty turrets)
         if let Some(since) = self.p0_crisis_since {
@@ -761,7 +870,11 @@ impl ProgressWatchdog {
             && let Some(since) = self.research_progress_last_moved_at
         {
             // Channel B2: Active research frozen (e.g. stuck at 98% because labs are starved of blue/purple science!)
-            let secs = now.saturating_duration_since(since).as_secs();
+            // Combine local elapsed timer with Factorio-persisted `stalled_seconds` so MCP restarts don't erase a 40m freeze!
+            let secs = now
+                .saturating_duration_since(since)
+                .as_secs()
+                .max(self.research_observed_stalled_secs);
             let all_labs_dark = self.active_labs == Some(0) && self.total_labs.unwrap_or(0) > 0;
             let starved_labs = self.lab_utilization_degraded || self.missing_science_labs >= 4 || !self.stalled_research_packs.is_empty();
             let lv = if all_labs_dark {
@@ -924,7 +1037,9 @@ impl ProgressWatchdog {
             && self.empty_roboport_ghosts >= 10
         {
             let secs = now.saturating_duration_since(since).as_secs();
-            let lv = if secs >= 300 && self.empty_roboport_ghosts >= 30 {
+            let lv = if secs >= 300 && self.empty_roboport_ghosts >= 60 {
+                PressureLevel::Critical
+            } else if secs >= 240 && self.empty_roboport_ghosts >= 30 {
                 PressureLevel::Escalated
             } else if secs >= 90 {
                 PressureLevel::Warning
@@ -1187,51 +1302,47 @@ mod tests {
             "researched_count": 96,
             "current_research": "worker-robots-speed-3",
             "research_progress": 0.98,
+            "stalled_seconds": 2580.0,
             "pack_diagnosis": {
-                "labs_total": 14,
+                "lab_count": 14,
                 "active_labs": 0,
                 "missing_pack_labs": 14,
                 "lab_utilization_degraded": true,
-                "bottleneck_packs": ["chemical-science-pack"]
+                "bottleneck_packs": [{"name": "chemical-science-pack", "labs_missing": 14, "total_labs": 14, "in_labs": 0, "prod_1m": 0.0}]
             }
         });
         wd.observe("research_status", &rs, t0);
-        // 75s frozen with 0/14 active labs -> WARNING naming chemical-science-pack
-        let p1 = wd
-            .maybe_pressure("ai_status", t0 + Duration::from_secs(75))
-            .expect("expected active-research stall WARNING");
-        assert_eq!(p1["level"], "WARNING");
-        assert!(p1["blockers"][0]
+        // Even 1s after MCP restart, Factorio-persisted stalled_seconds=2580s triggers IMMEDIATE CRITICAL naming chemical-science-pack!
+        let p_imm = wd
+            .maybe_pressure("ai_status", t0 + Duration::from_secs(1))
+            .expect("expected immediate CRITICAL from persisted stalled_seconds");
+        assert_eq!(p_imm["level"], "CRITICAL");
+        assert!(p_imm["blockers"][0]
             .as_str()
             .unwrap()
             .contains("RESEARCH_PROGRESS_STALLED"));
-        assert!(p1["required_action"]
+        assert!(p_imm["required_action"]
             .as_str()
             .unwrap()
             .contains("chemical-science-pack"));
-
-        // 320s frozen with 0/14 active labs -> CRITICAL
-        let p3 = wd
-            .maybe_pressure("ai_place", t0 + Duration::from_secs(320))
-            .expect("expected active-research stall CRITICAL");
-        assert_eq!(p3["level"], "CRITICAL");
 
         // Progress advances + labs recover -> clears pressure
         let rs_ok = json!({
             "researched_count": 96,
             "current_research": "worker-robots-speed-3",
             "research_progress": 0.995,
+            "stalled_seconds": 0.0,
             "pack_diagnosis": {
-                "labs_total": 14,
+                "lab_count": 14,
                 "active_labs": 12,
                 "missing_pack_labs": 0,
                 "lab_utilization_degraded": false,
                 "bottleneck_packs": []
             }
         });
-        wd.observe("research_status", &rs_ok, t0 + Duration::from_secs(325));
+        wd.observe("research_status", &rs_ok, t0 + Duration::from_secs(5));
         assert!(wd
-            .maybe_pressure("ai_place", t0 + Duration::from_secs(330))
+            .maybe_pressure("ai_place", t0 + Duration::from_secs(10))
             .is_none());
     }
 
@@ -1273,6 +1384,51 @@ mod tests {
         );
         assert!(wd
             .maybe_pressure("ai_place", t0 + Duration::from_secs(135))
+            .is_none());
+    }
+
+    #[test]
+    fn immediate_critical_pressure_when_engineer_under_attack() {
+        let t0 = Instant::now();
+        let mut wd = ProgressWatchdog::new_at(t0);
+        wd.observe(
+            "ai_status",
+            &json!({
+                "active": true,
+                "health": 180.0,
+                "max_health": 250.0,
+                "under_attack": true,
+                "combat_alert": {
+                    "seconds_ago": 0.5,
+                    "last_damage": 24.0,
+                    "evading": true,
+                    "retreat_position": {"x": -160.0, "y": -140.0}
+                }
+            }),
+            t0,
+        );
+        // Must fire CRITICAL immediately on the very next read-only call (e.g. audit_belt_network)!
+        let p = wd
+            .maybe_pressure("audit_belt_network", t0 + Duration::from_secs(1))
+            .expect("expected immediate combat survival pressure");
+        assert_eq!(p["level"], "CRITICAL");
+        assert!(p["blockers"][0]
+            .as_str()
+            .unwrap()
+            .contains("AI_ENGINEER_UNDER_ATTACK"));
+        assert!(p["required_action"]
+            .as_str()
+            .unwrap()
+            .contains("-160.0"));
+
+        // Full health clears alert
+        wd.observe(
+            "ai_status",
+            &json!({"active": true, "health": 250.0, "max_health": 250.0, "under_attack": false}),
+            t0 + Duration::from_secs(10),
+        );
+        assert!(wd
+            .maybe_pressure("ai_place", t0 + Duration::from_secs(11))
             .is_none());
     }
 }

@@ -340,11 +340,19 @@ if action == "clear_plan" then
   end
 
   if args._stream_fx and (robot_marked > 0 or #manual_targets > 0) then
+    local fx_label
+    if robot_marked > 0 and #manual_targets > 0 then
+      fx_label = string.format("[AI] 批量清障: 机拆%d 手砍%d", robot_marked, #manual_targets)
+    elseif robot_marked > 0 then
+      fx_label = string.format("[AI] 批量清障: 机拆%d", robot_marked)
+    else
+      fx_label = string.format("[AI] 批量清障: 手砍%d", #manual_targets)
+    end
     MCP.fx_area(
       surface,
       force,
       padded_area,
-      string.format("[AI] 批量清障: 机拆%d 手砍%d", robot_marked, #manual_targets),
+      fx_label,
       { r = 1.0, g = 0.58, b = 0.22, a = 0.90 },
       260
     )

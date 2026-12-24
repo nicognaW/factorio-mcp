@@ -230,6 +230,41 @@ pcall(function()
   end
 end)
 
+local under_attack = false
+local under_attack_info = nil
+pcall(function()
+  local ua_tick = rec.under_attack_tick
+  if ua_tick and (game.tick - ua_tick) <= 600 and hp < max_hp then
+    under_attack = true
+    local att = rec.last_attacker
+    local rpos = nil
+    if att and att.position then
+      local p = c.position
+      local rdx, rdy = p.x - att.position.x, p.y - att.position.y
+      local rlen = math.sqrt(rdx * rdx + rdy * rdy)
+      if rlen > 0.1 then
+        rpos = {
+          x = MCP.round(p.x + (rdx / rlen) * 24.0, 1),
+          y = MCP.round(p.y + (rdy / rlen) * 24.0, 1),
+        }
+      end
+    end
+    under_attack_info = {
+      seconds_ago = MCP.round((game.tick - ua_tick) / 60, 1),
+      last_damage = rec.last_damage_taken,
+      evading = rec.combat_evade ~= nil,
+      attacker = att,
+      retreat_position = rpos,
+    }
+    local retreat_hint = rpos and string.format("Walk to safe retreat_position (%.1f, %.1f) immediately!", rpos.x, rpos.y)
+      or "Retreat toward turret cover / base spawn immediately!"
+    action_nudge = string.format(
+      "CRITICAL [P0] AI ENGINEER UNDER ATTACK (hp %.0f/%.0f)! %s",
+      hp, max_hp, retreat_hint
+    )
+  end
+end)
+
 return {
   active = true,
   agent_id = agent_id,
@@ -240,6 +275,8 @@ return {
   position = MCP.P(c.position),
   health = hp,
   max_health = max_hp,
+  under_attack = under_attack,
+  combat_alert = under_attack_info,
   build_distance = MCP.round(bd, 2),
   reach_distance = MCP.round(rd, 2),
   run_speed_tiles_per_sec = run_tps,

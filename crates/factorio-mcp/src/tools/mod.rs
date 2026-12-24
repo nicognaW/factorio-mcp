@@ -875,6 +875,7 @@ impl FactorioService {
                     let belts_total = val
                         .get("belts_total")
                         .or_else(|| val.get("belts_scanned"))
+                        .or_else(|| val.get("belts_checked"))
                         .and_then(Value::as_u64)
                         .unwrap_or(0);
                     let entity_sum: u64 = val
@@ -889,10 +890,14 @@ impl FactorioService {
                 if explicit_max_age_secs.is_some() {
                     explicit_max_age_secs.unwrap_or(0) > 0
                 } else {
-                    // Populate the 5s summary cache on real factories where scans cost >= 55ms
-                    // (e.g. 8k+ entity saves where research_status ~165ms, production_stats ~100ms,
-                    // power_networks ~85ms) while keeping tiny test maps 100% real-time.
-                    ms >= 55
+                    // Populate the 5s summary cache on real factories (either scan cost >= 55ms
+                    // OR a mature save with >= 15 researched techs) so high-frequency `research_status`
+                    // polling (15-31x/4m at ~48ms) coalesces cleanly while fresh test maps stay real-time.
+                    let researched_cnt = val
+                        .get("researched_count")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    ms >= 55 || researched_cnt >= 15
                 }
             } else {
                 true

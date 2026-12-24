@@ -189,7 +189,10 @@ pub fn specs() -> Vec<ToolSpec> {
             category: ToolCategory::Agent,
             description: "[Prefer `code_mode` when chaining mine->craft->place!] Have the AI Engineer physically mine an ore tile, tree, rock, or own building into its backpack \
                           using real `mining_state` (real pickaxe animation & harvest time). Selects the exact/closest target at (x, y) and automatically stops after mining a single own-force building \
-                          (or any `unit_number` / `exact=true` call) so neighboring belts or machines are NEVER accidentally mined! If `auto_walk=true` (default), automatically walks into reach first.",
+                          (or any `unit_number` / `exact=true` call) so neighboring belts or machines are NEVER accidentally mined! \
+                          For tearing down a belt/inserter column or multiple own buildings in ONE call (instead of 50+ sequential single-tile calls), pass `targets: [{x, y, name?, unit_number?}, ...]` \
+                          or `area` + `names`/`types` (up to 40 own-force entities; orders by nearest-neighbor TSP, walks into reach, and mines each physically into backpack, stopping cleanly if backpack fills). \
+                          If `auto_walk=true` (default), automatically walks into reach first.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -197,6 +200,38 @@ pub fn specs() -> Vec<ToolSpec> {
                     "y": { "type": "number" },
                     "unit_number": { "type": "integer", "description": "Optional specific entity unit_number to mine/pick up (strict single-entity mode, full-surface lookup)." },
                     "name": { "type": "string", "description": "Optional prototype name filter at (x, y)." },
+                    "targets": {
+                        "type": "array",
+                        "description": "Optional batch list of up to 40 own-force entities/obstacles `{x, y, name?, unit_number?}` to walk to and mine in nearest-neighbor TSP order in ONE call.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "x": { "type": "number" },
+                                "y": { "type": "number" },
+                                "name": { "type": "string" },
+                                "unit_number": { "type": "integer" }
+                            }
+                        }
+                    },
+                    "area": {
+                        "type": "object",
+                        "description": "Optional bounding box `{left_top: {x, y}, right_bottom: {x, y}}` for fair-play batch dismantling of own-force entities (requires `names` or `types` filter to prevent accidental mass demolition).",
+                        "properties": {
+                            "left_top": { "type": "object" },
+                            "right_bottom": { "type": "object" }
+                        }
+                    },
+                    "names": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Prototype names to match in batch `area` mode (e.g. `['transport-belt', 'inserter']`)."
+                    },
+                    "types": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Entity types to match in batch `area` mode (e.g. `['transport-belt', 'underground-belt', 'inserter']`)."
+                    },
+                    "max_targets": { "type": "integer", "default": 40, "description": "Max entities to mine in one batch call (1..40)." },
                     "exact": { "type": "boolean", "default": false, "description": "Strict single-tile/single-entity mode (tight 0.65-tile radius, never mines neighboring entities)." },
                     "radius": { "type": "number", "description": "Optional target search radius in tiles (0.1..4.0; default 1.5, or 0.65 when exact=true)." },
                     "count": { "type": "integer", "default": 5, "description": "Target number of harvested items to collect (1..50; ignored for single own-force building unless explicitly set)." },
@@ -1176,6 +1211,7 @@ pub fn specs() -> Vec<ToolSpec> {
 }
 
 struct NativePath {
+    start: Option<(f64, f64)>,
     waypoints: Vec<(f64, f64)>,
     straight_distance: f64,
     path_length: f64,
@@ -1186,8 +1222,12 @@ struct NativePath {
 
 impl NativePath {
     fn safety_rejection(&self, max_detour_ratio: f64, avoid_enemy_detour: bool) -> Option<Value> {
+        let pos_val = self
+            .start
+            .map(|(sx, sy)| json!({ "x": sx, "y": sy }))
+            .unwrap_or(Value::Null);
         if avoid_enemy_detour && let Some(ref ew) = self.enemy_warning {
-            return Some(json!({
+            let mut out = json!({
                 "ok": false,
                 "arrived": false,
                 "reason": "unsafe_enemy_detour",
@@ -1196,12 +1236,16 @@ impl NativePath {
                 "enemy_warning": ew,
                 "farthest_waypoint": self.farthest_waypoint,
                 "hint": "Native pathfinder detoured near a charted enemy nest/worm; pass safe corridor `waypoints: [{x, y}, ...]` in ONE ai_walk_to call or pass avoid_enemy_detour=false to override.",
-            }));
+            });
+            if !pos_val.is_null() && let Some(obj) = out.as_object_mut() {
+                obj.insert("position".into(), pos_val);
+            }
+            return Some(out);
         }
         if max_detour_ratio > 0.0 {
             let max_allowed = (self.straight_distance * max_detour_ratio + 60.0).max(120.0);
             if self.path_length > max_allowed {
-                return Some(json!({
+                let mut out = json!({
                     "ok": false,
                     "arrived": false,
                     "reason": "detour_too_long",
@@ -1210,7 +1254,11 @@ impl NativePath {
                     "max_allowed_length": (max_allowed * 100.0).round() / 100.0,
                     "farthest_waypoint": self.farthest_waypoint,
                     "hint": "Native pathfinder planned an excessively long detour; pass corridor `waypoints: [{x, y}, ...]` in ONE ai_walk_to call or pass max_detour_ratio=0 to override.",
-                }));
+                });
+                if !pos_val.is_null() && let Some(obj) = out.as_object_mut() {
+                    obj.insert("position".into(), pos_val);
+                }
+                return Some(out);
             }
         }
         None
@@ -1262,6 +1310,11 @@ async fn request_native_path_mode(
         if req.get("immediate_unfound").and_then(Value::as_bool) == Some(true) {
             return PathProbe::NotFound;
         }
+        let req_start_pos = req
+            .pointer("/start/x")
+            .and_then(Value::as_f64)
+            .zip(req.pointer("/start/y").and_then(Value::as_f64))
+            .or(start_override);
         let Some(req_id) = req.get("request_id").and_then(Value::as_u64) else {
             return PathProbe::NotFound;
         };
@@ -1299,6 +1352,7 @@ async fn request_native_path_mode(
                         .unwrap_or_default();
                     if !pts.is_empty() {
                         return PathProbe::Found(NativePath {
+                            start: req_start_pos,
                             waypoints: pts,
                             straight_distance: poll.get("straight_distance").and_then(Value::as_f64).unwrap_or(0.0),
                             path_length: poll.get("path_length").and_then(Value::as_f64).unwrap_or(0.0),
@@ -2229,6 +2283,189 @@ pub async fn dispatch(
             }
         }
         "ai_mine" => {
+            let is_batch = args.get("targets").and_then(Value::as_array).is_some_and(|a| !a.is_empty())
+                || args.get("area").is_some();
+            if is_batch {
+                let auto_walk = bool_or(&args, "auto_walk", true);
+                let total_timeout = f64_or(&args, "timeout_secs", 45.0).clamp(5.0, 90.0);
+                let hud_note = str_opt(&args, "hud").map(ToOwned::to_owned);
+                svc.ai_agent_active.store(true, Ordering::Relaxed);
+
+                let mut plan_args = args.clone();
+                plan_args.insert("action".into(), json!("mine_batch_plan"));
+                plan_args.insert("agent_id".into(), json!(agent_id.clone()));
+                let plan = svc.snip("ai_agent", plan_args, None).await?;
+                if plan.get("ok").and_then(Value::as_bool) != Some(true) {
+                    return Ok(ToolOutput::Json(plan));
+                }
+                let planned = plan
+                    .get("targets")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let planned_count = planned.len();
+                let mut mined_count: usize = 0;
+                let mut failed: Vec<Value> = Vec::new();
+                let mut agg_gained: BTreeMap<String, i64> = BTreeMap::new();
+                let mut total_gained: i64 = 0;
+                let mut last_pos = plan.get("agent_position").cloned().unwrap_or(Value::Null);
+                let mut last_inv = Value::Null;
+                let mut stopped_reason: Option<String> = None;
+                let batch_deadline = Instant::now() + Duration::from_secs_f64(total_timeout);
+
+                for tgt in &planned {
+                    if Instant::now() >= batch_deadline {
+                        stopped_reason = Some("timeout".into());
+                        break;
+                    }
+                    let mut s_args = Map::new();
+                    s_args.insert("action".into(), json!("mine_start"));
+                    s_args.insert("agent_id".into(), json!(agent_id.clone()));
+                    s_args.insert("exact".into(), json!(true));
+                    s_args.insert("_count_explicit".into(), json!(false));
+                    if let Some(un) = tgt.get("unit_number").and_then(Value::as_u64) {
+                        s_args.insert("unit_number".into(), json!(un));
+                    }
+                    if let Some(x) = tgt.get("x").and_then(Value::as_f64) {
+                        s_args.insert("x".into(), json!(x));
+                    }
+                    if let Some(y) = tgt.get("y").and_then(Value::as_f64) {
+                        s_args.insert("y".into(), json!(y));
+                    }
+                    if let Some(nm) = tgt.get("name").and_then(Value::as_str) {
+                        s_args.insert("name".into(), json!(nm));
+                    }
+                    if let Some(ref h) = hud_note {
+                        s_args.insert("hud".into(), json!(h));
+                    }
+                    let mut start = svc.snip("ai_agent", s_args.clone(), None).await?;
+                    if start.get("reason").and_then(Value::as_str) == Some("out_of_reach") && auto_walk {
+                        if let (Some(tx), Some(ty)) = (
+                            start.pointer("/target_position/x").and_then(Value::as_f64),
+                            start.pointer("/target_position/y").and_then(Value::as_f64),
+                        ) {
+                            let rem = batch_deadline
+                                .saturating_duration_since(Instant::now())
+                                .as_secs_f64()
+                                .clamp(2.0, 25.0);
+                            let wres = walk_loop(svc, &agent_id, tx, ty, 3.0, rem, hud_note.as_deref()).await?;
+                            if let Some(pos) = wres.get("position") {
+                                last_pos = pos.clone();
+                            }
+                            if walk_safety_abort(&wres).is_some() {
+                                stopped_reason = wres.get("reason").and_then(Value::as_str).map(ToOwned::to_owned);
+                                failed.push(json!({"target": tgt, "walk_abort": wres}));
+                                break;
+                            }
+                            start = svc.snip("ai_agent", s_args, None).await?;
+                        }
+                    }
+                    if start.get("ok").and_then(Value::as_bool) != Some(true) {
+                        failed.push(json!({"target": tgt, "reason": start.get("reason")}));
+                        continue;
+                    }
+                    let t_un = start.get("target_unit_number").and_then(Value::as_u64);
+                    let t_nm = start.get("target_name").and_then(Value::as_str).map(ToOwned::to_owned);
+                    let tx = start.pointer("/target_position/x").and_then(Value::as_f64);
+                    let ty = start.pointer("/target_position/y").and_then(Value::as_f64);
+                    let before_inv = start.get("inventory").cloned().unwrap_or(json!({}));
+                    let before_total = sum_inventory_counts(&before_inv);
+                    let item_deadline = (Instant::now() + Duration::from_secs(6)).min(batch_deadline);
+                    let mut cur_inv = before_inv.clone();
+                    loop {
+                        tokio::time::sleep(Duration::from_millis(140)).await;
+                        let mut p_args = Map::new();
+                        p_args.insert("action".into(), json!("mine_poll"));
+                        p_args.insert("agent_id".into(), json!(agent_id.clone()));
+                        p_args.insert("single_entity".into(), json!(true));
+                        if let Some(un) = t_un {
+                            p_args.insert("unit_number".into(), json!(un));
+                        }
+                        if let Some(x) = tx {
+                            p_args.insert("x".into(), json!(x));
+                        }
+                        if let Some(y) = ty {
+                            p_args.insert("y".into(), json!(y));
+                        }
+                        if let Some(ref nm) = t_nm {
+                            p_args.insert("target_name".into(), json!(nm));
+                        }
+                        let poll = svc.snip("ai_agent", p_args, None).await?;
+                        cur_inv = poll.get("inventory").cloned().unwrap_or(cur_inv);
+                        let still_mining = poll.get("mining").and_then(Value::as_bool).unwrap_or(false);
+                        let single_done = poll.get("single_entity_done").and_then(Value::as_bool).unwrap_or(false);
+                        if poll.get("interrupted_reason").is_some() || single_done || !still_mining || Instant::now() >= item_deadline {
+                            break;
+                        }
+                    }
+                    let mut st_args = Map::new();
+                    st_args.insert("action".into(), json!("mine_stop"));
+                    st_args.insert("agent_id".into(), json!(agent_id.clone()));
+                    st_args.insert("single_entity".into(), json!(true));
+                    if let Some(un) = t_un {
+                        st_args.insert("unit_number".into(), json!(un));
+                    }
+                    if let Some(x) = tx {
+                        st_args.insert("x".into(), json!(x));
+                    }
+                    if let Some(y) = ty {
+                        st_args.insert("y".into(), json!(y));
+                    }
+                    if let Some(ref nm) = t_nm {
+                        st_args.insert("target_name".into(), json!(nm));
+                    }
+                    let stopped = svc.snip("ai_agent", st_args, None).await?;
+                    if let Some(pos) = stopped.get("position") {
+                        last_pos = pos.clone();
+                    }
+                    let final_inv = stopped.get("inventory").cloned().unwrap_or(cur_inv);
+                    if let Some(fm) = final_inv.as_object() {
+                        let bm = before_inv.as_object();
+                        for (k, v) in fm {
+                            let after = v.as_i64().unwrap_or(0);
+                            let before = bm.and_then(|m| m.get(k)).and_then(Value::as_i64).unwrap_or(0);
+                            if after > before {
+                                *agg_gained.entry(k.clone()).or_insert(0) += after - before;
+                            }
+                        }
+                    }
+                    total_gained += (sum_inventory_counts(&final_inv) - before_total).max(0);
+                    last_inv = final_inv;
+                    if stopped.get("target_removed").and_then(Value::as_bool) == Some(true) {
+                        mined_count += 1;
+                    } else if stopped.get("free_slots").and_then(Value::as_u64) == Some(0) {
+                        stopped_reason = Some("backpack_full".into());
+                        failed.push(json!({"target": tgt, "reason": "backpack_full"}));
+                        break;
+                    } else {
+                        failed.push(json!({"target": tgt, "reason": "not_removed"}));
+                    }
+                }
+                let mut out = json!({
+                    "ok": mined_count > 0 || planned_count == 0,
+                    "batch": true,
+                    "planned_count": planned_count,
+                    "total_found": plan.get("total_found"),
+                    "truncated": plan.get("truncated"),
+                    "mined_count": mined_count,
+                    "failed_count": failed.len(),
+                    "gained": agg_gained,
+                    "total_gained": total_gained,
+                    "position": last_pos,
+                });
+                if let Some(obj) = out.as_object_mut() {
+                    if let Some(sr) = stopped_reason {
+                        obj.insert("stopped_reason".into(), json!(sr));
+                    }
+                    if !failed.is_empty() {
+                        obj.insert("failed".into(), Value::Array(failed));
+                    }
+                    if !last_inv.is_null() {
+                        obj.insert("inventory".into(), last_inv);
+                    }
+                }
+                return Ok(ToolOutput::Json(out));
+            }
             let count_explicit = args.get("count").is_some();
             let target_count = args
                 .get("count")
@@ -4248,14 +4485,25 @@ pub async fn dispatch(
                     gh_args.insert("direction".into(), d.clone());
                 }
                 let gh = svc.snip("ai_agent", gh_args, None).await?;
-                json!({
+                let placed_gh = gh.get("ghosts_placed").and_then(Value::as_u64).unwrap_or(0);
+                let mut out = json!({
                     "ok": gh.get("ok").and_then(Value::as_bool).unwrap_or(false),
                     "mode_used": "ghosts_for_construction_robots",
                     "ghosts_placed": gh.get("ghosts_placed"),
                     "already_built": plan.get("already_built"),
                     "bom": plan.get("bom"),
                     "construction_coverage": plan.get("construction_coverage"),
-                })
+                });
+                if bots == 0 && placed_gh > 0 && let Some(obj) = out.as_object_mut() {
+                    obj.insert("empty_roboport_warning".into(), json!(true));
+                    obj.insert(
+                        "action_nudge".into(),
+                        json!(format!(
+                            "WARNING: Placed {placed_gh} ghost(s) in a roboport network with 0 construction-robots! Ghosts will sit unbuilt until you insert construction-robot(s) into a roboport via ai_transfer (or call ai_build_blueprint with mode='auto'/'hand' to build physically from backpack)."
+                        )),
+                    );
+                }
+                out
             } else {
                 svc.ai_agent_active.store(true, Ordering::Relaxed);
                 let mut cleared_obs: usize = 0;

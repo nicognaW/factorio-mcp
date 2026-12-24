@@ -1157,10 +1157,11 @@ pcall(function()
         producer_unit_number = binfo.sample.unit_number,
         output_blockage = blk,
         hint = string.format(
-          "Delivery deadlock for '%s': %d producer(s) are full_output/backed-up while %s starved -> trace output_blockage to clear belt jam, wrong items, or broken link!",
+          "Delivery deadlock for '%s': %d producer(s) are full_output/backed-up while %s starved -> call trace_item_flow(item='%s') to locate the exact logistics break/gap (note: audit_belt_network only checks belt geometry/mixed-lanes).",
           prod_item,
           binfo.count,
-          lab_missing and "labs are missing it" or (tostring(starved_n) .. " downstream machine(s) are")
+          lab_missing and "labs are missing it" or (tostring(starved_n) .. " downstream machine(s) are"),
+          prod_item
         ),
       }
       if #delivery_deadlocks >= 6 then break end
@@ -1322,7 +1323,7 @@ if args._stream_fx then
     extra_tail = extra_tail .. string.format(" / 孤立地下带 %d", unpaired_ug_total)
   end
   if #delivery_deadlocks > 0 then
-    extra_tail = extra_tail .. string.format(" / 输送堵死 %d", #delivery_deadlocks)
+    extra_tail = extra_tail .. string.format(" / 产销堵死 %d", #delivery_deadlocks)
   end
   if empty_turrets_total > 0 then
     extra_tail = extra_tail .. string.format(" / 缺弹炮塔 %d", empty_turrets_total)

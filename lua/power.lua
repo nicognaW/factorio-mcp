@@ -111,7 +111,8 @@ else
   for i = 1, #poles do
     local p = poles[i]
     local id = p.electric_network_id
-    if id then
+    if id and not seen_pole[id] then
+      seen_pole[id] = true
       local sub_id, parent_net
       pcall(function()
         local sub = p.electric_network
@@ -133,12 +134,6 @@ else
               end
             end)
           end
-        end
-      else
-        if seen_pole[id] then
-          already_seen = true
-        else
-          seen_pole[id] = true
         end
       end
       if not already_seen then
