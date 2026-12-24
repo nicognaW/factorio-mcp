@@ -747,8 +747,10 @@ pub fn spawn_worker(handle: AppHandle<AppState>) -> mpsc::UnboundedSender<Worker
                 let h_feed = handle.clone();
                 tokio::spawn(async move {
                     let feed_path = stream_feed::live_events_path();
-                    // Warm-hydrate live telemetry gauges immediately from recent events on startup!
-                    let initial_events = stream_feed::read_recent_events(&feed_path, 60);
+                    // Warm-hydrate live telemetry gauges immediately from recent events on startup
+                    // (replay up to 400 events so power/research/production/machines stay populated
+                    // across hot restarts even after bursts of find_entities/inspect_entity calls!).
+                    let initial_events = stream_feed::read_recent_events(&feed_path, 400);
                     if !initial_events.is_empty() {
                         h_feed.update(move |s, _| {
                             for ev in initial_events {

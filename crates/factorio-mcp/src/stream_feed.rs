@@ -14,7 +14,8 @@ use crate::blueprint as bp;
 use crate::config::AppConfig;
 use crate::tools::ToolOutput;
 
-const MAX_FEED_BYTES: u64 = 512 * 1024;
+const MAX_FEED_BYTES: u64 = 1024 * 1024;
+const ROTATE_KEEP_BYTES: usize = 256 * 1024;
 static SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub use factorio_mcp_telemetry::*;
@@ -103,16 +104,51 @@ pub fn next_event_id() -> u64 {
     (ms << 16) | seq
 }
 
+/// Atomically rotate `path` when it exceeds `max_bytes` while retaining the last `keep_bytes`
+/// of complete JSONL lines so concurrent writers & restarting OBS overlays never see a 0-byte file.
+fn rotate_feed_keeping_tail(path: &std::path::Path, max_bytes: u64, keep_bytes: usize) {
+    let Ok(meta) = fs::metadata(path) else {
+        return;
+    };
+    if meta.len() <= max_bytes {
+        return;
+    }
+    let tail_bytes: Vec<u8> = fs::read(path)
+        .ok()
+        .map(|buf| {
+            if buf.len() <= keep_bytes {
+                return buf;
+            }
+            let start = buf.len() - keep_bytes;
+            // Advance past the first newline so we never keep a partial JSON line
+            if let Some(rel_nl) = buf[start..].iter().position(|&b| b == b'\n') {
+                buf[start + rel_nl + 1..].to_vec()
+            } else {
+                Vec::new()
+            }
+        })
+        .unwrap_or_default();
+    if tail_bytes.is_empty() {
+        return;
+    }
+    let pid = std::process::id();
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = path.with_extension(format!("jsonl.rot.{pid}.{seq}"));
+    if fs::write(&tmp_path, &tail_bytes).is_ok() {
+        if fs::rename(&tmp_path, path).is_err() {
+            let _ = fs::remove_file(&tmp_path);
+        }
+    } else {
+        let _ = fs::remove_file(&tmp_path);
+    }
+}
+
 pub fn append_event(ev: &StreamEvent) {
     let path = live_events_path();
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    if let Ok(meta) = fs::metadata(&path)
-        && meta.len() > MAX_FEED_BYTES
-    {
-        let _ = fs::write(&path, b"");
-    }
+    rotate_feed_keeping_tail(&path, MAX_FEED_BYTES, ROTATE_KEEP_BYTES);
     if let Ok(line) = serde_json::to_string(ev)
         && let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path)
     {
@@ -1058,6 +1094,7 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
             };
             let patch = LiveTelemetryPatch {
                 research_name: current.clone(),
+                clear_research: if done_opt.is_some() && current.is_none() { Some(true) } else { None },
                 research_pct: if done_opt.is_some() || current.is_some() { Some(pct) } else { None },
                 research_rate: if done_opt.is_some() || current.is_some() { Some(rate) } else { None },
                 research_done: done_opt,
@@ -1256,10 +1293,11 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
                 health_issues: Some(issues.clone()),
                 top_production: (!top_items.is_empty()).then_some(top_items.clone()),
                 deficits: (!top_items.is_empty()).then_some(snap_deficits),
-                research_name: res_name,
+                research_name: res_name.clone(),
+                clear_research: if v.get("research").is_some() && res_name.is_none() { Some(true) } else { None },
                 research_pct: res_pct,
                 research_done: res_done,
-                research_queue: (!res_q.is_empty()).then_some(res_q),
+                research_queue: if v.get("research").is_some() || !res_q.is_empty() { Some(res_q) } else { None },
                 power_mw: pw_mw,
                 power_cons_mw: pw_cons_mw,
                 power_max_mw: pw_max_mw,
@@ -1605,33 +1643,13 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
             )
         }
         "ai_research" => {
-            let raw_tech = v
-                .get("current_research")
-                .or_else(|| v.get("technology"))
-                .and_then(Value::as_str);
-            let tech = raw_tech.map(localize_tech_name).unwrap_or_else(|| "科技研发".into());
+            let ok = v.get("ok").and_then(Value::as_bool).unwrap_or(true);
             let op = args.get("op").and_then(Value::as_str).unwrap_or("start");
-            metrics.push(("科技".into(), tech.clone()));
-            metrics.push(("耗时".into(), format!("{duration_ms} ms")));
-            let narration = if op == "queue" {
-                format!("已将科技加入队列：{tech}")
-            } else {
-                format!("已启动科技研发：{tech}")
-            };
-            // Only emit a mission board item on `start` (not on every queued tech) so queuing 8 techs
-            // never spawns duplicate rows in `主控任务板`.
-            let mission_update = if op == "start" {
-                Some(MissionUpdate {
-                    title: Some(format!("研发科技：{tech}")),
-                    category: Some("科技推进".into()),
-                    status: Some(MissionStatus::InProgress),
-                    detail: None,
-                    progress_pct: None,
-                    tasks: None,
-                })
-            } else {
-                None
-            };
+            let actual_current = v.get("current_research").and_then(Value::as_str);
+            let req_tech = v
+                .get("technology")
+                .and_then(Value::as_str)
+                .or_else(|| args.get("technology").and_then(Value::as_str));
             let queue: Vec<String> = v["queue"]
                 .as_array()
                 .map(|arr| {
@@ -1642,22 +1660,79 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
                         .collect()
                 })
                 .unwrap_or_default();
-            (
-                narration,
-                None,
-                None,
-                None,
-                None,
-                metrics,
-                Some(LiveTelemetryPatch {
-                    research_name: raw_tech.map(localize_tech_name),
-                    research_pct: if op == "start" { Some(0.0) } else { None },
+            metrics.push(("耗时".into(), format!("{duration_ms} ms")));
+            if op == "clear" && ok {
+                (
+                    "已清空科研队列".into(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    metrics,
+                    Some(LiveTelemetryPatch {
+                        clear_research: Some(true),
+                        research_queue: Some(Vec::new()),
+                        ..Default::default()
+                    }),
+                )
+            } else if !ok || actual_current.is_none() {
+                let tech = req_tech.map(localize_tech_name).unwrap_or_else(|| "目标科技".into());
+                let reason = v.get("reason").and_then(Value::as_str).unwrap_or("rejected");
+                metrics.insert(0, ("科技".into(), tech.clone()));
+                let narration = match reason {
+                    "missing_science_packs" => format!("科研入队跳过（缺少对应科技包）：{tech}"),
+                    "prerequisites_not_met" => format!("科研入队受阻（前置科技未完成）：{tech}"),
+                    "already_researched" => format!("科技已完成无需重复研究：{tech}"),
+                    "already_queued" => format!("科技已在科研队列中：{tech}"),
+                    "queue_full" => format!("科研队列已满（7 槽），未加入：{tech}"),
+                    "engine_rejected_research_queue" => format!("科研切换被引擎拒绝，已恢复原研发：{tech}"),
+                    _ => format!("科研入队未生效：{tech}"),
+                };
+                let patch = LiveTelemetryPatch {
+                    research_name: actual_current.map(localize_tech_name),
                     research_queue: (!queue.is_empty()).then_some(queue),
-                    clear_alert: if op == "start" { Some(true) } else { None },
-                    mission_update,
                     ..Default::default()
-                }),
-            )
+                };
+                (narration, None, None, None, None, metrics, Some(patch))
+            } else {
+                let tech = actual_current.map(localize_tech_name).unwrap_or_else(|| "科技研发".into());
+                let queued_label = req_tech.map(localize_tech_name).unwrap_or_else(|| tech.clone());
+                metrics.insert(0, ("科技".into(), if op == "queue" { queued_label.clone() } else { tech.clone() }));
+                let narration = if op == "queue" {
+                    format!("已将科技加入队列：{queued_label}")
+                } else {
+                    format!("已启动科技研发：{tech}")
+                };
+                // Only emit a mission board item on `start` when the engine confirmed active research.
+                let mission_update = if op == "start" {
+                    Some(MissionUpdate {
+                        title: Some(format!("研发科技：{tech}")),
+                        category: Some("科技推进".into()),
+                        status: Some(MissionStatus::InProgress),
+                        detail: None,
+                        progress_pct: None,
+                        tasks: None,
+                    })
+                } else {
+                    None
+                };
+                (
+                    narration,
+                    None,
+                    None,
+                    None,
+                    None,
+                    metrics,
+                    Some(LiveTelemetryPatch {
+                        research_name: Some(tech),
+                        research_pct: if op == "start" { Some(0.0) } else { None },
+                        research_queue: (!queue.is_empty()).then_some(queue),
+                        clear_alert: if op == "start" { Some(true) } else { None },
+                        mission_update,
+                        ..Default::default()
+                    }),
+                )
+            }
         }
         "ai_maintenance_sweep" => {
             metrics.push(("耗时".into(), format!("{duration_ms} ms")));
@@ -2920,14 +2995,24 @@ pub fn sanitize_obs_hud_text(raw: &str) -> String {
         .replace("批准的冲洗", "传送带清杂")
         .replace("科研车道", "科研传送带")
         .replace("实验室车道", "实验室传送带")
+        .replace("铁板车道", "铁板传送带")
         .replace("单车道", "单侧带道")
         .replace("双车道", "双侧带道")
+        .replace("二号造物台", "二号组装机")
+        .replace("二号制造机", "二号组装机")
+        .replace("建筑单元", "建造机器人")
+        .replace("齿轮种子", "齿轮补料")
         .replace("插入机", "机械臂")
         .replace("插入器", "机械臂")
         .replace("装弹插件", "装弹机械臂")
         .replace("弹药箱插件", "弹药箱机械臂")
         .replace("段的插件", "段的机械臂")
-        .replace("长臂插件", "长臂机械臂")
+        .replace("长臂插件", "加长机械臂")
+        .replace("长柄机械臂", "加长机械臂")
+        .replace("长臂机械臂", "加长机械臂")
+        .replace("铁制机械臂", "加长机械臂")
+        .replace("铁质机械臂", "加长机械臂")
+        .replace("铁机械臂", "加长机械臂")
         .replace("抽取插件", "抓取机械臂")
         .replace("多余插件", "多余机械臂");
     if s.is_empty() {
@@ -3043,6 +3128,39 @@ pub fn sanitize_obs_hud_text(raw: &str) -> String {
         || s.contains("放置判定已修好")
         || s.contains("判定已修好")
         || s.contains("阶段不会再卡住")
+        || s.contains("核对重启")
+        || s.contains("重启结果")
+        || s.contains("完成重启")
+        || s.contains("重启后")
+        || s.contains("重启以重载")
+        || s.contains("以重载")
+        || s.contains("重启系统")
+        || s.contains("现在重启")
+        || s.contains("禁区规则")
+        || s.contains("修复门禁")
+        || s.contains("带出禁区")
+        || s.contains("从死区引出")
+        || s.contains("修复阶段判定")
+        || s.contains("电杆已存在也算成功")
+        || s.contains("协调员")
+        || s.contains("通知架构师")
+        || s.contains("确认给架构师")
+        || s.contains("Claude 刚把")
+        || s.contains("Claude刚把")
+        || s.contains("把 Claude")
+        || s.contains("把claude")
+        || s.contains("把Claude")
+        || s.contains("读完最新消息")
+        || s.contains("最新消息后")
+        || s.contains("核对消息")
+        || s.contains("节流异常")
+        || s.contains("节流日志")
+        || s.contains("重启流程")
+        || s.contains("重启状态")
+        || s.contains("读取输出")
+        || s.contains("输出和消息")
+        || s.contains("刚出结果")
+        || s.to_ascii_lowercase().contains("network lacks")
     {
         return "工厂自动化巡检".into();
     }
@@ -3176,6 +3294,35 @@ pub fn sanitize_obs_hud_text(raw: &str) -> String {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
     {
         s = "阶段施工任务".into();
+    }
+    // Strip leaked mid-sentence English debug tails (3+ consecutive ASCII-word tokens,
+    // e.g. `机器人指令平台 maker 2 short gears ...` -> `机器人指令平台`).
+    {
+        let toks: Vec<&str> = s.split_whitespace().collect();
+        let mut ascii_run = 0usize;
+        let mut cut_at: Option<usize> = None;
+        for (idx, tok) in toks.iter().enumerate() {
+            let has_cjk = tok.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
+            let has_alpha = tok.chars().any(|c| c.is_ascii_alphabetic());
+            let is_num_only = !has_cjk && !has_alpha && tok.chars().all(|c| c.is_ascii_digit() || c == '.' || c == '-');
+            if !has_cjk && (has_alpha || (ascii_run > 0 && is_num_only)) {
+                ascii_run += 1;
+                if ascii_run >= 3 {
+                    cut_at = Some(idx + 1 - ascii_run);
+                    break;
+                }
+            } else {
+                ascii_run = 0;
+            }
+        }
+        if let Some(cidx) = cut_at {
+            let prefix = toks[..cidx].join(" ").trim_end_matches(|c: char| ":-：，,".contains(c)).trim().to_owned();
+            if prefix.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)) {
+                s = prefix;
+            } else {
+                return "执行工厂自动规划".into();
+            }
+        }
     }
     // Block pure-ASCII leftover internal debug notes (e.g. `P73 mined the 3 AMF surface belts...`, `death`)
     if !s.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
@@ -3574,7 +3721,7 @@ mod tests {
             "pack_diagnosis": {"active_labs": 4, "lab_count": 12}
         }));
         let ev_rs = build_finish_event("mcp", "research_status", &Map::new(), 60, &Ok(rs_labs));
-        if let Some(VisualPayload::Research(rv)) = ev_rs.visual {
+        if let Some(VisualPayload::Research(ref rv)) = ev_rs.visual {
             assert_eq!(rv.total_labs, Some(12));
             assert_eq!(rv.active_labs, Some(4));
         } else {
@@ -3586,5 +3733,52 @@ mod tests {
         assert_eq!(sanitize_obs_hud_text("清理幽灵与科研车道"), "清理虚影与科研传送带");
         assert_eq!(sanitize_obs_hud_text("放置判定已修好，阶段不会再卡住。"), "工厂自动化巡检");
         assert_eq!(sanitize_obs_hud_text("执行一次批准的冲洗清理化工包"), "执行一次传送带清杂清理化学科技包");
+
+        // Verify v0.10.8 fixes: restart/multi-agent leak guards, long-handed-inserter unification to 加长机械臂,
+        // mid-sentence English debug tail stripping, and tail-preserving feed rotation.
+        assert_eq!(sanitize_obs_hud_text("刚完成重启，正在读取消息核对结果"), "工厂自动化巡检");
+        assert_eq!(sanitize_obs_hud_text("随后重启以重载并确认给架构师"), "工厂自动化巡检");
+        assert_eq!(sanitize_obs_hud_text("向协调员报告本地铁矿即将告急"), "工厂自动化巡检");
+        assert_eq!(sanitize_obs_hud_text("新禁区规则把 Claude 从死区引出"), "工厂自动化巡检");
+        assert_eq!(sanitize_obs_hud_text("补放长柄机械臂与铁机械臂和长臂插件"), "补放加长机械臂与加长机械臂和加长机械臂");
+        assert_eq!(sanitize_obs_hud_text("机器人指令平台 maker 2 short gears now"), "机器人指令平台");
+        assert_eq!(sanitize_obs_hud_text("正在核对节流日志并走重启流程"), "工厂自动化巡检");
+        assert_eq!(sanitize_obs_hud_text("检查二号造物台与建筑单元齿轮种子"), "检查二号组装机与建造机器人齿轮补料");
+        assert_eq!(sanitize_obs_hud_text("network lacks 机枪炮塔 / long-handed"), "工厂自动化巡检");
+
+        // ai_research returning ok=false must NOT narrate 已启动科技研发 or overwrite research_name
+        let res_fail = ToolOutput::Json(serde_json::json!({
+            "ok": false,
+            "reason": "missing_science_packs",
+            "technology": "worker-robots-storage-2",
+            "current_research": null,
+            "queue": []
+        }));
+        let ev_rf = build_finish_event("mcp", "ai_research", &Map::new(), 50, &Ok(res_fail));
+        assert!(!ev_rf.narration.contains("已启动"), "must not falsely claim started: {}", ev_rf.narration);
+        assert!(ev_rf.telemetry.as_ref().and_then(|p| p.research_name.as_ref()).is_none());
+
+        // research_status with current_research=null must clear stale research_name in LiveTelemetryState
+        let mut live = LiveTelemetryState::default();
+        live.apply_event(&ev_rs);
+        assert!(live.research_name.is_some());
+        let rs_idle = ToolOutput::Json(serde_json::json!({
+            "current_research": null,
+            "researched_count": 97,
+            "technology_count": 200,
+            "queue": []
+        }));
+        let ev_idle = build_finish_event("mcp", "research_status", &Map::new(), 40, &Ok(rs_idle));
+        live.apply_event(&ev_idle);
+        assert!(live.research_name.is_none(), "idle research_status must clear stale research_name");
+
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let feed_p = tmp_dir.path().join("live-events.jsonl");
+        let sample_line = "{\"id\":1,\"timestamp\":\"04:00:00\",\"phase\":\"finished\",\"source\":\"mcp\",\"tool\":\"ai_status\",\"category\":\"AI\",\"narration\":\"ok\",\"duration_ms\":10,\"metrics\":[]}\n";
+        fs::write(&feed_p, sample_line.repeat(40)).unwrap();
+        rotate_feed_keeping_tail(&feed_p, 1024, 512);
+        let kept = fs::read_to_string(&feed_p).unwrap();
+        assert!(!kept.is_empty(), "rotation must retain recent complete lines rather than wiping to 0 bytes");
+        assert!(kept.lines().all(|l| serde_json::from_str::<StreamEvent>(l).is_ok()));
     }
 }

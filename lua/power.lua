@@ -87,8 +87,12 @@ local function summarize_stats(st, net_obj, id, sample_pole, is_global)
   end
   if not is_global then
     local lt = entry.last_tick
-    local zero_supply = (ptot == 0)
-      and (not lt or ((lt.maximum_production_watts or 0) == 0 and (lt.accumulator_energy_j or 0) == 0))
+    local zero_supply
+    if lt ~= nil then
+      zero_supply = ((lt.maximum_production_watts or 0) == 0 and (lt.accumulator_energy_j or 0) == 0)
+    else
+      zero_supply = (ptot == 0)
+    end
     if zero_supply and ctot > 0 then
       entry.is_unpowered_fragment = true
     end

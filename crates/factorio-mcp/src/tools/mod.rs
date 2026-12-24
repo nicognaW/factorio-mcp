@@ -687,22 +687,27 @@ impl FactorioService {
             && !map.contains_key("radius")
             && !map.contains_key("position");
 
+        let is_bounded_belt_audit = name == "audit_belt_network"
+            && (map.contains_key("area") || map.contains_key("radius") || map.contains_key("position"));
+
         let is_coalesced_summary = matches!(
             name,
-            "research_status" | "production_stats" | "power_networks"
+            "research_status" | "production_stats" | "power_networks" | "logistic_networks"
         ) && !map.contains_key("technology")
             && !map.contains_key("technologies")
             && !map.contains_key("area")
-            && !map.contains_key("position");
+            && !map.contains_key("position")
+            && !map.contains_key("include_coverage");
 
-        // In-process cache for repeated queries (auto-invalidated on any MCP write tool):
+        // In-process cache for repeated queries (auto-invalidated on any real world-mutating write tool):
         // - 30s TTL for static prototype/recipe lookups (`recipe_info`, `search_prototypes`)
         // - Adaptive TTL for unbounded full-map scans on large bases (`ms >= 100` or large entity/belt counts,
         //   or explicit `max_age_secs`): 15s for `factory_health_check`, 12s for belt/pipe/pollution/rail audits,
         //   8s for `factory_snapshot`/`trace_item_flow`/`diagnose_*` — eliminates MP lockstep frame hitches
         //   while keeping small bases instant & fresh (bypass anytime with `fresh=true`)
         // - 5s TTL + single-flight coalescing for high-frequency polling (`research_status`, `production_stats`,
-        //   `power_networks`, `count_entities`) so GUI + agent bursts never double-freeze Factorio ticks
+        //   `power_networks`, `logistic_networks`, `count_entities`, bounded `audit_belt_network`) so GUI + agent
+        //   bursts never double-freeze Factorio ticks
         let default_heavy_ttl = match name {
             "factory_health_check" => 15,
             "audit_belt_network"
@@ -718,9 +723,12 @@ impl FactorioService {
             match name {
                 "recipe_info" | "search_prototypes" => Some(30),
                 _ if is_heavy_full_scan => Some(explicit_max_age_secs.unwrap_or(default_heavy_ttl)),
-                "research_status" | "count_entities" | "production_stats" | "power_networks" => {
-                    Some(explicit_max_age_secs.unwrap_or(5))
-                }
+                _ if is_bounded_belt_audit => Some(explicit_max_age_secs.unwrap_or(5)),
+                "research_status"
+                | "count_entities"
+                | "production_stats"
+                | "power_networks"
+                | "logistic_networks" => Some(explicit_max_age_secs.unwrap_or(5)),
                 _ => explicit_max_age_secs,
             }
         };
@@ -830,11 +838,12 @@ impl FactorioService {
 
         // Update cached_mods, cached_game_version, and static_cache on success
         if let Ok(ToolOutput::Json(ref val)) = res {
+            let is_non_world_mutating = matches!(
+                name,
+                "ai_hud" | "ai_camera" | "ai_wait" | "ai_cancel" | "prepare_mp_rejoin" | "memo_write" | "memo_query" | "memo_delete"
+            );
             if spec.write
-                && !matches!(
-                    name,
-                    "ai_hud" | "ai_camera" | "ai_wait" | "ai_cancel" | "prepare_mp_rejoin" | "memo_write" | "memo_query" | "memo_delete"
-                )
+                && !is_non_world_mutating
                 && let Ok(mut guard) = self.last_physical_action.lock()
             {
                 *guard = Instant::now();
@@ -849,16 +858,18 @@ impl FactorioService {
                 *g = Some((Instant::now(), directive.to_owned()));
             }
             if spec.write
+                && !is_non_world_mutating
                 && let Ok(mut guard) = self.static_cache.write()
             {
-                // Invalidate short-lived state caches whenever a write tool mutates world/research
+                // Invalidate short-lived state caches whenever a world-mutating write tool runs
+                // (never bust caches on cosmetic `ai_hud` / `ai_camera` / `memo_*` / `ai_wait`!).
                 guard.retain(|k, _| k.starts_with("recipe_info:") || k.starts_with("search_prototypes:"));
             }
             let should_store_cache = if is_heavy_full_scan {
                 if explicit_max_age_secs.is_some() {
                     explicit_max_age_secs.unwrap_or(0) > 0
                 } else {
-                    // Only populate the 6s heavy-scan cache when the factory/scan is actually heavy
+                    // Only populate the heavy-scan cache when the factory/scan is actually heavy
                     // (>= 100ms RCON/Lua time, >= 400 belts, >= 150 machines, or >= 500 built entities)
                     // so tiny maps stay 100% real-time even across external edits while large bases never hitch!
                     let machines_total = val
@@ -886,18 +897,33 @@ impl FactorioService {
                         .unwrap_or(0);
                     ms >= 100 || machines_total >= 150 || belts_total >= 400 || entity_sum >= 500
                 }
+            } else if is_bounded_belt_audit {
+                if explicit_max_age_secs.is_some() {
+                    explicit_max_age_secs.unwrap_or(0) > 0
+                } else {
+                    let belts_total = val
+                        .get("belts_checked")
+                        .or_else(|| val.get("belts_total"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    ms >= 40 || belts_total >= 20
+                }
             } else if is_coalesced_summary {
                 if explicit_max_age_secs.is_some() {
                     explicit_max_age_secs.unwrap_or(0) > 0
                 } else {
-                    // Populate the 5s summary cache on real factories (either scan cost >= 55ms
-                    // OR a mature save with >= 15 researched techs) so high-frequency `research_status`
-                    // polling (15-31x/4m at ~48ms) coalesces cleanly while fresh test maps stay real-time.
+                    // Populate the 5s summary cache on real factories (scan cost >= 55ms, mature save
+                    // with >= 15 researched techs, or >= 2 roboports) so high-frequency `research_status`
+                    // and `logistic_networks` polling coalesces cleanly while fresh test maps stay real-time.
                     let researched_cnt = val
                         .get("researched_count")
                         .and_then(Value::as_u64)
                         .unwrap_or(0);
-                    ms >= 55 || researched_cnt >= 15
+                    let roboports_cnt = val
+                        .get("total_roboports")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    ms >= 55 || researched_cnt >= 15 || roboports_cnt >= 2
                 }
             } else {
                 true

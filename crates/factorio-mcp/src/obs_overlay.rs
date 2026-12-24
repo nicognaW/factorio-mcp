@@ -39,6 +39,7 @@ use crate::stream_feed::{
 };
 
 const MAX_HISTORY: usize = 80;
+const MAX_HYDRATE_EVENTS: usize = 400;
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct ObsKpis {
@@ -90,7 +91,7 @@ impl ObsHub {
     fn new(feed_path: PathBuf, filter_noise_default: bool) -> Arc<Self> {
         let (tx, _) = broadcast::channel(256);
         let mut inner = ObsInner::default();
-        for ev in read_recent_events(&feed_path, MAX_HISTORY) {
+        for ev in read_recent_events(&feed_path, MAX_HYDRATE_EVENTS) {
             inner.ingest(ev);
         }
         Arc::new(Self {

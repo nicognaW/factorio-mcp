@@ -278,11 +278,15 @@ local function sanitize_hud_text(raw)
   if s == "" then return "" end
   -- Fix common Chinese mall typo ("商场" -> "商城"), ghost/lane/science-pack terminology, and inserter mistranslations
   s = s:gsub("商场", "商城"):gsub("幽灵", "虚影"):gsub("化工包", "化学科技包"):gsub("批准的冲洗", "传送带清杂")
-  s = s:gsub("科研车道", "科研传送带"):gsub("实验室车道", "实验室传送带")
+  s = s:gsub("科研车道", "科研传送带"):gsub("实验室车道", "实验室传送带"):gsub("铁板车道", "铁板传送带")
   s = s:gsub("单车道", "单侧带道"):gsub("双车道", "双侧带道")
+  s = s:gsub("二号造物台", "二号组装机"):gsub("二号制造机", "二号组装机")
+  s = s:gsub("建筑单元", "建造机器人"):gsub("齿轮种子", "齿轮补料")
   s = s:gsub("插入机", "机械臂"):gsub("插入器", "机械臂")
   s = s:gsub("装弹插件", "装弹机械臂"):gsub("弹药箱插件", "弹药箱机械臂"):gsub("段的插件", "段的机械臂")
-  s = s:gsub("长臂插件", "长臂机械臂"):gsub("抽取插件", "抓取机械臂"):gsub("多余插件", "多余机械臂")
+  s = s:gsub("长臂插件", "加长机械臂"):gsub("长柄机械臂", "加长机械臂"):gsub("长臂机械臂", "加长机械臂")
+  s = s:gsub("铁制机械臂", "加长机械臂"):gsub("铁质机械臂", "加长机械臂"):gsub("铁机械臂", "加长机械臂")
+  s = s:gsub("抽取插件", "抓取机械臂"):gsub("多余插件", "多余机械臂")
   -- Strip leading orchestrator tag blocks & wrapper prefixes:
   -- `{M1,P1,SOUTH} Architect: ...`, `(M1,P2,WEST) ...`, `[M1,P0-AMMO] ...`, `[P0] ...`, truncated `(M1,P1,FAR`,
   -- `P0 (audit 09:13): ...`, `P0 USER URGENT (09:5x): ...`, `USER instruction (relayed...`, `RP cell: ...`
@@ -373,6 +377,16 @@ local function sanitize_hud_text(raw)
       or s:find("拒绝逻辑") or s:find("重启游戏") or s:find("重启验证") or s:find("热修验证")
       or s:find("修正远程行走规则") or s:find("远距离行走的拒绝")
       or s:find("放置判定已修好") or s:find("判定已修好") or s:find("阶段不会再卡住")
+      or s:find("核对重启") or s:find("重启结果") or s:find("完成重启") or s:find("重启后")
+      or s:find("重启以重载") or s:find("以重载") or s:find("重启系统") or s:find("现在重启")
+      or s:find("禁区规则") or s:find("修复门禁") or s:find("带出禁区") or s:find("从死区引出")
+      or s:find("修复阶段判定") or s:find("电杆已存在也算成功")
+      or s:find("协调员") or s:find("通知架构师") or s:find("确认给架构师")
+      or s:find("[Cc]laude%s*刚把") or s:find("把%s*[Cc]laude")
+      or s:find("读完最新消息") or s:find("最新消息后") or s:find("核对消息")
+      or s:find("节流异常") or s:find("节流日志") or s:find("重启流程") or s:find("重启状态")
+      or s:find("读取输出") or s:find("输出和消息") or s:find("刚出结果")
+      or s:find("[Nn]etwork%s+lacks")
       or s:find("新版工具") or s:find("新版模块") or s:find("拆除红叉闸门")
       or s:find("回复评审") or s:find("跑测试确认")
       or s:find("代码里的") or s:find("v0%.10%.") or s:find("修复解构")
@@ -388,6 +402,37 @@ local function sanitize_hud_text(raw)
     return "阶段施工任务"
   end
   s = MCP.localize_cn(s)
+  -- Strip leaked mid-sentence English debug tails (3+ consecutive ASCII words, e.g. `机器人指令平台 maker 2 short gears`)
+  do
+    local toks = {}
+    for tok in s:gmatch("%S+") do toks[#toks + 1] = tok end
+    local ascii_run, cut_at = 0, nil
+    for i = 1, #toks do
+      local tok = toks[i]
+      local has_cjk = tok:find("[\128-\255]") ~= nil
+      local has_alpha = tok:find("[A-Za-z]") ~= nil
+      local is_num = (not has_cjk) and (not has_alpha) and (tok:match("^[%d%.%-]+$") ~= nil)
+      if (not has_cjk) and (has_alpha or (ascii_run > 0 and is_num)) then
+        ascii_run = ascii_run + 1
+        if ascii_run >= 3 then
+          cut_at = i - ascii_run
+          break
+        end
+      else
+        ascii_run = 0
+      end
+    end
+    if cut_at then
+      local kept = {}
+      for i = 1, cut_at do kept[#kept + 1] = toks[i] end
+      local pref = table.concat(kept, " "):gsub("[%s:%-,]+$", "")
+      if pref:find("[\128-\255]") then
+        s = pref
+      else
+        return "执行工厂自动规划"
+      end
+    end
+  end
   -- Block raw ASCII-only internal debug notes (e.g. "P73 mined the 3 AMF surface belts...", "death")
   if not s:find("[\128-\255]") and s:match("[A-Za-z]") then
     return "执行工厂自动规划"
@@ -8036,6 +8081,84 @@ if action == "research" then
 
   local queued_added = {}
   local remaining_chain = {}
+  local rejected_by_engine = {}
+
+  -- Helper: restore previous research queue if Factorio 2.x silently wiped the queue on assignment
+  local function restore_prev_queue(prev)
+    if not prev or #prev == 0 then return {} end
+    pcall(function() force.research_queue = prev end)
+    local cur_after = force.research_queue or {}
+    if #cur_after == 0 then
+      for i = 1, #prev do
+        pcall(function() force.add_research(prev[i]) end)
+      end
+      cur_after = force.research_queue or {}
+    end
+    local rnames = {}
+    for _, q in ipairs(cur_after) do rnames[#rnames + 1] = q.name end
+    return rnames
+  end
+
+  -- Helper: safely apply a replacement research_queue (op='start' / 'insert_next') with read-back
+  -- verification and automatic rollback so Factorio 2.x can NEVER silently wipe active research to nil!
+  local function apply_queue_safely(new_q, err_reason)
+    local ok_set, set_err = pcall(function() force.research_queue = new_q end)
+    if not ok_set then
+      local restored = restore_prev_queue(cur_q)
+      return {
+        ok = false,
+        reason = err_reason,
+        error = tostring(set_err),
+        attempted = MCP.arr(new_q),
+        restored_queue = (#restored > 0) and MCP.arr(restored) or nil,
+        current_research = force.current_research and force.current_research.name or nil,
+        queue = MCP.arr(restored),
+      }
+    end
+    local actual_q = force.research_queue or {}
+    if #actual_q == 0 and #new_q > 0 then
+      -- Factorio 2.x silently cleared the queue and dropped new_q without raising a Lua error.
+      -- Retry element-by-element via force.add_research so valid entries still take effect!
+      for i = 1, #new_q do
+        local added = false
+        pcall(function() added = force.add_research(new_q[i]) == true end)
+        if not added then
+          rejected_by_engine[#rejected_by_engine + 1] = new_q[i]
+        end
+      end
+      actual_q = force.research_queue or {}
+    end
+    if #actual_q == 0 or force.current_research == nil then
+      local restored = restore_prev_queue(cur_q)
+      return {
+        ok = false,
+        reason = "engine_rejected_research_queue",
+        technology = pending_targets[1],
+        attempted = MCP.arr(new_q),
+        rejected_by_engine = (#rejected_by_engine > 0) and MCP.arr(rejected_by_engine) or MCP.arr(new_q),
+        restored_queue = (#restored > 0) and MCP.arr(restored) or nil,
+        current_research = force.current_research and force.current_research.name or nil,
+        queue = MCP.arr(restored),
+        hint = "Factorio rejected the requested research queue; previous active research was restored automatically so labs do not stall. Inspect prerequisites/triggers with research_status(technology='" .. tostring(pending_targets[1]) .. "').",
+      }
+    end
+    local actual_set = {}
+    for _, q in ipairs(actual_q) do actual_set[q.name] = true end
+    local kept_added = {}
+    local rej_seen = {}
+    for i = 1, #rejected_by_engine do rej_seen[rejected_by_engine[i]] = true end
+    for i = 1, #queued_added do
+      local tn = queued_added[i]
+      if actual_set[tn] then
+        kept_added[#kept_added + 1] = tn
+      elseif not rej_seen[tn] then
+        rej_seen[tn] = true
+        rejected_by_engine[#rejected_by_engine + 1] = tn
+      end
+    end
+    queued_added = kept_added
+    return nil
+  end
 
   if op == "start" then
     local new_q = {}
@@ -8047,10 +8170,8 @@ if action == "research" then
         remaining_chain[#remaining_chain + 1] = ordered[i]
       end
     end
-    local ok_set, set_err = pcall(function() force.research_queue = new_q end)
-    if not ok_set then
-      return { ok = false, reason = "cannot_start_research", error = tostring(set_err), attempted = MCP.arr(new_q) }
-    end
+    local fail_res = apply_queue_safely(new_q, "cannot_start_research")
+    if fail_res then return fail_res end
   elseif op == "queue" then
     local to_add = {}
     for i = 1, #ordered do
@@ -8139,10 +8260,8 @@ if action == "research" then
         end
       end
     end
-    local ok_set, set_err = pcall(function() force.research_queue = new_q end)
-    if not ok_set then
-      return { ok = false, reason = "cannot_insert_research", error = tostring(set_err), attempted = MCP.arr(new_q) }
-    end
+    local fail_res = apply_queue_safely(new_q, "cannot_insert_research")
+    if fail_res then return fail_res end
   end
 
   local qnames = {}
@@ -8202,6 +8321,7 @@ if action == "research" then
     op = op,
     technology = pending_targets[1],
     queued_added = MCP.arr(queued_added),
+    rejected_by_engine = (#rejected_by_engine > 0) and MCP.arr(rejected_by_engine) or nil,
     remaining_chain = (#remaining_chain > 0) and MCP.arr(remaining_chain) or nil,
     skipped_blocked = (#skipped_blocked > 0) and MCP.arr(skipped_blocked) or nil,
     skipped_missing_packs = (#skipped_missing_packs > 0) and MCP.arr(skipped_missing_packs) or nil,

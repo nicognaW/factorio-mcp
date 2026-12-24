@@ -3851,7 +3851,17 @@ pub async fn dispatch(
             let auto_walk = bool_or(&args, "auto_walk", true);
             let hud_note = str_opt(&args, "hud").map(ToOwned::to_owned);
 
-            let validate_transfer_map = |val: &Value, field: &str| -> Result<()> {
+            // Sanitize `put`/`take` maps: reject negative/non-numeric counts, strip 0-count items
+            // (which occur when agents compute `max(0, need - have)` from stale inventory), and track
+            // whether every entry was 0 so we can return a clean `zero_transfer_amount` JSON instead
+            // of a hard tool error.
+            let sanitize_transfer_map = |m: &mut Map<String, Value>, field: &str, skipped_zeros: &mut Vec<String>| -> Result<bool> {
+                let Some(val) = m.get(field) else {
+                    return Ok(false);
+                };
+                if val.is_null() {
+                    return Ok(false);
+                }
                 let Some(obj) = val.as_object() else {
                     return Err(Error::Tool(format!(
                         "ai_transfer `{field}` must be an object mapping item names to counts, e.g. {{\"iron-plate\": 100}} (use `items: [\"iron-plate\"]` or `take_all: true` for lists)"
@@ -3862,23 +3872,38 @@ pub async fn dispatch(
                         "ai_transfer `{field}` cannot be empty; pass e.g. {{\"iron-plate\": 100}}"
                     )));
                 }
+                let mut kept = Map::new();
                 for (k, v) in obj {
-                    if v.as_f64().is_none_or(|n| n <= 0.0) {
+                    let Some(n) = v.as_f64() else {
+                        return Err(Error::Tool(format!(
+                            "ai_transfer `{field}.{k}` must be a positive number (got {v})"
+                        )));
+                    };
+                    if n < 0.0 || !n.is_finite() {
                         return Err(Error::Tool(format!(
                             "ai_transfer `{field}.{k}` must be a positive number (got {v})"
                         )));
                     }
+                    if n == 0.0 {
+                        skipped_zeros.push(format!("{field}.{k}"));
+                    } else {
+                        kept.insert(k.clone(), v.clone());
+                    }
                 }
-                Ok(())
+                if kept.is_empty() {
+                    m.remove(field);
+                    Ok(false)
+                } else {
+                    m.insert(field.to_owned(), Value::Object(kept));
+                    Ok(true)
+                }
             };
-            let has_directive = |m: &Map<String, Value>| -> Result<bool> {
+            let sanitize_directive = |m: &mut Map<String, Value>, skipped_zeros: &mut Vec<String>| -> Result<bool> {
                 let mut any = false;
-                if let Some(v) = m.get("put").filter(|v| !v.is_null()) {
-                    validate_transfer_map(v, "put")?;
+                if sanitize_transfer_map(m, "put", skipped_zeros)? {
                     any = true;
                 }
-                if let Some(v) = m.get("take").filter(|v| !v.is_null()) {
-                    validate_transfer_map(v, "take")?;
+                if sanitize_transfer_map(m, "take", skipped_zeros)? {
                     any = true;
                 }
                 if m.get("take_all").and_then(Value::as_bool) == Some(true) {
@@ -3919,24 +3944,53 @@ pub async fn dispatch(
                 .is_some_and(|a| !a.is_empty());
             let has_radius = args.get("radius").and_then(Value::as_f64).is_some();
 
-            if !has_targets && !has_directive(&args)? {
-                return Err(Error::Tool(
-                    "ai_transfer requires at least one transfer directive: `put: {\"item\": count}`, `take: {\"item\": count}`, `take_all: true`, `items: [\"item\"]`, `refuel: {...}`, or `restock: {...}`".into(),
-                ));
+            let mut skipped_zeros = Vec::new();
+            if !has_targets {
+                let any = sanitize_directive(&mut args, &mut skipped_zeros)?;
+                if !any {
+                    if !skipped_zeros.is_empty() {
+                        return Ok(ToolOutput::Json(json!({
+                            "ok": false,
+                            "reason": "zero_transfer_amount",
+                            "skipped_zero_items": skipped_zeros,
+                            "hint": "All requested put/take quantities were 0 — call ai_status() to refresh live backpack counts before calling ai_transfer."
+                        })));
+                    }
+                    return Err(Error::Tool(
+                        "ai_transfer requires at least one transfer directive: `put: {\"item\": count}`, `take: {\"item\": count}`, `take_all: true`, `items: [\"item\"]`, `refuel: {...}`, or `restock: {...}`".into(),
+                    ));
+                }
             }
             if has_targets
-                && let Some(arr) = args.get("targets").and_then(Value::as_array)
+                && let Some(arr) = args.get_mut("targets").and_then(Value::as_array_mut)
             {
-                for (i, item) in arr.iter().enumerate() {
-                    let Some(m) = item.as_object() else {
+                let mut valid_targets = Vec::with_capacity(arr.len());
+                for (i, item) in arr.drain(..).enumerate() {
+                    let Some(mut m) = item.as_object().cloned() else {
                         return Err(Error::Tool(format!("ai_transfer `targets[{i}]` must be an object")));
                     };
-                    if !has_directive(m)? {
+                    let mut target_zeros = Vec::new();
+                    let any = sanitize_directive(&mut m, &mut target_zeros)?;
+                    if any {
+                        skipped_zeros.extend(target_zeros);
+                        valid_targets.push(Value::Object(m));
+                    } else if !target_zeros.is_empty() {
+                        skipped_zeros.extend(target_zeros);
+                    } else {
                         return Err(Error::Tool(format!(
                             "ai_transfer `targets[{i}]` must include at least one of put/take/take_all/items/refuel/restock"
                         )));
                     }
                 }
+                if valid_targets.is_empty() {
+                    return Ok(ToolOutput::Json(json!({
+                        "ok": false,
+                        "reason": "zero_transfer_amount",
+                        "skipped_zero_items": skipped_zeros,
+                        "hint": "All requested put/take quantities across targets were 0 — call ai_status() to refresh live backpack counts before calling ai_transfer."
+                    })));
+                }
+                *arr = valid_targets;
             }
             svc.ai_agent_active.store(true, Ordering::Relaxed);
 

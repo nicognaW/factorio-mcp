@@ -304,7 +304,12 @@ pcall(function()
             end
           end)
         end
-        local zero_supply = (g == 0) and ((rt_max_prod or 0) == 0) and ((rt_acc or 0) == 0)
+        local zero_supply
+        if rt_max_prod ~= nil then
+          zero_supply = (rt_max_prod == 0) and ((rt_acc or 0) == 0)
+        else
+          zero_supply = (g == 0) and ((rt_acc or 0) == 0)
+        end
         if c_w > 0 and not zero_supply then
           power_summary.active_networks = power_summary.active_networks + 1
           has_active_gen = has_active_gen or (g > 0) or ((rt_max_prod or 0) > 0)

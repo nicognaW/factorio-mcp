@@ -293,6 +293,8 @@ pub struct LiveTelemetryPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub research_queue: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clear_research: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machines_working: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machines_total: Option<i64>,
@@ -917,6 +919,11 @@ impl LiveTelemetryState {
         if let Some(v) = p.power_load_pct { self.power_load_pct = Some(v); }
         if let Some(v) = p.power_warnings { self.power_warnings = v; }
         if let Some(v) = p.stalled_boilers { self.stalled_boilers = v; }
+        if p.clear_research == Some(true) {
+            self.research_name = None;
+            self.research_pct = Some(0.0);
+            self.research_rate = Some(0.0);
+        }
         if let Some(ref v) = p.research_name { self.research_name = Some(v.clone()); }
         if let Some(v) = p.research_pct { self.research_pct = Some(v); }
         if let Some(v) = p.research_rate { self.research_rate = Some(v); }

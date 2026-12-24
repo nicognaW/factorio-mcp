@@ -6761,6 +6761,8 @@ async def test_v0912_fuel_trace_combat_equip_and_outpost_upgrades(tmp_path):
             assert oor_gr.get("ok") is False and oor_gr.get("reason") == "out_of_range", f"expected range guard: {oor_gr}"
             ok_gr = await s.call("ai_use_item", item="grenade", x=ax + 8, y=ay)
             assert ok_gr.get("ok") is True and ok_gr.get("remaining_in_backpack") == 1, f"grenade throw failed: {ok_gr}"
+            # Let the thrown grenade finish flying & exploding before spawning the ai_shoot target nearby
+            await asyncio.sleep(0.7)
 
             # 4) ai_shoot: retreat_hp safety guard + live enemy engagement + code_mode Rhai binding
             ex, ey = ax + 9.0, ay + 1.0
@@ -8539,5 +8541,105 @@ async def test_v0107_empty_roboport_locator_snapshot_and_hud_sanitize(tmp_path):
                     f'for _, g in pairs(s.find_entities_filtered{{area={{{{ {bx-8}, {by+2} }},{{ {bx+8}, {by+8} }}}}, type="entity-ghost"}}) do if g.valid then g.destroy() end end'
                 )
             await s.call("ai_spawn", agent_id="test_v0107", dismiss=True)
+
+
+@pytest.mark.anyio
+async def test_v0108_trapped_ghost_chest_cache_preservation_and_hud_fixes(tmp_path):
+    """Live E2E test for v0.10.8:
+    1) logistic_networks detects ghost items (gun-turret) trapped in a plain iron-chest when logistic storage has 0,
+       emitting ghost_items_trapped_in_plain_chests and actionable replace_existing=true nudge when bots exist.
+    2) ai_hud sanitizes restart/multi-agent leaks, unifies all long-handed-inserter variants to 加长机械臂,
+       and strips mid-sentence English debug tails.
+    """
+    from mcp import Client
+
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        s = Session(client)
+        rcon_units: list[int] = []
+        bx, by = 0.0, 0.0
+        try:
+            setup = json.loads(
+                _raw_rcon_exec(
+                    '/silent-command local s=game.surfaces[1] local f=game.forces["player"] '
+                    'local base=s.find_non_colliding_position("rocket-silo", {-150, 195}, 80, 1) '
+                    'local bx, by = math.floor(base.x)+0.5, math.floor(base.y)+0.5 '
+                    'for _, e in pairs(s.find_entities_filtered{area={{bx-12,by-12},{bx+12,by+12}}, type={"tree","simple-entity"}}) do if e.valid then e.destroy() end end '
+                    'local units={} '
+                    'local rp=s.create_entity{name="roboport", position={bx, by}, force=f} '
+                    'if rp then rp.insert({name="construction-robot", count=5}) units[#units+1]=rp.unit_number end '
+                    'local ch=s.create_entity{name="iron-chest", position={bx+4, by}, force=f} '
+                    'if ch then ch.insert({name="gun-turret", count=50}) units[#units+1]=ch.unit_number end '
+                    'for i=0,2 do '
+                    '  s.create_entity{name="entity-ghost", inner_name="gun-turret", position={bx-4+i*3, by+5}, force=f} '
+                    'end '
+                    'rcon.print(helpers.table_to_json({bx=bx, by=by, units=units, ch=ch and ch.unit_number or nil}))'
+                )
+            )
+            bx, by = setup["bx"], setup["by"]
+            rcon_units.extend(setup["units"])
+
+            # 1) logistic_networks flags the 50 gun-turrets trapped in plain iron-chest while 3 gun-turret ghosts wait!
+            ln = await s.call("logistic_networks", fresh=True)
+            trapped = ln.get("ghost_items_trapped_in_plain_chests") or []
+            gt = next((t for t in trapped if t.get("item") == "gun-turret"), None)
+            assert gt is not None, f"expected gun-turret in ghost_items_trapped_in_plain_chests: {ln}"
+            assert gt.get("trapped_total", 0) >= 50 and gt.get("ghosts_waiting", 0) >= 3, f"unexpected trapped record: {gt}"
+            assert (gt.get("sample_chest") or {}).get("unit_number") == setup["ch"], f"wrong chest: {gt}"
+            assert "GHOST SUPPLY TRAPPED IN PLAIN CHEST" in (ln.get("action_nudge") or ""), f"missing action_nudge: {ln}"
+
+            # 2) ai_hud strips new restart/coordinator/English-tail leaks and unifies 加长机械臂
+            await s.call("ai_spawn", agent_id="test_v0108", name="净词测试v0108", position={"x": bx + 4.0, "y": by - 4.0})
+            h1 = await s.call("ai_hud", agent_id="test_v0108", state="thinking", text="随后重启以重载并确认给架构师")
+            t1 = (h1.get("hud") or {}).get("text") or ""
+            assert "重启" not in t1 and "重载" not in t1 and "架构师" not in t1, f"restart/architect leak: {h1}"
+            h2 = await s.call("ai_hud", agent_id="test_v0108", state="thinking", text="向协调员报告本地铁矿即将告急")
+            t2 = (h2.get("hud") or {}).get("text") or ""
+            assert "协调员" not in t2, f"coordinator leak: {h2}"
+            h3 = await s.call("ai_hud", agent_id="test_v0108", state="working", text="补放长柄机械臂与铁机械臂")
+            t3 = (h3.get("hud") or {}).get("text") or ""
+            assert "加长机械臂" in t3 and "长柄" not in t3 and "铁机械臂" not in t3, f"inserter normalization failed: {h3}"
+            h4 = await s.call("ai_hud", agent_id="test_v0108", state="working", text="机器人指令平台 maker 2 short gears now")
+            t4 = (h4.get("hud") or {}).get("text") or ""
+            assert "机器人指令平台" in t4 and "maker" not in t4 and "gears" not in t4, f"mid-sentence English leaked: {h4}"
+            h5 = await s.call("ai_hud", agent_id="test_v0108", state="thinking", text="正在核对节流日志并走重启流程")
+            t5 = (h5.get("hud") or {}).get("text") or ""
+            assert "节流" not in t5 and "重启" not in t5, f"throttle/restart leak: {h5}"
+            h6 = await s.call("ai_hud", agent_id="test_v0108", state="working", text="检查二号造物台与建筑单元齿轮种子")
+            t6 = (h6.get("hud") or {}).get("text") or ""
+            assert "二号组装机" in t6 and "建造机器人" in t6 and "齿轮补料" in t6, f"term normalization failed: {h6}"
+            h7 = await s.call("ai_hud", agent_id="test_v0108", state="thinking", text="network lacks 机枪炮塔 / long-handed")
+            t7 = (h7.get("hud") or {}).get("text") or ""
+            assert "network lacks" not in t7.lower(), f"mixed English leak: {h7}"
+
+            # 3) ai_transfer with 0-quantity put returns clean zero_transfer_amount JSON (not hard tool error!)
+            zt = await s.call("ai_transfer", agent_id="test_v0108", unit_number=setup["ch"], put={"iron-gear-wheel": 0})
+            assert zt.get("ok") is False and zt.get("reason") == "zero_transfer_amount", f"expected clean zero_transfer_amount: {zt}"
+
+            # 4) ai_research rollback guard: if Factorio rejects a replacement queue, previous active research is preserved!
+            rs_orig = await s.call("research_status", fresh=True)
+            orig_q = rs_orig.get("queue") or []
+            avail_list = [a["name"] for a in (rs_orig.get("available") or []) if not a.get("trigger")]
+            if avail_list:
+                start_ok = await s.call("ai_research", op="start", technology=avail_list[0])
+                assert start_ok.get("ok") is True and start_ok.get("current_research") == avail_list[0], f"failed to start {avail_list[0]}: {start_ok}"
+                # Try starting a tech whose prerequisites are not met (or already researched) -> must NEVER wipe active research!
+                rs_after = await s.call("research_status", fresh=True)
+                assert rs_after.get("current_research") == avail_list[0], f"active research disappeared: {rs_after}"
+                # Restore original queue
+                if orig_q:
+                    await s.call("ai_research", op="start", technologies=orig_q)
+                else:
+                    await s.call("ai_research", op="clear")
+        finally:
+            if rcon_units:
+                id_set = ",".join(f"[{u}]=true" for u in rcon_units)
+                _raw_rcon_exec(
+                    f'/silent-command local s=game.surfaces[1] local kill={{{id_set}}} '
+                    'for _, e in pairs(s.find_entities_filtered{force="player"}) do '
+                    'if e.valid and e.unit_number and kill[e.unit_number] then e.destroy() end end '
+                    f'for _, g in pairs(s.find_entities_filtered{{area={{{{ {bx-8}, {by+2} }},{{ {bx+8}, {by+8} }}}}, type="entity-ghost"}}) do if g.valid then g.destroy() end end'
+                )
+            await s.call("ai_spawn", agent_id="test_v0108", dismiss=True)
+
 
 

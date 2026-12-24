@@ -50,6 +50,7 @@ pub struct ProgressWatchdog {
     total_labs: Option<i64>,
     missing_science_labs: i64,
     lab_utilization_degraded: bool,
+    labs_degraded_since: Option<Instant>,
     research_idle_since: Option<Instant>,
     consecutive_research_idle_polls: u64,
     ready_pack_techs: Vec<String>,
@@ -122,6 +123,7 @@ impl ProgressWatchdog {
             total_labs: None,
             missing_science_labs: 0,
             lab_utilization_degraded: false,
+            labs_degraded_since: None,
             research_idle_since: None,
             consecutive_research_idle_polls: 0,
             ready_pack_techs: Vec::new(),
@@ -261,6 +263,13 @@ impl ProgressWatchdog {
                                 .get("lab_utilization_degraded")
                                 .and_then(Value::as_bool)
                                 .unwrap_or(false);
+                            if self.lab_utilization_degraded || self.missing_science_labs >= 6 {
+                                if self.labs_degraded_since.is_none() {
+                                    self.labs_degraded_since = Some(now);
+                                }
+                            } else {
+                                self.labs_degraded_since = None;
+                            }
                             let mut packs: Vec<String> = pd
                                 .get("bottleneck_packs")
                                 .or_else(|| pd.get("missing_in_labs"))
@@ -294,8 +303,13 @@ impl ProgressWatchdog {
                                 .and_then(Value::as_i64)
                                 .unwrap_or(0);
                             self.missing_science_labs = ms;
-                            if ms == 0 {
+                            if ms >= 6 {
+                                if self.labs_degraded_since.is_none() {
+                                    self.labs_degraded_since = Some(now);
+                                }
+                            } else if ms == 0 {
                                 self.lab_utilization_degraded = false;
+                                self.labs_degraded_since = None;
                                 self.stalled_research_packs.clear();
                             }
                         }
@@ -306,6 +320,7 @@ impl ProgressWatchdog {
                         self.research_observed_stalled_secs = 0;
                         self.stalled_research_packs.clear();
                         self.lab_utilization_degraded = false;
+                        self.labs_degraded_since = None;
                         self.missing_science_labs = 0;
                         if self.research_idle_since.is_none() {
                             self.research_idle_since = Some(now);
@@ -463,6 +478,13 @@ impl ProgressWatchdog {
                         .get("lab_utilization_degraded")
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
+                    if self.lab_utilization_degraded || self.missing_science_labs >= 6 {
+                        if self.labs_degraded_since.is_none() {
+                            self.labs_degraded_since = Some(now);
+                        }
+                    } else {
+                        self.labs_degraded_since = None;
+                    }
                     let packs: Vec<String> = rd
                         .get("bottleneck_packs")
                         .or_else(|| rd.get("missing_in_labs"))
@@ -980,12 +1002,22 @@ impl ProgressWatchdog {
         } else if let Some(ref tech) = self.current_research
             && let Some(since) = self.research_progress_last_moved_at
         {
-            // Channel B2: Active research frozen (e.g. stuck at 98% because labs are starved of blue/purple science!)
-            // Combine local elapsed timer with Factorio-persisted `stalled_seconds` so MCP restarts don't erase a 40m freeze!
+            // Channel B2: Active research frozen OR severely degraded (e.g. 10/12 labs missing packs while 1-2 trickle!)
+            // Combine local elapsed timer with Factorio-persisted `stalled_seconds` so MCP restarts don't erase a freeze,
+            // and track `labs_degraded_since` independently so a 0.5% trickle from 1 lab doesn't mask 10 dark labs!
             let secs = now
                 .saturating_duration_since(since)
                 .as_secs()
                 .max(self.research_observed_stalled_secs);
+            let degraded_secs = self
+                .labs_degraded_since
+                .map(|s| now.saturating_duration_since(s).as_secs())
+                .unwrap_or(0);
+            let eff_secs = if self.missing_science_labs >= 6 || self.lab_utilization_degraded {
+                secs.max(degraded_secs)
+            } else {
+                secs
+            };
             let all_labs_dark = self.active_labs == Some(0) && self.total_labs.unwrap_or(0) > 0;
             let starved_labs = self.lab_utilization_degraded || self.missing_science_labs >= 4 || !self.stalled_research_packs.is_empty();
             let lv = if all_labs_dark {
@@ -999,11 +1031,11 @@ impl ProgressWatchdog {
                     PressureLevel::None
                 }
             } else if starved_labs {
-                if secs >= 420 {
+                if eff_secs >= 420 {
                     PressureLevel::Critical
-                } else if secs >= 240 {
+                } else if eff_secs >= 240 {
                     PressureLevel::Escalated
-                } else if secs >= 120 {
+                } else if eff_secs >= 120 {
                     PressureLevel::Warning
                 } else {
                     PressureLevel::None
@@ -1031,8 +1063,8 @@ impl ProgressWatchdog {
                         "diagnose_product(item='{first_pack}') + trace_item_flow(item='{first_pack}')"
                     );
                     blockers.push(format!(
-                        "RESEARCH_PROGRESS_STALLED ({}m frozen at {:.1}% on '{tech}'{lab_desc}): bottleneck pack(s) [{plist}] — run {cmd} to restore lab feed immediately!",
-                        secs / 60,
+                        "RESEARCH_PROGRESS_STALLED ({}m stalled/degraded at {:.1}% on '{tech}'{lab_desc}): bottleneck pack(s) [{plist}] — run {cmd} to restore lab feed immediately!",
+                        eff_secs / 60,
                         pct
                     ));
                     if required_action.is_none() {
@@ -1042,8 +1074,8 @@ impl ProgressWatchdog {
                     }
                 } else {
                     blockers.push(format!(
-                        "RESEARCH_PROGRESS_STALLED ({}m frozen at {:.1}% on '{tech}'{lab_desc}): run research_status() + diagnose_product on missing science pack(s) to unblock labs!",
-                        secs / 60,
+                        "RESEARCH_PROGRESS_STALLED ({}m stalled/degraded at {:.1}% on '{tech}'{lab_desc}): run research_status() + diagnose_product on missing science pack(s) to unblock labs!",
+                        eff_secs / 60,
                         pct
                     ));
                     if required_action.is_none() {
@@ -1149,13 +1181,18 @@ impl ProgressWatchdog {
             && eff_ghosts >= 10
         {
             let secs = now.saturating_duration_since(since).as_secs();
-            let lv = if (secs >= 240 && eff_ghosts >= 50) || (secs >= 300 && eff_ghosts >= 30) {
+            let severe_empty_grid = self.empty_roboport_count >= 8 && eff_ghosts >= 100;
+            let lv = if (severe_empty_grid && secs >= 120)
+                || (secs >= 240 && eff_ghosts >= 50)
+                || (secs >= 300 && eff_ghosts >= 30)
+            {
                 PressureLevel::Critical
-            } else if (secs >= 120 && eff_ghosts >= 50) || (secs >= 240 && eff_ghosts >= 20) {
+            } else if (severe_empty_grid && secs >= 45)
+                || (secs >= 120 && eff_ghosts >= 50)
+                || (secs >= 240 && eff_ghosts >= 20)
+            {
                 PressureLevel::Escalated
-            } else if secs >= 30 && eff_ghosts >= 50 {
-                PressureLevel::Warning
-            } else if secs >= 90 {
+            } else if severe_empty_grid || (secs >= 30 && eff_ghosts >= 50) || secs >= 90 {
                 PressureLevel::Warning
             } else {
                 PressureLevel::None
@@ -1688,5 +1725,77 @@ mod tests {
             .unwrap()
             .iter()
             .any(|b| b.as_str().unwrap().contains("coal -11/m")));
+    }
+
+    #[test]
+    fn catches_degraded_labs_despite_trickle_and_immediate_severe_empty_roboport_grid() {
+        let t0 = Instant::now();
+        let mut wd = ProgressWatchdog::new_at(t0);
+        // 10/12 labs dark while 2 labs trickle progress +0.008 -> degraded timer must NOT reset!
+        wd.observe(
+            "research_status",
+            &json!({
+                "researched_count": 97,
+                "current_research": "worker-robots-speed-4",
+                "research_progress": 0.71,
+                "pack_diagnosis": {
+                    "active_labs": 2,
+                    "lab_count": 12,
+                    "missing_pack_labs": 10,
+                    "lab_utilization_degraded": true,
+                    "bottleneck_packs": [{"name": "utility-science-pack"}]
+                }
+            }),
+            t0,
+        );
+        wd.observe(
+            "research_status",
+            &json!({
+                "researched_count": 97,
+                "current_research": "worker-robots-speed-4",
+                "research_progress": 0.718,
+                "pack_diagnosis": {
+                    "active_labs": 2,
+                    "lab_count": 12,
+                    "missing_pack_labs": 10,
+                    "lab_utilization_degraded": true,
+                    "bottleneck_packs": [{"name": "utility-science-pack"}]
+                }
+            }),
+            t0 + Duration::from_secs(130),
+        );
+        let p_deg = wd
+            .maybe_pressure("ai_status", t0 + Duration::from_secs(135))
+            .expect("expected degraded-lab warning despite slow trickle");
+        assert!(p_deg["blockers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b.as_str().unwrap().contains("utility-science-pack")));
+
+        // 14 roboports + 0 bots + 151 ghosts -> immediate WARNING even at t+0s (post-restart!)
+        let mut wd2 = ProgressWatchdog::new_at(t0);
+        wd2.observe(
+            "logistic_networks",
+            &json!({
+                "total_roboports": 14,
+                "total_construction_robots": 0,
+                "pending_ghosts": 151,
+                "empty_roboport_warning": {
+                    "pending_ghosts": 151,
+                    "sample_roboport": {"unit_number": 909}
+                }
+            }),
+            t0,
+        );
+        let p_imm = wd2
+            .maybe_pressure("ai_status", t0 + Duration::from_secs(1))
+            .expect("expected immediate WARNING for 14 empty roboports + 151 ghosts");
+        assert_eq!(p_imm["level"], "WARNING");
+        assert!(p_imm["blockers"][0].as_str().unwrap().contains("151 ghost(s)"));
+        let p_crit = wd2
+            .maybe_pressure("ai_status", t0 + Duration::from_secs(125))
+            .expect("expected fast CRITICAL at 120s for severe empty roboport grid");
+        assert_eq!(p_crit["level"], "CRITICAL");
     }
 }
