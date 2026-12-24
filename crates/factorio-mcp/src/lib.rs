@@ -11,6 +11,7 @@ pub mod offline_data;
 pub mod rcon;
 pub mod runtime;
 pub mod stream_feed;
+pub mod templates;
 pub mod tools;
 
 pub use config::AppConfig;

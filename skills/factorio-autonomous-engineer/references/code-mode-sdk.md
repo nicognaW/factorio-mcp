@@ -79,4 +79,10 @@ let tags = tool("map_tags", #{});
 | `helmod_list()` / `helmod_get(model_id)` | `helmod_list_models` / `helmod_get_model` |
 | `tool(name)` / `tool(name, args_map)` | Invoke any registered fair-play MCP tool |
 | `say(text)` | Push live narration to Rune GUI Livestream Stage **and** AI Engineer overhead HUD |
+| `blueprint_create(entities, label)` | Build & return a standard `0...` blueprint string offline |
+| `blueprint_bom(bp_str)` | Compare blueprint BOM vs live logistic storage |
+| `blueprint_catalog()` / `blueprint_catalog(category)` | List 21 built-in engine-verified black-box blueprints with footprints, ports & BOMs |
+| `blueprint_instantiate(id, x, y)` / `blueprint_instantiate_opts(id, #{x, y, direction, upgrade_map})` | Instantiate built-in black-box blueprint with world-space `inputs[]`/`outputs[]` & `entities` |
+| `audit_belt_network()` / `audit_belt_network(#{area, radius})` | 1-tick graph-level belt audit (head-on, unpaired undergrounds, lane contamination, gaps, dead-ends) |
+| `ai_flush_belt(#{x, y, remove_items, keep_items, lane})` | Fair-play in-place selective flush along a connected belt segment into backpack |
 | `log(val)` / `sleep_ms(ms)` | Append debug log / bounded pacing pause (max 2000ms) |

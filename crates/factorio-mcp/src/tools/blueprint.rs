@@ -296,6 +296,54 @@ pub fn specs() -> Vec<ToolSpec> {
             destructive_hint: false,
             example_args: r#"{"blueprint_string": "0eNptkMFqwzAMhl+l6GwP4iSD+LpDH6KM4XRqK7CVYKvbSvC7T12htGQn4V/W9wktMMYzzplYwC9Aggn8Q2YghhGjZlsMefOGMWr2hbnQxOD7Vzd0w9C3nWvaxhlAFhLCAn633B6XDz6nETP4xgCHhMoKpWAaI/HRprA/EaN1ip2nosNX7gI/+v+lN3D5q9VAxj3N12HKE9ujbmO/T6irVbMyubvpEIpY4oJZtLFStE+KT1LJrdv9Q23vVMmByzxlsXobWWO7B2x9r/UXEGx1EQ=="}"#,
         },
+        ToolSpec {
+            name: "blueprint_catalog",
+            title: "List built-in verified black-box blueprints",
+            category: ToolCategory::Blueprint,
+            description: "List built-in, engine-verified, port-annotated black-box production/belt/power/oil/science/mall/defense blueprints \
+                          (21 proven Factorio 2.x layouts: 12-furnace smelting, 3:2 green circuits, red+green science combo, 4x4 balancer, \
+                          4-lane bus tap, anti-deadlock circuit oil cracking, zero-chew flamethrower dragon's teeth wall, etc.). \
+                          Returns footprint, tileable_step, inputs/outputs, BOM, and `builtin/<id>` library_path usable in `blueprint_instantiate`, \
+                          `ai_fetch_items`, and `ai_build_blueprint`!",
+            input_schema: obj_schema(
+                json!({
+                    "category": { "type": "string", "enum": ["smelting", "power", "intermediates", "oil", "science", "belts", "mall", "defense"] },
+                    "stage": { "type": "string", "enum": ["early", "mid", "late"] },
+                    "query": { "type": "string", "description": "Optional keyword filter (e.g. 'circuit', 'science', 'oil', 'balancer', 'wall')." }
+                }),
+                &[],
+            ),
+            write: false,
+            read_only_hint: true,
+            destructive_hint: false,
+            example_args: r#"{"category": "smelting"}"#,
+        },
+        ToolSpec {
+            name: "blueprint_instantiate",
+            title: "Instantiate built-in black-box blueprint with world ports",
+            category: ToolCategory::Blueprint,
+            description: "Instantiate a built-in verified black-box blueprint at optional world anchor `(x, y)` and `direction` \
+                          ('north'/'east'/'south'/'west') with optional `upgrade_map` (e.g. `{\"stone-furnace\": \"steel-furnace\", \"assembling-machine-1\": \"assembling-machine-2\"}`). \
+                          Returns the encoded `blueprint_string`, recalculated `bom`, rotated `tileable_step`, AND exact world-space \
+                          `inputs[]` & `outputs[]` port coordinates ready to feed directly into `ai_fetch_items`, `ai_build_blueprint`, \
+                          `plan_belt_route`, and `plan_pipe_route`!",
+            input_schema: obj_schema(
+                json!({
+                    "id": { "type": "string", "description": "Template ID from `blueprint_catalog`, e.g. 'smelting/column_12', 'intermediates/green_circuit_3_2', 'belts/balancer_4x4'." },
+                    "x": { "type": "number", "description": "Optional world anchor X (integer-snapped for exact Factorio tile parity)." },
+                    "y": { "type": "number", "description": "Optional world anchor Y." },
+                    "position": { "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" } } },
+                    "direction": { "description": "Optional orientation: 'north'/'east'/'south'/'west' or 0/4/8/12." },
+                    "upgrade_map": { "type": "object", "description": "Optional entity prototype upgrade map (e.g. {\"stone-furnace\":\"steel-furnace\"})." },
+                    "include_entities": { "type": "boolean", "default": true, "description": "Include world-space `entities` array ready for `ai_build_blueprint(entities=...)`." }
+                }),
+                &["id"],
+            ),
+            write: false,
+            read_only_hint: true,
+            destructive_hint: false,
+            example_args: r#"{"id": "smelting/column_12", "x": 20, "y": 10, "direction": "north"}"#,
+        },
     ]
 }
 
@@ -710,6 +758,35 @@ pub async fn dispatch(
                 "missing": missing,
                 "sufficient": sufficient,
             })
+        }
+        "blueprint_catalog" => {
+            crate::templates::catalog_json(
+                str_opt(&args, "category"),
+                str_opt(&args, "stage"),
+                str_opt(&args, "query"),
+            )
+        }
+        "blueprint_instantiate" => {
+            let id = str_opt(&args, "id")
+                .ok_or_else(|| Error::Tool("blueprint_instantiate requires `id`".into()))?;
+            let ax = args
+                .get("x")
+                .and_then(Value::as_f64)
+                .or_else(|| args.get("position").and_then(|p| p.get("x")).and_then(Value::as_f64));
+            let ay = args
+                .get("y")
+                .and_then(Value::as_f64)
+                .or_else(|| args.get("position").and_then(|p| p.get("y")).and_then(Value::as_f64));
+            let mut up_map = std::collections::BTreeMap::new();
+            if let Some(m) = args.get("upgrade_map").and_then(Value::as_object) {
+                for (k, v) in m {
+                    if let Some(s) = v.as_str() && !s.is_empty() {
+                        up_map.insert(k.clone(), s.to_owned());
+                    }
+                }
+            }
+            let include_entities = bool_or(&args, "include_entities", true);
+            crate::templates::instantiate_json(id, ax, ay, args.get("direction"), &up_map, include_entities)?
         }
         _ => return Err(Error::Tool(format!("unknown blueprint/library tool '{name}'"))),
     };

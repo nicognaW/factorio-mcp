@@ -833,6 +833,55 @@ pub async fn dispatch(svc: &FactorioService, name: &str, args: Map<String, Value
                 inv("blueprint_bom_compare", json!({ "blueprint_string": bp_string }))
             });
         }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("blueprint_catalog", move || inv("blueprint_catalog", json!({})));
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("blueprint_catalog", move |category: &str| {
+                inv("blueprint_catalog", json!({ "category": category }))
+            });
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("blueprint_instantiate", move |id: &str, x: f64, y: f64| {
+                inv("blueprint_instantiate", json!({ "id": id, "x": x, "y": y }))
+            });
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("blueprint_instantiate", move |id: &str, x: i64, y: i64| {
+                inv("blueprint_instantiate", json!({ "id": id, "x": x, "y": y }))
+            });
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("blueprint_instantiate_opts", move |id: &str, opts: RhaiMap| {
+                let mut m = match dyn_to_json(&Dynamic::from_map(opts)) {
+                    Value::Object(o) => o,
+                    _ => Map::new(),
+                };
+                m.insert("id".into(), json!(id));
+                inv("blueprint_instantiate", Value::Object(m))
+            });
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("audit_belt_network", move || inv("audit_belt_network", json!({})));
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("audit_belt_network", move |opts: RhaiMap| {
+                inv("audit_belt_network", dyn_to_json(&Dynamic::from_map(opts)))
+            });
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("ai_flush_belt", move |opts: RhaiMap| {
+                inv("ai_flush_belt", dyn_to_json(&Dynamic::from_map(opts)))
+            });
+        }
 
         // Livestream narration + logging + bounded pacing sleep
         {

@@ -1235,6 +1235,7 @@ function MCP.trace_belt_upstream(surface, force, start_belt, target_items, max_s
     local mixed_belts = {}
     local sources = {}
     local seen_src = {}
+    local unpaired_ug_outs = nil
 
     local function belt_key(ent)
       return ent.unit_number or (tostring(ent.position.x) .. "," .. tostring(ent.position.y) .. ":" .. ent.name)
@@ -1364,7 +1365,20 @@ function MCP.trace_belt_upstream(surface, force, start_belt, target_items, max_s
           pcall(function()
             if b.belt_to_ground_type == "output" then
               local nb = b.underground_belt_neighbour
-              if nb and nb.valid then next_ents[#next_ents + 1] = nb end
+              if nb and nb.valid then
+                next_ents[#next_ents + 1] = nb
+              else
+                unpaired_ug_outs = unpaired_ug_outs or {}
+                if #unpaired_ug_outs < 4 then
+                  unpaired_ug_outs[#unpaired_ug_outs + 1] = {
+                    name = b.name,
+                    unit_number = b.unit_number,
+                    position = P(b.position),
+                    direction = MCP.dir(b.direction),
+                    belt_to_ground_type = "output",
+                  }
+                end
+              end
             end
           end)
         end
@@ -1383,6 +1397,7 @@ function MCP.trace_belt_upstream(surface, force, start_belt, target_items, max_s
       carrying_belts = carrying,
       mixed_lane_belts = (#mixed_belts > 0) and MCP.arr(mixed_belts) or nil,
       suspected_sources = (#sources > 0) and MCP.arr(sources) or nil,
+      unpaired_underground_outputs = (unpaired_ug_outs and #unpaired_ug_outs > 0) and MCP.arr(unpaired_ug_outs) or nil,
     }
   end)
   return out
@@ -2169,4 +2184,118 @@ function MCP.suggest_technology(force, req)
     end
   end)
   return suggestions, unlockers
+end
+
+-- ==================== WALKING SPEED & ROLLING COMMUTE TELEMETRY ====================
+function MCP.agent_run_speed(c)
+  local spd = 0.15 -- vanilla base 0.15 tiles/tick = 9.0 tiles/s
+  if c and c.valid then
+    pcall(function()
+      if c.character_running_speed and c.character_running_speed > 0.03 then
+        spd = c.character_running_speed
+      end
+    end)
+  end
+  local tps = spd * 60.0
+  if tps < 3.0 then tps = 3.0 elseif tps > 60.0 then tps = 60.0 end
+  return MCP.round(tps, 2)
+end
+
+function MCP.est_walk_secs(dist_tiles, c_or_tps)
+  local d = tonumber(dist_tiles) or 0
+  if d <= 0.5 then return 0.0 end
+  local tps = (type(c_or_tps) == "number" and c_or_tps > 0) and c_or_tps or MCP.agent_run_speed(c_or_tps)
+  return MCP.round(d / tps, 1)
+end
+
+function MCP.record_walk_commute(rec, sx, sy, ex, ey, start_tick, end_tick, path_len)
+  if not rec then return end
+  local now = end_tick or game.tick
+  local st = start_tick or now
+  local secs = math.max(0, (now - st) / 60.0)
+  local straight = math.sqrt(((ex or sx or 0) - (sx or 0))^2 + ((ey or sy or 0) - (sy or 0))^2)
+  local dist = math.max(straight, tonumber(path_len) or 0)
+  if dist < 2.5 and secs < 0.35 then return end
+  rec.walk_history = rec.walk_history or {}
+  local kept = {}
+  for _, w in ipairs(rec.walk_history) do
+    if (now - (w.et or 0)) <= 18000 then -- 5-minute rolling window
+      kept[#kept + 1] = w
+    end
+  end
+  kept[#kept + 1] = {
+    st = st,
+    et = now,
+    sx = MCP.round(sx or 0, 1),
+    sy = MCP.round(sy or 0, 1),
+    ex = MCP.round(ex or 0, 1),
+    ey = MCP.round(ey or 0, 1),
+    dist = MCP.round(dist, 1),
+    secs = MCP.round(secs, 2),
+  }
+  while #kept > 24 do table.remove(kept, 1) end
+  rec.walk_history = kept
+end
+
+function MCP.commute_summary(rec, c, last_walk_secs)
+  local tps = MCP.agent_run_speed(c)
+  local now = game.tick
+  local hist = {}
+  if rec and type(rec.walk_history) == "table" then
+    for _, w in ipairs(rec.walk_history) do
+      if (now - (w.et or 0)) <= 18000 then
+        hist[#hist + 1] = w
+      end
+    end
+    rec.walk_history = hist
+  end
+  local tot_secs, tot_tiles = 0, 0
+  local earliest = now
+  for _, w in ipairs(hist) do
+    tot_secs = tot_secs + (w.secs or 0)
+    tot_tiles = tot_tiles + (w.dist or 0)
+    if (w.st or now) < earliest then earliest = w.st end
+  end
+  local win_secs = math.max(30.0, math.min(300.0, (now - earliest) / 60.0))
+  local ratio_pct = MCP.round(math.min(100.0, (tot_secs / win_secs) * 100.0), 1)
+
+  -- Detect back-and-forth ping-ponging across the map in the last 3 minutes
+  local ping_pong = false
+  local recent_long = {}
+  for i = #hist, 1, -1 do
+    local w = hist[i]
+    if (now - (w.et or 0)) <= 10800 and (w.dist or 0) >= 18 then
+      recent_long[#recent_long + 1] = w
+      if #recent_long >= 4 then break end
+    end
+  end
+  if #recent_long >= 3 then
+    local w1, w2 = recent_long[1], recent_long[2]
+    local back_d = math.sqrt((w1.ex - w2.sx)^2 + (w1.ey - w2.sy)^2)
+    if back_d <= 20.0 then
+      ping_pong = true
+    end
+  end
+
+  local warn = nil
+  local lws = tonumber(last_walk_secs) or 0
+  if ping_pong or (ratio_pct >= 32.0 and tot_secs >= 12.0) or tot_secs >= 30.0 or lws >= 4.5 then
+    local reason_tag = ping_pong and "; BACK-AND-FORTH PING-PONG DETECTED" or ""
+    warn = string.format(
+      "WALKING IS SLOW (%.1f tiles/s): last walk %.1fs; %.0fs / %.0f tiles walking in recent window (%.0f%% commute time%s). "
+        .. "Do MORE per trip: finish ALL nearby builds/repairs/transfers before leaving a zone, fetch full BOM in 1 ai_fetch_items call, "
+        .. "carry spare belts/poles/inserters/ammo, queue ai_craft(wait=false) BEFORE walking, and rush Construction Robots + paved paths.",
+      tps, lws, tot_secs, tot_tiles, ratio_pct, reason_tag
+    )
+  end
+
+  return {
+    run_speed_tiles_per_sec = tps,
+    recent_walks_5m = #hist,
+    recent_walk_tiles_5m = MCP.round(tot_tiles, 1),
+    recent_walk_secs_5m = MCP.round(tot_secs, 1),
+    commute_ratio_pct_5m = ratio_pct,
+    ping_pong_detected = ping_pong or nil,
+    warning = warn,
+  }
 end

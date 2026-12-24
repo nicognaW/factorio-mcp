@@ -626,6 +626,82 @@ pcall(function()
   end
 end)
 
+-- 8. Unpaired underground belts (orphan input dead-ends/leaks or orphan output dry belts)
+local unpaired_ug_total = 0
+local unpaired_ug_inputs = 0
+local unpaired_ug_outputs = 0
+local unpaired_ug_samples = {}
+pcall(function()
+  local ug_flt = { force = f, type = "underground-belt" }
+  if area then ug_flt.area = area end
+  local ugs = s.find_entities_filtered(ug_flt)
+  local dir_vec = {
+    [defines.direction.north] = { 0, -1 },
+    [defines.direction.east] = { 1, 0 },
+    [defines.direction.south] = { 0, 1 },
+    [defines.direction.west] = { -1, 0 },
+  }
+  for _, ug in ipairs(ugs) do
+    if ug.valid and MCP.is_charted(s, f, ug.position.x, ug.position.y) then
+      local nb = nil
+      pcall(function() nb = ug.underground_belt_neighbour end)
+      if not nb or not nb.valid then
+        unpaired_ug_total = unpaired_ug_total + 1
+        local btg = "input"
+        pcall(function() btg = ug.belt_to_ground_type or "input" end)
+        if btg == "output" then
+          unpaired_ug_outputs = unpaired_ug_outputs + 1
+        else
+          unpaired_ug_inputs = unpaired_ug_inputs + 1
+        end
+        local tl = MCP.read_transport_lines(ug)
+        local items = (tl and tl.total_items and next(tl.total_items)) and tl.total_items or nil
+        local has_items = items ~= nil
+        local max_dist = nil
+        pcall(function() max_dist = ug.prototype.max_underground_distance end)
+        local dname = MCP.dir(ug.direction)
+        local exp_type = (btg == "input") and "output" or "input"
+        local entry = {
+          unit_number = ug.unit_number,
+          name = ug.name,
+          position = MCP.P(ug.position),
+          direction = dname,
+          belt_to_ground_type = btg,
+          expected_pair_type = exp_type,
+          max_underground_distance = max_dist,
+          has_items = has_items,
+          items = items,
+        }
+        local dv = dir_vec[ug.direction]
+        if dv and max_dist then
+          local sign = (btg == "input") and 1 or -1
+          entry.expected_pair_corridor = {
+            from = { x = MCP.round(ug.position.x + dv[1] * sign, 2), y = MCP.round(ug.position.y + dv[2] * sign, 2) },
+            to = { x = MCP.round(ug.position.x + dv[1] * sign * max_dist, 2), y = MCP.round(ug.position.y + dv[2] * sign * max_dist, 2) },
+          }
+        end
+        entry.hint = string.format(
+          "Unpaired %s %s (%s) at (%.1f, %.1f)%s — place matching %s facing %s within %s tiles or mine this orphan piece.",
+          ug.name, btg, tostring(dname), ug.position.x, ug.position.y,
+          has_items and " with items backed up" or "",
+          exp_type, tostring(dname), tostring(max_dist or 5)
+        )
+        -- Prioritize unpaired inputs carrying items so active leaks/dead-ends are never truncated out
+        if has_items and btg == "input" then
+          table.insert(unpaired_ug_samples, 1, entry)
+          while #unpaired_ug_samples > max_samples do table.remove(unpaired_ug_samples) end
+        elseif #unpaired_ug_samples < max_samples then
+          unpaired_ug_samples[#unpaired_ug_samples + 1] = entry
+        end
+        if args._stream_fx and #fx_stalled < 128 then
+          local p = ug.position
+          fx_stalled[#fx_stalled + 1] = { e = ug, status = "unpaired_underground_belt", cn = "孤立地下带", x = p.x, y = p.y }
+        end
+      end
+    end
+  end
+end)
+
 local research_diag = nil
 if (issues_by_status["missing_science_packs"] or 0) > 0 then
   research_diag = MCP.diagnose_research_packs(s, f)
@@ -652,6 +728,7 @@ if args._stream_fx then
     low_power = 95,
     empty_turret = 92,
     no_input_fluid = 90,
+    unpaired_underground_belt = 89,
     fluid_ingredient_shortage = 88,
     dangling_inserter = 88,
     jammed_inserter = 88,
@@ -766,6 +843,9 @@ if args._stream_fx then
   end
   if jammed_total > 0 then
     extra_tail = extra_tail .. string.format(" / 卡料臂 %d", jammed_total)
+  end
+  if unpaired_ug_total > 0 then
+    extra_tail = extra_tail .. string.format(" / 孤立地下带 %d", unpaired_ug_total)
   end
   if empty_turrets_total > 0 then
     extra_tail = extra_tail .. string.format(" / 缺弹炮塔 %d", empty_turrets_total)
@@ -907,6 +987,10 @@ if #contaminated_belts > 0 then
   end
   push_opt("P1", "contaminated_belts", #contaminated_belts, string.format("Flush wrong belt items in-place via ai_transfer(types=['transport-belt','underground-belt','splitter'], items=[%s]) — do NOT mine belts", (#bad_items > 0) and ("'" .. table.concat(bad_items, "','") .. "'") or "'...'"), cb.belt_position)
 end
+if unpaired_ug_total > 0 then
+  local ug = unpaired_ug_samples[1]
+  push_opt("P1", "unpaired_underground_belts", unpaired_ug_total, (ug and ug.hint) or "Place matching underground-belt exit/entry or remove orphan underground-belt to prevent belt disconnects/leaks", ug and ug.position or nil)
+end
 if jammed_total > 0 then
   local js = jammed_samples[1]
   push_opt("P1", "jammed_inserters", jammed_total, "Clear jammed inserter hand via ai_transfer(unit_number=..., take_all=true) or ai_configure(filters=...)", js and js.position or nil)
@@ -1010,6 +1094,12 @@ return {
     total = #contaminated_belts,
     samples = MCP.arr(contaminated_belts),
   },
+  unpaired_underground_belts = (unpaired_ug_total > 0) and {
+    total = unpaired_ug_total,
+    unpaired_inputs = unpaired_ug_inputs,
+    unpaired_outputs = unpaired_ug_outputs,
+    samples = MCP.arr(unpaired_ug_samples),
+  } or nil,
   starved_ingredients = (#starved_ingredients > 0) and MCP.arr(starved_ingredients) or nil,
   empty_turrets = {
     total = empty_turrets_total,

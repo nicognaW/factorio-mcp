@@ -149,7 +149,48 @@ Stop hand-calculating belt/pipe/pole coordinates or chasing symptoms across 20 t
 
 ---
 
-## 5. Health & Recovery Loop
+## 5. Black-Box Blueprints, Belt Mastery, Commute Discipline & Factorio 2.1 Defense (`v0.9.0+`)
+
+### 5.1 Stamp Verified Black-Box Blueprints Instead of Hand-Inventing Spaghetti
+- **STOP designing smelting columns, 3:2 green circuits, red/green/blue science, 4x4 balancers, 4-lane bus taps, oil cracking, or perimeter walls from raw tile coordinates!**
+- Follow the 5-step Black-Box Engineering Workflow:
+  1. `blueprint_catalog(category=...)` — browse 21 built-in engine-verified Factorio 2.1 black-box templates (`smelting/column_12`, `power/steam_5_10_block`, `intermediates/green_circuit_3_2`, `oil/advanced_cracking_circuit`, `science/red_green_combo`, `science/lab_array_8`, `belts/balancer_4x4`, `belts/bus_tap_4lane`, `belts/lane_merge_t`, `mall/starter_essentials`, `defense/flamethrower_dragon_teeth`, etc.).
+  2. `find_build_site(width=footprint.width, height=footprint.height)` — reserve a clean flat rectangle.
+  3. `blueprint_instantiate(id, x, y, direction, upgrade_map)` — returns the exact `blueprint_string`, recalculated `bom`, rotated `tileable_step`, AND exact world-space `inputs[]` & `outputs[]` port coordinates!
+  4. `ai_fetch_items(blueprint_string=...)` — pull the ENTIRE BOM from mall chests in ONE trip.
+  5. `ai_build_blueprint(entities=... or blueprint_string=..., x=..., y=...)` — stamp via bots (if covered) or TSP hand build, then connect ONLY the clean outer `outputs[]` → `inputs[]` ports using `plan_belt_route` / `plan_pipe_route`!
+
+### 5.2 Belt Network Hygiene (Zero Head-On / Zero Lane Contamination / Zero Wall-Off)
+- Run `audit_belt_network()` after building or editing major lines to catch ALL 5 lethal defects BEFORE machines starve:
+  1. `head_on_belts` (two belts pointing into each other)
+  2. `unpaired_underground_belts` (orphan input/output causing silent back-up or side-spill)
+  3. `contaminated_lanes` (2+ item types sharing ONE lane)
+  4. `obstacle_gaps` (belt aimed into a rock/tree or missing 1-tile bridge)
+  5. `dead_end_loaded_belts` (loaded belt with no receiver)
+- Clean dirty belt segments **in-place without dismantling belts** via `ai_flush_belt(x, y, remove_items=[...])` (or `keep_items=[...]`).
+- Inserting a 2x1 `splitter` or `underground-belt` over live straight belts works in 1 call (`ai_place` auto-picks up own-force plain belts under the footprint via `replace_belt=true`).
+- Before rotating a loaded dual-lane belt, check `carried_by_lane` or pass `guard_loaded_lanes=true` on `ai_rotate` so you NEVER cut off another product riding the opposite lane (use `belts/bus_tap_4lane` or a splitter instead!).
+- On long belt runs (`>= 16` tiles), pass `walkway_gap_every=16` to `plan_belt_route` so long lines stay walkable and never wall off the factory.
+
+### 5.3 Minimize Commuting — Walking Is Slow (~9 tiles/s!)
+- Watch `est_walk_secs`, `actual_walk_secs`, `auto_walk_cost`, and `commute` telemetry returned by `ai_walk_to`, `ai_status`, and `factory_snapshot`.
+- **Anti-belt-sweep is built-in**: `ai_walk_to` routes around belts natively (`avoid_belts=true`), counter-steers belt drift when crossing buses, steps off belts before stopping, and automatically steps off belts if idle.
+- **Do MORE per trip**: finish ALL builds, wiring, repairs & sweeps in one neighborhood before leaving; fetch the complete BOM in ONE `ai_fetch_items` trip; carry spare belts/poles/inserters/ammo/repair-packs; queue `ai_craft(wait=false)` BEFORE walking >25 tiles; pave main corridors with stone-brick/concrete; and rush Construction Robots + Roboports!
+
+### 5.4 Factorio 2.1 Biter Pathfinding & Zero-Damage Defense Engineering (FFF #121 / #316 / #317)
+Understanding Factorio 2.1's enemy pathfinding & path-cache engine lets you build **near-zero wall-damage defenses** without any cheats:
+1. **Why Dragon's Teeth ("梅花桩") prevent wall-chewing**: Biters use hierarchical A* (FFF #317) and are non-colliding with each other in attack mode (FFF #316). When outer `stone-wall` teeth have **open ≥2-tile staggered weave gaps** inside Flamethrower + Gun Turret range, biters path through the open weave instead of chewing walls — and burn to death in flamethrower fire with **0 wall damage**! Use built-in `defense/flamethrower_dragon_teeth`.
+2. **Beware the Path Cache Trap (FFF #121 `use_path_cache` & Path Snapping)**: Factorio caches paths (including wall-breaking paths!) and snaps later waves onto cached routes. Once ANY sealed maze, narrow 1-tile choke, or pinched corner forces a wave to chew a wall tile, **subsequent waves snap onto that same wall-chewing path repeatedly**!
+   - **Rule A**: NEVER build enclosed/sealed Dragon's Teeth mazes — always keep ≥2-tile open weave corridors.
+   - **Rule B**: NEVER pinch Dragon's Teeth tight against a lake shoreline or cliff edge — shoreline pinch points trap pathing and cause biters to chew the wall/lake junction! Leave clean fire coverage or an open killzone lane at lake transitions.
+   - **Rule C**: Keep ALL outer Dragon's Teeth well inside Flamethrower Turret range (`6..30` tiles; optimal `10..20` tiles) AND Gun/Laser Turret range (`18..24` tiles) so spitters cannot park outside turret range and chip outer walls uncontested.
+   - **Rule D**: Maintain at least a **2-tile gap** between the main inner wall and turrets so Behemoth biters/spitters cannot splash turrets behind the wall.
+3. **Artillery Retaliation**: Artillery counter-attack waves target the artillery gun directly and indiscriminately attack blocking structures (including walls). Place artillery behind deep Flamethrower + Laser coverage (or isolated fortified firebases), never behind thin gun-only walls.
+4. **Protect Construction Robots from Active Fire**: Keep defensive roboports set back slightly behind turrets (so outer Dragon's Teeth sit near the edge or wait until fire subsides) to avoid waves of bots flying straight into active flamethrower flames/spitter acid mid-raid (which loses bots AND triggers biter aggro right onto the wall!).
+
+---
+
+## 6. Health & Recovery Loop
 
 Run `factory_health_check` periodically (once every few minutes, NOT every second):
 - `no_fuel` / `empty_turrets` / `damaged` → run `ai_maintenance_sweep()` in 1 call (or `ai_transfer` / `ai_repair`).

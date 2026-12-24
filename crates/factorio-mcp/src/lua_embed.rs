@@ -54,6 +54,7 @@ fn raw_snippet(name: &str) -> Option<&'static str> {
         "plan_routes" => include_str!("../../../lua/plan_routes.lua"),
         "plan_outpost" => include_str!("../../../lua/plan_outpost.lua"),
         "diagnose_product" => include_str!("../../../lua/diagnose_product.lua"),
+        "audit_belts" => include_str!("../../../lua/audit_belts.lua"),
         _ => return None,
     })
 }

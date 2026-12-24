@@ -32,6 +32,8 @@ end
 
 -- 1. AI Engineer Companion state + active background jobs + craftable_now
 local ref_x, ref_y = 0, 0
+local agent_run_tps = 9.0
+local agent_commute = nil
 local agent_out = { active = false, agent_id = agent_id }
 local agents = storage and storage.__factorio_mcp_agents
 local rec = agents and agents[agent_id]
@@ -41,6 +43,8 @@ if rec and rec.entity and rec.entity.valid then
     pcall(__factorio_mcp_sync_crafts, agent_id)
   end
   ref_x, ref_y = c.position.x, c.position.y
+  agent_run_tps = MCP.agent_run_speed(c)
+  agent_commute = MCP.commute_summary(rec, c, 0)
   local inv = MCP.contents(c.get_main_inventory()) or {}
   local walks = storage and storage.__factorio_mcp_walks
   local mines = storage and storage.__factorio_mcp_mines
@@ -53,9 +57,11 @@ if rec and rec.entity and rec.entity.valid then
     crafting_queue_size = qsz,
   }
   if jobs.walking then
+    local wd = math.sqrt((wj.tx - ref_x)^2 + (wj.ty - ref_y)^2)
     jobs.walk = {
       target = { x = MCP.round(wj.tx, 1), y = MCP.round(wj.ty, 1) },
-      distance = MCP.round(math.sqrt((wj.tx - ref_x)^2 + (wj.ty - ref_y)^2), 1),
+      distance = MCP.round(wd, 1),
+      est_remaining_secs = MCP.est_walk_secs(wd, agent_run_tps),
     }
   end
   if jobs.mining then
@@ -87,6 +93,8 @@ if rec and rec.entity and rec.entity.valid then
     name = rec.name or "AI 工程师",
     position = MCP.P(c.position),
     health = MCP.round(c.health, 1),
+    run_speed_tiles_per_sec = agent_run_tps,
+    commute = agent_commute,
     active_jobs = jobs,
     inventory = inv,
     craftable_now = craftable_now,
@@ -157,6 +165,7 @@ for i = 1, math.min(#stalled_all, sample_limit) do
     status = item.status,
     position = MCP.P(e.position),
     distance = MCP.round(item.dist, 1),
+    est_walk_secs = MCP.est_walk_secs(item.dist, agent_run_tps),
     recipe = rname,
     fuel_count = fuel_n,
     output_items = out_items,
@@ -429,9 +438,11 @@ for _, e in ipairs(r_ents) do
   end
 end
 for rname, info in pairs(best_tile) do
+  local rd_val = math.sqrt(info.d2)
   nearest_res[rname] = {
     nearest = { x = MCP.round(info.x, 1), y = MCP.round(info.y, 1) },
-    distance = MCP.round(math.sqrt(info.d2), 1),
+    distance = MCP.round(rd_val, 1),
+    est_walk_secs = MCP.est_walk_secs(rd_val, agent_run_tps),
     visible_tiles = info.tiles,
     visible_amount = info.amount,
   }
@@ -454,9 +465,11 @@ pcall(function()
       end
     end
     if best_w then
+      local wd_val = math.sqrt(best_w.d2)
       nearest_res["water"] = {
         nearest = { x = MCP.round(best_w.x, 1), y = MCP.round(best_w.y, 1) },
-        distance = MCP.round(math.sqrt(best_w.d2), 1),
+        distance = MCP.round(wd_val, 1),
+        est_walk_secs = MCP.est_walk_secs(wd_val, agent_run_tps),
         tile_resource = true,
       }
     end
@@ -577,6 +590,9 @@ if empty_turrets_count > 0 then
 end
 if (issues_by_status["full_output"] or 0) > 0 or (issues_by_status["waiting_for_space_in_destination"] or 0) > 0 then
   hints[#hints + 1] = "output backed up -> run ai_transfer(radius=32, take_all=true) to sweep finished products"
+end
+if agent_commute and agent_commute.warning then
+  hints[#hints + 1] = agent_commute.warning
 end
 
 local opt_queue = {}

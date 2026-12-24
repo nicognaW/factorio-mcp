@@ -133,12 +133,22 @@ if action == "fetch_plan" then
     if r > 0 then still_missing[k] = r end
   end
 
+  local est_tiles = 0
+  local px, py = c.position.x, c.position.y
+  for _, st in ipairs(stops) do
+    est_tiles = est_tiles + math.sqrt((st.x - px)^2 + (st.y - py)^2)
+    px, py = st.x, st.y
+  end
+  local run_tps = MCP.agent_run_speed(c)
+
   return {
     ok = true,
     already_satisfied = false,
     already_had = already_had,
     stops = MCP.arr(stops),
     still_missing = still_missing,
+    est_walk_tiles = MCP.round(est_tiles, 1),
+    est_walk_secs = MCP.est_walk_secs(est_tiles, run_tps),
   }
 end
 
@@ -308,10 +318,20 @@ if action == "maint_plan" then
     end
   end
 
+  local est_tiles = 0
+  local px, py = c.position.x, c.position.y
+  for _, tk in ipairs(ordered) do
+    est_tiles = est_tiles + math.sqrt((tk.x - px)^2 + (tk.y - py)^2)
+    px, py = tk.x, tk.y
+  end
+  local run_tps = MCP.agent_run_speed(c)
+
   return {
     ok = true,
     total_found = #tasks,
     planned_count = #ordered,
+    est_walk_tiles = MCP.round(est_tiles, 1),
+    est_walk_secs = MCP.est_walk_secs(est_tiles, run_tps),
     tasks = MCP.arr(ordered),
     skipped_missing_supplies = (#skipped > 0) and MCP.arr(skipped) or nil,
     agent_position = MCP.P(c.position),
@@ -420,6 +440,229 @@ if action == "event_probe" then
     current_research = res_name,
     researched_count = res_done_count,
     events = evs,
+  }
+end
+
+-- ==================== SELECTIVE BELT FLUSH PLAN & STEP (FOR ai_flush_belt) ====================
+if action == "flush_plan" then
+  if not c then MCP.err("AI Engineer '" .. tostring(agent_id) .. "' is not spawned yet. Call ai_spawn first.") end
+  surface = c.surface
+  force = c.force
+  local max_belts = math.max(1, math.min(200, math.floor(tonumber(args.max_belts) or 64)))
+  local lane_mode = string.lower(tostring(args.lane or "both"))
+  local start_e = nil
+  if args.unit_number then
+    local un = tonumber(args.unit_number)
+    for _, e in ipairs(surface.find_entities_filtered({ force = force, type = { "transport-belt", "underground-belt", "splitter" } })) do
+      if e.valid and e.unit_number == un then start_e = e break end
+    end
+  else
+    local bx = tonumber(args.x) or (type(args.position) == "table" and tonumber(args.position.x or args.position[1]))
+    local by = tonumber(args.y) or (type(args.position) == "table" and tonumber(args.position.y or args.position[2]))
+    if bx == nil or by == nil then MCP.err("ai_flush_belt requires unit_number or x, y (or position)") end
+    local hits = surface.find_entities_filtered({ position = { bx, by }, radius = 1.5, force = force, type = { "transport-belt", "underground-belt", "splitter" } })
+    local best_d2 = math.huge
+    for _, e in ipairs(hits) do
+      if e.valid then
+        local d2 = (e.position.x - bx)^2 + (e.position.y - by)^2
+        if d2 < best_d2 then best_d2 = d2; start_e = e end
+      end
+    end
+  end
+  if not start_e or not start_e.valid then
+    return { ok = false, reason = "belt_not_found" }
+  end
+  if fair and not MCP.can_see(surface, force, start_e) then
+    return { ok = false, reason = "unexplored_fog_of_war" }
+  end
+
+  local remove_set, keep_set = nil, nil
+  if type(args.remove_items) == "table" and #args.remove_items > 0 then
+    remove_set = {}
+    for _, it in ipairs(args.remove_items) do remove_set[tostring(it)] = true end
+  end
+  if type(args.keep_items) == "table" and #args.keep_items > 0 then
+    keep_set = {}
+    for _, it in ipairs(args.keep_items) do keep_set[tostring(it)] = true end
+  end
+
+  local function should_remove(iname)
+    if remove_set then return remove_set[iname] == true end
+    if keep_set then return keep_set[iname] ~= true end
+    return true
+  end
+
+  local function lane_indices(e)
+    if e.type == "splitter" then
+      if lane_mode == "left" then return { 1, 3 }
+      elseif lane_mode == "right" then return { 2, 4 }
+      else return { 1, 2, 3, 4 } end
+    else
+      if lane_mode == "left" then return { 1 }
+      elseif lane_mode == "right" then return { 2 }
+      else return { 1, 2 } end
+    end
+  end
+
+  -- BFS along connected belt segment (upstream + downstream + underground neighbours)
+  local queue = { start_e }
+  local visited = { [start_e.unit_number or 0] = true }
+  local dirty = {}
+  local scanned = 0
+  local qi = 1
+  while qi <= #queue and scanned < max_belts do
+    local cur = queue[qi]
+    qi = qi + 1
+    if cur and cur.valid and (not fair or MCP.can_see(surface, force, cur)) then
+      scanned = scanned + 1
+      local bad_counts = {}
+      local has_bad = false
+      for _, li in ipairs(lane_indices(cur)) do
+        pcall(function()
+          local line = cur.get_transport_line(li)
+          if line and line.valid then
+            for _, it in pairs(line.get_contents() or {}) do
+              if (it.count or 0) > 0 and should_remove(it.name) then
+                bad_counts[it.name] = (bad_counts[it.name] or 0) + it.count
+                has_bad = true
+              end
+            end
+          end
+        end)
+      end
+      if has_bad then
+        dirty[#dirty + 1] = {
+          unit_number = cur.unit_number,
+          name = cur.name,
+          x = MCP.round(cur.position.x, 2),
+          y = MCP.round(cur.position.y, 2),
+          items = bad_counts,
+        }
+      end
+      -- Collect connected belt neighbours (belt_neighbours + underground neighbour)
+      pcall(function()
+        local bns = cur.belt_neighbours
+        if bns then
+          for _, list in pairs({ bns.inputs or {}, bns.outputs or {} }) do
+            for _, nb in ipairs(list) do
+              if nb and nb.valid and nb.force == force and nb.unit_number and not visited[nb.unit_number] then
+                visited[nb.unit_number] = true
+                queue[#queue + 1] = nb
+              end
+            end
+          end
+        end
+        if cur.type == "underground-belt" then
+          local unb = cur.underground_belt_neighbour
+          if unb and unb.valid and unb.unit_number and not visited[unb.unit_number] then
+            visited[unb.unit_number] = true
+            queue[#queue + 1] = unb
+          end
+        end
+      end)
+    end
+  end
+
+  -- Nearest-neighbor TSP ordering of dirty belts
+  local ordered = {}
+  local used = {}
+  local cur_x, cur_y = c.position.x, c.position.y
+  local est_tiles = 0
+  for _ = 1, #dirty do
+    local best_i, best_d2 = nil, math.huge
+    for i = 1, #dirty do
+      if not used[i] then
+        local d2 = (dirty[i].x - cur_x)^2 + (dirty[i].y - cur_y)^2
+        if d2 < best_d2 then best_d2 = d2; best_i = i end
+      end
+    end
+    if not best_i then break end
+    used[best_i] = true
+    local d = math.sqrt(best_d2)
+    if d > 8.0 then est_tiles = est_tiles + (d - 7.0) end
+    ordered[#ordered + 1] = dirty[best_i]
+    cur_x, cur_y = dirty[best_i].x, dirty[best_i].y
+  end
+
+  return {
+    ok = true,
+    scanned_belts = scanned,
+    dirty_belts_count = #ordered,
+    targets = MCP.arr(ordered),
+    est_walk_tiles = MCP.round(est_tiles, 1),
+    est_walk_secs = MCP.est_walk_secs(est_tiles, MCP.agent_run_speed(c)),
+  }
+end
+
+if action == "flush_one" then
+  if not c then MCP.err("AI Engineer '" .. tostring(agent_id) .. "' is not spawned yet. Call ai_spawn first.") end
+  surface = c.surface
+  force = c.force
+  local un = tonumber(args.unit_number)
+  if not un then MCP.err("flush_one requires unit_number") end
+  local target = nil
+  for _, e in ipairs(surface.find_entities_filtered({ position = c.position, radius = 32, force = force, type = { "transport-belt", "underground-belt", "splitter" } })) do
+    if e.valid and e.unit_number == un then target = e break end
+  end
+  if not target then
+    for _, e in ipairs(surface.find_entities_filtered({ force = force, type = { "transport-belt", "underground-belt", "splitter" } })) do
+      if e.valid and e.unit_number == un then target = e break end
+    end
+  end
+  if not target or not target.valid then return { ok = false, reason = "belt_not_found" } end
+  local rd = 10
+  pcall(function() rd = c.reach_distance end)
+  local dist = math.sqrt((target.position.x - c.position.x)^2 + (target.position.y - c.position.y)^2)
+  if dist > rd + 1.0 then
+    return { ok = false, reason = "out_of_reach", target_position = MCP.P(target.position), distance = MCP.round(dist, 2), reach_distance = MCP.round(rd, 2) }
+  end
+
+  local remove_set, keep_set = nil, nil
+  if type(args.remove_items) == "table" and #args.remove_items > 0 then
+    remove_set = {}
+    for _, it in ipairs(args.remove_items) do remove_set[tostring(it)] = true end
+  end
+  if type(args.keep_items) == "table" and #args.keep_items > 0 then
+    keep_set = {}
+    for _, it in ipairs(args.keep_items) do keep_set[tostring(it)] = true end
+  end
+  local function should_remove(iname)
+    if remove_set then return remove_set[iname] == true end
+    if keep_set then return keep_set[iname] ~= true end
+    return true
+  end
+
+  local lane_mode = string.lower(tostring(args.lane or "both"))
+  local lidx = (target.type == "splitter")
+    and ((lane_mode == "left" and { 1, 3 }) or (lane_mode == "right" and { 2, 4 }) or { 1, 2, 3, 4 })
+    or ((lane_mode == "left" and { 1 }) or (lane_mode == "right" and { 2 }) or { 1, 2 })
+
+  local ainv = c.get_main_inventory()
+  local taken = {}
+  local backpack_full = false
+  for _, li in ipairs(lidx) do
+    pcall(function()
+      local line = target.get_transport_line(li)
+      if line and line.valid then
+        for _, it in pairs(line.get_contents() or {}) do
+          if (it.count or 0) > 0 and should_remove(it.name) then
+            local q = it.quality or "normal"
+            local ins = ainv.insert({ name = it.name, count = it.count, quality = q })
+            if ins > 0 then
+              line.remove_item({ name = it.name, count = ins, quality = q })
+              taken[it.name] = (taken[it.name] or 0) + ins
+            end
+            if ins < it.count then backpack_full = true end
+          end
+        end
+      end
+    end)
+  end
+  return {
+    ok = true,
+    unit_number = target.unit_number,
+    taken = taken,
+    backpack_full = backpack_full or nil,
   }
 end
 

@@ -357,6 +357,45 @@ if mode == "belt" or mode == "pipe" then
         add_ent({ name = belt_name, x = pt.x + 0.5, y = pt.y + 0.5, direction = MCP.dir(d) })
       end
     end
+    -- Optional walkable underground-belt gaps on long straight runs (prevents creating uncrossable belt walls!)
+    local gap_every = math.floor(tonumber(args.walkway_gap_every) or 0)
+    if gap_every >= 8 and allow_ug and #entities >= gap_every + 4 then
+      local out_ents = {}
+      local new_bom = {}
+      local run_len = 0
+      local i = 1
+      while i <= #entities do
+        local e = entities[i]
+        if e.name == belt_name and i + 3 <= #entities
+          and entities[i + 1].name == belt_name and entities[i + 1].direction == e.direction
+          and entities[i + 2].name == belt_name and entities[i + 2].direction == e.direction
+          and entities[i + 3].name == belt_name and entities[i + 3].direction == e.direction
+        then
+          run_len = run_len + 1
+          if run_len >= gap_every and i > 1 and i + 4 <= #entities then
+            local u_in = { name = ug_name, x = e.x, y = e.y, direction = e.direction, type = "input" }
+            local u_out = { name = ug_name, x = entities[i + 3].x, y = entities[i + 3].y, direction = e.direction, type = "output" }
+            out_ents[#out_ents + 1] = u_in
+            out_ents[#out_ents + 1] = u_out
+            new_bom[ug_name] = (new_bom[ug_name] or 0) + 2
+            ug_pairs = ug_pairs + 1
+            run_len = 0
+            i = i + 4
+          else
+            out_ents[#out_ents + 1] = e
+            new_bom[e.name] = (new_bom[e.name] or 0) + 1
+            i = i + 1
+          end
+        else
+          run_len = 0
+          out_ents[#out_ents + 1] = e
+          new_bom[e.name] = (new_bom[e.name] or 0) + 1
+          i = i + 1
+        end
+      end
+      entities = out_ents
+      bom = new_bom
+    end
   else
     -- Mode == "pipe": compress straight runs >= 3 tiles into pipe-to-ground pairs (saves fluidboxes & keeps walkable!)
     local pts = { { x = sx, y = sy, kind = "node" } }

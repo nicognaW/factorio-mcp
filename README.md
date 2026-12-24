@@ -12,7 +12,7 @@
 
 **English** · [简体中文](README.zh-CN.md)
 
-[Features](#highlights) · [Screenshots](#desktop-gui--livestream-stage) · [Quick Start](#quick-start) · [Tools (82)](#tool-reference-82-tools) · [Architecture](#architecture) · [Development](#development)
+[Features](#highlights) · [Screenshots](#desktop-gui--livestream-stage) · [Quick Start](#quick-start) · [Tools (86)](#tool-reference-86-tools) · [Architecture](#architecture) · [Development](#development)
 
 <br />
 
@@ -213,12 +213,12 @@ cp -r skills/factorio-autonomous-engineer ~/.claude/skills/
 
 ---
 
-## Tool Reference (82 Tools)
+## Tool Reference (86 Tools)
 
-Tools marked `✏️` perform fair-play writes (AI Engineer actions, player backpack placement, or Helmod sheets) and are omitted in `--read-only` (52 tools). Use `--offline` for 11 guaranteed zero-RCON achievement-safe tools (blueprints, local library, `lookup_locale`, offline `code_mode`).
+Tools marked `✏️` perform fair-play writes (AI Engineer actions, player backpack placement, or Helmod sheets) and are omitted in `--read-only` (55 tools). Use `--offline` for 13 guaranteed zero-RCON achievement-safe tools (blueprints, built-in black-box catalog, local library, `lookup_locale`, offline `code_mode`).
 
 <details open>
-<summary><b>AI Engineer Companion — Autonomous Spectator Mode (31 tools)</b></summary>
+<summary><b>AI Engineer Companion — Autonomous Spectator Mode (32 tools)</b></summary>
 
 | Tool | Description |
 | :--- | :--- |
@@ -231,11 +231,11 @@ Tools marked `✏️` perform fair-play writes (AI Engineer actions, player back
 | `factory_snapshot` | 1-tick executive decision briefing (AI + jobs + stalled machines with fuel/output + economy + research triggers + nearest ores/water) |
 | `find_build_site` | Fair-play geometric build solver (`area` / `offshore_pump` / `mining_drill` with `drop_position` / `check` dry-run) |
 | `craft_plan` | Recursive crafting BOM + real backpack deficit + topological prerequisite tech chain |
-| `✏️ ai_walk_to` | Physically walk to `(x, y)` using real `walking_state` with closed-loop obstacle steering (zero teleporting) |
+| `✏️ ai_walk_to` | Physically walk to `(x, y)` using real `walking_state` with 4-layer anti-belt-sweep protection (`avoid_belts=true`: native `transport_belt` avoidance, 60Hz belt-drift counter-steering, step-off-belt on arrival & idle escape), `est_walk_secs`, and rolling 5m `commute` telemetry |
 | `✏️ ai_mine` | Walk into reach and hand-mine ore, trees, rocks, or own buildings using real `mining_state` |
 | `✏️ ai_craft` | Hand-craft unlocked recipes in the AI Engineer's real crafting queue using its own backpack ingredients |
-| `✏️ ai_place` | Auto-walk into `build_distance` (with auto-sidestep if self-blocked) and place 1–64 buildings from the AI Engineer's real backpack, supporting underground-belt/loader `type` (`input`/`output`), ghost inheritance & fair `replace_existing` |
-| `✏️ ai_rotate` | Fair-play `R` / `Shift+R` rotation of own-force buildings within `reach_distance` (CW/CCW, target `direction`, or underground-belt `input`/`output` flip) |
+| `✏️ ai_place` | Auto-walk into `build_distance` (with belt-free auto-sidestep if self-blocked) and place 1–64 buildings from the AI Engineer's real backpack, supporting underground-belt/loader `type` (`input`/`output`), ghost inheritance, auto `replace_belt` for splitters/undergrounds & fair `replace_existing` |
+| `✏️ ai_rotate` | Fair-play `R` / `Shift+R` rotation of own-force buildings within `reach_distance` (CW/CCW, target `direction`, underground-belt `input`/`output` flip, plus live `carried_by_lane` inspection & optional `guard_loaded_lanes` protection) |
 | `✏️ ai_configure` | Fair-play in-place GUI configuration of own-force buildings within `reach_distance` (chest/container `bar` slot limit, unlocked `recipe` with item refund, inserter `filters`/`filter_mode`/`override_stack_size`, splitter priority/filter, and circuit conditions/content reading — no mining required) |
 | `✏️ ai_wire` | Fair-play `Alt+R` / `Alt+G` / copper wire connect & disconnect between own-force entities within `reach_distance` (essential for advanced oil cracking & mall caps) |
 | `✏️ ai_repair` | Fair-play repair of damaged own-force entities within `reach_distance` consuming real `repair-pack` durability from the AI backpack (single target, batch, or nearest-neighbor area sweep) |
@@ -247,7 +247,8 @@ Tools marked `✏️` perform fair-play writes (AI Engineer actions, player back
 | `✏️ ai_build_blueprint` | Hybrid whole-blueprint builder: stamps ghosts when covered by construction robots, or executes idempotent TSP hand-building with optional `upgrade_map` and obstacle clearing |
 | `✏️ ai_fetch_items` | Fair-play mall auto-procurement: scans charted chests for an item list or blueprint BOM and walks a shortest TSP route to pull real items into the AI backpack |
 | `✏️ ai_maintenance_sweep` | Single-call fair-play P0/P1 patrol: refuels starving boilers, restocks empty ammo turrets, repairs damaged buildings, unjams inserters, and flushes contaminated belts |
-| `plan_belt_route` | Read-only A* belt route compiler on charted tiles with automatic `underground-belt` obstacle jumps, returning ready-to-build `entities` & `bom` |
+| `✏️ ai_flush_belt` | Fair-play connected belt-segment cleaner: traverses up to 200 connected belt tiles and picks up only unwanted items (`remove_items` or outside `keep_items`, per lane) into the AI backpack without dismantling any belt |
+| `plan_belt_route` | Read-only A* belt route compiler on charted tiles with automatic `underground-belt` obstacle jumps & optional `walkway_gap_every` pedestrian tunnels, returning ready-to-build `entities` & `bom` |
 | `plan_pipe_route` | Read-only A* pipe route compiler on charted tiles with automatic `pipe-to-ground` compression & obstacle jumps, returning ready-to-build `entities` & `bom` |
 | `plan_pole_route` | Read-only electric-pole coverage & main-grid bridge planner for explicit targets or auto-discovered unpowered machines |
 | `plan_mining_outpost` | Read-only compact double-row mining drill layout compiler for charted ore patches (drills + shared central belts + poles + `bom` + `output_belt_ends`) |
@@ -266,12 +267,13 @@ Tools marked `✏️` perform fair-play writes (AI Engineer actions, player back
 </details>
 
 <details open>
-<summary><b>Map & Factory Intelligence (20 tools)</b></summary>
+<summary><b>Map & Factory Intelligence (21 tools)</b></summary>
 
 | Tool | Description |
 | :--- | :--- |
 | `factorio_status` | Version, tick, active mods, players, surfaces, forces, research & remote interfaces |
-| `factory_health_check` | One-shot bottleneck scan: stalled machines by reason, brownouts, ghost backlog, damaged entities & stuck trains |
+| `factory_health_check` | One-shot bottleneck scan: stalled machines by reason, brownouts, unpaired underground belts, ghost backlog, damaged entities & stuck trains |
+| `audit_belt_network` | 1-tick graph-level belt topology & lane-homogeneity audit: detects head-on collisions, unpaired underground belts, single-lane contamination, rock/1-tile gaps & loaded dead-ends |
 | `render_map` | Explored-area tile map & legend (rendered as a 2D Tactical Radar Minimap in the Rune GUI) |
 | `list_surfaces` | Planets and space platforms: daytime, seed, size, pollution & chunk/entity counts |
 | `list_players` | Player position, surface, controller, selection, cursor & inventory |
@@ -294,10 +296,12 @@ Tools marked `✏️` perform fair-play writes (AI Engineer actions, player back
 </details>
 
 <details>
-<summary><b>Blueprints & Local Library (15 tools)</b></summary>
+<summary><b>Blueprints & Local Library (17 tools)</b></summary>
 
 | Tool | Description |
 | :--- | :--- |
+| `blueprint_catalog` | Browse 21 built-in, engine-verified, port-annotated black-box blueprints (smelting, steam/solar power, 3:2 green/red/blue circuits, anti-deadlock circuit oil cracking, red+green/blue science, 4x4 balancer, 4-lane bus tap, starter mall & zero-chew flamethrower dragon's teeth wall) |
+| `blueprint_instantiate` | Instantiate any built-in black-box blueprint at world `(x, y)` and `direction` with optional `upgrade_map`, returning `blueprint_string`, recalculated `bom`, `entities`, and world-space `inputs[]`/`outputs[]` ports |
 | `blueprint_create` | Build a blueprint offline from compact tile coordinates with overlap checks & optional in-game validation |
 | `blueprint_decode` | Decode a blueprint or book into summary, BOM, recipes, tree or full JSON |
 | `blueprint_encode` | Encode blueprint JSON back into a Factorio exchange string (`0...`) |

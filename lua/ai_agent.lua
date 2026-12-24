@@ -181,6 +181,8 @@ local function agent_info(rec)
     max_health = max_hp,
     build_distance = MCP.round(bd, 2),
     reach_distance = MCP.round(rd, 2),
+    run_speed_tiles_per_sec = MCP.agent_run_speed(c),
+    commute = MCP.commute_summary(rec, c, 0),
     walking_state = ws,
     mining_state = ms,
     crafting_queue_size = c.crafting_queue_size or 0,
@@ -555,7 +557,7 @@ local function update_hud_render(rec, tick)
   local is_crafting = false
   pcall(function()
     is_walking = (walks and walks[rec.agent_id or agent_id] and walks[rec.agent_id or agent_id].active == true)
-      or (c.walking_state and c.walking_state.walking == true)
+      or ((rec.belt_escape == nil) and c.walking_state and c.walking_state.walking == true)
   end)
   pcall(function() is_mining = c.mining_state and c.mining_state.mining == true end)
   pcall(function() is_crafting = (c.crafting_queue_size or 0) > 0 end)
@@ -829,6 +831,150 @@ local function dir_8way(dx, dy, step_offset)
   if d16 < 0 then d16 = d16 + 16 end
   -- Snap to 8-way (even numbers 0,2,4,6,8,10,12,14)
   return math.floor(d16 / 2) * 2
+end
+
+-- Fair-play anti-belt-sweep helpers: detect moving belts under feet, counter-steer belt drift via real 8-way
+-- `walking_state`, and find nearby solid belt-free ground tiles to step off onto. Zero belt-immunity cheats!
+local BELT_TYPES = { "transport-belt", "underground-belt", "splitter" }
+
+local function find_belt_under(surface, x, y, margin)
+  local m = margin or 0.36
+  local ok, belts = pcall(function()
+    return surface.find_entities_filtered({
+      area = { { x - m, y - m }, { x + m, y + m } },
+      type = BELT_TYPES,
+    })
+  end)
+  if not ok or type(belts) ~= "table" then return nil end
+  local best, best_d2 = nil, math.huge
+  for _, b in ipairs(belts) do
+    if b.valid then
+      local dx, dy = b.position.x - x, b.position.y - y
+      local d2 = dx * dx + dy * dy
+      if d2 < best_d2 then
+        best_d2 = d2
+        best = b
+      end
+    end
+  end
+  return best
+end
+
+local function belt_push_velocity(belt)
+  if not belt or not belt.valid then return 0, 0, 0 end
+  local spd = 0.03125
+  pcall(function()
+    local ps = belt.prototype and belt.prototype.belt_speed
+    if ps and ps > 0 then spd = ps end
+  end)
+  local rad = ((belt.direction or 0) / 16.0) * (2 * math.pi)
+  return math.sin(rad) * spd, -math.cos(rad) * spd, spd
+end
+
+local function dir_8way_belt_comp(c, dx, dy, steer_offset)
+  local len = math.sqrt(dx * dx + dy * dy)
+  if len > 0.05 and (steer_offset or 0) == 0 then
+    local belt = find_belt_under(c.surface, c.position.x, c.position.y, 0.36)
+    if belt then
+      local bvx, bvy = belt_push_velocity(belt)
+      local run_spd = 0.15
+      pcall(function()
+        if c.character_running_speed and c.character_running_speed > 0.05 then
+          run_spd = c.character_running_speed
+        end
+      end)
+      local ux, uy = dx / len, dy / len
+      -- Counter-steer against real belt push so crossing a belt stays dead straight instead of drifting downstream
+      local cx = ux - (bvx / run_spd) * 0.95
+      local cy = uy - (bvy / run_spd) * 0.95
+      if (cx * cx + cy * cy) > 0.04 then
+        return dir_8way(cx, cy, 0)
+      end
+    end
+  end
+  return dir_8way(dx, dy, steer_offset or 0)
+end
+
+local function is_belt_free_spot(surface, c, x, y)
+  local ok_tile = true
+  pcall(function()
+    local t = surface.get_tile(math.floor(x), math.floor(y))
+    if not t or not t.valid or (t.collides_with and t.collides_with("player")) then
+      ok_tile = false
+    end
+  end)
+  if not ok_tile then return false end
+  if find_belt_under(surface, x, y, 0.44) ~= nil then return false end
+  local ok_h, hits = pcall(function()
+    return surface.find_entities_filtered({
+      area = { { x - 0.32, y - 0.32 }, { x + 0.32, y + 0.32 } },
+    })
+  end)
+  if not ok_h or type(hits) ~= "table" then return false end
+  for _, e in ipairs(hits) do
+    if e.valid and e ~= c then
+      local t = e.type
+      if t ~= "resource" and t ~= "corpse" and t ~= "item-entity" and t ~= "particle-source"
+        and t ~= "entity-ghost" and t ~= "tile-ghost" and t ~= "highlight-box"
+      then
+        local collides = false
+        pcall(function()
+          local cm = e.prototype and e.prototype.collision_mask
+          if cm and cm.layers and cm.layers.player then
+            local bb = e.bounding_box
+            if bb then
+              collides = (bb.right_bottom.x > x - 0.26) and (bb.left_top.x < x + 0.26)
+                and (bb.right_bottom.y > y - 0.26) and (bb.left_top.y < y + 0.26)
+            else
+              collides = true
+            end
+          end
+        end)
+        if collides then return false end
+      end
+    end
+  end
+  return true
+end
+
+local function find_nearest_off_belt_spot(surface, c, orig_x, orig_y, prefer_x, prefer_y, max_radius, belt_hint)
+  local mr = max_radius or 3.0
+  local bvx, bvy = 0, 0
+  if belt_hint and belt_hint.valid then
+    local vx, vy, spd = belt_push_velocity(belt_hint)
+    if spd > 0 then bvx, bvy = vx / spd, vy / spd end
+  end
+  local best = nil
+  local best_score = math.huge
+  local radii = { 0.75, 1.15, 1.55, 2.05, 2.6, 3.2 }
+  local dirs8 = {
+    { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 },
+    { 0.707, 0.707 }, { -0.707, 0.707 }, { 0.707, -0.707 }, { -0.707, -0.707 },
+  }
+  for _, r in ipairs(radii) do
+    if r > mr + 0.01 then break end
+    for _, d in ipairs(dirs8) do
+      local cx, cy = orig_x + d[1] * r, orig_y + d[2] * r
+      if is_belt_free_spot(surface, c, cx, cy) then
+        local score = r
+        -- Prefer stepping perpendicular to belt flow (fastest clean exit off a belt line)
+        if bvx ~= 0 or bvy ~= 0 then
+          local dot = math.abs(d[1] * bvx + d[2] * bvy)
+          score = score + dot * 0.45
+        end
+        if prefer_x and prefer_y then
+          local pd = math.sqrt((cx - prefer_x)^2 + (cy - prefer_y)^2)
+          score = score + pd * 0.12
+        end
+        if score < best_score then
+          best_score = score
+          best = { x = MCP.round(cx, 2), y = MCP.round(cy, 2) }
+        end
+      end
+    end
+    if best and r >= 1.15 then break end
+  end
+  return best
 end
 
 active_jobs_snapshot = function(aid, c)
@@ -1161,6 +1307,11 @@ __factorio_mcp_tick_fn = function(ev)
           c.walking_state = { walking = false }
           job.active = false
           job.aborted_reason = reason
+          job.end_tick = ev.tick
+          if not job.commute_recorded then
+            job.commute_recorded = true
+            MCP.record_walk_commute(rec, job.sx, job.sy, c.position.x, c.position.y, job.start_tick or ev.tick, ev.tick, nil)
+          end
           clear_path_fx(rec)
           if rec.hud then
             if rec.hud.state == "working" then rec.hud.state = "thinking" end
@@ -1189,24 +1340,57 @@ __factorio_mcp_tick_fn = function(ev)
           -- Check direct arrival at final destination every single tick (60 Hz -> zero overshoot!)
           local fdx, fdy = job.tx - p.x, job.ty - p.y
           local fdist = math.sqrt(fdx * fdx + fdy * fdy)
-          if fdist <= job.stop_dist then
-            c.walking_state = { walking = false }
-            job.active = false
-            job.arrived = true
-            job.final_dist = fdist
-            clear_path_fx(rec)
-            if rec.hud then
-              if rec.hud.state == "working" then rec.hud.state = "thinking" end
-              rec.hud.auto_text = ""
-              rec.hud.busy_until_tick = 0
-              rec.hud.icon = nil
-              if rec.hud.text_is_action then
-                rec.hud.text = ""
-                rec.hud.text_expire_tick = 0
-                rec.hud.text_is_action = false
+          local last_wp = (job.waypoints and #job.waypoints > 0) and job.waypoints[#job.waypoints] or nil
+          local arrived_at_belt_safe_goal = false
+          if job.avoid_belts ~= false and job.tight_wps == true and last_wp and fdist <= math.max(job.stop_dist + 1.2, 2.6) then
+            local lw_d = math.sqrt((last_wp.x - p.x)^2 + (last_wp.y - p.y)^2)
+            if lw_d <= 0.55 and find_belt_under(c.surface, p.x, p.y, 0.36) == nil and find_belt_under(c.surface, job.tx, job.ty, 0.36) ~= nil then
+              arrived_at_belt_safe_goal = true
+            end
+          end
+          local need_step_off = false
+          if job.step_off_target or fdist <= job.stop_dist or arrived_at_belt_safe_goal then
+            if job.avoid_belts ~= false and (job.step_off_ticks or 0) < 75 then
+              local belt_now = find_belt_under(c.surface, p.x, p.y, 0.36)
+              if belt_now then
+                if not job.step_off_target or ((job.step_off_ticks or 0) % 20 == 0) then
+                  job.step_off_target = find_nearest_off_belt_spot(c.surface, c, p.x, p.y, job.tx, job.ty, 3.2, belt_now)
+                end
+                if job.step_off_target then
+                  need_step_off = true
+                  job.step_off_ticks = (job.step_off_ticks or 0) + 1
+                  job.stepped_off_belt = true
+                  local sdx, sdy = job.step_off_target.x - p.x, job.step_off_target.y - p.y
+                  local sdir = dir_8way_belt_comp(c, sdx, sdy, 0)
+                  c.walking_state = { walking = true, direction = sdir }
+                end
               end
             end
-            update_hud_render(rec, ev.tick)
+            if not need_step_off then
+              c.walking_state = { walking = false }
+              job.active = false
+              job.arrived = true
+              job.step_off_target = nil
+              job.final_dist = fdist
+              job.end_tick = ev.tick
+              if not job.commute_recorded then
+                job.commute_recorded = true
+                MCP.record_walk_commute(rec, job.sx, job.sy, p.x, p.y, job.start_tick or ev.tick, ev.tick, job.path_length)
+              end
+              clear_path_fx(rec)
+              if rec.hud then
+                if rec.hud.state == "working" then rec.hud.state = "thinking" end
+                rec.hud.auto_text = ""
+                rec.hud.busy_until_tick = 0
+                rec.hud.icon = nil
+                if rec.hud.text_is_action then
+                  rec.hud.text = ""
+                  rec.hud.text_expire_tick = 0
+                  rec.hud.text_is_action = false
+                end
+              end
+              update_hud_render(rec, ev.tick)
+            end
           else
             -- Off-course excursion brake (every 15 ticks): prevents wandering hundreds of tiles into nests
             local aborted = false
@@ -1257,7 +1441,8 @@ __factorio_mcp_tick_fn = function(ev)
               while wps and idx < #wps do
                 local wp = wps[idx]
                 local wdx, wdy = wp.x - p.x, wp.y - p.y
-                if (wdx * wdx + wdy * wdy) <= 1.44 then
+                local wp_r2 = (job.tight_wps == true) and 0.64 or 1.44
+                if (wdx * wdx + wdy * wdy) <= wp_r2 then
                   idx = idx + 1
                 else
                   break
@@ -1269,10 +1454,61 @@ __factorio_mcp_tick_fn = function(ev)
                 trim_path_fx(rec, idx, tgt)
               end
               local dx, dy = tgt.x - p.x, tgt.y - p.y
-              local dir = dir_8way(dx, dy, job.steer_offset or 0)
+              local dir = (job.avoid_belts ~= false)
+                and dir_8way_belt_comp(c, dx, dy, job.steer_offset or 0)
+                or dir_8way(dx, dy, job.steer_offset or 0)
               c.walking_state = { walking = true, direction = dir }
               if ev.tick % 30 == 0 then
                 chart_around_agent(c)
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+
+  -- Fair-play idle anti-belt-sweep reflex (60 Hz while stepping off, 10 Hz belt check while standing still):
+  -- prevents belts under the AI Engineer's feet from carrying it away while thinking, crafting, or after placing belts.
+  if agents and next(agents) then
+    for aid, rec in pairs(agents) do
+      local c = rec and rec.entity
+      if c and c.valid and rec.avoid_belts ~= false then
+        local wj = walks and walks[aid]
+        local mj = mines and mines[aid]
+        local busy_walk = (wj ~= nil and wj.active == true)
+        local busy_mine = (mj ~= nil and mj.active == true)
+        if not busy_mine then
+          pcall(function() busy_mine = (c.mining_state and c.mining_state.mining == true) end)
+        end
+        if busy_walk or busy_mine then
+          rec.belt_escape = nil
+        else
+          local p = c.position
+          if rec.belt_escape then
+            local esc = rec.belt_escape
+            local on_b = find_belt_under(c.surface, p.x, p.y, 0.40)
+            local ed = math.sqrt((esc.tx - p.x)^2 + (esc.ty - p.y)^2)
+            if (not on_b and ed <= 0.45) or (not on_b and (ev.tick - (esc.start_tick or ev.tick)) >= 6) or ev.tick >= (esc.expire_tick or 0) then
+              c.walking_state = { walking = false }
+              if on_b and ev.tick >= (esc.expire_tick or 0) then
+                rec.belt_escape_cooldown_until = ev.tick + 180
+              end
+              rec.belt_escape = nil
+            else
+              local sdir = dir_8way_belt_comp(c, esc.tx - p.x, esc.ty - p.y, 0)
+              c.walking_state = { walking = true, direction = sdir }
+            end
+          elseif ev.tick % 6 == 0 and ev.tick >= (rec.belt_escape_cooldown_until or 0) then
+            local b = find_belt_under(c.surface, p.x, p.y, 0.36)
+            if b then
+              local spot = find_nearest_off_belt_spot(c.surface, c, p.x, p.y, nil, nil, 3.2, b)
+              if spot then
+                rec.belt_escape = { tx = spot.x, ty = spot.y, start_tick = ev.tick, expire_tick = ev.tick + 75 }
+                local sdir = dir_8way_belt_comp(c, spot.x - p.x, spot.y - p.y, 0)
+                c.walking_state = { walking = true, direction = sdir }
+              else
+                rec.belt_escape_cooldown_until = ev.tick + 180
               end
             end
           end
@@ -1411,12 +1647,12 @@ __factorio_mcp_tick_fn = function(ev)
 end
 
 ensure_tick_pilot = function()
-  if __factorio_mcp_tick_ver == 2 then return end
+  if __factorio_mcp_tick_ver == 4 then return end
   if not __factorio_mcp_tick_hooked then
     __factorio_mcp_prev_tick = script.get_event_handler(defines.events.on_tick)
     __factorio_mcp_tick_hooked = true
   end
-  __factorio_mcp_tick_ver = 2
+  __factorio_mcp_tick_ver = 4
   local prev = __factorio_mcp_prev_tick
   script.on_event(defines.events.on_tick, function(ev)
     if prev then pcall(prev, ev) end
@@ -1601,6 +1837,13 @@ if action == "spawn" then
 
   local safe_pos = surface.find_non_colliding_position("character", target_pos, 24, 0.5)
   if not safe_pos then MCP.err("no free space to spawn AI Engineer near requested position") end
+  if not explicit_pos then
+    local sb = find_belt_under(surface, safe_pos.x, safe_pos.y, 0.40)
+    if sb then
+      local off = find_nearest_off_belt_spot(surface, nil, safe_pos.x, safe_pos.y, safe_pos.x, safe_pos.y, 3.2, sb)
+      if off then safe_pos = off end
+    end
+  end
 
   local c = surface.create_entity({
     name = "character",
@@ -1745,53 +1988,110 @@ if action == "path_request" then
   local tx, ty = tonumber(args.x), tonumber(args.y)
   if tx == nil or ty == nil then MCP.err("path_request requires numeric x and y") end
   local rad = math.max(1.0, tonumber(args.radius) or 1.5)
+  local avoid_belts = (args.avoid_belts == true)
 
   storage.__factorio_mcp_paths = storage.__factorio_mcp_paths or {}
-  if not __factorio_mcp_path_hooked then
-    __factorio_mcp_path_hooked = true
-    local prev = script.get_event_handler(defines.events.on_script_path_request_finished)
-    script.on_event(defines.events.on_script_path_request_finished, function(ev)
-      if prev then pcall(prev, ev) end
-      local tbl = storage.__factorio_mcp_paths
-      if not tbl or not tbl[ev.id] then return end
-      local pts = {}
-      if ev.path then
-        local last_x, last_y = nil, nil
-        for i = 1, #ev.path do
-          local p = ev.path[i].position
-          if i == #ev.path or not last_x or ((p.x - last_x)^2 + (p.y - last_y)^2 >= 2.25) then
-            pts[#pts + 1] = { x = MCP.round(p.x, 2), y = MCP.round(p.y, 2) }
-            last_x, last_y = p.x, p.y
-          end
+  __factorio_mcp_path_fn = function(ev)
+    local tbl = storage.__factorio_mcp_paths
+    if not tbl or not tbl[ev.id] then return end
+    local meta = tbl[ev.id]
+    local min_d2 = (meta.tight_wps == true) and 1.0 or 2.25
+    local pts = {}
+    if ev.path then
+      local last_x, last_y = nil, nil
+      if meta.prepend_start then
+        pts[#pts + 1] = meta.prepend_start
+        last_x, last_y = meta.prepend_start.x, meta.prepend_start.y
+      end
+      for i = 1, #ev.path do
+        local p = ev.path[i].position
+        if i == #ev.path or not last_x or ((p.x - last_x)^2 + (p.y - last_y)^2 >= min_d2) then
+          pts[#pts + 1] = { x = MCP.round(p.x, 2), y = MCP.round(p.y, 2) }
+          last_x, last_y = p.x, p.y
         end
       end
-      tbl[ev.id] = {
-        done = true,
-        found = ev.path ~= nil and #pts > 0,
-        try_again_later = ev.try_again_later == true,
-        waypoints = pts,
-      }
+    end
+    tbl[ev.id] = {
+      done = true,
+      found = ev.path ~= nil and #pts > 0,
+      try_again_later = ev.try_again_later == true,
+      avoid_belts = meta.avoid_belts == true,
+      waypoints = pts,
+    }
+  end
+  if __factorio_mcp_path_ver ~= 2 then
+    if not __factorio_mcp_path_hooked then
+      __factorio_mcp_prev_path = script.get_event_handler(defines.events.on_script_path_request_finished)
+      __factorio_mcp_path_hooked = true
+    end
+    __factorio_mcp_path_ver = 2
+    local prev = __factorio_mcp_prev_path
+    script.on_event(defines.events.on_script_path_request_finished, function(ev)
+      if prev then pcall(prev, ev) end
+      if type(__factorio_mcp_path_fn) == "function" then
+        pcall(__factorio_mcp_path_fn, ev)
+      end
     end)
   end
 
   local proto = c.prototype
+  local cm = proto.collision_mask
+  local req_start = c.position
+  local req_goal = { tx, ty }
+  local prepend_start = nil
+
+  if avoid_belts then
+    local layers = {}
+    if cm and cm.layers then
+      for k, v in pairs(cm.layers) do layers[k] = v end
+    end
+    layers.transport_belt = true
+    cm = {
+      consider_tile_transitions = (cm and cm.consider_tile_transitions) or true,
+      layers = layers,
+    }
+    -- If start or goal itself sits on a belt, snap to the nearest belt-free tile so C++ request_path succeeds!
+    local b_start = find_belt_under(c.surface, req_start.x, req_start.y, 0.38)
+    if b_start then
+      local ss = find_nearest_off_belt_spot(c.surface, c, req_start.x, req_start.y, tx, ty, 2.4, b_start)
+      if not ss then
+        return { ok = true, request_id = 0, immediate_unfound = true, start = MCP.P(c.position), goal = { x = tx, y = ty } }
+      end
+      req_start = { ss.x, ss.y }
+      prepend_start = ss
+    end
+    local b_goal = find_belt_under(c.surface, tx, ty, 0.38)
+    if b_goal then
+      local sg = find_nearest_off_belt_spot(c.surface, c, tx, ty, c.position.x, c.position.y, math.max(1.2, math.min(rad, 5.0)), b_goal)
+      if not sg then
+        return { ok = true, request_id = 0, immediate_unfound = true, start = MCP.P(c.position), goal = { x = tx, y = ty } }
+      end
+      req_goal = { sg.x, sg.y }
+    end
+  end
+
   local req_id = c.surface.request_path({
     bounding_box = proto.collision_box,
-    collision_mask = proto.collision_mask,
-    start = c.position,
-    goal = { tx, ty },
+    collision_mask = cm,
+    start = req_start,
+    goal = req_goal,
     force = c.force,
     radius = rad,
     entity_to_ignore = c,
     pathfind_flags = {
       allow_destroy_friendly_entities = false,
       allow_paths_through_own_entities = false,
-      cache = true,
+      cache = (not avoid_belts) and (args.no_cache ~= true),
       low_priority = false,
     },
   })
-  storage.__factorio_mcp_paths[req_id] = { done = false }
-  return { ok = true, request_id = req_id, start = MCP.P(c.position), goal = { x = tx, y = ty } }
+  storage.__factorio_mcp_paths[req_id] = {
+    done = false,
+    avoid_belts = avoid_belts,
+    tight_wps = avoid_belts,
+    prepend_start = prepend_start,
+  }
+  return { ok = true, request_id = req_id, avoid_belts = avoid_belts, start = MCP.P(c.position), goal = { x = tx, y = ty } }
 end
 
 if action == "path_poll" then
@@ -1866,12 +2166,16 @@ if action == "path_poll" then
       end
     end
   end)
+  local run_tps = MCP.agent_run_speed(c)
+  local eff_len = (path_len > 0) and path_len or straight_dist
   return {
     done = true,
     found = st.found == true,
     try_again_later = st.try_again_later == true,
     straight_distance = MCP.round(straight_dist, 2),
     path_length = MCP.round(path_len, 2),
+    run_speed_tiles_per_sec = run_tps,
+    est_walk_secs = MCP.est_walk_secs(eff_len, run_tps),
     farthest_waypoint = farthest_wp,
     enemy_warning = enemy_warn,
     waypoints = MCP.arr(wps),
@@ -1881,22 +2185,34 @@ end
 if action == "walk_start" then
   local rec, c = require_agent()
   rec.agent_id = agent_id
+  rec.belt_escape = nil
   local tx, ty = tonumber(args.x), tonumber(args.y)
   if tx == nil or ty == nil then MCP.err("walk_start requires numeric x and y") end
   local stop_dist = math.max(0.4, tonumber(args.stop_distance) or 1.5)
   local max_ticks = math.max(60, math.floor((tonumber(args.timeout_secs) or 20) * 60))
+  local avoid_belts = (args.avoid_belts ~= false)
+  rec.avoid_belts = avoid_belts
   ensure_tick_pilot()
   chart_around_agent(c)
   c.mining_state = { mining = false }
 
   local p = c.position
   local dist = math.sqrt((tx - p.x)^2 + (ty - p.y)^2)
+  local init_step_off = nil
   if dist <= stop_dist then
-    c.walking_state = { walking = false }
-    clear_path_fx(rec)
-    if storage.__factorio_mcp_walks then storage.__factorio_mcp_walks[agent_id] = nil end
-    set_hud(rec, { state = "thinking", text = args.hud, action_scoped = true, hold_secs = 2.0, clear_icon = true })
-    return { arrived = true, position = MCP.P(p), distance = MCP.round(dist, 2), hud = hud_snapshot(rec) }
+    if avoid_belts then
+      local b_here = find_belt_under(c.surface, p.x, p.y, 0.36)
+      if b_here then
+        init_step_off = find_nearest_off_belt_spot(c.surface, c, p.x, p.y, tx, ty, 3.2, b_here)
+      end
+    end
+    if not init_step_off then
+      c.walking_state = { walking = false }
+      clear_path_fx(rec)
+      if storage.__factorio_mcp_walks then storage.__factorio_mcp_walks[agent_id] = nil end
+      set_hud(rec, { state = "thinking", text = args.hud, action_scoped = true, hold_secs = 2.0, clear_icon = true })
+      return { arrived = true, position = MCP.P(p), distance = MCP.round(dist, 2), hud = hud_snapshot(rec) }
+    end
   end
 
   local wps = args.waypoints
@@ -1908,12 +2224,21 @@ if action == "walk_start" then
     max_exc = math.max(45.0, dist * 2.5 + 35.0)
   end
   local stuck_ticks = math.max(150, math.floor((tonumber(args.stuck_timeout_secs) or 5.5) * 60))
+  local run_tps = MCP.agent_run_speed(c)
+  local planned_len = tonumber(args.path_length) or dist
+  if planned_len < dist then planned_len = dist end
+  local est_secs = MCP.est_walk_secs(math.max(0, planned_len - stop_dist), run_tps)
   storage.__factorio_mcp_walks = storage.__factorio_mcp_walks or {}
   storage.__factorio_mcp_walks[agent_id] = {
     active = true,
     arrived = false,
     timed_out = false,
     aborted_reason = nil,
+    start_tick = game.tick,
+    end_tick = nil,
+    path_length = planned_len,
+    est_walk_secs = est_secs,
+    commute_recorded = false,
     sx = p.x,
     sy = p.y,
     tx = tx,
@@ -1921,6 +2246,11 @@ if action == "walk_start" then
     start_hp = start_hp,
     abort_on_damage = (args.abort_on_damage ~= false),
     avoid_enemy_detour = (args.avoid_enemy_detour ~= false),
+    avoid_belts = avoid_belts,
+    tight_wps = (args.tight_wps == true),
+    step_off_target = init_step_off,
+    step_off_ticks = 0,
+    stepped_off_belt = (init_step_off ~= nil),
     max_excursion = max_exc,
     anchor_x = p.x,
     anchor_y = p.y,
@@ -1946,6 +2276,9 @@ if action == "walk_start" then
     arrived = false,
     position = MCP.P(p),
     distance = MCP.round(dist, 2),
+    walk_distance_tiles = MCP.round(planned_len, 1),
+    run_speed_tiles_per_sec = run_tps,
+    est_walk_secs = est_secs,
     waypoints = #wps,
     path_visible = rec.path_tether ~= nil,
   }
@@ -1964,12 +2297,38 @@ if action == "walk_poll" then
     job.steer_offset = tonumber(args.steer_offset) or 0
   end
   local dist = math.sqrt((job.tx - p.x)^2 + (job.ty - p.y)^2)
-  if job.arrived or dist <= job.stop_dist then
+  local on_belt_now = (find_belt_under(c.surface, p.x, p.y, 0.36) ~= nil)
+  local stepping_off = (job.step_off_target ~= nil)
+  if job.arrived or (dist <= job.stop_dist and not stepping_off and not (job.avoid_belts ~= false and on_belt_now)) then
+    local stepped = (job.stepped_off_belt == true) or nil
+    local end_t = job.end_tick or game.tick
+    local st_t = job.start_tick or end_t
+    local actual_secs = MCP.round(math.max(0, (end_t - st_t) / 60.0), 2)
+    local straight_moved = math.sqrt((p.x - (job.sx or p.x))^2 + (p.y - (job.sy or p.y))^2)
+    local walk_tiles = MCP.round(math.max(straight_moved, job.path_length or 0), 1)
+    if not job.commute_recorded then
+      job.commute_recorded = true
+      MCP.record_walk_commute(rec, job.sx, job.sy, p.x, p.y, st_t, end_t, job.path_length)
+    end
+    local run_tps = MCP.agent_run_speed(c)
+    local comm = MCP.commute_summary(rec, c, actual_secs)
     c.walking_state = { walking = false }
     walks[agent_id] = nil
     clear_path_fx(rec)
     set_hud(rec, { state = "thinking", clear_icon = true })
-    return { active = false, arrived = true, position = MCP.P(p), distance = MCP.round(dist, 2), path_visible = false }
+    return {
+      active = false,
+      arrived = true,
+      position = MCP.P(p),
+      distance = MCP.round(dist, 2),
+      walk_distance_tiles = walk_tiles,
+      est_walk_secs = job.est_walk_secs,
+      actual_walk_secs = actual_secs,
+      run_speed_tiles_per_sec = run_tps,
+      commute = comm,
+      stepped_off_belt = stepped,
+      path_visible = false,
+    }
   end
   if not job.active then
     local ab_reason = job.aborted_reason
@@ -2027,6 +2386,8 @@ if action == "walk_poll" then
     health = cur_hp,
     start_health = job.start_hp and MCP.round(job.start_hp, 1) or nil,
     wp_idx = job.wp_idx,
+    on_belt = on_belt_now,
+    stepping_off_belt = stepping_off,
     path_visible = rec.path_tether ~= nil and rec.path_tether.valid == true,
   }
 end
@@ -2034,6 +2395,7 @@ end
 -- ==================== WALK ====================
 if action == "walk_step" then
   local rec, c = require_agent()
+  rec.belt_escape = nil
   local tx, ty = tonumber(args.x), tonumber(args.y)
   if tx == nil or ty == nil then MCP.err("walk_step requires numeric x and y") end
   local stop_dist = tonumber(args.stop_distance) or 1.5
@@ -2071,7 +2433,25 @@ if action == "walk_stop" then
   local prev_job = storage.__factorio_mcp_walks and storage.__factorio_mcp_walks[agent_id] or nil
   if storage.__factorio_mcp_walks then storage.__factorio_mcp_walks[agent_id] = nil end
   if not rec then return { ok = true } end
+  rec.belt_escape = nil
   local c = rec.entity
+  local actual_secs = nil
+  local walk_tiles = nil
+  local est_secs = nil
+  local comm = nil
+  if prev_job then
+    local end_t = prev_job.end_tick or game.tick
+    local st_t = prev_job.start_tick or end_t
+    actual_secs = MCP.round(math.max(0, (end_t - st_t) / 60.0), 2)
+    est_secs = prev_job.est_walk_secs
+    local straight_moved = math.sqrt((c.position.x - (prev_job.sx or c.position.x))^2 + (c.position.y - (prev_job.sy or c.position.y))^2)
+    walk_tiles = MCP.round(math.max(straight_moved, prev_job.path_length or 0), 1)
+    if not prev_job.commute_recorded then
+      prev_job.commute_recorded = true
+      MCP.record_walk_commute(rec, prev_job.sx, prev_job.sy, c.position.x, c.position.y, st_t, end_t, prev_job.path_length)
+    end
+    comm = MCP.commute_summary(rec, c, actual_secs)
+  end
   c.walking_state = { walking = false }
   clear_path_fx(rec)
   set_hud(rec, { state = "thinking", clear_icon = true })
@@ -2082,7 +2462,17 @@ if action == "walk_stop" then
     local bl = scan_walk_blockers(c.surface, c, btx, bty)
     if #bl > 0 then blockers = MCP.arr(bl) end
   end
-  return { ok = true, position = MCP.P(c.position), path_visible = false, blocking_entities = blockers }
+  return {
+    ok = true,
+    position = MCP.P(c.position),
+    walk_distance_tiles = walk_tiles,
+    est_walk_secs = est_secs,
+    actual_walk_secs = actual_secs,
+    run_speed_tiles_per_sec = MCP.agent_run_speed(c),
+    commute = comm,
+    path_visible = false,
+    blocking_entities = blockers,
+  }
 end
 
 -- ==================== VERIFY PROBE (FAST FAIL-FAST PRODUCTION / MACHINE CHECK FOR ai_wait) ====================
@@ -2223,6 +2613,7 @@ if action == "cancel" then
   local cancelled = {}
   if wanted.walk then
     if storage.__factorio_mcp_walks then storage.__factorio_mcp_walks[agent_id] = nil end
+    rec.belt_escape = nil
     c.walking_state = { walking = false }
     clear_path_fx(rec)
     cancelled[#cancelled + 1] = "walk"
@@ -2259,6 +2650,7 @@ end
 -- ==================== MINE BACKGROUND (ON_TICK MULTITASKING) ====================
 if action == "mine_bg" then
   local rec, c = require_agent()
+  rec.belt_escape = nil
   local s = c.surface
   ensure_tick_pilot()
   local exact = (args.exact == true)
@@ -2362,6 +2754,7 @@ end
 -- ==================== MINE ====================
 if action == "mine_start" then
   local rec, c = require_agent()
+  rec.belt_escape = nil
   local s = c.surface
   local exact = (args.exact == true)
   local search_radius = tonumber(args.radius) or (exact and 0.65 or 1.5)
@@ -2784,6 +3177,7 @@ if action == "place" then
   end
 
   local replace_existing = (ent.replace_existing == true) or (args.replace_existing == true)
+  local replace_belt = (ent.replace_belt == true) or (args.replace_belt == true)
   local replaced_list = {}
   local mine_failed = false
   local foreign_blocker_name = nil
@@ -2879,9 +3273,10 @@ if action == "place" then
     end
   end
 
-  if (not (can_m and can_s) or (fast_replace_target and fast_replace_target.valid and replace_existing and not use_fast_replace)) and replace_existing and have >= chosen_count and not mine_failed then
+  if (not (can_m and can_s) or (fast_replace_target and fast_replace_target.valid and replace_existing and not use_fast_replace)) and (replace_existing or replace_belt) and have >= chosen_count and not mine_failed then
     -- Fair-play own-force replacement (e.g. transport-belt -> splitter / underground-belt / same-tier replace):
-    -- Uses Factorio's exact build-grid snapped footprint so 2x1 splitters over live belts never miss or clip neighbors.
+    -- When `replace_existing=false` and only `replace_belt=true` (auto-enabled for splitters & underground belts!),
+    -- ONLY picks up own-force plain `transport-belt` entities in the footprint (never machines/inserters/chests!).
     -- ONLY picks up minable own-force entities within footprint via native character.mine_entity (100% item conservation).
     -- Never touches neutral rocks/trees or enemy entities.
     local tx1, ty1, tx2, ty2 = p_tx1, p_ty1, p_tx2, p_ty2
@@ -2906,7 +3301,12 @@ if action == "place" then
             ghosts_to_clear[#ghosts_to_clear + 1] = e
           end
         elseif e.force == force and e.type ~= "character" and e.prototype and e.prototype.mineable_properties and e.prototype.mineable_properties.minable then
-          to_mine[#to_mine + 1] = e
+          if replace_existing or e.type == "transport-belt" then
+            to_mine[#to_mine + 1] = e
+          else
+            foreign_blocker = true
+            break
+          end
         else
           foreign_blocker = true
           foreign_blocker_name = e.name
@@ -3127,17 +3527,23 @@ if action == "place" then
           { step_d, 0 }, { -step_d, 0 }, { 0, step_d }, { 0, -step_d },
           { step_d, step_d }, { -step_d, step_d }, { step_d, -step_d }, { -step_d, -step_d },
         }
+        local fallback_sp = nil
         for _, off in ipairs(offsets) do
           local cx, cy = x + off[1], y + off[2]
           local sp = surface.find_non_colliding_position("character", { cx, cy }, 3, 0.5)
           if sp and MCP.is_charted(surface, force, sp.x, sp.y) then
             local sd = math.sqrt((sp.x - x)^2 + (sp.y - y)^2)
             if sd >= ent_radius + 1.1 then
-              sidestep_pos = MCP.P(sp)
-              break
+              if find_belt_under(surface, sp.x, sp.y, 0.42) == nil then
+                sidestep_pos = MCP.P(sp)
+                break
+              elseif not fallback_sp then
+                fallback_sp = MCP.P(sp)
+              end
             end
           end
         end
+        if not sidestep_pos then sidestep_pos = fallback_sp end
       end)
     end
     local near_free = nil
@@ -3795,6 +4201,51 @@ if action == "rotate" then
     want_type = low_wt
   end
 
+  -- Inspect live belt lanes before rotating to guard against accidentally severing a shared dual-lane line
+  local carried_by_lane = nil
+  local shared_lane_warning = nil
+  if target.type == "transport-belt" or target.type == "underground-belt" or target.type == "splitter" then
+    local left_items, right_items = {}, {}
+    local has_left, has_right = false, false
+    pcall(function()
+      local l1 = target.get_transport_line(1)
+      if l1 and l1.valid then
+        for _, it in pairs(l1.get_contents() or {}) do
+          if (it.count or 0) > 0 then left_items[it.name] = (left_items[it.name] or 0) + it.count; has_left = true end
+        end
+      end
+      local l2 = target.get_transport_line(2)
+      if l2 and l2.valid then
+        for _, it in pairs(l2.get_contents() or {}) do
+          if (it.count or 0) > 0 then right_items[it.name] = (right_items[it.name] or 0) + it.count; has_right = true end
+        end
+      end
+    end)
+    if has_left or has_right then
+      carried_by_lane = { left = left_items, right = right_items }
+      local distinct = {}
+      local n_dist = 0
+      for k, _ in pairs(left_items) do if not distinct[k] then distinct[k] = true; n_dist = n_dist + 1 end end
+      for k, _ in pairs(right_items) do if not distinct[k] then distinct[k] = true; n_dist = n_dist + 1 end end
+      if n_dist >= 2 then
+        shared_lane_warning = "CAUTION: this belt carries distinct items across its two lanes! Verify downstream consumers on BOTH lanes are not cut off (use a splitter or bus_tap instead of turning a shared belt)."
+        if args.guard_loaded_lanes == true and args.force ~= true then
+          return {
+            ok = false,
+            reason = "loaded_belt_shared_lane_guard",
+            unit_number = target.unit_number,
+            name = target.name,
+            position = MCP.P(target.position),
+            direction = before_dir and MCP.dir(before_dir) or nil,
+            carried_by_lane = carried_by_lane,
+            warning = shared_lane_warning,
+            hint = "Refused to rotate a loaded dual-lane belt because guard_loaded_lanes=true. Pass force=true if intentional, or place a splitter with ai_place(name='splitter', replace_belt=true).",
+          }
+        end
+      end
+    end
+  end
+
   local reverse = (args.reverse == true)
   local rotations = 0
   local reached = true
@@ -3909,6 +4360,8 @@ if action == "rotate" then
     ok = true,
     rotated = rotations > 0,
     rotations = rotations,
+    carried_by_lane = carried_by_lane,
+    warning = shared_lane_warning,
     entity = {
       name = target.name,
       type = target.type,

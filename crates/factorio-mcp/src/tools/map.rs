@@ -595,6 +595,7 @@ pub fn specs() -> Vec<ToolSpec> {
                     "belt_name": { "type": "string", "default": "transport-belt", "description": "Belt prototype (transport-belt / fast-transport-belt / express-transport-belt / turbo-transport-belt)." },
                     "underground_name": { "type": "string", "description": "Optional matching underground-belt prototype (auto-inferred from belt_name)." },
                     "allow_underground": { "type": "boolean", "default": true },
+                    "walkway_gap_every": { "type": "integer", "default": 0, "description": "Optional walkable underground-belt gap interval on long straight runs (e.g. 16 tiles; 0 disables) so long belts never wall off the factory." },
                     "avoid_trees": { "type": "boolean", "default": false, "description": "If false, may route through minable trees/rocks and report them in obstacles_to_clear." },
                     "margin": { "type": "integer", "default": 14 },
                     "max_nodes": { "type": "integer", "default": 6000 },
@@ -718,6 +719,30 @@ pub fn specs() -> Vec<ToolSpec> {
             read_only_hint: true,
             destructive_hint: false,
             example_args: r#"{"item": "chemical-science-pack", "max_depth": 4}"#,
+        },
+        ToolSpec {
+            name: "audit_belt_network",
+            title: "Graph-level belt network & lane-homogeneity audit",
+            category: ToolCategory::Map,
+            description: "Read-only 1-tick belt topology audit across all charted own-force belts (or an area). Detects ALL 5 lethal belt defects \
+                          BEFORE downstream machines starve: (1) head-on colliding belts, (2) unpaired underground belts, \
+                          (3) single-lane contamination (>=2 item types in one lane), (4) rock/tree-blocked belt ends & 1-tile missing gaps, \
+                          and (5) loaded dead-end belts with no downstream belt/inserter.",
+            input_schema: obj_schema(
+                json!({
+                    "area": area_prop(),
+                    "position": pos_prop(),
+                    "radius": { "type": "number", "description": "Optional scan radius (omit for entire charted surface)." },
+                    "sample_limit": { "type": "integer", "default": 16 },
+                    "surface": surface_prop(),
+                    "force": force_prop()
+                }),
+                &[],
+            ),
+            write: false,
+            read_only_hint: true,
+            destructive_hint: false,
+            example_args: r#"{"sample_limit": 16}"#,
         },
     ]
 }
@@ -1000,6 +1025,7 @@ pub async fn dispatch(
             svc.snip("plan_outpost", args, None).await?
         }
         "diagnose_product" => svc.snip("diagnose_product", args, None).await?,
+        "audit_belt_network" => svc.snip("audit_belts", args, None).await?,
         _ => return Err(Error::Tool(format!("unknown map tool '{name}'"))),
     };
     Ok(ToolOutput::Json(val))

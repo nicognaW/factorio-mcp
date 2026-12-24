@@ -486,6 +486,13 @@ fn narrate_start(tool: &str, args: &Map<String, Value>) -> (&'static str, String
             let item = args.get("item").or_else(|| args.get("product")).and_then(Value::as_str).unwrap_or("产品");
             ("断链溯源", format!("正在端到端逆向追溯 {item} 的供应链第一根因断点..."))
         }
+        "audit_belt_network" => ("带网体检", "正在全图扫描对头带、孤立地下带、单车道混带与撞石断口...".into()),
+        "ai_flush_belt" => ("原位清带", "AI 工程师正在沿传送带段定向拾除混杂异物（不拆带）...".into()),
+        "blueprint_catalog" => ("黑盒目录", "正在查阅内置已验证标准化黑盒蓝图库...".into()),
+        "blueprint_instantiate" => {
+            let id = args.get("id").and_then(Value::as_str).unwrap_or("黑盒蓝图");
+            ("实例化黑盒", format!("正在实例化内置黑盒蓝图「{id}」并换算世界坐标接口..."))
+        }
         "place_from_inventory" => {
             let cnt = args
                 .get("entities")

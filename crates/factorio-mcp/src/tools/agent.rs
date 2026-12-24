@@ -126,6 +126,7 @@ pub fn specs() -> Vec<ToolSpec> {
                     "timeout_secs": { "type": "number", "default": 20.0, "description": "Max walk time in seconds (1..60)." },
                     "max_detour_ratio": { "type": "number", "default": 4.0, "description": "Safety cap rejecting runaway pathfinder detours exceeding max(120, straight_dist * ratio + 60) tiles and enabling off-course brake (0 disables)." },
                     "avoid_enemy_detour": { "type": "boolean", "default": true, "description": "Reject detours that route within 45 tiles of charted enemy spawners/worms when neither start nor goal is near them." },
+                    "avoid_belts": { "type": "boolean", "default": true, "description": "Route around transport belts/underground belts/splitters via native pathfinding (falls back cleanly if a bus must be crossed), counter-steer belt drift when crossing, and step off belts onto solid ground before stopping." },
                     "abort_on_damage": { "type": "boolean", "default": true, "description": "Immediately abort walking and clear path FX if the AI Engineer takes combat damage mid-walk." },
                     "wait": { "type": "boolean", "default": true, "description": "Wait for arrival (true) or return immediately while walking in the background at 60Hz (false) for multitasking." },
                     "hud": { "type": "string", "description": "Optional short overhead HUD caption describing next step." },
@@ -246,7 +247,8 @@ pub fn specs() -> Vec<ToolSpec> {
                     "output_priority": { "type": "string", "enum": ["left", "right", "none"], "description": "Optional splitter output priority." },
                     "splitter_filter": { "type": "string", "description": "Optional splitter output filter item name." },
                     "filter": { "type": "string", "description": "Alias for `splitter_filter` on splitters." },
-                    "replace_existing": { "type": "boolean", "default": false, "description": "Fair-play own-force replacement (belt -> splitter / upgrade) into backpack before placing. For in-place chest bar, recipe, filter, or splitter edits without mining, use `ai_configure`." },
+                    "replace_existing": { "type": "boolean", "default": false, "description": "Fair-play own-force replacement into backpack before placing. For in-place chest bar, recipe, filter, or splitter edits without mining, use `ai_configure`." },
+                    "replace_belt": { "type": "boolean", "default": false, "description": "Fair-play belt-only replacement: picks up ONLY own-force plain `transport-belt` tiles under the footprint into the AI backpack before placing (e.g. inserting a 2x1 splitter or underground-belt over live belts without touching adjacent machines)." },
                     "auto_walk": { "type": "boolean", "default": true },
                     "stop_on_error": { "type": "boolean", "default": false },
                     "hud": { "type": "string", "description": "Optional short overhead HUD caption." },
@@ -278,6 +280,8 @@ pub fn specs() -> Vec<ToolSpec> {
                     "times": { "type": "integer", "default": 1, "description": "Number of 90-degree rotations (1..3) when `direction` is omitted." },
                     "direction": { "description": "Optional target facing: 'north'/'east'/'south'/'west' or 0..15." },
                     "type": { "type": "string", "enum": ["input", "output"], "description": "Optional target underground-belt/loader flow type ('input' or 'output')." },
+                    "guard_loaded_lanes": { "type": "boolean", "default": false, "description": "When true, refuses to rotate a loaded dual-lane belt carrying 2+ distinct item types unless `force=true` (prevents accidentally severing another product's lane!). Even when false, always returns `carried_by_lane` & `warning` on dual-lane belts." },
+                    "force": { "type": "boolean", "default": false, "description": "Override `guard_loaded_lanes` when intentionally rotating a dual-lane belt." },
                     "targets": {
                         "type": "array",
                         "maxItems": 32,
@@ -769,6 +773,34 @@ pub fn specs() -> Vec<ToolSpec> {
             destructive_hint: false,
             example_args: r#"{"radius": 160, "max_actions": 20}"#,
         },
+        ToolSpec {
+            name: "ai_flush_belt",
+            title: "Selectively flush wrong items along a belt segment in-place",
+            category: ToolCategory::Agent,
+            description: "Fair-play connected belt-segment cleaner: starting from a belt `(x, y)` or `unit_number`, traverses the connected \
+                          belt/underground/splitter segment (up to `max_belts`), walks a shortest TSP route, and picks up ONLY unwanted items \
+                          (`remove_items` OR everything not in `keep_items`, on `lane='left'|'right'|'both'`) directly into the AI Engineer's \
+                          real backpack — WITHOUT dismantling a single belt!",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "unit_number": { "type": "integer", "description": "Starting belt entity unit_number." },
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "position": { "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" } } },
+                    "remove_items": { "type": "array", "items": { "type": "string" }, "description": "Item names to pick off the belt segment." },
+                    "keep_items": { "type": "array", "items": { "type": "string" }, "description": "Alternative allow-list: remove every item NOT in this list." },
+                    "lane": { "type": "string", "enum": ["both", "left", "right"], "default": "both" },
+                    "max_belts": { "type": "integer", "default": 64, "description": "Max connected belt tiles to traverse (1..200)." },
+                    "hud": { "type": "string" },
+                    "agent_id": { "type": "string", "default": "ai" }
+                }
+            }),
+            write: true,
+            read_only_hint: false,
+            destructive_hint: false,
+            example_args: r#"{"x": 10.5, "y": 3.5, "remove_items": ["coal"], "max_belts": 64}"#,
+        },
     ]
 }
 
@@ -778,6 +810,7 @@ struct NativePath {
     path_length: f64,
     farthest_waypoint: Option<Value>,
     enemy_warning: Option<Value>,
+    belt_free: bool,
 }
 
 impl NativePath {
@@ -813,12 +846,14 @@ impl NativePath {
     }
 }
 
-async fn request_native_path(
+async fn request_native_path_mode(
     svc: &FactorioService,
     agent_id: &str,
     tx: f64,
     ty: f64,
     radius: f64,
+    avoid_belts: bool,
+    no_cache: bool,
 ) -> Option<NativePath> {
     let mut req_args = Map::new();
     req_args.insert("action".into(), json!("path_request"));
@@ -826,9 +861,21 @@ async fn request_native_path(
     req_args.insert("x".into(), json!(tx));
     req_args.insert("y".into(), json!(ty));
     req_args.insert("radius".into(), json!(radius));
+    if avoid_belts {
+        req_args.insert("avoid_belts".into(), json!(true));
+    }
+    if no_cache {
+        req_args.insert("no_cache".into(), json!(true));
+    }
 
     let req = svc.snip("ai_agent", req_args, None).await.ok()?;
+    if req.get("immediate_unfound").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
     let req_id = req.get("request_id").and_then(Value::as_u64)?;
+    if req_id == 0 {
+        return None;
+    }
 
     for _ in 0..20 {
         tokio::time::sleep(Duration::from_millis(60)).await;
@@ -857,6 +904,7 @@ async fn request_native_path(
                         path_length: poll.get("path_length").and_then(Value::as_f64).unwrap_or(0.0),
                         farthest_waypoint: poll.get("farthest_waypoint").cloned(),
                         enemy_warning: poll.get("enemy_warning").filter(|v| !v.is_null()).cloned(),
+                        belt_free: avoid_belts,
                     });
                 }
             }
@@ -864,6 +912,39 @@ async fn request_native_path(
         }
     }
     None
+}
+
+async fn request_native_path(
+    svc: &FactorioService,
+    agent_id: &str,
+    tx: f64,
+    ty: f64,
+    radius: f64,
+    avoid_belts: bool,
+) -> Option<NativePath> {
+    request_native_path_ex(svc, agent_id, tx, ty, radius, avoid_belts, false).await
+}
+
+async fn request_native_path_ex(
+    svc: &FactorioService,
+    agent_id: &str,
+    tx: f64,
+    ty: f64,
+    radius: f64,
+    avoid_belts: bool,
+    no_cache: bool,
+) -> Option<NativePath> {
+    if avoid_belts {
+        // Pass 1: try a 100% belt-free native C++ path first; accept when detour stays reasonable & safe
+        if let Some(np) = request_native_path_mode(svc, agent_id, tx, ty, radius, true, no_cache).await {
+            let max_belt_detour = (np.straight_distance * 1.85 + 24.0).max(28.0);
+            if np.enemy_warning.is_none() && np.path_length <= max_belt_detour {
+                return Some(np);
+            }
+        }
+    }
+    // Pass 2 (or avoid_belts=false): standard native pathfinder (crosses belts cleanly with 60Hz drift comp)
+    request_native_path_mode(svc, agent_id, tx, ty, radius, false, no_cache).await
 }
 
 fn point_to_segment_dist(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
@@ -888,7 +969,7 @@ async fn walk_loop(
     timeout_secs: f64,
     hud_note: Option<&str>,
 ) -> Result<Value> {
-    walk_loop_opts(svc, agent_id, tx, ty, stop_dist, timeout_secs, hud_note, 4.0, true, true).await
+    walk_loop_opts(svc, agent_id, tx, ty, stop_dist, timeout_secs, hud_note, 4.0, true, true, true).await
 }
 
 fn auto_walk_timeout_for(res: &Value) -> f64 {
@@ -901,6 +982,46 @@ fn attach_walk_failure(res: &mut Value, walk_res: &Value) {
     let arrived = walk_res.get("arrived").and_then(Value::as_bool).unwrap_or(false);
     if !ok && !arrived && let Some(obj) = res.as_object_mut() {
         obj.insert("walk_failure".into(), walk_res.clone());
+    }
+    attach_auto_walk_cost(res, walk_res);
+}
+
+fn attach_auto_walk_cost(res: &mut Value, walk_res: &Value) {
+    let actual_secs = walk_res.get("actual_walk_secs").and_then(Value::as_f64).unwrap_or(0.0);
+    let walk_tiles = walk_res.get("walk_distance_tiles").and_then(Value::as_f64).unwrap_or(0.0);
+    let has_warn = walk_res
+        .pointer("/commute/warning")
+        .and_then(Value::as_str)
+        .is_some();
+    if actual_secs < 1.8 && walk_tiles < 15.0 && !has_warn {
+        return;
+    }
+    if let Some(obj) = res.as_object_mut() {
+        let mut cost = Map::new();
+        if let Some(v) = walk_res.get("walk_distance_tiles") {
+            cost.insert("walk_distance_tiles".into(), v.clone());
+        }
+        if let Some(v) = walk_res.get("est_walk_secs") {
+            cost.insert("est_walk_secs".into(), v.clone());
+        }
+        if let Some(v) = walk_res.get("actual_walk_secs") {
+            cost.insert("actual_walk_secs".into(), v.clone());
+        }
+        if let Some(v) = walk_res.get("run_speed_tiles_per_sec") {
+            cost.insert("run_speed_tiles_per_sec".into(), v.clone());
+        }
+        if let Some(c) = walk_res.get("commute") {
+            if let Some(r) = c.get("commute_ratio_pct_5m") {
+                cost.insert("commute_ratio_pct_5m".into(), r.clone());
+            }
+            if let Some(s) = c.get("recent_walk_secs_5m") {
+                cost.insert("recent_walk_secs_5m".into(), s.clone());
+            }
+            if let Some(w) = c.get("warning") {
+                cost.insert("warning".into(), w.clone());
+            }
+        }
+        obj.insert("auto_walk_cost".into(), Value::Object(cost));
     }
 }
 
@@ -935,17 +1056,20 @@ async fn walk_loop_opts(
     max_detour_ratio: f64,
     avoid_enemy_detour: bool,
     abort_on_damage: bool,
+    avoid_belts: bool,
 ) -> Result<Value> {
     let clamped_timeout = timeout_secs.clamp(1.0, 60.0);
     let deadline = Instant::now() + Duration::from_secs_f64(clamped_timeout);
 
-    // 1. Ask Factorio's native C++ pathfinder (`surface.request_path`) for collision-free waypoints
-    let native_path = request_native_path(svc, agent_id, tx, ty, stop_dist.max(1.2)).await;
+    // 1. Ask Factorio's native C++ pathfinder (`surface.request_path`) for collision-free (and belt-free!) waypoints
+    let native_path = request_native_path(svc, agent_id, tx, ty, stop_dist.max(1.2), avoid_belts).await;
     if let Some(ref np) = native_path
         && let Some(rej) = np.safety_rejection(max_detour_ratio, avoid_enemy_detour)
     {
         return Ok(rej);
     }
+    let belt_free_path = native_path.as_ref().is_some_and(|np| np.belt_free);
+    let planned_path_len = native_path.as_ref().map(|np| np.path_length).unwrap_or(0.0);
     let mut waypoints = native_path.map(|np| np.waypoints).unwrap_or_default();
     let used_native = !waypoints.is_empty();
     let total_waypoints = waypoints.len();
@@ -968,6 +1092,11 @@ async fn walk_loop_opts(
     start_args.insert("timeout_secs".into(), json!(clamped_timeout));
     start_args.insert("abort_on_damage".into(), json!(abort_on_damage));
     start_args.insert("avoid_enemy_detour".into(), json!(avoid_enemy_detour));
+    start_args.insert("avoid_belts".into(), json!(avoid_belts));
+    start_args.insert("tight_wps".into(), json!(belt_free_path));
+    if planned_path_len > 0.0 {
+        start_args.insert("path_length".into(), json!(planned_path_len));
+    }
     if max_detour_ratio <= 0.0 {
         start_args.insert("max_excursion".into(), json!(0.0));
     }
@@ -981,6 +1110,7 @@ async fn walk_loop_opts(
     if res.get("arrived").and_then(Value::as_bool) == Some(true) {
         if let Some(obj) = res.as_object_mut() {
             obj.insert("native_pathfinder".into(), json!(used_native));
+            obj.insert("belt_free_path".into(), json!(belt_free_path));
             obj.insert("waypoints".into(), json!(total_waypoints));
         }
         return Ok(res);
@@ -1017,6 +1147,7 @@ async fn walk_loop_opts(
         if arrived {
             if let Some(obj) = poll.as_object_mut() {
                 obj.insert("native_pathfinder".into(), json!(used_native));
+                obj.insert("belt_free_path".into(), json!(belt_free_path));
                 obj.insert("waypoints".into(), json!(total_waypoints));
             }
             return Ok(poll);
@@ -1086,21 +1217,33 @@ async fn walk_loop_opts(
             progress_anchor_time = Instant::now();
         }
 
+        let on_belt_now = poll.get("on_belt").and_then(Value::as_bool).unwrap_or(false);
+        let stepping_off_belt = poll.get("stepping_off_belt").and_then(Value::as_bool).unwrap_or(false);
         if let (Some((ox, oy)), Some((px, py))) = (prev_pos, cur_pos) {
             // Segment closest-approach guard: if character crossed within stop_dist between polls, stop immediately
+            // (never cut short while stepping off a belt onto solid ground!)
             let seg_dist = point_to_segment_dist(tx, ty, ox, oy, px, py);
-            if seg_dist <= stop_dist.max(1.2) {
+            if !stepping_off_belt && !(avoid_belts && on_belt_now) && seg_dist <= stop_dist.max(1.2) {
                 let mut stop_args = Map::new();
                 stop_args.insert("action".into(), json!("walk_stop"));
                 stop_args.insert("agent_id".into(), json!(agent_id));
-                let _ = svc.snip("ai_agent", stop_args, None).await;
-                return Ok(json!({
+                let stopped = svc.snip("ai_agent", stop_args, None).await.unwrap_or(json!({}));
+                let mut out = json!({
                     "arrived": true,
                     "position": { "x": px, "y": py },
                     "distance": (seg_dist * 100.0).round() / 100.0,
                     "native_pathfinder": used_native,
+                    "belt_free_path": belt_free_path,
                     "waypoints": total_waypoints,
-                }));
+                });
+                if let Some(obj) = out.as_object_mut() {
+                    for k in ["walk_distance_tiles", "est_walk_secs", "actual_walk_secs", "run_speed_tiles_per_sec", "commute"] {
+                        if let Some(v) = stopped.get(k) && !v.is_null() {
+                            obj.insert(k.into(), v.clone());
+                        }
+                    }
+                }
+                return Ok(out);
             }
 
             let moved = ((px - ox).powi(2) + (py - oy).powi(2)).sqrt();
@@ -1115,7 +1258,7 @@ async fn walk_loop_opts(
                 if stuck_ticks >= 2 && replans < 2 {
                     replans += 1;
                     stuck_ticks = 0;
-                    if let Some(fresh) = request_native_path(svc, agent_id, tx, ty, stop_dist.max(1.2)).await {
+                    if let Some(fresh) = request_native_path_ex(svc, agent_id, tx, ty, stop_dist.max(1.2), avoid_belts, true).await {
                         if let Some(rej) = fresh.safety_rejection(max_detour_ratio, avoid_enemy_detour) {
                             let mut stop_args = Map::new();
                             stop_args.insert("action".into(), json!("walk_stop"));
@@ -1134,6 +1277,8 @@ async fn walk_loop_opts(
                         re_args.insert("timeout_secs".into(), json!(rem_secs));
                         re_args.insert("abort_on_damage".into(), json!(abort_on_damage));
                         re_args.insert("avoid_enemy_detour".into(), json!(avoid_enemy_detour));
+                        re_args.insert("avoid_belts".into(), json!(avoid_belts));
+                        re_args.insert("tight_wps".into(), json!(fresh.belt_free));
                         if max_detour_ratio <= 0.0 {
                             re_args.insert("max_excursion".into(), json!(0.0));
                         }
@@ -1248,18 +1393,21 @@ pub async fn dispatch(
             let timeout = f64_or(&args, "timeout_secs", 20.0).clamp(1.0, 60.0);
             let max_detour_ratio = f64_or(&args, "max_detour_ratio", 4.0);
             let avoid_enemy_detour = bool_or(&args, "avoid_enemy_detour", true);
+            let avoid_belts = bool_or(&args, "avoid_belts", true);
             let abort_on_damage = bool_or(&args, "abort_on_damage", true);
             let wait = bool_or(&args, "wait", true);
             let hud_note = str_opt(&args, "hud").map(ToOwned::to_owned);
             svc.ai_agent_active.store(true, Ordering::Relaxed);
             if !wait {
                 // Non-blocking background walk: request native A* path, launch 60-Hz in-game pilot, return immediately!
-                let native_path = request_native_path(svc, &agent_id, tx, ty, stop_dist.max(1.2)).await;
+                let native_path = request_native_path(svc, &agent_id, tx, ty, stop_dist.max(1.2), avoid_belts).await;
                 if let Some(ref np) = native_path
                     && let Some(rej) = np.safety_rejection(max_detour_ratio, avoid_enemy_detour)
                 {
                     return Ok(ToolOutput::Json(rej));
                 }
+                let belt_free_path = native_path.as_ref().is_some_and(|np| np.belt_free);
+                let planned_path_len = native_path.as_ref().map(|np| np.path_length).unwrap_or(0.0);
                 let mut waypoints = native_path.map(|np| np.waypoints).unwrap_or_default();
                 let used_native = !waypoints.is_empty();
                 let total_waypoints = waypoints.len();
@@ -1276,6 +1424,11 @@ pub async fn dispatch(
                 start_args.insert("timeout_secs".into(), json!(timeout));
                 start_args.insert("abort_on_damage".into(), json!(abort_on_damage));
                 start_args.insert("avoid_enemy_detour".into(), json!(avoid_enemy_detour));
+                start_args.insert("avoid_belts".into(), json!(avoid_belts));
+                start_args.insert("tight_wps".into(), json!(belt_free_path));
+                if planned_path_len > 0.0 {
+                    start_args.insert("path_length".into(), json!(planned_path_len));
+                }
                 if max_detour_ratio <= 0.0 {
                     start_args.insert("max_excursion".into(), json!(0.0));
                 }
@@ -1285,11 +1438,23 @@ pub async fn dispatch(
                     start_args.insert("hud".into(), json!(h));
                 }
                 let mut res = svc.snip("ai_agent", start_args, None).await?;
+                let est_secs = res.get("est_walk_secs").and_then(Value::as_f64).unwrap_or(0.0);
+                let walk_tiles = res.get("walk_distance_tiles").and_then(Value::as_f64).unwrap_or(0.0);
+                let run_tps = res.get("run_speed_tiles_per_sec").and_then(Value::as_f64).unwrap_or(9.0);
                 if let Some(obj) = res.as_object_mut() {
                     obj.insert("started".into(), json!(true));
                     obj.insert("background".into(), json!(true));
                     obj.insert("native_pathfinder".into(), json!(used_native));
+                    obj.insert("belt_free_path".into(), json!(belt_free_path));
                     obj.insert("waypoints".into(), json!(total_waypoints));
+                    if est_secs >= 3.0 {
+                        obj.insert(
+                            "transit_tip".into(),
+                            json!(format!(
+                                "Estimated ~{est_secs:.1}s walk ({walk_tiles:.0} tiles @ {run_tps:.1} tiles/s) — queue ai_craft(wait=false) or plan/inspect next build while en route, and batch nearby work so you don't walk back!"
+                            )),
+                        );
+                    }
                 }
                 res
             } else {
@@ -1304,6 +1469,7 @@ pub async fn dispatch(
                     max_detour_ratio,
                     avoid_enemy_detour,
                     abort_on_damage,
+                    avoid_belts,
                 )
                 .await?
             }
@@ -1333,7 +1499,7 @@ pub async fn dispatch(
                         args.get("x").and_then(Value::as_f64),
                         args.get("y").and_then(Value::as_f64),
                     )
-                    && let Some(np) = request_native_path(svc, &agent_id, tx, ty, 2.0).await
+                    && let Some(np) = request_native_path(svc, &agent_id, tx, ty, 2.0, true).await
                 {
                     if let Some(rej) = np.safety_rejection(4.0, true) {
                         return Ok(ToolOutput::Json(rej));
@@ -1915,6 +2081,7 @@ pub async fn dispatch(
                     "splitter_filter",
                     "filter",
                     "replace_existing",
+                    "replace_belt",
                 ] {
                     if let Some(v) = args.get(k) {
                         single.insert(k.into(), v.clone());
@@ -1928,6 +2095,7 @@ pub async fn dispatch(
             let auto_walk = bool_or(&args, "auto_walk", true);
             let stop_on_error = bool_or(&args, "stop_on_error", false);
             let top_replace = bool_or(&args, "replace_existing", false);
+            let top_replace_belt = bool_or(&args, "replace_belt", false);
             let step_delay_ms = if svc.stream_pacing_ms == 0 {
                 0
             } else {
@@ -1956,6 +2124,9 @@ pub async fn dispatch(
                 call_args.insert("entity".into(), ent.clone());
                 if top_replace {
                     call_args.insert("replace_existing".into(), json!(true));
+                }
+                if top_replace_belt {
+                    call_args.insert("replace_belt".into(), json!(true));
                 }
                 if let Some(ref h) = hud_note {
                     call_args.insert("hud".into(), json!(h));
@@ -3072,10 +3243,11 @@ pub async fn dispatch(
 
             if mode == "ghosts" || (mode == "auto" && covered && bots > 0) {
                 // Delegate cleanly to construction robots via fair-play ghosts only!
+                let has_bp_str = bp_str_opt.is_some();
                 let final_bp = if let Some(s) = bp_str_opt {
                     s
                 } else {
-                    // Build a temporary blueprint from raw_entities anchored at first entity
+                    // Build a temporary blueprint from raw_entities anchored at their bounding center
                     let cx = plan.pointer("/center/x").and_then(Value::as_f64).unwrap_or(0.0);
                     let cy = plan.pointer("/center/y").and_then(Value::as_f64).unwrap_or(0.0);
                     let rel_ents: Vec<Value> = raw_entities
@@ -3101,8 +3273,17 @@ pub async fn dispatch(
                     )?;
                     crate::blueprint::encode(&bp_obj)?
                 };
-                let gx = anchor_x.or_else(|| plan.pointer("/center/x").and_then(Value::as_f64)).unwrap_or(0.0);
-                let gy = anchor_y.or_else(|| plan.pointer("/center/y").and_then(Value::as_f64)).unwrap_or(0.0);
+                let (gx, gy) = if has_bp_str {
+                    (
+                        anchor_x.or_else(|| plan.pointer("/center/x").and_then(Value::as_f64)).unwrap_or(0.0),
+                        anchor_y.or_else(|| plan.pointer("/center/y").and_then(Value::as_f64)).unwrap_or(0.0),
+                    )
+                } else {
+                    (
+                        plan.pointer("/center/x").and_then(Value::as_f64).unwrap_or(0.0),
+                        plan.pointer("/center/y").and_then(Value::as_f64).unwrap_or(0.0),
+                    )
+                };
                 let mut gh_args = Map::new();
                 gh_args.insert("action".into(), json!("place_ghosts"));
                 gh_args.insert("blueprint_string".into(), json!(final_bp));
@@ -3411,6 +3592,74 @@ pub async fn dispatch(
                 "inserters_unjammed": inserters_unjammed,
                 "belts_flushed": belts_flushed,
                 "skipped_missing_supplies": plan.get("skipped_missing_supplies"),
+            })
+        }
+        "ai_flush_belt" => {
+            svc.ai_agent_active.store(true, Ordering::Relaxed);
+            let hud_note = str_opt(&args, "hud").map(ToOwned::to_owned);
+            let remove_items = args.get("remove_items").cloned();
+            let keep_items = args.get("keep_items").cloned();
+            let lane = args.get("lane").cloned();
+            args.insert("action".into(), json!("flush_plan"));
+            args.insert("agent_id".into(), json!(agent_id.clone()));
+            let plan = svc.snip("ai_sweeps", args, None).await?;
+            if plan.get("ok").and_then(Value::as_bool) != Some(true) {
+                return Ok(ToolOutput::Json(plan));
+            }
+            let targets = plan.get("targets").and_then(Value::as_array).cloned().unwrap_or_default();
+            let mut total_removed: BTreeMap<String, i64> = BTreeMap::new();
+            let mut belts_cleaned = 0usize;
+            let mut backpack_full = false;
+
+            for t in &targets {
+                let Some(un) = t.get("unit_number") else { continue };
+                let mut f_args = Map::new();
+                f_args.insert("action".into(), json!("flush_one"));
+                f_args.insert("agent_id".into(), json!(agent_id.clone()));
+                f_args.insert("unit_number".into(), un.clone());
+                if let Some(ref ri) = remove_items {
+                    f_args.insert("remove_items".into(), ri.clone());
+                }
+                if let Some(ref ki) = keep_items {
+                    f_args.insert("keep_items".into(), ki.clone());
+                }
+                if let Some(ref ln) = lane {
+                    f_args.insert("lane".into(), ln.clone());
+                }
+                let mut res = svc.snip("ai_sweeps", f_args.clone(), None).await?;
+                if res.get("reason").and_then(Value::as_str) == Some("out_of_reach")
+                    && let (Some(tx), Some(ty)) = (
+                        res.pointer("/target_position/x").and_then(Value::as_f64),
+                        res.pointer("/target_position/y").and_then(Value::as_f64),
+                    )
+                {
+                    let _ = walk_loop(svc, &agent_id, tx, ty, 6.5, auto_walk_timeout_for(&res), hud_note.as_deref()).await?;
+                    res = svc.snip("ai_sweeps", f_args, None).await?;
+                }
+                if res.get("ok").and_then(Value::as_bool) == Some(true) {
+                    if let Some(tm) = res.get("taken").and_then(Value::as_object)
+                        && !tm.is_empty()
+                    {
+                        belts_cleaned += 1;
+                        for (k, v) in tm {
+                            *total_removed.entry(k.clone()).or_insert(0) += v.as_i64().unwrap_or(0);
+                        }
+                    }
+                    if res.get("backpack_full").and_then(Value::as_bool) == Some(true) {
+                        backpack_full = true;
+                        break;
+                    }
+                }
+            }
+
+            json!({
+                "ok": true,
+                "scanned_belts": plan.get("scanned_belts"),
+                "dirty_belts_found": plan.get("dirty_belts_count"),
+                "belts_cleaned": belts_cleaned,
+                "removed_to_backpack": total_removed,
+                "backpack_full": backpack_full,
+                "est_walk_secs": plan.get("est_walk_secs"),
             })
         }
         _ => return Err(Error::Tool(format!("unknown agent tool '{name}'"))),

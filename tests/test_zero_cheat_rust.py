@@ -90,7 +90,7 @@ async def test_zero_cheat_tool_surface_and_guards(tmp_path):
         tool_list = (await client.list_tools()).tools
         assert tool_list[0].name == "code_mode", f"expected code_mode first, got {tool_list[0].name}"
         tools = {t.name for t in tool_list}
-        assert len(tools) == 82, f"expected 82 fair-play tools, got {len(tools)}: {sorted(tools)}"
+        assert len(tools) == 86, f"expected 86 fair-play tools, got {len(tools)}: {sorted(tools)}"
         assert "verify_entities" in tools
         assert {
             "factory_snapshot",
@@ -337,7 +337,7 @@ async def test_offline_achievement_safe_mode_and_locale(tmp_path):
         _params(tmp_path / "lib", offline=True, extra_env={"FACTORIO_DATA_DIR": str(fake_data)})
     ) as client:
         tools = {t.name for t in (await client.list_tools()).tools}
-        assert len(tools) == 11, f"expected 11 offline tools, got {sorted(tools)}"
+        assert len(tools) == 13, f"expected 13 offline tools, got {sorted(tools)}"
         assert "blueprint_create" in tools
         assert "lookup_locale" in tools
         assert "factorio_status" not in tools
@@ -596,7 +596,7 @@ async def test_read_only_mode_drops_helmod_writes(tmp_path):
 
     async with Client(_params(tmp_path, read_only=True)) as client:
         tools = {t.name for t in (await client.list_tools()).tools}
-        assert len(tools) == 52
+        assert len(tools) == 55
         assert "plan_belt_route" in tools
         assert "plan_pipe_route" in tools
         assert "plan_pole_route" in tools
@@ -639,7 +639,7 @@ async def test_strict_code_mode_enforces_script_batching(tmp_path):
         tool_list = (await client.list_tools()).tools
         assert tool_list[0].name == "code_mode"
         tools = {t.name for t in tool_list}
-        assert len(tools) == 72, f"expected 72 tools in strict-code-mode, got {len(tools)}"
+        assert len(tools) == 76, f"expected 76 tools in strict-code-mode, got {len(tools)}"
         for hidden in ("ai_walk_to", "ai_mine", "ai_craft", "ai_place", "ai_rotate", "ai_configure", "ai_repair", "ai_transfer", "ai_pickup", "place_from_inventory"):
             assert hidden not in tools
         assert {"code_mode", "factory_snapshot", "find_build_site", "craft_plan", "ai_spawn", "ai_status", "ai_hud"} <= tools
@@ -4159,6 +4159,384 @@ async def test_v080_diagnose_product_fetch_maintenance_and_events(tmp_path):
                     'do if e.valid and e.unit_number and kill[e.unit_number] then e.destroy() end end'
                 )
             await s.call("ai_spawn", agent_id="test_v080_ops", dismiss=True)
+
+
+@pytest.mark.anyio
+async def test_v081_unpaired_underground_belts_and_blueprint_idempotency(tmp_path: Path):
+    """Real-server verification of v0.8.1:
+    1) factory_health_check detects unpaired underground-belt inputs/outputs (with items & corridor) and clears once paired;
+    2) verify_entities surfaces unpaired_underground_belts + underground_warning and clears once paired;
+    3) ai_build_blueprint does NOT falsely mark an underground-belt as already_built when belt_to_ground_type differs.
+    """
+    from mcp import Client
+
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        s = Session(client)
+        rcon_units: list[int] = []
+        try:
+            setup = json.loads(
+                _raw_rcon_exec(
+                    '/silent-command local s = game.surfaces[1] '
+                    'local base = s.find_non_colliding_position("rocket-silo", {255, 165}, 80, 1) '
+                    'local bx, by = math.floor(base.x) + 0.5, math.floor(base.y) + 0.5 '
+                    'for _, e in pairs(s.find_entities_filtered{area={{bx-6,by-6},{bx+12,by+8}}, type={"tree","simple-entity"}}) do if e.valid then e.destroy() end end '
+                    'local uin = s.create_entity{name="underground-belt", position={bx, by}, direction=defines.direction.east, type="input", force="player"} '
+                    'uin.get_transport_line(1).insert_at_back({name="steel-plate", count=2}) '
+                    'rcon.print(helpers.table_to_json({bx=bx, by=by, uin_u=uin.unit_number}))'
+                )
+            )
+            bx, by = setup["bx"], setup["by"]
+            rcon_units.append(setup["uin_u"])
+            area = {"left_top": [bx - 4, by - 4], "right_bottom": [bx + 8, by + 4]}
+
+            # Spawn AI Engineer first so (bx, by) is legitimately charted under fair-play fog-of-war
+            await s.call("ai_spawn", agent_id="test_v081_ug", name="地下带测试AI", position={"x": bx, "y": by - 3.0})
+            _raw_rcon_exec(
+                '/silent-command local c = storage.__factorio_mcp_agents["test_v081_ug"].entity '
+                'c.get_main_inventory().insert{name="underground-belt", count=4}'
+            )
+
+            # 1) factory_health_check detects the orphan underground-belt input carrying steel-plate
+            hc1 = await s.call("factory_health_check", area=area)
+            uug = hc1.get("unpaired_underground_belts")
+            assert uug is not None and uug["total"] == 1 and uug["unpaired_inputs"] == 1 and uug["unpaired_outputs"] == 0, f"expected unpaired ug: {hc1}"
+            s0 = uug["samples"][0]
+            assert s0["belt_to_ground_type"] == "input" and s0["expected_pair_type"] == "output"
+            assert s0["has_items"] is True and (s0.get("items") or {}).get("steel-plate", 0) >= 1
+            assert any(o.get("category") == "unpaired_underground_belts" and o.get("priority") == "P1" for o in (hc1.get("optimization_queue") or [])), (
+                f"expected P1 unpaired_underground_belts in opt_queue: {hc1.get('optimization_queue')}"
+            )
+
+            # 2) verify_entities reports unpaired_underground_belts warning while keeping entity match accurate
+            ve1 = await s.call(
+                "verify_entities",
+                expected=[{"name": "underground-belt", "x": bx, "y": by, "direction": "east", "belt_to_ground_type": "input"}],
+            )
+            assert ve1["all_ok"] is True
+            assert ve1.get("unpaired_underground_count") == 1, f"expected unpaired warning: {ve1}"
+            assert "no paired neighbour" in (ve1.get("underground_warning") or "")
+
+            # 3) ai_build_blueprint must NOT mark an existing 'input' underground-belt as already_built when blueprint requests 'output'
+            bp_res = await s.call(
+                "ai_build_blueprint",
+                agent_id="test_v081_ug",
+                mode="hand",
+                replace_existing=True,
+                entities=[
+                    {"name": "underground-belt", "x": bx, "y": by, "direction": "east", "belt_to_ground_type": "output"},
+                ],
+            )
+            assert bp_res.get("already_built") == 0, f"blueprint_plan falsely skipped mismatched belt_to_ground_type: {bp_res}"
+
+            # 4) Place matching pair and confirm both factory_health_check and verify_entities clear cleanly
+            pair_setup = json.loads(
+                _raw_rcon_exec(
+                    f'/silent-command local s = game.surfaces[1] '
+                    f'for _, e in pairs(s.find_entities_filtered{{area={{{{{bx-1},{by-1}}},{{{bx+5},{by+1}}}}}, type="underground-belt", force="player"}}) do if e.valid then e.destroy() end end '
+                    f'local u1 = s.create_entity{{name="underground-belt", position={{{bx}, {by}}}, direction=defines.direction.east, type="input", force="player"}} '
+                    f'local u2 = s.create_entity{{name="underground-belt", position={{{bx+3}, {by}}}, direction=defines.direction.east, type="output", force="player"}} '
+                    f'rcon.print(helpers.table_to_json({{u1=u1.unit_number, u2=u2.unit_number}}))'
+                )
+            )
+            rcon_units.extend([pair_setup["u1"], pair_setup["u2"]])
+
+            hc2 = await s.call("factory_health_check", area=area)
+            assert hc2.get("unpaired_underground_belts") is None, f"expected paired ug to clear health check: {hc2.get('unpaired_underground_belts')}"
+
+            ve2 = await s.call(
+                "verify_entities",
+                expected=[
+                    {"name": "underground-belt", "x": bx, "y": by, "direction": "east", "belt_to_ground_type": "input"},
+                    {"name": "underground-belt", "x": bx + 3, "y": by, "direction": "east", "belt_to_ground_type": "output"},
+                ],
+            )
+            assert ve2["all_ok"] is True and ve2.get("unpaired_underground_count") is None, f"expected paired ug to clear verify_entities: {ve2}"
+        finally:
+            if rcon_units:
+                id_set = ",".join(f"[{u}]=true" for u in rcon_units)
+                _raw_rcon_exec(
+                    f'/silent-command local s = game.surfaces[1] local kill = {{{id_set}}} '
+                    'for _, e in pairs(s.find_entities_filtered{force="player"}) '
+                    'do if e.valid and e.unit_number and kill[e.unit_number] then e.destroy() end end'
+                )
+            await s.call("ai_spawn", agent_id="test_v081_ug", dismiss=True)
+
+
+@pytest.mark.anyio
+async def test_v081_belt_avoidance_and_commute_telemetry(tmp_path: Path):
+    """Real-server verification of anti-belt-sweep pathfinding + walking-time/commute awareness:
+    1) Native pathfinder (`avoid_belts=true`) routes cleanly around a 7-tile fast-transport-belt wall (`belt_free_path=True`);
+    2) Walking to a goal ON a fast-transport-belt automatically steps off onto solid ground (`stepped_off_belt` / off-belt)
+       and stays stationary without being swept downstream;
+    3) Idle anti-belt-sweep reflex automatically walks off a fast belt if placed right under the AI Engineer's feet;
+    4) `ai_walk_to` (wait=False & wait=True), `ai_status`, and `factory_snapshot` surface `est_walk_secs`,
+       `actual_walk_secs`, `run_speed_tiles_per_sec`, and rolling `commute` telemetry (with `transit_tip` / warnings).
+    """
+    from mcp import Client
+
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        s = Session(client)
+        rcon_units: list[int] = []
+        try:
+            setup = json.loads(
+                _raw_rcon_exec(
+                    '/silent-command local s = game.surfaces[1] '
+                    'local base = s.find_non_colliding_position("rocket-silo", {120, 120}, 80, 1) '
+                    'local bx, by = math.floor(base.x) + 0.5, math.floor(base.y) + 0.5 '
+                    'for _, e in pairs(s.find_entities_filtered{area={{bx-6,by-8},{bx+46,by+12}}, type={"tree","simple-entity"}}) do if e.valid then e.destroy() end end '
+                    'local units = {} '
+                    '-- 7-tile vertical fast-transport-belt wall pushing North at x = bx + 4\n'
+                    'for dy = -3, 3 do '
+                    '  local b = s.create_entity{name="fast-transport-belt", position={bx+4, by+dy}, direction=defines.direction.north, force="player"} '
+                    '  if b then units[#units+1] = b.unit_number end '
+                    'end '
+                    '-- 10-tile horizontal fast-transport-belt line pushing East at y = by + 7\n'
+                    'for dx = 0, 9 do '
+                    '  local b = s.create_entity{name="fast-transport-belt", position={bx+dx, by+7}, direction=defines.direction.east, force="player"} '
+                    '  if b then units[#units+1] = b.unit_number end '
+                    'end '
+                    'rcon.print(helpers.table_to_json({bx=bx, by=by, units=units}))'
+                )
+            )
+            bx, by = setup["bx"], setup["by"]
+            rcon_units.extend(setup["units"])
+
+            await s.call("ai_spawn", agent_id="test_v081_belt", name="避带测试AI", position={"x": bx, "y": by})
+
+            # 1) Walk across to (bx+8, by) -> native C++ pathfinder MUST detour around the 7-tile belt wall!
+            w1 = await s.call("ai_walk_to", agent_id="test_v081_belt", x=bx + 8.0, y=by, stop_distance=1.2)
+            assert w1["arrived"] is True, f"belt-avoid walk failed: {w1}"
+            assert w1.get("belt_free_path") is True, f"expected belt_free_path=True: {w1}"
+            assert isinstance(w1.get("est_walk_secs"), (int, float))
+            assert isinstance(w1.get("actual_walk_secs"), (int, float))
+            assert (w1.get("run_speed_tiles_per_sec") or 0) > 4.0
+            assert isinstance(w1.get("commute"), dict)
+
+            # 2) Walk directly to a point ON the fast horizontal belt (bx+2, by+7) -> MUST end off-belt and NOT drift east!
+            w2 = await s.call("ai_walk_to", agent_id="test_v081_belt", x=bx + 2.0, y=by + 7.0, stop_distance=1.5)
+            assert w2["arrived"] is True, f"walk to belt goal failed: {w2}"
+            p_after = w2["position"]
+            await asyncio.sleep(0.9)
+            st2 = await s.call("ai_status", agent_id="test_v081_belt")
+            p_later = st2["position"]
+            drift = ((p_later["x"] - p_after["x"]) ** 2 + (p_later["y"] - p_after["y"]) ** 2) ** 0.5
+            assert drift < 1.2, f"AI Engineer got swept by belt after arrival! before={p_after}, after={p_later}, drift={drift:.2f}"
+            assert (st2.get("run_speed_tiles_per_sec") or 0) > 4.0
+            assert isinstance(st2.get("commute"), dict)
+
+            # 3) Idle anti-belt-sweep reflex: teleport character right onto the fast belt and verify it steps off automatically
+            #    instead of being carried 7+ tiles East down the belt!
+            _raw_rcon_exec(
+                f'/silent-command local c = storage.__factorio_mcp_agents["test_v081_belt"].entity '
+                f'c.teleport({{{bx + 1.0}, {by + 7.0}}})'
+            )
+            await asyncio.sleep(1.1)
+            st3 = await s.call("ai_status", agent_id="test_v081_belt")
+            p3 = st3["position"]
+            # Fast belt moves 3.75 tiles/s -> 1.1s without escape would carry to bx+5.1+ along y=by+7!
+            assert abs(p3["y"] - (by + 7.0)) >= 0.45, f"idle reflex did not step off belt: pos={p3}, belt_y={by+7.0}"
+            assert p3["x"] < bx + 4.0, f"character swept far east before stepping off belt: pos={p3}"
+
+            # 4) Background walk (`wait=False`) ~36 tiles returns est_walk_secs + transit_tip, and factory_snapshot surfaces commute & est_walk_secs
+            bg = await s.call("ai_walk_to", agent_id="test_v081_belt", x=bx + 36.0, y=by, wait=False)
+            assert bg.get("started") is True and bg.get("background") is True
+            assert (bg.get("est_walk_secs") or 0) >= 3.0, f"expected est_walk_secs >= 3.0: {bg}"
+            assert "walk" in (bg.get("transit_tip") or "").lower(), f"missing transit_tip: {bg}"
+
+            snap = await s.call("factory_snapshot", agent_id="test_v081_belt")
+            assert (snap["agent"].get("run_speed_tiles_per_sec") or 0) > 4.0
+            assert isinstance(snap["agent"].get("commute"), dict)
+            walk_job = (snap["agent"].get("active_jobs") or {}).get("walk") or {}
+            assert "est_remaining_secs" in walk_job, f"missing est_remaining_secs in snapshot: {walk_job}"
+            await s.call("ai_cancel", agent_id="test_v081_belt", jobs=["walk"])
+        finally:
+            if rcon_units:
+                id_set = ",".join(f"[{u}]=true" for u in rcon_units)
+                _raw_rcon_exec(
+                    f'/silent-command local s = game.surfaces[1] local kill = {{{id_set}}} '
+                    'for _, e in pairs(s.find_entities_filtered{force="player"}) '
+                    'do if e.valid and e.unit_number and kill[e.unit_number] then e.destroy() end end'
+                )
+            await s.call("ai_spawn", agent_id="test_v081_belt", dismiss=True)
+
+
+@pytest.mark.anyio
+async def test_v090_blackbox_blueprints_and_belt_mastery(tmp_path: Path):
+    """Real-server verification of v0.9.0 Black-Box Blueprint Catalog + Belt Network Mastery:
+    1) blueprint_catalog lists all 21 built-in templates & blueprint_validate passes ALL 21 inside live Factorio 2.1!
+    2) Live production verification: instantiate `intermediates/green_circuit_3_2`, place on live Factorio 2.1, feed
+       copper-plate & iron-plate at its declared `inputs[]` ports -> verify real `electronic-circuit` production!
+    3) Live placement verification of `oil/advanced_cracking_circuit` & `defense/flamethrower_dragon_teeth` ghosts;
+    4) audit_belt_network detects all 5 defect types (head_on, unpaired_ug, contaminated_lane, 1-tile gap, dead_end);
+    5) ai_flush_belt cleans unwanted coal off a belt segment into AI backpack WITHOUT dismantling belts;
+    6) ai_place(name='splitter') auto-replaces live plain belts via default replace_belt=true;
+    7) ai_rotate(guard_loaded_lanes=true) blocks accidental dual-lane belt rotation unless force=true;
+    8) plan_belt_route(walkway_gap_every=8) inserts pedestrian underground-belt tunnels on long straight runs.
+    """
+    from mcp import Client
+
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        s = Session(client)
+        rcon_units: list[int] = []
+        clear_area: tuple[float, float, float, float] | None = None
+        try:
+            # 1) Validate ALL 21 built-in black-box blueprints inside live Factorio 2.1 memory!
+            cat = await s.call("blueprint_catalog")
+            assert cat["ok"] is True and cat["count"] == 21, f"unexpected catalog: {cat}"
+            for tmpl in cat["templates"]:
+                tid = tmpl["id"]
+                inst = await s.call("blueprint_instantiate", id=tid, x=10, y=10, direction="north", include_entities=False)
+                assert inst["ok"] is True and inst["blueprint_string"].startswith("0")
+                val = await s.call("blueprint_validate", blueprint_string=inst["blueprint_string"])
+                assert val.get("import_ok") is True and val.get("import_had_errors") is False and not val.get("unknown_prototypes"), (
+                    f"built-in template {tid} failed live Factorio 2.1 validation: {val}"
+                )
+
+            # 2) Live stamp & REAL PRODUCTION test of `intermediates/green_circuit_3_2` + ghosts of oil & dragon's teeth
+            site = json.loads(
+                _raw_rcon_exec(
+                    '/silent-command local s = game.surfaces[1] '
+                    'local base = s.find_non_colliding_position("rocket-silo", {155, 195}, 90, 1) '
+                    'local bx, by = math.floor(base.x), math.floor(base.y) '
+                    'for _, e in pairs(s.find_entities_filtered{area={{bx-25,by-25},{bx+40,by+30}}, type={"tree","simple-entity"}}) do if e.valid then e.destroy() end end '
+                    'rcon.print(helpers.table_to_json({bx=bx, by=by}))'
+                )
+            )
+            bx, by = float(site["bx"]), float(site["by"])
+            clear_area = (bx - 25, by - 25, bx + 40, by + 30)
+            await s.call("ai_spawn", agent_id="test_v090", name="黑盒测试AI", position={"x": bx, "y": by - 12.0})
+
+            gc = await s.call("blueprint_instantiate", id="intermediates/green_circuit_3_2", x=bx, y=by, direction="north")
+            assert gc["ok"] is True and len(gc["inputs"]) == 2 and len(gc["outputs"]) == 1
+            # Stamp entities via server & power with solar so we verify exact real-game production from declared ports!
+            gc_ents_json = json.dumps(gc["entities"])
+            in_cu = gc["inputs"][0]
+            in_fe = gc["inputs"][1]
+            out_gc = gc["outputs"][0]
+            _raw_rcon_exec(
+                f'/silent-command local s = game.surfaces[1] local f = game.forces["player"] '
+                f's.daytime = 0.0 s.freeze_daytime = true '
+                f'local ents = helpers.json_to_table([=[{gc_ents_json}]=]) '
+                f'for _, e in ipairs(ents) do '
+                f'  local spec = {{name=e.name, position={{e.x, e.y}}, force=f, direction=e.direction or 0}} '
+                f'  if e.recipe then spec.recipe = e.recipe end '
+                f'  if e.type then spec.type = e.type end '
+                f'  local ce = s.create_entity(spec) '
+                f'  assert(ce and ce.valid, "failed creating " .. e.name .. " at " .. e.x .. "," .. e.y) '
+                f'end '
+                f'local p = s.create_entity{{name="substation", position={{{bx - 7.0}, {by}}}, force=f}} '
+                f'assert(p and p.valid, "substation failed") '
+                f'for sy = -4.5, 4.5, 3.0 do '
+                f'  s.create_entity{{name="solar-panel", position={{{bx - 9.5}, {by} + sy}}, force=f}} '
+                f'  s.create_entity{{name="solar-panel", position={{{bx - 12.5}, {by} + sy}}, force=f}} '
+                f'end '
+                f'for _, b in pairs(s.find_entities_filtered{{position={{{in_cu["x"] + 2.0}, {in_cu["y"]}}}, radius=3.5, type="transport-belt"}}) do '
+                f'  b.get_transport_line(1).insert_at(0.1, {{name="copper-plate", count=1}}) '
+                f'  b.get_transport_line(1).insert_at(0.6, {{name="copper-plate", count=1}}) '
+                f'  b.get_transport_line(2).insert_at(0.1, {{name="copper-plate", count=1}}) '
+                f'  b.get_transport_line(2).insert_at(0.6, {{name="copper-plate", count=1}}) '
+                f'end '
+                f'for _, b in pairs(s.find_entities_filtered{{position={{{in_fe["x"] + 2.0}, {in_fe["y"]}}}, radius=3.5, type="transport-belt"}}) do '
+                f'  b.get_transport_line(1).insert_at(0.1, {{name="iron-plate", count=1}}) '
+                f'  b.get_transport_line(1).insert_at(0.6, {{name="iron-plate", count=1}}) '
+                f'  b.get_transport_line(2).insert_at(0.1, {{name="iron-plate", count=1}}) '
+                f'  b.get_transport_line(2).insert_at(0.6, {{name="iron-plate", count=1}}) '
+                f'end'
+            )
+            await asyncio.sleep(5.8)
+            # Check that electronic-circuit was genuinely produced by our black box!
+            gc_prod = json.loads(
+                _raw_rcon_exec(
+                    f'/silent-command local s = game.surfaces[1] local tot = 0 '
+                    f'for _, e in pairs(s.find_entities_filtered{{area={{{{{bx-8},{by-8}}},{{{bx+8},{by+8}}}}}, name="assembling-machine-1"}}) do '
+                    f'  local r = e.get_recipe() if r and r.name == "electronic-circuit" then tot = tot + (e.products_finished or 0) end '
+                    f'end '
+                    f'rcon.print(helpers.table_to_json({{produced=tot}}))'
+                )
+            )
+            assert gc_prod["produced"] >= 1, f"green_circuit_3_2 black box produced 0 circuits! out_port={out_gc}"
+
+            # 3) Stamp `oil/advanced_cracking_circuit` & `defense/flamethrower_dragon_teeth` via library_path="builtin/..." ghosts!
+            gh_oil = await s.call("ai_place_ghosts", agent_id="test_v090", library_path="builtin/oil/advanced_cracking_circuit", x=bx + 20.0, y=by)
+            assert gh_oil.get("ok") is True and (gh_oil.get("ghosts_placed") or 0) >= 20, f"oil ghosts failed: {gh_oil}"
+            gh_def = await s.call("ai_place_ghosts", agent_id="test_v090", library_path="builtin/defense/flamethrower_dragon_teeth", x=bx + 20.0, y=by + 18.0)
+            assert gh_def.get("ok") is True and (gh_def.get("ghosts_placed") or 0) >= 25, f"defense ghosts failed: {gh_def}"
+
+            # 4) audit_belt_network + ai_flush_belt + replace_belt splitter + guard_loaded_lanes + walkway_gap_every
+            ax, ay = bx + 2.0, by + 12.0
+            await s.call("ai_walk_to", agent_id="test_v090", x=ax + 3.0, y=ay + 5.0, stop_distance=2.0, avoid_enemy_detour=False)
+            belt_setup = json.loads(
+                _raw_rcon_exec(
+                    f'/silent-command local s = game.surfaces[1] local f = game.forces["player"] '
+                    f'local h1 = s.create_entity{{name="transport-belt", position={{{ax+0.5}, {ay+0.5}}}, direction=defines.direction.east, force=f}} '
+                    f'local h2 = s.create_entity{{name="transport-belt", position={{{ax+1.5}, {ay+0.5}}}, direction=defines.direction.west, force=f}} '
+                    f'local ug = s.create_entity{{name="underground-belt", position={{{ax+0.5}, {ay+2.5}}}, direction=defines.direction.east, type="input", force=f}} '
+                    f'local c1 = s.create_entity{{name="transport-belt", position={{{ax+0.5}, {ay+4.5}}}, direction=defines.direction.east, force=f}} '
+                    f'local c2 = s.create_entity{{name="transport-belt", position={{{ax+1.5}, {ay+4.5}}}, direction=defines.direction.east, force=f}} '
+                    f'local c3 = s.create_entity{{name="transport-belt", position={{{ax+2.5}, {ay+4.5}}}, direction=defines.direction.east, force=f}} '
+                    f'c3.get_transport_line(1).insert_at(0.1, {{name="iron-ore", count=1}}) '
+                    f'c3.get_transport_line(1).insert_at(0.5, {{name="coal", count=1}}) '
+                    f'c2.get_transport_line(1).insert_at(0.2, {{name="coal", count=1}}) '
+                    f'c2.get_transport_line(2).insert_at(0.2, {{name="copper-plate", count=1}}) '
+                    f'local g1 = s.create_entity{{name="transport-belt", position={{{ax+0.5}, {ay+6.5}}}, direction=defines.direction.east, force=f}} '
+                    f'local g2 = s.create_entity{{name="transport-belt", position={{{ax+2.5}, {ay+6.5}}}, direction=defines.direction.east, force=f}} '
+                    f'local r1 = s.create_entity{{name="transport-belt", position={{{ax+0.5}, {ay+8.5}}}, direction=defines.direction.south, force=f}} '
+                    f'local r2 = s.create_entity{{name="transport-belt", position={{{ax+1.5}, {ay+8.5}}}, direction=defines.direction.south, force=f}} '
+                    f'rcon.print(helpers.table_to_json({{c1=c1.unit_number, c2=c2.unit_number}}))'
+                )
+            )
+
+            aud = await s.call(
+                "audit_belt_network",
+                area={"left_top": [ax - 2, ay - 2], "right_bottom": [ax + 8, ay + 10]},
+            )
+            assert aud["ok"] is True and aud["healthy"] is False, f"expected defects in audit: {aud}"
+            sm = aud["summary"]
+            assert sm["head_on_belts"] >= 1, f"missed head-on: {aud}"
+            assert sm["unpaired_underground_belts"] >= 1, f"missed unpaired ug: {aud}"
+            assert sm["contaminated_lanes"] >= 1, f"missed single-lane contamination: {aud}"
+            assert sm["obstacle_or_1tile_gaps"] >= 1, f"missed 1-tile gap: {aud}"
+            assert sm["dead_end_loaded_belts"] >= 1, f"missed loaded dead-end: {aud}"
+
+            # 5) ai_rotate(guard_loaded_lanes=true) blocks turning loaded dual-lane belt c1/c2!
+            _raw_rcon_exec(
+                f'/silent-command local s = game.surfaces[1] local f = game.forces["player"] '
+                f'local b = s.create_entity{{name="transport-belt", position={{{ax+5.5}, {ay+4.5}}}, direction=defines.direction.east, force=f}} '
+                f'b.get_transport_line(1).insert_at_back({{name="automation-science-pack", count=1}}) '
+                f'b.get_transport_line(2).insert_at_back({{name="chemical-science-pack", count=1}})'
+            )
+            rot_blk = await s.call("ai_rotate", agent_id="test_v090", x=ax + 5.5, y=ay + 4.5, direction="south", guard_loaded_lanes=True)
+            assert rot_blk["ok"] is False and rot_blk["reason"] == "loaded_belt_shared_lane_guard", f"guard failed: {rot_blk}"
+            rot_ok = await s.call("ai_rotate", agent_id="test_v090", x=ax + 5.5, y=ay + 4.5, direction="south", guard_loaded_lanes=True, force=True)
+            assert rot_ok["ok"] is True and rot_ok.get("warning"), f"forced rotate missing warning: {rot_ok}"
+
+            # 6) ai_flush_belt selectively picks ONLY coal off the 3-belt segment without dismantling belts!
+            fl = await s.call("ai_flush_belt", agent_id="test_v090", x=ax + 0.5, y=ay + 4.5, remove_items=["coal"])
+            assert fl["ok"] is True and (fl["removed_to_backpack"] or {}).get("coal", 0) >= 1, f"flush failed: {fl}"
+            assert "iron-ore" not in (fl["removed_to_backpack"] or {}), f"flush removed wanted iron-ore: {fl}"
+
+            # 7) ai_place(name='splitter', replace_belt=True) replaces the 2 plain belts at (ax+1.0, ay+8.5) into backpack!
+            _raw_rcon_exec(
+                '/silent-command local c = storage.__factorio_mcp_agents["test_v090"].entity '
+                'c.get_main_inventory().insert{name="splitter", count=2}'
+            )
+            sp_res = await s.call("ai_place", agent_id="test_v090", name="splitter", x=ax + 1.0, y=ay + 8.5, direction="south", replace_belt=True)
+            assert sp_res["placed_count"] == 1, f"splitter replace_belt failed: {sp_res}"
+
+            # 8) plan_belt_route(walkway_gap_every=8) inserts pedestrian underground tunnels on a 20-tile straight run!
+            wr = await s.call("plan_belt_route", from_x=ax, from_y=ay - 6.0, to_x=ax + 20.0, to_y=ay - 6.0, walkway_gap_every=8)
+            assert wr["ok"] is True and wr["underground_pairs"] >= 1, f"walkway_gap_every did not insert tunnel: {wr}"
+        finally:
+            if clear_area:
+                x0, y0, x1, y1 = clear_area
+                _raw_rcon_exec(
+                    f'/silent-command local s = game.surfaces[1] s.freeze_daytime = false '
+                    f'for _, e in pairs(s.find_entities_filtered{{area={{{{{x0},{y0}}},{{{x1},{y1}}}}}, force="player"}}) do '
+                    f'  if e.valid and e.type ~= "character" then e.destroy() end '
+                    f'end'
+                )
+            await s.call("ai_spawn", agent_id="test_v090", dismiss=True)
+
 
 
 

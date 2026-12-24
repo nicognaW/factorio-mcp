@@ -400,11 +400,35 @@ if action == "blueprint_plan" then
         if d ~= nil then dir = d end
       end
       local is_done = false
+      local want_btg = e.belt_to_ground_type or e.type
+      local want_recipe = (type(e.recipe) == "string" and e.recipe ~= "") and e.recipe or nil
+      local has_explicit_dir = (e.direction ~= nil)
       local hits = surface.find_entities_filtered({ position = { x, y }, radius = 1.6 })
       for _, ex in ipairs(hits) do
         if ex.valid then
           if ex.force == force and ex.name == name and math.abs(ex.position.x - x) < 0.35 and math.abs(ex.position.y - y) < 0.35 then
-            if (not ex.supports_direction) or ex.direction == dir or proto.type == "assembling-machine" or proto.type == "furnace" or proto.type == "electric-pole" or proto.type == "container" then
+            local has_fluidbox = false
+            pcall(function() has_fluidbox = (ex.fluidbox and #ex.fluidbox > 0) end)
+            local dir_ok = (not ex.supports_direction)
+              or ex.direction == dir
+              or proto.type == "furnace"
+              or proto.type == "electric-pole"
+              or proto.type == "container"
+              or (proto.type == "assembling-machine" and (not has_explicit_dir or not has_fluidbox))
+            local btg_ok = true
+            if ex.type == "underground-belt" then
+              local cur_btg = nil
+              pcall(function() cur_btg = ex.belt_to_ground_type end)
+              local exp_btg = (want_btg == "output") and "output" or "input"
+              btg_ok = (cur_btg == exp_btg)
+            end
+            local rec_ok = true
+            if want_recipe and (ex.type == "assembling-machine" or ex.type == "furnace") then
+              local cur_rec = nil
+              pcall(function() local r = ex.get_recipe() if r then cur_rec = r.name end end)
+              rec_ok = (cur_rec == want_recipe)
+            end
+            if dir_ok and btg_ok and rec_ok then
               is_done = true
               break
             end
@@ -468,11 +492,25 @@ if action == "blueprint_plan" then
     end
   end
 
+  local est_tiles = 0
+  local px, py = start_x, start_y
+  for _, ent in ipairs(ordered) do
+    local ex, ey = tonumber(ent.x) or px, tonumber(ent.y) or py
+    local d = math.sqrt((ex - px)^2 + (ey - py)^2)
+    if d > 6.0 then
+      est_tiles = est_tiles + (d - 5.0)
+      px, py = ex, ey
+    end
+  end
+  local run_tps = MCP.agent_run_speed(c)
+
   return {
     ok = true,
     total_requested = #ents,
     already_built = already_built,
     pending_count = #ordered,
+    est_walk_tiles = MCP.round(est_tiles, 1),
+    est_walk_secs = MCP.est_walk_secs(est_tiles, run_tps),
     ordered_entities = MCP.arr(ordered),
     obstacles = MCP.arr(obstacles),
     bom = bom,

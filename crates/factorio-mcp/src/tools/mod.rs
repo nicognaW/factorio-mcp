@@ -47,8 +47,30 @@ MANDATORY EXECUTION POLICY — BATCH WITH `code_mode`, DO NOT MICRO-STEP:
 - Multitask like a real human engineer: fire `ai_craft_async` + `ai_walk_async` (or `wait=false`)
   so the AI Engineer walks and hand-crafts simultaneously while you plan, then sync with `ai_wait`.
 
+MINIMIZE COMMUTING — WALKING IS SLOW (~9 tiles/s; 90 tiles = 10s wasted!):
+- ALWAYS pay attention to `est_walk_secs`, `actual_walk_secs`, `auto_walk_cost`, and `commute` telemetry returned by
+  `ai_walk_to`, `ai_status`, `factory_snapshot`, and `ai_*` tools.
+- NEVER ping-pong back and forth across the map for 1-item errands! Do MORE work per trip:
+  1. Cluster work by zone: finish ALL builds, wiring, config, repairs & sweeps in the current neighborhood before walking away.
+  2. One-trip procurement: call `ai_fetch_items` for the ENTIRE build BOM (plus spare belts, poles, inserters, ammo, repair-packs) before marching to a remote build site.
+  3. Batch placement & routing: use `ai_build_blueprint`, `ai_place(entities=[...])`, or `code_mode` instead of walking back and forth one machine at a time.
+  4. Craft while walking: queue `ai_craft(wait=false)` BEFORE starting any walk > 25 tiles so transit time does useful work.
+  5. Invest in mobility & logistics: keep layouts compact with a central mall, pave main corridors with stone-brick/concrete, and prioritize Construction Robots + Roboports (`ai_build_blueprint` / `ai_order_deconstruct` / `ai_order_upgrade`) to eliminate walking completely!
+
 - High-Level Macro Compilers & Robot-Era Tools (v0.8.0 — 10x-50x faster than single-tile placement!):
-  * Routing & Layout Compilers (read-only): `plan_belt_route` (A* + auto underground jumps), `plan_pipe_route` (A* + auto pipe-to-ground),
+  * Built-in Verified Black-Box Blueprints (`blueprint_catalog` & `blueprint_instantiate`, 21 proven Factorio 2.x layouts):
+    STOP hand-inventing furnace columns, 3:2 green circuits, red+green science, 4x4 balancers, 4-lane bus taps, oil cracking,
+    or defense walls from raw tile coordinates! Pick a verified module from `blueprint_catalog`, call `blueprint_instantiate(id, x, y, direction, upgrade_map)`
+    to get the exact `blueprint_string` + world-space `inputs[]`/`outputs[]` + `bom`, fetch all items in ONE `ai_fetch_items` trip,
+    stamp via `ai_build_blueprint`, and connect ONLY outer ports with `plan_belt_route` / `plan_pipe_route`!
+  * Belt Mastery & Zero-Damage Defense:
+    - Run `audit_belt_network()` after building lines to catch head-on belts, unpaired undergrounds, single-lane contamination,
+      rock/1-tile gaps, and loaded dead-ends BEFORE downstream machines starve; clean dirty segments in-place with `ai_flush_belt`.
+    - `ai_place` automatically picks up plain own-force belts when placing a `splitter` or `underground-belt` (`replace_belt=true`);
+      `ai_rotate` warns on dual-lane belts (set `guard_loaded_lanes=true` to block accidental lane cuts).
+    - Factorio 2.1 defense rule (FFF #121/#316/#317): use `defense/flamethrower_dragon_teeth` (open >=2-tile staggered teeth inside
+      flamethrower range, NEVER sealed mazes or pinched lake-shoreline gaps — sealed teeth trigger wall-chewing path-cache lock-in!).
+  * Routing & Layout Compilers (read-only): `plan_belt_route` (A* + auto underground jumps + optional `walkway_gap_every`), `plan_pipe_route` (A* + auto pipe-to-ground),
     `plan_pole_route` (minimal pole cover + grid bridge for unpowered machines), `plan_mining_outpost` (compact double-row drill array).
   * End-to-End Bottleneck Tracer: `diagnose_product(item)` pinpoints the #1 upstream root cause in 1 tick.
   * Fair-Play Robot Planners & Blueprint Builder: `ai_order_deconstruct` (Alt+D), `ai_order_upgrade` (Alt+U),
@@ -343,6 +365,8 @@ impl FactorioService {
                 | "blueprint_create"
                 | "blueprint_transform"
                 | "blueprint_book_create"
+                | "blueprint_catalog"
+                | "blueprint_instantiate"
                 | "library_list"
                 | "library_get"
                 | "library_save"
@@ -529,6 +553,9 @@ impl FactorioService {
             return Ok(s.trim().to_owned());
         }
         if let Some(p) = library_path.filter(|s| !s.trim().is_empty()) {
+            if let Some(rest) = p.trim().strip_prefix("builtin/") {
+                return crate::templates::instantiate_blueprint_string(rest, &Default::default());
+            }
             return self.library.get(p);
         }
         Err(Error::Tool("give blueprint_string or library_path".into()))

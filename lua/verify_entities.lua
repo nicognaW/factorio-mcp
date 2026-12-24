@@ -145,12 +145,14 @@ local misdirected_count = 0
 local wrong_recipe_count = 0
 local wrong_belt_type_count = 0
 local ghost_count = 0
+local unpaired_ug_count = 0
 
 local present = {}
 local missing = {}
 local misdirected = {}
 local wrong_recipe = {}
 local wrong_belt_type = {}
+local unpaired_ug = {}
 
 local function entity_recipe_name(e)
   local ok, rec = pcall(function() return e.get_recipe() end)
@@ -220,6 +222,25 @@ for i = 1, #items do
 
   if best_exact then
     present_count = present_count + 1
+    if best_exact.type == "underground-belt" then
+      local nb = nil
+      pcall(function() nb = best_exact.underground_belt_neighbour end)
+      if not nb or not nb.valid then
+        unpaired_ug_count = unpaired_ug_count + 1
+        if #unpaired_ug < max_mismatches then
+          local btg = entity_btg(best_exact) or "input"
+          unpaired_ug[#unpaired_ug + 1] = {
+            index = it.idx,
+            name = best_exact.name,
+            unit_number = best_exact.unit_number,
+            position = MCP.P(best_exact.position),
+            direction = MCP.dir(best_exact.direction),
+            belt_to_ground_type = btg,
+            expected_pair_type = (btg == "input") and "output" or "input",
+          }
+        end
+      end
+    end
     if include_present then
       local p = {
         index = it.idx,
@@ -322,6 +343,12 @@ local res = {
   misdirected = MCP.arr(misdirected),
   wrong_recipe = MCP.arr(wrong_recipe),
   wrong_belt_type = (#wrong_belt_type > 0) and MCP.arr(wrong_belt_type) or nil,
+  unpaired_underground_count = (unpaired_ug_count > 0) and unpaired_ug_count or nil,
+  unpaired_underground_belts = (unpaired_ug_count > 0) and MCP.arr(unpaired_ug) or nil,
+  underground_warning = (unpaired_ug_count > 0) and string.format(
+    "%d verified underground-belt(s) have no paired neighbour (check missing exit/entry or max underground distance).",
+    unpaired_ug_count
+  ) or nil,
   uncharted = (uncharted_count > 0) and MCP.arr(uncharted) or nil,
 }
 if include_present then

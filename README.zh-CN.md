@@ -12,7 +12,7 @@
 
 [English](README.md) · **简体中文**
 
-[核心特性](#核心特性) · [界面预览](#桌面工作台与直播演出看板) · [快速上手](#快速上手) · [工具清单 (82)](#工具清单共-82-个公平模式工具) · [技术架构](#技术架构) · [开发与测试](#开发与测试)
+[核心特性](#核心特性) · [界面预览](#桌面工作台与直播演出看板) · [快速上手](#快速上手) · [工具清单 (86)](#工具清单共-86-个公平模式工具) · [技术架构](#技术架构) · [开发与测试](#开发与测试)
 
 <br />
 
@@ -215,12 +215,12 @@ cp -r skills/factorio-autonomous-engineer ~/.claude/skills/
 
 ---
 
-## 工具清单（共 82 个公平模式工具）
+## 工具清单（共 86 个公平模式工具）
 
-标注 `✏️` 的工具执行公平模式写入（AI 工程师行动、背包直出建造或 Helmod 产线表），开启 `--read-only` 时不会注册（剩余 52 个工具）；开启 `--offline` 时硬保证 0 RCON / 0 `/sc`（保留 11 个纯离线工具）。
+标注 `✏️` 的工具执行公平模式写入（AI 工程师行动、背包直出建造或 Helmod 产线表），开启 `--read-only` 时不会注册（剩余 55 个工具）；开启 `--offline` 时硬保证 0 RCON / 0 `/sc`（保留 13 个纯离线工具，含内置已验证黑盒蓝图库）。
 
 <details open>
-<summary><b>独立 AI 工程师分身 · 全自主纯观战模式（31 个）</b></summary>
+<summary><b>独立 AI 工程师分身 · 全自主纯观战模式（32 个）</b></summary>
 
 | 工具名 | 功能说明 |
 | :--- | :--- |
@@ -233,11 +233,11 @@ cp -r skills/factorio-autonomous-engineer ~/.claude/skills/
 | `factory_snapshot` | 一帧全局决策简报（AI 状态/后台任务 + 含燃料/成品数的停工机器 + 产耗电网 + 含 2.1 trigger 的科研 + 最近矿脉/水源） |
 | `find_build_site` | 公平几何选址器（`area` 空地 / `offshore_pump` 水岸抽水泵 / `mining_drill` 采矿机与出料口 / `check` 批量放置预检） |
 | `craft_plan` | 递归配方展开 + 扣除实时背包的精确缺口 + 拓扑前置科技链 |
-| `✏️ ai_walk_to` | 通过真实 `walking_state` 双腿步行前往 `(x, y)`，带闭环避障绕行（零瞬移） |
+| `✏️ ai_walk_to` | 通过真实 `walking_state` 双腿步行前往 `(x, y)`，内置 4 层防传送带带走机制（`avoid_belts=true`：原生 `transport_belt` 避带寻路、60Hz 横穿逆流纠偏、到站下带、空闲防带走反射），并返回预估/实际步行秒数与 5 分钟滚动 `commute` 通勤统计 |
 | `✏️ ai_mine` | 自动走到触达范围内，用真实 `mining_state` 挥镐挖矿、砍树或拆除己方建筑进 AI 背包 |
 | `✏️ ai_craft` | 消耗 AI 背包真实材料在真实手搓队列中制作已解锁配方 |
-| `✏️ ai_place` | 自动走到建造距离内（自挡时自动侧步避让），从 AI 背包扣件放置 1–64 个建筑，支持地下带/装载机 `type`（`input`/`output`）、同格蓝图虚影属性继承与公平 `replace_existing` |
-| `✏️ ai_rotate` | 公平模拟按 `R` / `Shift+R` 旋转触达范围内的己方建筑（支持顺/逆时针、目标朝向与地下带进出翻转） |
+| `✏️ ai_place` | 自动走到建造距离内（自挡时避带侧步避让），从 AI 背包扣件放置 1–64 个建筑，支持地下带/装载机 `type`（`input`/`output`）、同格蓝图虚影属性继承、分流器/地下带自动 `replace_belt` 收回旧带与公平 `replace_existing` |
+| `✏️ ai_rotate` | 公平模拟按 `R` / `Shift+R` 旋转触达范围内的己方建筑（支持顺/逆时针、目标朝向、地下带进出翻转，以及双车道在运物料检测与 `guard_loaded_lanes` 防误切护栏） |
 | `✏️ ai_configure` | 公平原地配置触达范围内的己方建筑（箱子/车厢 `bar` 限格、已解锁配方切换并全额退还原料、机械臂过滤/堆叠上限、分流器优先级/过滤，以及电路开关条件与内容读取，无需拆建） |
 | `✏️ ai_wire` | 公平模拟 `Alt+R` / `Alt+G` / 铜线在触达范围内连接或断开己方电路线/电线（支撑高级炼油裂解控制与商城限产） |
 | `✏️ ai_repair` | 公平修复触达范围内的受损己方设施，按实耗扣除 AI 背包内 `repair-pack` 耐久度（支持单目标、批量与区域就近巡修） |
@@ -249,7 +249,8 @@ cp -r skills/factorio-autonomous-engineer ~/.claude/skills/
 | `✏️ ai_build_blueprint` | 整块蓝图混合公平建造器：工程机器人覆盖区自动下虚影，其余按 TSP 最短路径幂等续建、自动清树石并支持全局 `upgrade_map` 升阶映射 |
 | `✏️ ai_fetch_items` | 公平商城一键配货：按目标物品清单或蓝图 BOM 扣除背包存量后，扫描已探索箱子并沿最短 TSP 路径步行取齐真实物资 |
 | `✏️ ai_maintenance_sweep` | 一键 P0/P1 全厂公平急救巡检：按优先级步行补煤缺燃料锅炉、补弹空炮塔、修战损建筑、清卡料机械臂、原地吸除混带杂物 |
-| `plan_belt_route` | 只读 A* 传送带布线编译器：自动避障并插入合法跨距的地下传送带跳跃，直接输出可建造的 `entities` 与 `bom` |
+| `✏️ ai_flush_belt` | 公平传送带段定向清渣：从起点沿连通带段遍历最多 200 格，按 `remove_items`/`keep_items` 与左右车道沿最短路径原地吸走异物进 AI 背包，全程不拆一根带 |
+| `plan_belt_route` | 只读 A* 传送带布线编译器：自动避障并插入合法跨距的地下传送带跳跃，支持 `walkway_gap_every` 长直带定期留人行地道，直接输出可建造的 `entities` 与 `bom` |
 | `plan_pipe_route` | 只读 A* 流体管道布线编译器：自动压缩直段并插入正确朝向的地下管道，直接输出可建造的 `entities` 与 `bom` |
 | `plan_pole_route` | 只读电线杆覆电与主网桥接规划器：为指定点位或自动发现的缺电机器计算最少电杆与主网连线 |
 | `plan_mining_outpost` | 只读高密度矿区布局编译器：扫描已探索矿脉一键生成双排采矿机 + 中央汇聚带 + 电杆全覆盖方案与预估产能 |
@@ -268,12 +269,13 @@ cp -r skills/factorio-autonomous-engineer ~/.claude/skills/
 </details>
 
 <details open>
-<summary><b>地图数据与工厂诊断（20 个）</b></summary>
+<summary><b>地图数据与工厂诊断（21 个）</b></summary>
 
 | 工具名 | 功能说明 |
 | :--- | :--- |
 | `factorio_status` | 读取游戏版本、Tick、已加载模组、玩家、表面、势力、当前科研与远程接口 |
-| `factory_health_check` | 一键全图体检：停机设备及原因统计、电网欠压、待建虚影积压、受损建筑与堵车列车 |
+| `factory_health_check` | 一键全图体检：停机设备及原因统计、电网欠压、孤立地下带、待建虚影积压、受损建筑与堵车列车 |
+| `audit_belt_network` | 一帧全厂传送带拓扑与车道同质性体检：一键抓出对头带、孤立地下带、单车道混带、撞石/1 格断口与载货死胡同带 |
 | `render_map` | 读取已探索区域地形与建筑网格（Rune GUI 中实时渲染为 2D 战术雷达小地图） |
 | `list_surfaces` | 列出星球与太空平台，包含昼夜、种子、尺寸、污染与区块/实体统计 |
 | `list_players` | 查询玩家位置、所在表面、控制器状态、选中目标、手持物品与背包 |
@@ -296,10 +298,12 @@ cp -r skills/factorio-autonomous-engineer ~/.claude/skills/
 </details>
 
 <details>
-<summary><b>蓝图设计与本地蓝图库（15 个）</b></summary>
+<summary><b>蓝图设计与本地蓝图库（17 个）</b></summary>
 
 | 工具名 | 功能说明 |
 | :--- | :--- |
+| `blueprint_catalog` | 浏览 21 套内置引擎实机验证的接口化黑盒蓝图（12 炉冶炼柱、5 锅 10 机电站、3:2 绿板/红板/蓝板、防卡死电路裂解炼油、红绿/蓝瓶黑盒、4×4 平衡器、4 线总线分流、新手商场、不啃墙喷火梅花桩防线等） |
+| `blueprint_instantiate` | 将任意内置黑盒蓝图按世界坐标 `(x, y)`、朝向与 `upgrade_map` 实例化，返回蓝图串、重算 BOM、`entities` 以及精确的世界坐标 `inputs[]`/`outputs[]` 端口 |
 | `blueprint_create` | 根据精简瓦片坐标离线生成蓝图，自动检测碰撞重叠，可选接入游戏内存校验原型 |
 | `blueprint_decode` | 离线解码蓝图或蓝图集，输出摘要、BOM 物料清单、配方、树状结构或完整 JSON |
 | `blueprint_encode` | 将蓝图 JSON 编码为 Factorio 交换字符串（`0...`） |

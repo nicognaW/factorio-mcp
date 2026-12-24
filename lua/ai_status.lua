@@ -40,11 +40,14 @@ local jobs = {
   crafting = qsz > 0,
   crafting_queue_size = qsz,
 }
+local run_tps = MCP.agent_run_speed(c)
 if jobs.walking then
   local p = c.position
+  local rem_d = math.sqrt((wj.tx - p.x)^2 + (wj.ty - p.y)^2)
   jobs.walk = {
     target = { x = MCP.round(wj.tx, 2), y = MCP.round(wj.ty, 2) },
-    distance = MCP.round(math.sqrt((wj.tx - p.x)^2 + (wj.ty - p.y)^2), 2),
+    distance = MCP.round(rem_d, 2),
+    est_remaining_secs = MCP.est_walk_secs(rem_d, run_tps),
     wp_idx = wj.wp_idx or 1,
   }
 end
@@ -129,6 +132,8 @@ return {
   max_health = max_hp,
   build_distance = MCP.round(bd, 2),
   reach_distance = MCP.round(rd, 2),
+  run_speed_tiles_per_sec = run_tps,
+  commute = MCP.commute_summary(rec, c, 0),
   walking_state = ws,
   mining_state = ms,
   crafting_queue_size = qsz,

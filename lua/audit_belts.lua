@@ -1,0 +1,318 @@
+-- audit_belts: 1-tick graph-level belt topology & lane-homogeneity audit (read-only, strictly fair-play).
+-- Detects 5 lethal belt defects across charted own-force belts:
+--   1) head_on_belts: two adjacent belts pointing directly into each other
+--   2) unpaired_underground_belts: orphan underground-belt inputs/outputs with no neighbour
+--   3) contaminated_lanes: any single lane (left/right) carrying >= 2 distinct item types
+--   4) obstacle_gaps: belt aimed straight into a rock/tree OR a 1-tile empty gap before a same-direction belt
+--   5) dead_end_loaded_belts: loaded belt terminating with no downstream belt/inserter/loader
+local surface = MCP.surface(args)
+local force = MCP.force(args)
+local fair = args._fair_play == true
+local sample_limit = math.max(1, math.min(50, math.floor(tonumber(args.sample_limit) or 16)))
+
+local area = MCP.area(args)
+local flt = { force = force, type = { "transport-belt", "underground-belt", "splitter" } }
+if area then flt.area = area end
+
+local raw = surface.find_entities_filtered(flt)
+local belts = {}
+local by_tile = {}
+local function tkey(tx, ty) return tx * 100000 + ty end
+
+local MAX_SCAN = 5000
+for i = 1, #raw do
+  if #belts >= MAX_SCAN then break end
+  local e = raw[i]
+  if e.valid and (not fair or MCP.can_see(surface, force, e)) then
+    belts[#belts + 1] = e
+    local bb = e.bounding_box
+    local x0, y0 = math.floor(bb.left_top.x + 0.05), math.floor(bb.left_top.y + 0.05)
+    local x1, y1 = math.ceil(bb.right_bottom.x - 0.05) - 1, math.ceil(bb.right_bottom.y - 0.05) - 1
+    if x1 < x0 then x1 = x0 end
+    if y1 < y0 then y1 = y0 end
+    for ty = y0, y1 do
+      for tx = x0, x1 do
+        by_tile[tkey(tx, ty)] = e
+      end
+    end
+  end
+end
+
+local function dir_delta(d)
+  if d == defines.direction.north then return 0, -1
+  elseif d == defines.direction.east then return 1, 0
+  elseif d == defines.direction.south then return 0, 1
+  elseif d == defines.direction.west then return -1, 0 end
+  return 0, 0
+end
+
+local function opp_dir(d) return (d + 8) % 16 end
+
+local head_on = {}
+local seen_ho = {}
+local unpaired_ug = {}
+local contaminated = {}
+local obstacle_gaps = {}
+local dead_ends = {}
+
+local head_on_total = 0
+local unpaired_total = 0
+local contaminated_total = 0
+local gaps_total = 0
+local dead_end_total = 0
+
+-- Pre-index own-force inserters by pickup tile so dead-end detection is O(1)!
+local pickup_tiles = {}
+pcall(function()
+  local iflt = { force = force, type = "inserter" }
+  if area then iflt.area = { { area[1][1] - 3, area[1][2] - 3 }, { area[2][1] + 3, area[2][2] + 3 } } end
+  local ins_list = surface.find_entities_filtered(iflt)
+  for i = 1, #ins_list do
+    local ins = ins_list[i]
+    if ins.valid then
+      local pp = ins.pickup_position
+      if pp then
+        pickup_tiles[tkey(math.floor(pp.x), math.floor(pp.y))] = true
+      end
+    end
+  end
+end)
+
+for i = 1, #belts do
+  local e = belts[i]
+  local tx, ty = math.floor(e.position.x), math.floor(e.position.y)
+  local dx, dy = dir_delta(e.direction)
+
+  -- 1) Check lane homogeneity & item totals on transport lines 1 (left) and 2 (right)
+  local total_items = 0
+  local all_items = {}
+  local lane_items = {}
+  local max_lines = (e.type == "splitter") and 4 or 2
+  for li = 1, max_lines do
+    pcall(function()
+      local line = e.get_transport_line(li)
+      if line and line.valid then
+        local lmap = MCP.contents(line) or {}
+        lane_items[li] = lmap
+        local distinct = 0
+        for iname, cnt in pairs(lmap) do
+          if cnt > 0 then
+            distinct = distinct + 1
+            all_items[iname] = (all_items[iname] or 0) + cnt
+            total_items = total_items + cnt
+          end
+        end
+        if distinct >= 2 then
+          contaminated_total = contaminated_total + 1
+          if #contaminated < sample_limit then
+            contaminated[#contaminated + 1] = {
+              unit_number = e.unit_number,
+              name = e.name,
+              position = MCP.P(e.position),
+              direction = MCP.dir(e.direction),
+              lane = (li % 2 == 1) and "left" or "right",
+              line_index = li,
+              items = lmap,
+            }
+          end
+        end
+      end
+    end)
+  end
+  -- Cross-tile same-lane check: catch mixed items spaced >0.5 tiles apart on two consecutive same-direction belts!
+  if e.type == "transport-belt" and (dx ~= 0 or dy ~= 0) then
+    local front = by_tile[tkey(tx + dx, ty + dy)]
+    if front and front.valid and front.type == "transport-belt" and front.direction == e.direction then
+      for li = 1, 2 do
+        local cur_m = lane_items[li]
+        if cur_m and next(cur_m) then
+          pcall(function()
+            local fl = front.get_transport_line(li)
+            local fm = fl and fl.valid and MCP.contents(fl) or nil
+            if fm and next(fm) then
+              local combined = {}
+              local dist_c = 0
+              for k, v in pairs(cur_m) do combined[k] = (combined[k] or 0) + v; dist_c = dist_c + 1 end
+              for k, v in pairs(fm) do
+                if not combined[k] then dist_c = dist_c + 1 end
+                combined[k] = (combined[k] or 0) + v
+              end
+              if dist_c >= 2 then
+                contaminated_total = contaminated_total + 1
+                if #contaminated < sample_limit then
+                  contaminated[#contaminated + 1] = {
+                    unit_number = e.unit_number,
+                    name = e.name,
+                    position = MCP.P(e.position),
+                    direction = MCP.dir(e.direction),
+                    lane = (li == 1) and "left" or "right",
+                    line_index = li,
+                    cross_tile = true,
+                    items = combined,
+                  }
+                end
+              end
+            end
+          end)
+        end
+      end
+    end
+  end
+
+  -- 2) Unpaired underground belts
+  local is_ug_in_paired = false
+  if e.type == "underground-belt" then
+    local nb = nil
+    local btg = nil
+    pcall(function()
+      nb = e.underground_belt_neighbour
+      btg = e.belt_to_ground_type
+    end)
+    if nb and nb.valid then
+      if btg == "input" then is_ug_in_paired = true end
+    else
+      unpaired_total = unpaired_total + 1
+      if #unpaired_ug < sample_limit then
+        unpaired_ug[#unpaired_ug + 1] = {
+          unit_number = e.unit_number,
+          name = e.name,
+          position = MCP.P(e.position),
+          direction = MCP.dir(e.direction),
+          belt_to_ground_type = btg or "input",
+          expected_pair_type = (btg == "output") and "input" or "output",
+          has_items = total_items > 0,
+          items = (total_items > 0) and all_items or nil,
+        }
+      end
+    end
+  end
+
+  -- 3) Head-on collisions, obstacle/1-tile gaps, and loaded dead-ends (for 1x1 belts & underground outputs)
+  if (e.type == "transport-belt" or (e.type == "underground-belt" and not is_ug_in_paired)) and (dx ~= 0 or dy ~= 0) then
+    local is_ug_in = (e.type == "underground-belt")
+    local btg = nil
+    if is_ug_in then pcall(function() btg = e.belt_to_ground_type end) end
+    if btg ~= "input" then
+      local fx, fy = tx + dx, ty + dy
+      local front = by_tile[tkey(fx, fy)]
+      if front and front.valid then
+        -- Head-on collision: front 1x1 transport-belt points directly back into us!
+        if front.type == "transport-belt" and front.direction == opp_dir(e.direction) then
+          local u1, u2 = e.unit_number or 0, front.unit_number or 0
+          local pk = (u1 < u2) and (tostring(u1) .. ":" .. tostring(u2)) or (tostring(u2) .. ":" .. tostring(u1))
+          if not seen_ho[pk] then
+            seen_ho[pk] = true
+            head_on_total = head_on_total + 1
+            if #head_on < sample_limit then
+              head_on[#head_on + 1] = {
+                a = { unit_number = e.unit_number, position = MCP.P(e.position), direction = MCP.dir(e.direction) },
+                b = { unit_number = front.unit_number, position = MCP.P(front.position), direction = MCP.dir(front.direction) },
+              }
+            end
+          end
+        end
+      else
+        -- Front tile has no belt: check if blocked by rock/tree, or 1-tile gap before a same-direction belt, or loaded dead-end!
+        local front_ents = surface.find_entities_filtered({
+          area = { { fx + 0.1, fy + 0.1 }, { fx + 0.9, fy + 0.9 } },
+        })
+        local has_loader = false
+        local obs = nil
+        local has_other_building = false
+        for _, fe in ipairs(front_ents) do
+          if fe.valid then
+            if fe.type == "loader" or fe.type == "loader-1x1" then
+              has_loader = true
+            elseif (fe.type == "tree" or fe.type == "simple-entity")
+              and fe.prototype and fe.prototype.mineable_properties and fe.prototype.mineable_properties.minable
+            then
+              obs = fe
+            elseif fe.force == force and fe.type ~= "character" and fe.type ~= "entity-ghost" and fe.type ~= "tile-ghost" then
+              has_other_building = true
+            end
+          end
+        end
+        if not has_loader then
+          local two_ahead = by_tile[tkey(tx + dx * 2, ty + dy * 2)]
+          local is_aligned_next = two_ahead and two_ahead.valid and two_ahead.direction == e.direction
+            and (two_ahead.type == "transport-belt" or two_ahead.type == "underground-belt")
+          if obs then
+            gaps_total = gaps_total + 1
+            if #obstacle_gaps < sample_limit then
+              obstacle_gaps[#obstacle_gaps + 1] = {
+                kind = "rock_or_tree_blocking",
+                belt_unit_number = e.unit_number,
+                belt_position = MCP.P(e.position),
+                direction = MCP.dir(e.direction),
+                gap_position = { x = fx + 0.5, y = fy + 0.5 },
+                obstacle = { name = obs.name, type = obs.type, position = MCP.P(obs.position) },
+              }
+            end
+          elseif is_aligned_next and not has_other_building then
+            gaps_total = gaps_total + 1
+            if #obstacle_gaps < sample_limit then
+              obstacle_gaps[#obstacle_gaps + 1] = {
+                kind = "one_tile_gap",
+                belt_unit_number = e.unit_number,
+                belt_position = MCP.P(e.position),
+                direction = MCP.dir(e.direction),
+                gap_position = { x = fx + 0.5, y = fy + 0.5 },
+                next_belt_position = MCP.P(two_ahead.position),
+              }
+            end
+          elseif total_items > 0 and not pickup_tiles[tkey(tx, ty)] and not has_other_building then
+            dead_end_total = dead_end_total + 1
+            if #dead_ends < sample_limit then
+              dead_ends[#dead_ends + 1] = {
+                unit_number = e.unit_number,
+                name = e.name,
+                position = MCP.P(e.position),
+                direction = MCP.dir(e.direction),
+                items = all_items,
+              }
+            end
+          end
+        end
+      end
+    end
+  end
+end
+
+local hints = {}
+if head_on_total > 0 then
+  hints[#hints + 1] = string.format("%d head-on belt collision(s) detected -> fix direction via ai_rotate!", head_on_total)
+end
+if unpaired_total > 0 then
+  hints[#hints + 1] = string.format("%d unpaired underground-belt(s) -> place missing matching input/output pair or remove orphan.", unpaired_total)
+end
+if contaminated_total > 0 then
+  hints[#hints + 1] = string.format("%d belt tile(s) have single-lane contamination (2+ item types in one lane) -> clean in-place with ai_flush_belt!", contaminated_total)
+end
+if gaps_total > 0 then
+  hints[#hints + 1] = string.format("%d belt gap(s) / rock-blocked belt end(s) -> clear obstacle with ai_mine and bridge gap with ai_place.", gaps_total)
+end
+if dead_end_total > 0 then
+  hints[#hints + 1] = string.format("%d loaded dead-end belt(s) with no downstream receiver -> connect belt or add inserter.", dead_end_total)
+end
+
+local total_defects = head_on_total + unpaired_total + contaminated_total + gaps_total
+return {
+  ok = true,
+  surface = surface.name,
+  belts_scanned = #belts,
+  truncated = (#raw > MAX_SCAN) or nil,
+  healthy = (total_defects == 0),
+  summary = {
+    head_on_belts = head_on_total,
+    unpaired_underground_belts = unpaired_total,
+    contaminated_lanes = contaminated_total,
+    obstacle_or_1tile_gaps = gaps_total,
+    dead_end_loaded_belts = dead_end_total,
+  },
+  head_on_belts = MCP.arr(head_on),
+  unpaired_underground_belts = MCP.arr(unpaired_ug),
+  contaminated_lanes = MCP.arr(contaminated),
+  obstacle_gaps = MCP.arr(obstacle_gaps),
+  dead_end_loaded_belts = MCP.arr(dead_ends),
+  hints = MCP.arr(hints),
+}
