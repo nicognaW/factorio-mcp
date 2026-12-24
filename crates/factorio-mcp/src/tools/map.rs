@@ -88,18 +88,28 @@ pub fn specs() -> Vec<ToolSpec> {
             name: "find_entities",
             title: "Find entities",
             category: ToolCategory::Map,
-            description: "Search entities in an area (or the whole surface if no position/radius/area). Without name/type filters, trees, resources, ghosts and enemies are excluded.",
+            description: "Search entities in an area, multiple batched `areas` (up to 32 in 1 call), or the whole surface. Supports optional `fields` projection to shrink payloads. Without name/type filters, trees, resources, ghosts and enemies are excluded. To verify hundreds of expected blueprint placements at once without scan storms, prefer `verify_entities`.",
             input_schema: obj_schema(
                 json!({
                     "surface": surface_prop(),
                     "position": pos_prop(),
                     "radius": { "type": "number", "description": "half size of the square area around position, in tiles" },
                     "area": area_prop(),
+                    "areas": {
+                        "type": "array",
+                        "description": "batch up to 32 bounding areas in ONE call (each entry: {left_top, right_bottom}, {position, radius}, or [x1, y1, x2, y2]); deduplicated by entity",
+                        "items": {}
+                    },
                     "name": { "description": "entity prototype name(s)" },
                     "type": { "description": "entity type(s), e.g. assembling-machine, inserter, resource" },
                     "force": { "type": "string", "description": "force filter (e.g. 'player', 'enemy', 'neutral'). In fair-play mode, 'enemy' and 'neutral' are supported and strictly gated by charted/visible fog-of-war (force='enemy' automatically includes enemy units/spawners/worms)." },
                     "limit": { "type": "integer", "default": 200, "description": "max entities returned" },
                     "details": { "type": "boolean", "default": false, "description": "add recipe/status/amount/health per entity" },
+                    "fields": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "optional projection of keys to include per entity (e.g. ['name','position','direction','recipe','unit_number']) to drastically shrink payload size"
+                    },
                     "include_enemies": { "type": "boolean", "default": false, "description": "include visible/charted biters, spawners, and worms when no name/type filter is set" },
                     "include_obstacles": { "type": "boolean", "default": false, "description": "include natural obstacles (trees, rocks/simple-entity, cliffs) when no name/type filter is set" },
                     "count_total": { "type": "boolean", "default": false, "description": "count full-surface total even when truncated (slower on huge maps)" }
@@ -110,6 +120,45 @@ pub fn specs() -> Vec<ToolSpec> {
             read_only_hint: true,
             destructive_hint: false,
             example_args: r#"{"position": {"x": 0, "y": 0}, "radius": 32, "limit": 50}"#,
+        },
+        ToolSpec {
+            name: "verify_entities",
+            title: "Verify expected entities in bulk",
+            category: ToolCategory::Map,
+            description: "High-speed chunk-grouped bulk verification of up to 2,000 expected blueprint/stage entities in ONE call — eliminates per-stage `find_entities` scan storms! Returns exact counts (`present_count`, `missing_count`, `misdirected_count`, `wrong_recipe_count`, `wrong_belt_type_count`, `uncharted_count`) plus only mismatches (`missing`, `misdirected`, `wrong_recipe`, `wrong_belt_type`) so payloads stay tiny. Strictly zero-cheat: own force in charted chunks only.",
+            input_schema: obj_schema(
+                json!({
+                    "expected": {
+                        "type": "array",
+                        "description": "list of up to 2,000 expected entities: [{name, x, y, direction?, recipe?, belt_to_ground_type?, tolerance?}] (also accepts position:{x,y} and type:'input'|'output' for underground belts)",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": { "type": "string" },
+                                "x": { "type": "number" },
+                                "y": { "type": "number" },
+                                "position": pos_prop(),
+                                "direction": { "description": "optional expected direction ('north'/'east'/'south'/'west' or numeric 0..15)" },
+                                "recipe": { "type": "string", "description": "optional expected recipe name" },
+                                "belt_to_ground_type": { "type": "string", "enum": ["input", "output"] },
+                                "type": { "type": "string", "description": "alias for belt_to_ground_type ('input'|'output') on underground belts" },
+                                "tolerance": { "type": "number", "description": "per-entity position tolerance in tiles (default 0.5)" }
+                            },
+                            "required": ["name"]
+                        }
+                    },
+                    "surface": surface_prop(),
+                    "force": force_prop(),
+                    "tolerance": { "type": "number", "default": 0.5, "description": "default position match tolerance in tiles (0.05..2.0)" },
+                    "include_present": { "type": "boolean", "default": false, "description": "include matched entities in response (keep false for tiny payloads)" },
+                    "max_mismatches": { "type": "integer", "default": 200, "description": "max entries per mismatch list (exact *_count totals are always returned)" }
+                }),
+                &["expected"],
+            ),
+            write: false,
+            read_only_hint: true,
+            destructive_hint: false,
+            example_args: r#"{"expected": [{"name": "transport-belt", "x": 0.5, "y": 0.5, "direction": "east"}]}"#,
         },
         ToolSpec {
             name: "count_entities",
@@ -549,6 +598,7 @@ pub async fn dispatch(
             svc.snip("players", m, None).await?
         }
         "find_entities" => svc.snip("find_entities", args, None).await?,
+        "verify_entities" => svc.snip("verify_entities", args, None).await?,
         "count_entities" => svc.snip("entity_counts", args, None).await?,
         "inspect_entity" => {
             let batch_val = args

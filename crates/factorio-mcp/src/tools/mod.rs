@@ -232,7 +232,7 @@ impl FactorioService {
         let script_output = script_output.unwrap_or_else(crate::config::default_script_output);
         let (events, _) = broadcast::channel(256);
         let (stream_events, _) = broadcast::channel(256);
-        let mut specs = Vec::with_capacity(70);
+        let mut specs = Vec::with_capacity(71);
         // Place `code_mode` FIRST so LLM clients naturally prioritize batched scripting over micro-stepping!
         specs.extend(code_mode::specs());
         specs.extend(map::specs());
@@ -743,6 +743,7 @@ impl FactorioService {
                 && matches!(
                     name,
                     "find_entities"
+                        | "verify_entities"
                         | "inspect_entity"
                         | "production_stats"
                         | "research_status"

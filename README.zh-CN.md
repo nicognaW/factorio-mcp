@@ -12,7 +12,7 @@
 
 [English](README.md) · **简体中文**
 
-[核心特性](#核心特性) · [界面预览](#桌面工作台与直播演出看板) · [快速上手](#快速上手) · [工具清单 (70)](#工具清单共-70-个公平模式工具) · [技术架构](#技术架构) · [开发与测试](#开发与测试)
+[核心特性](#核心特性) · [界面预览](#桌面工作台与直播演出看板) · [快速上手](#快速上手) · [工具清单 (71)](#工具清单共-71-个公平模式工具) · [技术架构](#技术架构) · [开发与测试](#开发与测试)
 
 <br />
 
@@ -215,9 +215,9 @@ cp -r skills/factorio-autonomous-engineer ~/.claude/skills/
 
 ---
 
-## 工具清单（共 70 个公平模式工具）
+## 工具清单（共 71 个公平模式工具）
 
-标注 `✏️` 的工具执行公平模式写入（AI 工程师行动、背包直出建造或 Helmod 产线表），开启 `--read-only` 时不会注册（剩余 43 个工具）；开启 `--offline` 时硬保证 0 RCON / 0 `/sc`（保留 11 个纯离线工具）。
+标注 `✏️` 的工具执行公平模式写入（AI 工程师行动、背包直出建造或 Helmod 产线表），开启 `--read-only` 时不会注册（剩余 47 个工具）；开启 `--offline` 时硬保证 0 RCON / 0 `/sc`（保留 11 个纯离线工具）。
 
 <details open>
 <summary><b>独立 AI 工程师分身 · 全自主纯观战模式（9 个）</b></summary>
@@ -241,7 +241,7 @@ cp -r skills/factorio-autonomous-engineer ~/.claude/skills/
 | `✏️ ai_configure` | 公平原地配置触达范围内的己方建筑（箱子/车厢 `bar` 限格、已解锁配方切换并全额退还原料、机械臂过滤/堆叠上限、分流器优先级/过滤，无需拆建） |
 | `✏️ ai_repair` | 公平修复触达范围内的受损己方设施，按实耗扣除 AI 背包内 `repair-pack` 耐久度（支持单目标、批量与区域就近巡修） |
 | `✏️ ai_transfer` | 在触达距离内往己方熔炉/矿机/箱子塞入燃料或原料，或取出成品进 AI 背包 |
-| `✏️ ai_research` | 开始/排队/清空科技研发（严格校验前置科技已解锁，由实验室消耗真实科技包研发） |
+| `✏️ ai_research` | 开始、排队、紧接当前科研插队（`op="insert_next"`）或清空科技研发，支持 `auto_prereqs=true` 自动补齐前置科技链与批量 `technologies` 入队（仍由实验室消耗真实科技包研发） |
 | `✏️ ai_place_ghosts` | 在已探索区域仅放置蓝图虚影（等价于 `Ctrl+V`，绝不瞬建，由机器人或真实背包建造） |
 
 </details>
@@ -257,7 +257,7 @@ cp -r skills/factorio-autonomous-engineer ~/.claude/skills/
 </details>
 
 <details open>
-<summary><b>地图数据与工厂诊断（18 个）</b></summary>
+<summary><b>地图数据与工厂诊断（19 个）</b></summary>
 
 | 工具名 | 功能说明 |
 | :--- | :--- |
@@ -266,7 +266,8 @@ cp -r skills/factorio-autonomous-engineer ~/.claude/skills/
 | `render_map` | 读取已探索区域地形与建筑网格（Rune GUI 中实时渲染为 2D 战术雷达小地图） |
 | `list_surfaces` | 列出星球与太空平台，包含昼夜、种子、尺寸、污染与区块/实体统计 |
 | `list_players` | 查询玩家位置、所在表面、控制器状态、选中目标、手持物品与背包 |
-| `find_entities` | 在已探索区块内按区域/半径、名称、类型检索建筑与设备 |
+| `find_entities` | 在已探索区块内按单区域或批量 `areas`、名称、类型检索建筑与设备，支持 `fields` 字段裁剪降负载 |
+| `verify_entities` | 按区块一次批量核验最多 2000 个预期建筑的落位、朝向、配方与地下带进出方向，彻底消除反复扫描风暴 |
 | `count_entities` | 统计已探索区块内各类实体与待建虚影数量 |
 | `inspect_entity` | 深度查看单个设备：运行状态、配方进度、库存、流体、功耗、燃料、插件、电路与列车时刻表 |
 | `find_resources` | 统计已探索区块内的矿脉总量与聚类矿区（储量、中心点与包围盒） |

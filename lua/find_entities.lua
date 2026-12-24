@@ -1,10 +1,37 @@
--- find_entities: filtered entity search in an area (or whole surface)
+-- find_entities: filtered entity search in an area, batch areas, or whole surface
 local surface = MCP.surface(args)
 local viewer_force = MCP.force(args)
 local fair = args._fair_play == true
 local filter = {}
 local area = MCP.area(args, nil)
-if area then filter.area = area end
+local batch_areas = nil
+if type(args.areas) == "table" and #args.areas > 0 then
+  if #args.areas > 32 then
+    MCP.err("maximum 32 areas per find_entities call")
+  end
+  batch_areas = {}
+  for ai = 1, #args.areas do
+    local a = args.areas[ai]
+    local resolved = nil
+    if type(a) == "table" then
+      if a.left_top and a.right_bottom then
+        resolved = { left_top = a.left_top, right_bottom = a.right_bottom }
+      elseif a.position or (a.x and a.y) then
+        resolved = MCP.area(a, a.radius or 8)
+      elseif type(a[1]) == "table" and type(a[2]) == "table" then
+        resolved = { left_top = a[1], right_bottom = a[2] }
+      elseif type(a[1]) == "number" and type(a[2]) == "number" and type(a[3]) == "number" and type(a[4]) == "number" then
+        resolved = { left_top = { x = a[1], y = a[2] }, right_bottom = { x = a[3], y = a[4] } }
+      end
+    end
+    if not resolved then
+      MCP.err("areas[" .. tostring(ai) .. "] must be {left_top, right_bottom}, {position, radius}, or [x1, y1, x2, y2]")
+    end
+    batch_areas[#batch_areas + 1] = resolved
+  end
+elseif area then
+  filter.area = area
+end
 local has_name = args.name ~= nil and args.name ~= ""
 local has_type = args.type ~= nil and args.type ~= ""
 local has_ghost = args.ghost_name ~= nil and args.ghost_name ~= ""
@@ -98,19 +125,49 @@ if args._stream_fx and area then
   end
 end
 local limit = args.limit or 200
-if not fair then
-  -- fetch limit+1 so we know if truncated without always doing a full-surface count
-  filter.limit = limit + 1
-end
-local ents = surface.find_entities_filtered(filter)
-local visible_ents = ents
-if fair then
+local visible_ents
+if batch_areas then
   visible_ents = {}
-  for i = 1, #ents do
-    local e = ents[i]
-    if MCP.can_see(surface, force, e) then
-      visible_ents[#visible_ents + 1] = e
-      if #visible_ents > limit and area == nil and args.count_total ~= true then break end
+  local seen_uid, seen_anon = {}, {}
+  for ai = 1, #batch_areas do
+    filter.area = batch_areas[ai]
+    filter.limit = nil
+    local chunk_ents = surface.find_entities_filtered(filter)
+    for ei = 1, #chunk_ents do
+      local e = chunk_ents[ei]
+      if not fair or MCP.can_see(surface, force, e) then
+        local uid = e.unit_number
+        local dup = false
+        if uid then
+          if seen_uid[uid] then dup = true else seen_uid[uid] = true end
+        else
+          local ep = e.position
+          local ak = e.name .. "@" .. tostring(MCP.round(ep.x, 2)) .. "," .. tostring(MCP.round(ep.y, 2))
+          if seen_anon[ak] then dup = true else seen_anon[ak] = true end
+        end
+        if not dup then
+          visible_ents[#visible_ents + 1] = e
+          if #visible_ents > limit and args.count_total ~= true then break end
+        end
+      end
+    end
+    if #visible_ents > limit and args.count_total ~= true then break end
+  end
+else
+  if not fair then
+    -- fetch limit+1 so we know if truncated without always doing a full-surface count
+    filter.limit = limit + 1
+  end
+  local ents = surface.find_entities_filtered(filter)
+  visible_ents = ents
+  if fair then
+    visible_ents = {}
+    for i = 1, #ents do
+      local e = ents[i]
+      if MCP.can_see(surface, force, e) then
+        visible_ents[#visible_ents + 1] = e
+        if #visible_ents > limit and area == nil and args.count_total ~= true then break end
+      end
     end
   end
 end
@@ -118,39 +175,78 @@ local truncated = #visible_ents > limit
 local total
 if not truncated then
   total = #visible_ents
+elseif batch_areas then
+  if args.count_total == true then total = #visible_ents end
 elseif fair then
   if area ~= nil or args.count_total == true then total = #visible_ents end
 elseif area ~= nil or args.count_total == true then
   filter.limit = nil
   total = surface.count_entities_filtered(filter)
 end
+
+local want_field = nil
+local want_details = args.details == true
+if type(args.fields) == "table" and #args.fields > 0 then
+  want_field = {}
+  local detail_keys = {
+    recipe = true, recipe_quality = true, underground_neighbour = true,
+    held_stack = true, pickup_position = true, drop_position = true,
+    pickup_target = true, drop_target = true, belt_items = true,
+    status = true, amount = true, backer_name = true, health = true,
+  }
+  for fi = 1, #args.fields do
+    local fk = args.fields[fi]
+    if type(fk) == "string" and fk ~= "" then
+      want_field[fk] = true
+      if detail_keys[fk] then want_details = true end
+    end
+  end
+end
+
 local out = {}
 local summary = {}
 local n = math.min(#visible_ents, limit)
 for i = 1, n do
   local e = visible_ents[i]
-  local r = { name = e.name, type = e.type, position = MCP.P(e.position) }
-  if e.unit_number then r.unit_number = e.unit_number end
-  if e.supports_direction and e.direction ~= 0 then r.direction = MCP.dir(e.direction) end
-  if e.type == "underground-belt" then
-    pcall(function() r.belt_to_ground_type = e.belt_to_ground_type end)
-  elseif e.type == "entity-ghost" then
-    r.ghost_name = e.ghost_name
-    if e.ghost_type == "underground-belt" then
+  local r = {}
+  if not want_field or want_field.name then r.name = e.name end
+  if not want_field or want_field.type then r.type = e.type end
+  if not want_field or want_field.position then r.position = MCP.P(e.position) end
+  if (not want_field or want_field.unit_number) and e.unit_number then r.unit_number = e.unit_number end
+  if not want_field then
+    if e.supports_direction and e.direction ~= 0 then r.direction = MCP.dir(e.direction) end
+  elseif want_field.direction and e.supports_direction then
+    r.direction = MCP.dir(e.direction)
+  end
+  if not want_field or want_field.belt_to_ground_type then
+    if e.type == "underground-belt" then
+      pcall(function() r.belt_to_ground_type = e.belt_to_ground_type end)
+    elseif e.type == "entity-ghost" and e.ghost_type == "underground-belt" then
       pcall(function() r.belt_to_ground_type = e.belt_to_ground_type end)
     end
   end
-  if e.force and e.force.name ~= "player" then r.force = e.force.name end
-  if e.quality and e.quality.name ~= "normal" then r.quality = e.quality.name end
-  if args.details then
-    pcall(function()
-      local rec, rq = e.get_recipe()
-      if rec then
-        r.recipe = rec.name
-        if rq and rq.name ~= "normal" then r.recipe_quality = rq.name end
-      end
-    end)
-    if e.type == "underground-belt" then
+  if (not want_field or want_field.ghost_name) and e.type == "entity-ghost" then
+    r.ghost_name = e.ghost_name
+  end
+  if (not want_field or want_field.force) and e.force and (want_field or e.force.name ~= "player") then
+    r.force = e.force.name
+  end
+  if (not want_field or want_field.quality) and e.quality and (want_field or e.quality.name ~= "normal") then
+    r.quality = e.quality.name
+  end
+  if want_details then
+    if not want_field or want_field.recipe or want_field.recipe_quality then
+      pcall(function()
+        local rec, rq = e.get_recipe()
+        if rec then
+          if not want_field or want_field.recipe then r.recipe = rec.name end
+          if (not want_field or want_field.recipe_quality) and rq and rq.name ~= "normal" then
+            r.recipe_quality = rq.name
+          end
+        end
+      end)
+    end
+    if (not want_field or want_field.underground_neighbour) and e.type == "underground-belt" then
       pcall(function()
         local nb = e.underground_belt_neighbour
         if nb and nb.valid then
@@ -159,36 +255,46 @@ for i = 1, n do
       end)
     end
     if e.type == "inserter" then
-      pcall(function()
-        local hs = e.held_stack
-        if hs and hs.valid_for_read then
-          r.held_stack = { name = hs.name, count = hs.count }
-        end
-      end)
-      pcall(function() r.pickup_position = MCP.P(e.pickup_position) end)
-      pcall(function() r.drop_position = MCP.P(e.drop_position) end)
-      pcall(function()
-        local pt = e.pickup_target
-        if pt and pt.valid then r.pickup_target = { name = pt.name, unit_number = pt.unit_number } end
-      end)
-      pcall(function()
-        local dt = e.drop_target
-        if dt and dt.valid then r.drop_target = { name = dt.name, unit_number = dt.unit_number } end
-      end)
+      if not want_field or want_field.held_stack then
+        pcall(function()
+          local hs = e.held_stack
+          if hs and hs.valid_for_read then
+            r.held_stack = { name = hs.name, count = hs.count }
+          end
+        end)
+      end
+      if not want_field or want_field.pickup_position then
+        pcall(function() r.pickup_position = MCP.P(e.pickup_position) end)
+      end
+      if not want_field or want_field.drop_position then
+        pcall(function() r.drop_position = MCP.P(e.drop_position) end)
+      end
+      if not want_field or want_field.pickup_target then
+        pcall(function()
+          local pt = e.pickup_target
+          if pt and pt.valid then r.pickup_target = { name = pt.name, unit_number = pt.unit_number } end
+        end)
+      end
+      if not want_field or want_field.drop_target then
+        pcall(function()
+          local dt = e.drop_target
+          if dt and dt.valid then r.drop_target = { name = dt.name, unit_number = dt.unit_number } end
+        end)
+      end
     end
-    if e.type == "transport-belt" or e.type == "underground-belt" or e.type == "splitter" or e.type == "loader" or e.type == "loader-1x1" then
+    if (not want_field or want_field.belt_items) and (e.type == "transport-belt" or e.type == "underground-belt" or e.type == "splitter" or e.type == "loader" or e.type == "loader-1x1") then
       local tl = MCP.read_transport_lines(e)
       if tl and tl.total_items and next(tl.total_items) then
         r.belt_items = tl.total_items
       end
     end
-    r.status = MCP.status_name(e)
-    if e.type == "resource" then pcall(function() r.amount = e.amount end) end
-    pcall(function() if e.backer_name then r.backer_name = e.backer_name end end)
-    pcall(function() if e.health and e.max_health and e.health < e.max_health then r.health = MCP.round(e.health, 1) end end)
+    if not want_field or want_field.status then r.status = MCP.status_name(e) end
+    if (not want_field or want_field.amount) and e.type == "resource" then pcall(function() r.amount = e.amount end) end
+    if not want_field or want_field.backer_name then pcall(function() if e.backer_name then r.backer_name = e.backer_name end end) end
+    if not want_field or want_field.health then pcall(function() if e.health and e.max_health and e.health < e.max_health then r.health = MCP.round(e.health, 1) end end) end
   end
   out[i] = r
   local sk = (e.type == "entity-ghost") and ("ghost:" .. e.ghost_name) or e.name
   summary[sk] = (summary[sk] or 0) + 1
 end
-return { surface = surface.name, total = total, returned = #out, truncated = truncated, counts_in_returned = summary, entities = MCP.arr(out) }
+return { surface = surface.name, total = total, returned = #out, truncated = truncated, areas_queried = batch_areas and #batch_areas or nil, counts_in_returned = summary, entities = MCP.arr(out) }

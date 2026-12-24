@@ -90,7 +90,8 @@ async def test_zero_cheat_tool_surface_and_guards(tmp_path):
         tool_list = (await client.list_tools()).tools
         assert tool_list[0].name == "code_mode", f"expected code_mode first, got {tool_list[0].name}"
         tools = {t.name for t in tool_list}
-        assert len(tools) == 70, f"expected 70 fair-play tools, got {len(tools)}: {sorted(tools)}"
+        assert len(tools) == 71, f"expected 71 fair-play tools, got {len(tools)}: {sorted(tools)}"
+        assert "verify_entities" in tools
         assert {
             "factory_snapshot",
             "find_build_site",
@@ -584,7 +585,8 @@ async def test_read_only_mode_drops_helmod_writes(tmp_path):
 
     async with Client(_params(tmp_path, read_only=True)) as client:
         tools = {t.name for t in (await client.list_tools()).tools}
-        assert len(tools) == 46
+        assert len(tools) == 47
+        assert "verify_entities" in tools
         assert "helmod_list_models" in tools
         assert "factory_snapshot" in tools
         assert "find_build_site" in tools
@@ -615,7 +617,7 @@ async def test_strict_code_mode_enforces_script_batching(tmp_path):
         tool_list = (await client.list_tools()).tools
         assert tool_list[0].name == "code_mode"
         tools = {t.name for t in tool_list}
-        assert len(tools) == 60, f"expected 60 tools in strict-code-mode, got {len(tools)}"
+        assert len(tools) == 61, f"expected 61 tools in strict-code-mode, got {len(tools)}"
         for hidden in ("ai_walk_to", "ai_mine", "ai_craft", "ai_place", "ai_rotate", "ai_configure", "ai_repair", "ai_transfer", "ai_pickup", "place_from_inventory"):
             assert hidden not in tools
         assert {"code_mode", "factory_snapshot", "find_build_site", "craft_plan", "ai_spawn", "ai_status", "ai_hud"} <= tools
@@ -3546,6 +3548,214 @@ async def test_v0714_no_stacking_atomic_fast_replace_verify_and_inserter_details
                     'do if e.valid and e.unit_number and kill[e.unit_number] then e.destroy() end end'
                 )
             await s.call("ai_spawn", agent_id="test_v0714_fr", dismiss=True)
+
+
+@pytest.mark.anyio
+async def test_v0715_verify_entities_batch_find_research_prereqs_and_power_diag(tmp_path):
+    """Regression test for Issue #1 bulk verification + live-stream research/power UX:
+    1) verify_entities validates existence, direction, recipe, underground belt type, ghosts,
+       actual_at_position mismatches, and fog-of-war uncharted gating in a single chunk-grouped call.
+    2) find_entities supports batched `areas` (deduplicated) and compact `fields` projection.
+    3) ai_research returns full transitive `prerequisite_chain` when prerequisites are missing,
+       supports `auto_prereqs=True` topological enqueueing, and `op='insert_next'` preserving active slot 1.
+    4) factory_health_check `no_power` samples diagnose `outside_pole_supply_area` (with nearest_pole & gap)
+       vs `disconnected_grid_no_generator`.
+    """
+    from mcp import Client
+
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        s = Session(client)
+        rcon_units: list[int] = []
+        try:
+            loc = json.loads(
+                _raw_rcon_exec(
+                    '/silent-command local s = game.surfaces[1] '
+                    'local base = s.find_non_colliding_position("rocket-silo", {-140, 120}, 64, 1) '
+                    'local bx, by = math.floor(base.x) + 0.5, math.floor(base.y) + 0.5 '
+                    'rcon.print(helpers.table_to_json({bx=bx, by=by}))'
+                )
+            )
+            bx, by = loc["bx"], loc["by"]
+            await s.call("ai_spawn", agent_id="test_v0715", name="测试AI", position={"x": bx, "y": by - 3.0})
+            setup = json.loads(
+                _raw_rcon_exec(
+                    f'/silent-command local s = game.surfaces[1] local f = game.forces["player"] '
+                    f'local bx, by = {bx}, {by} '
+                    # 1. Exact east belt + misdirected west belt + north belt
+                    f'local b_ok = s.create_entity{{name="transport-belt", position={{bx, by}}, direction=defines.direction.east, force=f}} '
+                    f'local b_bad = s.create_entity{{name="transport-belt", position={{bx + 1, by}}, direction=defines.direction.west, force=f}} '
+                    f'local b_n = s.create_entity{{name="transport-belt", position={{bx + 2, by}}, direction=defines.direction.north, force=f}} '
+                    # 2. Underground belt with type="input"
+                    f'local ug = s.create_entity{{name="underground-belt", position={{bx + 3, by}}, direction=defines.direction.east, type="input", force=f}} '
+                    # 3. Assembler with iron-gear-wheel recipe (unpowered, outside pole supply area)
+                    f'local am = s.create_entity{{name="assembling-machine-1", position={{bx + 1.0, by + 4.0}}, force=f, recipe="iron-gear-wheel"}} '
+                    # 4. Pole 6 tiles away from am (small-electric-pole supply radius is 2.5 -> outside coverage!)
+                    #    and an inserter right next to that isolated pole (covered by pole -> disconnected_grid_no_generator)
+                    f'local iso_pole = s.create_entity{{name="small-electric-pole", position={{bx + 7.0, by + 4.0}}, force=f}} '
+                    f'local iso_ins = s.create_entity{{name="inserter", position={{bx + 8.0, by + 4.0}}, direction=defines.direction.east, force=f}} '
+                    # 5. Ghost at bx + 4, by
+                    f'local gh = s.create_entity{{name="entity-ghost", inner_name="transport-belt", position={{bx + 4, by}}, direction=defines.direction.east, force=f}} '
+                    f'rcon.print(helpers.table_to_json({{'
+                    f'  units={{b_ok.unit_number, b_bad.unit_number, b_n.unit_number, ug.unit_number, am.unit_number, iso_pole.unit_number, iso_ins.unit_number, gh.unit_number}}, '
+                    f'  b_ok=b_ok.unit_number, b_bad=b_bad.unit_number, ug=ug.unit_number, am=am.unit_number, iso_ins=iso_ins.unit_number'
+                    f'}}))'
+                )
+            )
+            rcon_units.extend(setup["units"])
+            await asyncio.sleep(0.2)
+
+            # 1) verify_entities in a single call
+            ve = await s.call(
+                "verify_entities",
+                expected=[
+                    {"name": "transport-belt", "x": bx, "y": by, "direction": "east"},
+                    {"name": "transport-belt", "x": bx + 1, "y": by, "direction": "east"},  # actual is west -> misdirected
+                    {"name": "underground-belt", "x": bx + 3, "y": by, "direction": "east", "type": "output"},  # actual is input -> wrong_belt_type
+                    {"name": "assembling-machine-1", "x": bx + 1.0, "y": by + 4.0, "recipe": "copper-cable"},  # actual is iron-gear-wheel -> wrong_recipe
+                    {"name": "transport-belt", "x": bx + 4, "y": by, "direction": "east"},  # missing + ghost_present=True
+                    {"name": "steel-furnace", "x": bx + 2, "y": by},  # missing + actual_at_position has transport-belt
+                    {"name": "transport-belt", "x": 50000, "y": 50000, "direction": "east"},  # uncharted fog-of-war
+                ],
+                include_present=True,
+            )
+            assert ve["all_ok"] is False
+            assert ve["present_count"] == 1 and len(ve["present"]) == 1
+            assert ve["misdirected_count"] == 1 and ve["misdirected"][0]["actual_direction"] == "west"
+            assert ve["wrong_belt_type_count"] == 1 and ve["wrong_belt_type"][0]["actual_type"] == "input"
+            assert ve["wrong_recipe_count"] == 1 and ve["wrong_recipe"][0]["actual_recipe"] == "iron-gear-wheel"
+            assert ve["missing_count"] == 2 and ve.get("ghosts_matching_count") == 1
+            assert any(m.get("ghost_present") is True for m in ve["missing"])
+            assert any(
+                any(a.get("name") == "transport-belt" for a in (m.get("actual_at_position") or []))
+                for m in ve["missing"]
+            )
+            assert ve["uncharted_count"] == 1 and len(ve["uncharted"]) == 1
+
+            # 2) find_entities with batched `areas` + compact `fields` projection
+            fe = await s.call(
+                "find_entities",
+                areas=[
+                    {"left_top": {"x": bx - 0.6, "y": by - 0.6}, "right_bottom": {"x": bx + 2.6, "y": by + 0.6}},
+                    {"left_top": {"x": bx + 1.4, "y": by - 0.6}, "right_bottom": {"x": bx + 3.6, "y": by + 0.6}},
+                ],
+                fields=["name", "position", "direction"],
+            )
+            assert fe.get("areas_queried") == 2
+            assert fe["returned"] == 4, f"expected 4 deduplicated entities across overlapping areas: {fe}"
+            for row in fe["entities"]:
+                assert set(row.keys()) <= {"name", "position", "direction"}, f"unexpected keys in fields projection: {row}"
+                assert "direction" in row, f"expected direction even for north belt when requested in fields: {row}"
+
+            # 3) factory_health_check `no_power` blind-spot (machine) + isolated-grid (unpowered inserter) diagnosis
+            hc = await s.call(
+                "factory_health_check",
+                area={"left_top": {"x": bx - 2.0, "y": by + 1.0}, "right_bottom": {"x": bx + 11.0, "y": by + 7.0}},
+                sample_limit=10,
+            )
+            np_bucket = next((b for b in hc["machines"]["by_issue"] if b["status"] == "no_power"), None)
+            assert np_bucket is not None and np_bucket["count"] >= 1, f"expected >=1 no_power machine: {hc}"
+            am_sample = next((e for e in np_bucket["samples"] if e.get("unit_number") == setup["am"]), None)
+            assert am_sample is not None and (am_sample.get("power_diagnosis") or {}).get("cause") == "outside_pole_supply_area", (
+                f"expected outside_pole_supply_area for am: {am_sample}"
+            )
+            assert (am_sample["power_diagnosis"].get("nearest_pole") or {}).get("name") == "small-electric-pole"
+            up_ins = hc.get("unpowered_inserters") or {}
+            assert up_ins.get("total", 0) >= 1, f"expected >=1 unpowered inserter: {hc}"
+            ins_sample = next((e for e in up_ins.get("samples", []) if e.get("unit_number") == setup["iso_ins"]), None)
+            assert ins_sample is not None and (ins_sample.get("power_diagnosis") or {}).get("cause") == "disconnected_grid_no_generator", (
+                f"expected disconnected_grid_no_generator for iso_ins: {ins_sample}"
+            )
+
+            # 4) ai_research transitive prerequisite_chain + auto_prereqs + op='insert_next'
+            await s.call("ai_research", op="clear")
+            saved_techs = json.loads(
+                _raw_rcon_exec(
+                    '/silent-command local f = game.forces["player"] '
+                    'local t_pre, t_tgt = f.technologies["lubricant"], f.technologies["logistics-3"] '
+                    'local prev = {pre = t_pre and t_pre.researched or false, tgt = t_tgt and t_tgt.researched or false} '
+                    'if t_tgt then t_tgt.researched = false end '
+                    'if t_pre then t_pre.researched = false end '
+                    'rcon.print(helpers.table_to_json(prev))'
+                )
+            )
+            try:
+                guard = await s.call("ai_research", technology="logistics-3", op="start")
+                assert guard["ok"] is False and guard["reason"] == "prerequisites_not_met", f"expected guard: {guard}"
+                assert "lubricant" in (guard.get("prerequisite_chain") or []), f"missing lubricant in prerequisite_chain: {guard}"
+
+                rs = await s.call("research_status")
+                avail_names = [a["name"] for a in rs.get("available", []) if a["name"] not in {"lubricant", "logistics-3"}]
+                assert avail_names, f"expected at least one other available tech: {rs}"
+                first_t = avail_names[0]
+                st1 = await s.call("ai_research", technology=first_t, op="start")
+                assert st1["ok"] is True and st1["current_research"] == first_t
+
+                ins_res = await s.call("ai_research", technology="logistics-3", op="insert_next", auto_prereqs=True)
+                assert ins_res["ok"] is True, f"insert_next with auto_prereqs failed: {ins_res}"
+                assert ins_res["current_research"] == first_t, f"insert_next disturbed active slot 1: {ins_res}"
+                assert ins_res["queue"][0] == first_t, f"slot 1 changed: {ins_res}"
+                assert "lubricant" in ins_res["queue"], f"auto_prereqs did not enqueue lubricant: {ins_res}"
+                if "logistics-3" in ins_res["queue"]:
+                    assert ins_res["queue"].index("lubricant") < ins_res["queue"].index("logistics-3")
+                await s.call("ai_research", op="clear")
+            finally:
+                pre_val = "true" if saved_techs.get("pre") else "false"
+                tgt_val = "true" if saved_techs.get("tgt") else "false"
+                _raw_rcon_exec(
+                    f'/silent-command local f = game.forces["player"] '
+                    f'if f.technologies["lubricant"] then f.technologies["lubricant"].researched = {pre_val} end '
+                    f'if f.technologies["logistics-3"] then f.technologies["logistics-3"].researched = {tgt_val} end'
+                )
+
+            # 5) ai_walk_to runtime charted-enemy proximity brake (stops before aggro, allows retreating away)
+            worm_pos = (bx + 30.0, by)
+            worm_un = None
+            try:
+                worm_info = json.loads(
+                    _raw_rcon_exec(
+                        f'/silent-command local s = game.surfaces[1] '
+                        f'game.forces["player"].chart(s, {{{{{worm_pos[0] - 16}, {worm_pos[1] - 16}}}, {{{worm_pos[0] + 16}, {worm_pos[1] + 16}}}}}) '
+                        f'local sp = s.find_non_colliding_position("small-worm-turret", {{{worm_pos[0]}, {worm_pos[1]}}}, 6, 0.5) or {{{worm_pos[0]}, {worm_pos[1]}}} '
+                        f'local e = s.create_entity{{name="small-worm-turret", position=sp, force="enemy"}} '
+                        f'rcon.print(helpers.table_to_json({{u = e and e.unit_number or 0, x = e and e.position.x or 0, y = e and e.position.y or 0}}))'
+                    )
+                )
+                worm_un = worm_info.get("u")
+                assert worm_un, f"failed to create temporary enemy worm for proximity brake test: {worm_info}"
+                wx, wy = float(worm_info["x"]), float(worm_info["y"])
+                # Ensure engineer is 30 tiles west of worm (safely outside 26-tile danger_r)
+                await s.call("ai_walk_to", agent_id="test_v0715", x=wx - 30.0, y=wy, stop_distance=1.5, timeout_secs=8, avoid_enemy_detour=False)
+                # Walk east toward worm with default avoid_enemy_detour=True -> must abort via enemy_proximity_brake before aggro!
+                approach = await s.call("ai_walk_to", agent_id="test_v0715", x=wx - 12.0, y=wy, stop_distance=1.5, timeout_secs=8)
+                assert approach.get("arrived") is False, f"expected enemy_proximity_brake abort, got: {approach}"
+                assert approach.get("reason") in {"enemy_proximity_brake", "unsafe_enemy_detour"}, (
+                    f"expected enemy_proximity_brake/unsafe_enemy_detour, got: {approach}"
+                )
+                if approach.get("reason") == "enemy_proximity_brake":
+                    assert (approach.get("nearest_enemy") or {}).get("name") == "small-worm-turret", f"missing nearest_enemy: {approach}"
+                    rp = approach.get("retreat_position") or {}
+                    assert rp.get("x", 9999) < approach["position"]["x"], f"retreat_position should point west away from worm: {approach}"
+                # Retreating west away from the worm MUST NOT be blocked by the proximity brake
+                retreat = await s.call("ai_walk_to", agent_id="test_v0715", x=wx - 34.0, y=wy, stop_distance=2.0, timeout_secs=8)
+                assert retreat.get("arrived") is True, f"retreat away from enemy should succeed: {retreat}"
+            finally:
+                if worm_un:
+                    _raw_rcon_exec(
+                        f'/silent-command local s = game.surfaces[1] '
+                        f'for _, e in pairs(s.find_entities_filtered{{force="enemy", position={{{worm_pos[0]}, {worm_pos[1]}}}, radius=16}}) '
+                        f'do if e.valid and e.unit_number == {int(worm_un)} then e.destroy() end end'
+                    )
+        finally:
+            if rcon_units:
+                id_set = ",".join(f"[{u}]=true" for u in rcon_units)
+                _raw_rcon_exec(
+                    f'/silent-command local s = game.surfaces[1] '
+                    f'local kill = {{{id_set}}} '
+                    'for _, e in pairs(s.find_entities_filtered{force="player"}) '
+                    'do if e.valid and e.unit_number and kill[e.unit_number] then e.destroy() end end'
+                )
+            await s.call("ai_spawn", agent_id="test_v0715", dismiss=True)
+
 
 
 

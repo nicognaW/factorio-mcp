@@ -1218,6 +1218,23 @@ __factorio_mcp_tick_fn = function(ev)
                 aborted = true
               end
             end
+            -- Runtime charted-enemy proximity brake (every 20 ticks, fair-play visible only):
+            -- stops the AI Engineer before walking into biter nests/worms during lake detours or straight-line walks.
+            -- Never blocks retreating away from an enemy (requires moving strictly closer than start distance).
+            if not aborted and ev.tick % 20 == 0 and job.avoid_enemy_detour ~= false then
+              local en = find_nearby_charted_enemy(c.surface, c.force, p.x, p.y, 26)
+              if en and en.position then
+                local ex, ey = en.position.x, en.position.y
+                local d_now = en.distance or math.sqrt((ex - p.x)^2 + (ey - p.y)^2)
+                local d_start = math.sqrt((ex - (job.sx or p.x))^2 + (ey - (job.sy or p.y))^2)
+                local danger_r = (en.type == "unit-spawner" or en.type == "turret") and 26.0 or 18.0
+                if d_now <= danger_r and d_now < (d_start - 1.5) then
+                  job.nearest_enemy = en
+                  abort_walk("enemy_proximity_brake")
+                  aborted = true
+                end
+              end
+            end
             -- Background stuck watchdog (every 30 ticks): catches pipe-corner / solid-wall traps
             if not aborted and ev.tick % 30 == 0 then
               if not job.anchor_x then
@@ -1828,18 +1845,21 @@ if action == "path_poll" then
           local ex, ey = en.position.x, en.position.y
           local ds = math.sqrt((ex - sx)^2 + (ey - sy)^2)
           local dg = math.sqrt((ex - tx)^2 + (ey - ty)^2)
-          if ds > 50.0 and dg > 50.0 then
-            for _, wp in ipairs(wps) do
-              local dw = math.sqrt((ex - wp.x)^2 + (ey - wp.y)^2)
-              if dw < best_d then
-                best_d = dw
-                enemy_warn = {
-                  name = en.name,
-                  position = MCP.P(en.position),
-                  min_distance = MCP.round(dw, 1),
-                  waypoint = { x = wp.x, y = wp.y },
-                }
-              end
+          local min_end = math.min(ds, dg)
+          local is_long_detour = path_len > (straight_dist * 1.35 + 15.0)
+          for _, wp in ipairs(wps) do
+            local dw = math.sqrt((ex - wp.x)^2 + (ey - wp.y)^2)
+            local is_danger_detour = (ds > 50.0 and dg > 50.0 and dw < best_d)
+              or (dw < 26.0 and dw < (min_end - 4.0) and dw < best_d)
+              or (is_long_detour and dw < 36.0 and dw < (min_end - 4.0) and dw < best_d)
+            if is_danger_detour then
+              best_d = dw
+              enemy_warn = {
+                name = en.name,
+                position = MCP.P(en.position),
+                min_distance = MCP.round(dw, 1),
+                waypoint = { x = wp.x, y = wp.y },
+              }
             end
           end
         end
@@ -1900,6 +1920,7 @@ if action == "walk_start" then
     ty = ty,
     start_hp = start_hp,
     abort_on_damage = (args.abort_on_damage ~= false),
+    avoid_enemy_detour = (args.avoid_enemy_detour ~= false),
     max_excursion = max_exc,
     anchor_x = p.x,
     anchor_y = p.y,
@@ -1955,6 +1976,7 @@ if action == "walk_poll" then
     local dmg_taken = job.damage_taken
     local start_hp = job.start_hp
     local exc = job.excursion
+    local near_en = job.nearest_enemy
     local jtx, jty = job.tx, job.ty
     local timed_out = job.timed_out == true
     walks[agent_id] = nil
@@ -1967,6 +1989,17 @@ if action == "walk_poll" then
       local bl = scan_walk_blockers(c.surface, c, jtx, jty)
       if #bl > 0 then blockers = MCP.arr(bl) end
     end
+    local retreat_pos = nil
+    if ab_reason == "enemy_proximity_brake" and near_en and near_en.position then
+      local rdx, rdy = p.x - near_en.position.x, p.y - near_en.position.y
+      local rlen = math.sqrt(rdx * rdx + rdy * rdy)
+      if rlen > 0.1 then
+        retreat_pos = {
+          x = MCP.round(p.x + (rdx / rlen) * 24.0, 1),
+          y = MCP.round(p.y + (rdy / rlen) * 24.0, 1),
+        }
+      end
+    end
     return {
       active = false,
       arrived = false,
@@ -1976,6 +2009,8 @@ if action == "walk_poll" then
       health = cur_hp,
       start_health = start_hp and MCP.round(start_hp, 1) or nil,
       excursion = exc,
+      nearest_enemy = near_en,
+      retreat_position = retreat_pos,
       blocking_entities = blockers,
       position = MCP.P(p),
       distance = MCP.round(dist, 2),
@@ -4953,115 +4988,274 @@ if action == "research" then
     force.research_queue = {}
     return { ok = true, action = "clear", queue = MCP.arr({}) }
   end
-  local tech_name = args.technology
-  if type(tech_name) ~= "string" or tech_name == "" then
-    MCP.err("technology name is required")
+  if op ~= "start" and op ~= "queue" and op ~= "insert_next" then
+    MCP.err("invalid op '" .. tostring(op) .. "' (expected 'start', 'queue', 'insert_next', or 'clear')")
   end
-  local tech = force.technologies[tech_name]
-  if not tech then
-    local suggestions, unlockers = MCP.suggest_technology(force, tech_name)
-    local hint = "Call research_status() without arguments to list available technologies."
-    if #unlockers > 0 then
-      hint = string.format("'%s' is a recipe unlocked by technology: %s.", tech_name, table.concat(unlockers, ", "))
-    elseif #suggestions > 0 then
-      hint = string.format("Unknown technology '%s' (Factorio 2.x did you mean: %s?).", tech_name, table.concat(suggestions, ", "))
-    end
-    return {
-      ok = false,
-      reason = "unknown_technology",
-      technology = tech_name,
-      suggestions = (#suggestions > 0) and MCP.arr(suggestions) or nil,
-      unlocked_by = (#unlockers > 0) and MCP.arr(unlockers) or nil,
-      hint = hint,
-    }
-  end
-  if tech.researched then
-    return { ok = false, reason = "already_researched", technology = tech_name }
-  end
-  -- Strictly enforce prerequisite chain (never unlock locked tech for free!)
-  local missing_prereqs = {}
-  for pname, pre in pairs(tech.prerequisites or {}) do
-    if not pre.researched then
-      -- Also allow if already queued ahead of this tech when op == "queue"
-      local in_queue = false
-      if op == "queue" then
-        for _, q in ipairs(force.research_queue or {}) do
-          if q.name == pname then in_queue = true break end
-        end
-      end
-      if not in_queue then missing_prereqs[#missing_prereqs + 1] = pname end
+  local auto_prereqs = args.auto_prereqs == true
+  local MAX_Q = 7
+
+  local req_list = {}
+  local req_seen = {}
+  local function push_req(name)
+    if type(name) == "string" and name ~= "" and not req_seen[name] then
+      req_seen[name] = true
+      req_list[#req_list + 1] = name
     end
   end
-  if #missing_prereqs > 0 then
-    table.sort(missing_prereqs)
-    return {
-      ok = false,
-      reason = "prerequisites_not_met",
-      technology = tech_name,
-      missing_prerequisites = MCP.arr(missing_prereqs),
-    }
+  if type(args.technology) == "string" and args.technology ~= "" then
+    push_req(args.technology)
   end
-  if op == "start" then
-    force.research_queue = { tech_name }
-  else
-    local added = force.add_research(tech_name)
-    if not added then
-      local cur_q = {}
-      local already_in_q = false
-      for _, q in ipairs(force.research_queue or {}) do
-        cur_q[#cur_q + 1] = q.name
-        if q.name == tech_name then already_in_q = true end
-      end
-      if already_in_q then
-        return {
-          ok = false,
-          reason = "already_queued",
-          technology = tech_name,
-          queue = MCP.arr(cur_q),
-        }
-      end
-      if #cur_q >= 7 then
-        return {
-          ok = false,
-          reason = "queue_full",
-          technology = tech_name,
-          queue_len = #cur_q,
-          max_queue_len = 7,
-          queue = MCP.arr(cur_q),
-          hint = "Factorio's native research queue holds at most 7 technologies; wait for a slot to open or clear the queue first.",
-        }
+  if type(args.technologies) == "table" then
+    for i = 1, #args.technologies do push_req(args.technologies[i]) end
+  end
+  if #req_list == 0 then
+    MCP.err("technology (or technologies array) is required")
+  end
+
+  local pending_targets = {}
+  local already_done = {}
+  for i = 1, #req_list do
+    local tname = req_list[i]
+    local tech = force.technologies[tname]
+    if not tech then
+      local suggestions, unlockers = MCP.suggest_technology(force, tname)
+      local hint = "Call research_status() without arguments to list available technologies."
+      if #unlockers > 0 then
+        hint = string.format("'%s' is a recipe unlocked by technology: %s.", tname, table.concat(unlockers, ", "))
+      elseif #suggestions > 0 then
+        hint = string.format("Unknown technology '%s' (Factorio 2.x did you mean: %s?).", tname, table.concat(suggestions, ", "))
       end
       return {
         ok = false,
-        reason = "cannot_queue_research",
-        technology = tech_name,
+        reason = "unknown_technology",
+        technology = tname,
+        suggestions = (#suggestions > 0) and MCP.arr(suggestions) or nil,
+        unlocked_by = (#unlockers > 0) and MCP.arr(unlockers) or nil,
+        hint = hint,
+      }
+    end
+    if tech.researched then
+      already_done[#already_done + 1] = tname
+    else
+      pending_targets[#pending_targets + 1] = tname
+    end
+  end
+  if #pending_targets == 0 then
+    return {
+      ok = false,
+      reason = "already_researched",
+      technology = req_list[1],
+      already_researched = (#already_done > 1) and MCP.arr(already_done) or nil,
+    }
+  end
+
+  local cur_q = {}
+  local cur_q_set = {}
+  for _, q in ipairs(force.research_queue or {}) do
+    cur_q[#cur_q + 1] = q.name
+    cur_q_set[q.name] = true
+  end
+
+  local base_satisfied = {}
+  if op == "queue" then
+    for k, v in pairs(cur_q_set) do base_satisfied[k] = v end
+  elseif op == "insert_next" and #cur_q >= 1 then
+    base_satisfied[cur_q[1]] = true
+  end
+
+  -- Collect deterministic topological order of transitive unresearched prerequisites + targets
+  local function build_topo(targets, satisfied, include_targets)
+    local out = {}
+    local visited = {}
+    local target_set = {}
+    for i = 1, #targets do target_set[targets[i]] = true end
+    local function dfs(tname, depth)
+      if depth > 40 or visited[tname] then return end
+      local t = force.technologies[tname]
+      if not t or t.researched or satisfied[tname] then return end
+      visited[tname] = true
+      local pnames = {}
+      for pname, pre in pairs(t.prerequisites or {}) do
+        if not pre.researched and not satisfied[pname] then
+          pnames[#pnames + 1] = pname
+        end
+      end
+      table.sort(pnames)
+      for pi = 1, #pnames do dfs(pnames[pi], depth + 1) end
+      if include_targets or not target_set[tname] then
+        out[#out + 1] = tname
+      end
+    end
+    for i = 1, #targets do dfs(targets[i], 0) end
+    return out
+  end
+
+  if not auto_prereqs then
+    local sim_sat = {}
+    for k, v in pairs(base_satisfied) do sim_sat[k] = v end
+    for i = 1, #pending_targets do
+      local tname = pending_targets[i]
+      local tech = force.technologies[tname]
+      local missing_prereqs = {}
+      for pname, pre in pairs(tech.prerequisites or {}) do
+        if not pre.researched and not sim_sat[pname] then
+          missing_prereqs[#missing_prereqs + 1] = pname
+        end
+      end
+      if #missing_prereqs > 0 then
+        table.sort(missing_prereqs)
+        local prereq_chain = build_topo({ tname }, sim_sat, false)
+        return {
+          ok = false,
+          reason = "prerequisites_not_met",
+          technology = tname,
+          missing_prerequisites = MCP.arr(missing_prereqs),
+          prerequisite_chain = (#prereq_chain > 0) and MCP.arr(prereq_chain) or nil,
+          hint = "Pass auto_prereqs=true to automatically enqueue the transitive prerequisite chain in valid order (up to Factorio's 7-slot research queue).",
+        }
+      end
+      sim_sat[tname] = true
+    end
+  end
+
+  local ordered = auto_prereqs and build_topo(pending_targets, base_satisfied, true) or pending_targets
+  local queued_added = {}
+  local remaining_chain = {}
+
+  if op == "start" then
+    local new_q = {}
+    for i = 1, #ordered do
+      if #new_q < MAX_Q then
+        new_q[#new_q + 1] = ordered[i]
+        queued_added[#queued_added + 1] = ordered[i]
+      else
+        remaining_chain[#remaining_chain + 1] = ordered[i]
+      end
+    end
+    local ok_set, set_err = pcall(function() force.research_queue = new_q end)
+    if not ok_set then
+      return { ok = false, reason = "cannot_start_research", error = tostring(set_err), attempted = MCP.arr(new_q) }
+    end
+  elseif op == "queue" then
+    local to_add = {}
+    for i = 1, #ordered do
+      if not cur_q_set[ordered[i]] then to_add[#to_add + 1] = ordered[i] end
+    end
+    if #to_add == 0 then
+      return {
+        ok = false,
+        reason = "already_queued",
+        technology = pending_targets[1],
         queue = MCP.arr(cur_q),
       }
     end
+    local free_slots = MAX_Q - #cur_q
+    if free_slots <= 0 then
+      return {
+        ok = false,
+        reason = "queue_full",
+        technology = pending_targets[1],
+        queue_len = #cur_q,
+        max_queue_len = MAX_Q,
+        queue = MCP.arr(cur_q),
+        prerequisite_chain = (#to_add > 1) and MCP.arr(to_add) or nil,
+        hint = "Factorio's native research queue holds at most 7 technologies; wait for a slot to open or use op='insert_next' / op='clear'.",
+      }
+    end
+    for i = 1, #to_add do
+      if #queued_added < free_slots then
+        local added = force.add_research(to_add[i])
+        if added then
+          queued_added[#queued_added + 1] = to_add[i]
+        else
+          remaining_chain[#remaining_chain + 1] = to_add[i]
+        end
+      else
+        remaining_chain[#remaining_chain + 1] = to_add[i]
+      end
+    end
+    if #queued_added == 0 then
+      return {
+        ok = false,
+        reason = "cannot_queue_research",
+        technology = pending_targets[1],
+        queue = MCP.arr(cur_q),
+      }
+    end
+  else -- op == "insert_next": keep active slot 1 & its progress, insert new chain immediately after slot 1
+    local new_q = {}
+    local in_new = {}
+    if #cur_q >= 1 then
+      new_q[1] = cur_q[1]
+      in_new[cur_q[1]] = true
+    end
+    for i = 1, #ordered do
+      local tn = ordered[i]
+      if not in_new[tn] then
+        if #new_q < MAX_Q then
+          new_q[#new_q + 1] = tn
+          in_new[tn] = true
+          queued_added[#queued_added + 1] = tn
+        else
+          remaining_chain[#remaining_chain + 1] = tn
+        end
+      end
+    end
+    -- Preserve existing queued items behind the inserted chain whenever their prerequisites remain satisfied
+    for i = 2, #cur_q do
+      local old_t = cur_q[i]
+      if not in_new[old_t] and #new_q < MAX_Q then
+        local t = force.technologies[old_t]
+        local prereqs_ok = true
+        if t then
+          for pname, pre in pairs(t.prerequisites or {}) do
+            if not pre.researched and not in_new[pname] then
+              prereqs_ok = false
+              break
+            end
+          end
+        end
+        if prereqs_ok then
+          new_q[#new_q + 1] = old_t
+          in_new[old_t] = true
+        end
+      end
+    end
+    local ok_set, set_err = pcall(function() force.research_queue = new_q end)
+    if not ok_set then
+      return { ok = false, reason = "cannot_insert_research", error = tostring(set_err), attempted = MCP.arr(new_q) }
+    end
   end
+
   local qnames = {}
   for _, q in ipairs(force.research_queue or {}) do qnames[#qnames + 1] = q.name end
+  local lead_tech = queued_added[1] or pending_targets[1]
+  local lead_obj = force.technologies[lead_tech]
   local rec = get_record()
   if rec then
     ensure_tick_pilot()
     set_hud(rec, {
       state = "working",
       text = args.hud,
-      auto_text = "研发 " .. MCP.cn_name(tech_name),
+      auto_text = "研发 " .. MCP.cn_name(lead_tech),
       icon = "item/lab",
       hold_secs = 2.5,
     })
   end
   if args._stream_fx then
-    local btxt = "[AI] 开始研发科技: " .. MCP.cn_name(tech_name)
+    local btxt = "[AI] 排队研发科技: " .. MCP.cn_name(lead_tech)
     pcall(function()
-      if tech.localised_name then btxt = { "", "[AI] 开始研发科技: ", tech.localised_name } end
+      if lead_obj and lead_obj.localised_name then btxt = { "", "[AI] 排队研发科技: ", lead_obj.localised_name } end
     end)
     MCP.fx_banner(force, btxt, { r = 0.35, g = 0.88, b = 1.0, a = 0.96 }, 420)
   end
   return {
     ok = true,
-    technology = tech_name,
+    op = op,
+    technology = pending_targets[1],
+    queued_added = MCP.arr(queued_added),
+    remaining_chain = (#remaining_chain > 0) and MCP.arr(remaining_chain) or nil,
+    already_researched = (#already_done > 0) and MCP.arr(already_done) or nil,
     current_research = force.current_research and force.current_research.name or nil,
     queue = MCP.arr(qnames),
   }

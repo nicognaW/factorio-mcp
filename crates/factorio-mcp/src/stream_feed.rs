@@ -377,6 +377,10 @@ fn narrate_start(tool: &str, args: &Map<String, Value>) -> (&'static str, String
             let ty = args.get("type").or_else(|| args.get("name")).and_then(Value::as_str).unwrap_or("建筑与设备");
             ("实体检索", format!("正在搜索已探索区域内的 {ty}..."))
         }
+        "verify_entities" => {
+            let cnt = args.get("expected").and_then(Value::as_array).map_or(0, Vec::len);
+            ("批量核验", format!("正在按区块一次核验 {cnt} 个预期建筑的落位、朝向与配方..."))
+        }
         "inspect_entity" => {
             let target = args
                 .get("unit_number")

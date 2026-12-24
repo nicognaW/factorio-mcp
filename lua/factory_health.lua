@@ -56,6 +56,77 @@ local STATUS_CN = {
   disabled_by_control_behavior = "电路禁用",
 }
 
+local function diagnose_no_power(e)
+  local power_diag = nil
+  pcall(function()
+    local enid = e.electric_network_id
+    if enid then
+      power_diag = {
+        cause = "disconnected_grid_no_generator",
+        electric_network_id = enid,
+        hint = string.format(
+          "Covered by electric pole (network #%d) with no connected power generation — bridge this pole to the main power grid.",
+          enid
+        ),
+      }
+    else
+      local ep = e.position
+      local nearby_poles = s.find_entities_filtered({
+        position = ep,
+        radius = 24,
+        type = "electric-pole",
+        force = f,
+      })
+      local best_pole, best_d2 = nil, 1e9
+      for pi = 1, #nearby_poles do
+        local pole = nearby_poles[pi]
+        if pole.valid then
+          local pp = pole.position
+          local dx, dy = pp.x - ep.x, pp.y - ep.y
+          local d2 = dx * dx + dy * dy
+          if d2 < best_d2 then
+            best_d2 = d2
+            best_pole = pole
+          end
+        end
+      end
+      if best_pole then
+        local pp = best_pole.position
+        local dist = MCP.round(math.sqrt(best_d2), 2)
+        local cheb = MCP.round(math.max(math.abs(pp.x - ep.x), math.abs(pp.y - ep.y)), 2)
+        local srad = nil
+        pcall(function() srad = best_pole.prototype.get_supply_area_distance() end)
+        local gap = srad and MCP.round(math.max(0, cheb - srad), 2) or nil
+        power_diag = {
+          cause = "outside_pole_supply_area",
+          nearest_pole = {
+            name = best_pole.name,
+            unit_number = best_pole.unit_number,
+            position = MCP.P(pp),
+            distance = dist,
+            chebyshev_distance = cheb,
+            supply_radius = srad and MCP.round(srad, 2) or nil,
+            coverage_gap = gap,
+          },
+          hint = srad and string.format(
+            "Outside electric pole coverage blind-spot (nearest %s at (%.1f, %.1f), %.1f tiles away vs %.1f supply radius) — place a pole closer to cover this entity.",
+            best_pole.name, pp.x, pp.y, cheb, srad
+          ) or string.format(
+            "Outside electric pole coverage (nearest %s at (%.1f, %.1f), %.1f tiles away) — place a pole closer.",
+            best_pole.name, pp.x, pp.y, dist
+          ),
+        }
+      else
+        power_diag = {
+          cause = "no_pole_within_24_tiles",
+          hint = "No electric pole within 24 tiles — extend a power pole line from the main grid.",
+        }
+      end
+    end
+  end)
+  return power_diag
+end
+
 for _, e in pairs(ents) do
   if args._stream_fx and not area then
     local p = e.position
@@ -170,6 +241,7 @@ for _, e in pairs(ents) do
           if c and next(c) then out_items = c end
         end
       end)
+      local power_diag = (sname == "no_power") and diagnose_no_power(e) or nil
       local sample_entry = {
         name = e.name,
         unit_number = e.unit_number,
@@ -179,6 +251,7 @@ for _, e in pairs(ents) do
         output_items = out_items,
         fluids = fluids,
         fluid_diagnosis = fluid_diag,
+        power_diagnosis = power_diag,
         missing_ingredients = starved_diag and starved_diag.missing_ingredients or nil,
         input_belt_items = starved_diag and starved_diag.input_belt_items or nil,
         contaminated_belts = starved_diag and starved_diag.contaminated_belts or nil,
@@ -435,18 +508,36 @@ pcall(function()
   end
 end)
 
--- 6. Dangling / misaligned inserters & jammed inserters (held_stack rejected by drop_target recipe/lab)
+-- 6. Dangling / misaligned inserters, jammed inserters & unpowered electric inserters
 local dangling_total = 0
 local dangling_missing_pickup = 0
 local dangling_missing_drop = 0
 local dangling_samples = {}
 local jammed_total = 0
 local jammed_samples = {}
+local unpowered_ins_total = 0
+local unpowered_ins_samples = {}
 pcall(function()
   local ins_flt = { force = f, type = "inserter" }
   if area then ins_flt.area = area end
   local inserters = s.find_entities_filtered(ins_flt)
   for _, ins in ipairs(inserters) do
+    if ins.status == defines.entity_status.no_power then
+      unpowered_ins_total = unpowered_ins_total + 1
+      if #unpowered_ins_samples < max_samples then
+        unpowered_ins_samples[#unpowered_ins_samples + 1] = {
+          unit_number = ins.unit_number,
+          name = ins.name,
+          position = MCP.P(ins.position),
+          direction = MCP.dir(ins.direction),
+          power_diagnosis = diagnose_no_power(ins),
+        }
+      end
+      if args._stream_fx and #fx_stalled < 128 then
+        local p = ins.position
+        fx_stalled[#fx_stalled + 1] = { e = ins, status = "no_power", cn = "断电机械臂", x = p.x, y = p.y }
+      end
+    end
     local info = MCP.inspect_inserter_targets(s, f, ins)
     if info and info.issue then
       dangling_total = dangling_total + 1
@@ -796,6 +887,10 @@ if (issues_by_status["no_power"] or 0) > 0 then
   local sample = (samples_by_status["no_power"] and samples_by_status["no_power"][1]) or nil
   push_opt("P0", "no_power", issues_by_status["no_power"], "Place electric poles linking unpowered machines to the main power grid", sample and sample.position or nil)
 end
+if unpowered_ins_total > 0 then
+  local sample = unpowered_ins_samples[1]
+  push_opt("P0", "unpowered_inserters", unpowered_ins_total, (sample and sample.power_diagnosis and sample.power_diagnosis.hint) or "Place electric poles covering unpowered inserters", sample and sample.position or nil)
+end
 if empty_turrets_total > 0 then
   local sample = empty_turrets_samples[1]
   push_opt("P0", "empty_turrets", empty_turrets_total, "Restock magazines into empty turrets via ai_transfer", sample and sample.position or nil)
@@ -907,6 +1002,10 @@ return {
     total = jammed_total,
     samples = MCP.arr(jammed_samples),
   },
+  unpowered_inserters = (unpowered_ins_total > 0) and {
+    total = unpowered_ins_total,
+    samples = MCP.arr(unpowered_ins_samples),
+  } or nil,
   contaminated_belts = {
     total = #contaminated_belts,
     samples = MCP.arr(contaminated_belts),

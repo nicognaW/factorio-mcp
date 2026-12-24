@@ -454,16 +454,33 @@ pub fn specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "ai_research",
-            title: "Start / queue fair-play tech research",
+            title: "Start / queue / insert fair-play tech research",
             category: ToolCategory::Agent,
-            description: "Start, queue, or clear Factorio technology research (equivalent to pressing T -> Start Research). \
-                          Strictly fair play: validates all prerequisite technologies are already researched; never unlocks \
-                          tech or adds free progress (real labs and science packs still perform all research).",
+            description: "Start, queue, insert right after active research (`op='insert_next'`), or clear Factorio technology research \
+                          (equivalent to pressing T -> Start/Queue Research). Supports `auto_prereqs=true` to automatically resolve \
+                          and enqueue transitive unresearched prerequisites in topological order (up to Factorio's 7-slot native queue) \
+                          and batch `technologies=[...]` in one call. Strictly fair play: never unlocks tech or adds free progress \
+                          (real labs and science packs still perform all research).",
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "technology": { "type": "string", "description": "Technology internal name (e.g. 'automation', 'logistics')." },
-                    "op": { "type": "string", "enum": ["start", "queue", "clear"], "default": "start" },
+                    "technology": { "type": "string", "description": "Technology internal name (e.g. 'automation', 'construction-robotics')." },
+                    "technologies": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional list of technologies to enqueue in order in one call."
+                    },
+                    "op": {
+                        "type": "string",
+                        "enum": ["start", "queue", "insert_next", "clear"],
+                        "default": "start",
+                        "description": "'start' replaces queue; 'queue' appends; 'insert_next' inserts immediately after active slot 1 preserving current research progress; 'clear' empties queue."
+                    },
+                    "auto_prereqs": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "When true, automatically resolves and enqueues all transitive unresearched prerequisites ahead of the target technology (up to 7 slots)."
+                    },
                     "hud": { "type": "string", "description": "Optional short overhead HUD caption." }
                 }
             }),
@@ -753,6 +770,7 @@ async fn walk_loop_opts(
     start_args.insert("stop_distance".into(), json!(stop_dist));
     start_args.insert("timeout_secs".into(), json!(clamped_timeout));
     start_args.insert("abort_on_damage".into(), json!(abort_on_damage));
+    start_args.insert("avoid_enemy_detour".into(), json!(avoid_enemy_detour));
     if max_detour_ratio <= 0.0 {
         start_args.insert("max_excursion".into(), json!(0.0));
     }
@@ -813,6 +831,7 @@ async fn walk_loop_opts(
             if ab_reason != "timed_out" {
                 let hint = match ab_reason.as_str() {
                     "took_damage" => "AI Engineer took combat damage while walking; aborted immediately to avoid walking deeper into enemies.".to_owned(),
+                    "enemy_proximity_brake" => "AI Engineer approached within danger range of a charted enemy nest/worm/unit while walking; aborted immediately. Walk to `retreat_position` or safer base waypoints, or pass avoid_enemy_detour=false for intentional combat.".to_owned(),
                     "off_course_brake" => "AI Engineer drifted too far off the start-to-goal corridor; aborted by safety brake. Walk via shorter ~25-tile intermediate waypoints.".to_owned(),
                     "stuck_blocked" => blocker_hint(poll.get("blocking_entities")),
                     _ => format!("Walk aborted: {ab_reason}"),
@@ -917,6 +936,7 @@ async fn walk_loop_opts(
                         re_args.insert("stop_distance".into(), json!(stop_dist));
                         re_args.insert("timeout_secs".into(), json!(rem_secs));
                         re_args.insert("abort_on_damage".into(), json!(abort_on_damage));
+                        re_args.insert("avoid_enemy_detour".into(), json!(avoid_enemy_detour));
                         if max_detour_ratio <= 0.0 {
                             re_args.insert("max_excursion".into(), json!(0.0));
                         }
@@ -1058,6 +1078,7 @@ pub async fn dispatch(
                 start_args.insert("stop_distance".into(), json!(stop_dist));
                 start_args.insert("timeout_secs".into(), json!(timeout));
                 start_args.insert("abort_on_damage".into(), json!(abort_on_damage));
+                start_args.insert("avoid_enemy_detour".into(), json!(avoid_enemy_detour));
                 if max_detour_ratio <= 0.0 {
                     start_args.insert("max_excursion".into(), json!(0.0));
                 }
