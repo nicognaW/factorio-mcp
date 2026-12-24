@@ -12,7 +12,7 @@
 
 [English](README.md) · **简体中文**
 
-[核心特性](#核心特性) · [界面预览](#桌面工作台与直播演出看板) · [快速上手](#快速上手) · [工具清单 (100)](#工具清单共-100-个公平模式工具) · [技术架构](#技术架构) · [开发与测试](#开发与测试)
+[核心特性](#核心特性) · [界面预览](#桌面工作台与直播演出看板) · [快速上手](#快速上手) · [工具清单 (101)](#工具清单共-101-个公平模式工具) · [技术架构](#技术架构) · [开发与测试](#开发与测试)
 
 <br />
 
@@ -221,7 +221,7 @@ cp -r skills/factorio-autonomous-engineer ~/.claude/skills/
 
 ---
 
-## 工具清单（共 100 个公平模式工具）
+## 工具清单（共 101 个公平模式工具）
 
 标注 `✏️` 的工具执行公平模式写入（AI 工程师行动、背包直出建造或 Helmod 产线表），开启 `--read-only` 时不会注册（剩余 61 个工具）；开启 `--offline` 时硬保证 0 RCON / 0 `/sc`（保留 13 个纯离线工具，含内置已验证黑盒蓝图库）。
 
@@ -281,13 +281,14 @@ cp -r skills/factorio-autonomous-engineer ~/.claude/skills/
 </details>
 
 <details open>
-<summary><b>地图数据与工厂诊断（25 个）</b></summary>
+<summary><b>地图数据与工厂诊断（26 个）</b></summary>
 
 | 工具名 | 功能说明 |
 | :--- | :--- |
 | `factorio_status` | 读取游戏版本、Tick、已加载模组、玩家、表面、势力、当前科研与远程接口 |
 | `factory_health_check` | 一键全图体检：停机设备及原因统计、电网欠压、孤立地下带、在采矿脉储量与枯竭倒计时预警、待建虚影积压、受损建筑与堵车列车 |
 | `audit_belt_network` | 一帧全厂传送带拓扑与车道同质性体检（对头带、孤立地下带、单车道混带、断口、死胡同），并支持 `only_mixed_lanes=true` 轻量快扫直接返回精确 `(x, y, lane, items, flush_pos)` |
+| `scan_belt_lines` | 一帧整线连通传送带图扫描（支持单点 `position` 溯源、区域 `area` 或全图）：端到端追踪传送带/地下带/分流器连通分量，返回 `upstream_producers`、`downstream_consumers`、分车道 `observed_items` 及 `stray_or_orphan_item`、`miswired_consumer`、`dead_feeder_line` 异常标志 |
 | `audit_pipe_network` | 一帧管网流体拓扑与地下管安全压缩规划（流体管段汇总、零断支路直段 `pipe-to-ground` 替换对与释放通行格、紧凑 ASCII 图及孤立/错向地下管与超长管网诊断） |
 | `audit_pollution` | 公平模式污染/孢子云范围、产消速率统计、虫子进化度分项与已探索区域受污染威胁虫巢排序预警（严守战争迷雾） |
 | `inspect_rail_network` | 一帧铁路网与信号灯巡检（与 `trains` 互补）：Factorio 2.1 全类型铁轨统计、信号灯实时颜色（绿/红/黄/蓝/闪烁无法分段/未连轨）、孤立车站与列车 `no_path`/等灯死锁定位 |

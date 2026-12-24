@@ -1186,7 +1186,7 @@ body.mode-hud .swim-pane, body.mode-card .swim-pane, body.mode-ticker .swim-pane
 
   function classifyLane(tool) {
     const t = String(tool || "");
-    if (/clear_area|repair|maintenance|combat|shoot|obstacle|^alerts$/.test(t)) return 4;
+    if (/clear_area|repair|maintenance|combat|shoot|obstacle|^audit_pollution$|^ai_equip$|^ai_use_item$|^alerts$/.test(t)) return 4;
     if (/research|^blueprint_|^plan_|^find_build_site$/.test(t)) return 2;
     if (/transfer|fetch|flush|^audit_|^power_networks$|^production_stats$|^factory_health|^factory_snapshot|^diagnose_|^trains$|^logistic_networks$/.test(t)) return 3;
     if (/^ai_place|^ai_build_blueprint$|^ai_configure$|^ai_rotate$|^ai_wire$|^ai_craft$|^ai_mine$|^helmod_|^ai_order_/.test(t)) return 1;
@@ -2255,6 +2255,75 @@ body.mode-hud .swim-pane, body.mode-card .swim-pane, body.mode-ticker .swim-pane
     }
   }
 
+  function applyMissionUpdate(upd, ts) {
+    if (!upd) return;
+    telemetry.missions = telemetry.missions || [];
+    if (Array.isArray(upd.tasks)) {
+      telemetry.missions = upd.tasks.slice(0, 24).map((item) => {
+        const cloned = Object.assign({}, item);
+        if (!cloned.started_at) cloned.started_at = ts || "";
+        if (!cloned.ops_count) {
+          const prev = telemetry.missions.find((m) => m.title === cloned.title);
+          if (prev) {
+            cloned.ops_count = prev.ops_count || 0;
+            cloned.started_at = prev.started_at || cloned.started_at;
+          }
+        }
+        return cloned;
+      });
+    }
+    const clean = typeof upd.title === "string" ? upd.title.trim() : "";
+    if (clean) {
+      const newStatus = upd.status || "in_progress";
+      const cat = upd.category || "主控任务";
+      const idx = telemetry.missions.findIndex((m) => m.title === clean);
+      if (idx >= 0) {
+        if (newStatus === "in_progress") {
+          telemetry.missions.forEach((m, i) => {
+            if (i !== idx && m.status === "in_progress") {
+              m.status = "done";
+              m.updated_at = ts || m.updated_at;
+            }
+          });
+        }
+        const m = telemetry.missions[idx];
+        m.status = newStatus;
+        if (upd.detail != null) m.detail = upd.detail;
+        if (upd.progress_pct != null) m.progress_pct = upd.progress_pct;
+        m.updated_at = ts || m.updated_at;
+      } else {
+        if (newStatus === "in_progress") {
+          telemetry.missions.forEach((m) => {
+            if (m.status === "in_progress") {
+              m.status = "done";
+              m.updated_at = ts || m.updated_at;
+            }
+          });
+        }
+        telemetry.missions.unshift({
+          id: "m-" + (telemetry.missions.length + 1),
+          title: clean,
+          category: cat,
+          status: newStatus,
+          detail: upd.detail != null ? upd.detail : null,
+          progress_pct: upd.progress_pct != null ? upd.progress_pct : null,
+          started_at: ts || "",
+          updated_at: ts || "",
+          ops_count: 0,
+        });
+        if (telemetry.missions.length > 24) telemetry.missions.length = 24;
+      }
+    } else if (upd.status) {
+      const active = telemetry.missions.find((m) => m.status === "in_progress");
+      if (active) {
+        active.status = upd.status;
+        if (upd.detail != null) active.detail = upd.detail;
+        if (upd.progress_pct != null) active.progress_pct = upd.progress_pct;
+        active.updated_at = ts || active.updated_at;
+      }
+    }
+  }
+
   function applyPatchToTelemetry(ev) {
     telemetry.total_events = (telemetry.total_events || 0) + 1;
     if (ev.phase !== "started") {
@@ -2270,6 +2339,12 @@ body.mode-hud .swim-pane, body.mode-card .swim-pane, body.mode-ticker .swim-pane
       for (const k of Object.keys(p)) {
         if (k === "clear_alert") {
           if (p.clear_alert) telemetry.alert_banner = null;
+        } else if (k === "mission_update") {
+          if (p.mission_update) applyMissionUpdate(p.mission_update, ev.timestamp || "");
+        } else if (k === "research_done") {
+          if (p.research_done != null && (p.research_done > 0 || telemetry.research_done == null)) {
+            telemetry.research_done = p.research_done;
+          }
         } else if (p[k] != null) {
           telemetry[k] = p[k];
         }
@@ -2365,6 +2440,8 @@ body.mode-hud .swim-pane, body.mode-card .swim-pane, body.mode-ticker .swim-pane
         telemetry = JSON.parse(e.data) || telemetry;
         lastActivityMs = Date.now();
         renderTelemetry();
+        renderCurrent(recent[0]);
+        renderFeed();
         if (activeTab === "telemetry") renderStage();
       } catch (_) {}
     });

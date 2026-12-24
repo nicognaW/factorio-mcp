@@ -226,8 +226,12 @@ local _STAGE_WORD_CN = {
   boiler = "锅炉", steam = "电站", engine = "蒸汽机", solar = "太阳能",
   miner = "采矿机", miners = "采矿机", drill = "采矿机", drills = "采矿机",
   lab = "实验室", labs = "实验室", sci = "科研", science = "科研",
-  mall = "商场", gear = "齿轮", circuit = "电路",
+  mall = "商城", gear = "齿轮", circuit = "电路",
   feed = "送料", trunk = "主干", bus = "总线",
+  supply = "供料", fix = "修复", tap = "分流",
+  ac = "红板", gc = "绿板", bc = "蓝板",
+  part = "部件", hub = "枢纽", robo = "机器人", roboport = "机器人港",
+  chest = "箱子", upgrade = "升级", flush = "清渣",
   pipe = "管道", pipes = "管道", pump = "水泵",
   pumpjack = "抽油机", pumpjacks = "抽油机", tank = "储液罐", tanks = "储液罐",
   line = "产线", corridor = "走廊", drain = "排堵", sink = "收料", grid = "电网",
@@ -242,14 +246,13 @@ local _STAGE_WORD_CN = {
   defense = "防线", def = "防线",
 }
 
-local function humanize_stage_id(tok)
-  local body = tok:match("^[A-Z]%d*[a-z]?_(.+)$")
-  if not body or body == "" then return tok end
+local function humanize_snake_words(raw)
+  if type(raw) ~= "string" or raw == "" then return nil end
   local parts = {}
   local seen = {}
-  for w in body:gmatch("[^_]+") do
+  for w in raw:gmatch("[^_%-%.]+") do
     local lw = string.lower(w)
-    if not lw:match("^%d+$") then
+    if not lw:match("^%d+$") and lw ~= "json" and lw ~= "yaml" and lw ~= "yml" and lw ~= "txt" then
       local cn = _STAGE_WORD_CN[lw]
       if cn and not seen[cn] then
         seen[cn] = true
@@ -257,9 +260,15 @@ local function humanize_stage_id(tok)
       end
     end
   end
-  if #parts == 0 then return "阶段施工" end
-  local joined = table.concat(parts, "")
-  if #parts == 1 then return "施工: " .. joined end
+  if #parts == 0 then return nil end
+  return table.concat(parts, "")
+end
+
+local function humanize_stage_id(tok)
+  local body = tok:match("^[A-Z]%d*[a-z]?_(.+)$")
+  if not body or body == "" then return tok end
+  local joined = humanize_snake_words(body)
+  if not joined then return "阶段施工" end
   return joined
 end
 
@@ -267,8 +276,54 @@ local function sanitize_hud_text(raw)
   if type(raw) ~= "string" then return "" end
   local s = raw:gsub("[%c\r\n]+", " "):gsub("[%[%]]", ""):gsub("^%s+", ""):gsub("%s+$", "")
   if s == "" then return "" end
-  -- Humanize leaked daemon stage IDs such as `I6e_turrets`, `E2a_furnaces`, `E2e_plate_belt`, `M_feed_2_trunk`
-  s = s:gsub("%f[%w][A-Z]%d*[a-z]?_[%w_]+%f[%W]", humanize_stage_id)
+  -- Fix common Chinese mall typo ("商场" -> "商城")
+  s = s:gsub("去商场", "去商城"):gsub("商场箱", "商城箱")
+  -- Strip internal orchestrator wrapper prefixes such as `Claude:` or `User Visual via supervisor:`
+  s = s:gsub("^[Cc]laude%s*:%s*", ""):gsub("^[Uu]ser%s+[Vv]isual%s+via%s+supervisor%s*:%s*", ""):gsub("^[Ss]upervisor%s*:%s*", "")
+  -- Humanize leaked orchestrator prefixes such as `Architect fix_ac_tap.json: ...`,
+  -- `Architect CIRCUIT_SUPPLY ...`, and `Critic #44 item 3: repair (...)`
+  local arch_file, arch_rest = s:match("^[Aa]rchitect%s+([%w_%-%.]+%.json)%s*:?%s*(.*)$")
+  if arch_file then
+    local topic = humanize_snake_words(arch_file) or "蓝图施工"
+    arch_rest = (arch_rest or ""):gsub("^%s+", "")
+    if arch_rest ~= "" and not arch_rest:match("^[%w_%-%.]+$") then
+      s = "规划" .. topic .. "：" .. arch_rest
+    else
+      s = "规划施工：" .. topic
+    end
+  else
+    local arch_tag, tag_rest = s:match("^[Aa]rchitect%s+([A-Z][A-Z0-9_]+)%s*:?%s*(.*)$")
+    if arch_tag then
+      local topic = humanize_snake_words(arch_tag) or "产线规划"
+      tag_rest = (tag_rest or ""):gsub("^%s+", "")
+      if tag_rest ~= "" and tag_rest:find("[\128-\255]") then
+        s = topic .. "：" .. tag_rest
+      else
+        s = "规划施工：" .. topic
+      end
+    end
+  end
+  local critic_rest = s:match("^[Cc]ritic%s*#%d+%s*[Ii]tem%s*%d+%s*:?%s*(.*)$")
+    or s:match("^[Cc]ritic%s*#%d+%s*:?%s*(.*)$")
+  if critic_rest then
+    critic_rest = critic_rest:gsub("^%s+", "")
+    if critic_rest ~= "" then
+      local topic = humanize_snake_words(critic_rest)
+      if critic_rest:find("[\128-\255]") then
+        s = "巡检修复：" .. critic_rest
+      elseif topic then
+        s = "巡检修复：" .. topic
+      else
+        s = "巡检修复"
+      end
+    else
+      s = "巡检修复"
+    end
+  end
+  -- Strip any remaining bare internal `.json` plan filenames
+  s = s:gsub("[%w_%-]+%.json", function(fn) return humanize_snake_words(fn) or "蓝图方案" end)
+  -- Humanize leaked daemon stage IDs such as `I6e_turrets`, `P30f_chain_feed`, `MIL2C5_inserters`, `M_feed_2_trunk`
+  s = s:gsub("%f[%w][A-Z][A-Z0-9]*[a-z]?_[%w_]+%f[%W]", humanize_stage_id)
   s = MCP.localize_cn(s)
   return utf8_truncate(s, 28)
 end
@@ -3407,8 +3462,13 @@ if action == "place" then
   end
 
   local replace_existing = (ent.replace_existing == true) or (args.replace_existing == true)
-  local replace_belt = (ent.replace_belt == true) or (args.replace_belt == true)
+  local is_belt_modifier = (proto.type == "splitter")
+  local explicit_rb = ent.replace_belt
+  if explicit_rb == nil then explicit_rb = args.replace_belt end
+  local replace_belt = (explicit_rb == true) or (explicit_rb == nil and is_belt_modifier)
   local replaced_list = {}
+  local mined_belt_backup = {}
+  local rolled_back_belts = 0
   local mine_failed = false
   local foreign_blocker_name = nil
   local fast_replace_target = nil
@@ -3551,10 +3611,22 @@ if action == "place" then
       for _, old in ipairs(to_mine) do
         if old.valid then
           local oname = old.name
+          local otype = old.type
           local opos = MCP.P(old.position)
+          local odir = old.direction
+          local oqual = "normal"
+          pcall(function() if old.quality and old.quality.name then oqual = old.quality.name end end)
           local ok_m, mined = pcall(function() return c.mine_entity(old, false) end)
           if ok_m and mined then
             replaced_list[#replaced_list + 1] = { name = oname, position = opos }
+            if otype == "transport-belt" then
+              mined_belt_backup[#mined_belt_backup + 1] = {
+                name = oname,
+                position = opos,
+                direction = odir,
+                quality = oqual,
+              }
+            end
           else
             mine_failed = true
           end
@@ -3562,6 +3634,36 @@ if action == "place" then
       end
       can_m = surface.can_place_entity({ name = name, position = { x, y }, direction = dir, force = force, build_check_type = defines.build_check_type.manual })
       can_s = surface.can_place_entity({ name = name, position = { x, y }, direction = dir, force = force, build_check_type = defines.build_check_type.script })
+      -- Atomic rollback: if belt pickup succeeded but placement STILL cannot proceed (e.g. obstacle/character on
+      -- the second tile of a splitter), restore mined plain belts from the AI backpack (100% item-conserving)
+      -- so a failed splitter/underground placement NEVER leaves a live trunk snapped in half!
+      if not (can_m and can_s) and #mined_belt_backup > 0 then
+        for _, bk in ipairs(mined_belt_backup) do
+          local bproto = prototypes.entity[bk.name]
+          local breqs = bproto and bproto.items_to_place_this
+          local bitem = breqs and breqs[1] and breqs[1].name
+          local bcnt = (breqs and breqs[1] and breqs[1].count) or 1
+          if bitem and ainv.get_item_count({ name = bitem, quality = bk.quality }) >= bcnt then
+            local ok_rb, rb_ent = pcall(function()
+              return surface.create_entity({
+                name = bk.name,
+                position = { bk.position.x, bk.position.y },
+                direction = bk.direction,
+                force = force,
+                quality = bk.quality,
+                raise_built = false,
+              })
+            end)
+            if ok_rb and rb_ent and rb_ent.valid then
+              ainv.remove({ name = bitem, count = bcnt, quality = bk.quality })
+              rolled_back_belts = rolled_back_belts + 1
+            end
+          end
+        end
+        if rolled_back_belts > 0 then
+          replaced_list = {}
+        end
+      end
     end
   end
 
@@ -3886,6 +3988,7 @@ if action == "place" then
       valid_shore_candidates = tile_diag and tile_diag.valid_shore_candidates or nil,
       nearest_free_position = near_free,
       replaced = (#replaced_list > 0) and MCP.arr(replaced_list) or nil,
+      rolled_back_belts = (rolled_back_belts > 0) and rolled_back_belts or nil,
       mine_failed = mine_failed or nil,
       hint = place_hint,
     }

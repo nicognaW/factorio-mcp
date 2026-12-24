@@ -334,7 +334,7 @@ pub fn build_finish_event(
     match result {
         Ok(out) => {
             let (narration, visual_kind, visual_text, visual, blueprint_string, metrics, telemetry) =
-                narrate_success(tool, out, duration_ms);
+                narrate_success(tool, args, out, duration_ms);
             StreamEvent {
                 id: next_event_id(),
                 timestamp: Local::now().format("%H:%M:%S").to_string(),
@@ -500,7 +500,7 @@ fn narrate_start(tool: &str, args: &Map<String, Value>) -> (&'static str, String
         "ai_order_upgrade" => ("绿图升级", "正在标记待工程机器人升级的实体（公平 Alt+U，零免费升阶）...".into()),
         "ai_build_blueprint" => ("整图建造", "正在执行蓝图混合公平建造（机器人覆区下虚影 / 其余 TSP 背包实建）...".into()),
         "ai_wire" => ("电路连线", "AI 工程师正在连接/断开红绿电路线或铜线...".into()),
-        "ai_fetch_items" => ("商城配货", "AI 工程师正在沿最短路径巡访商场箱子自动凑齐物料...".into()),
+        "ai_fetch_items" => ("商城配货", "AI 工程师正在沿最短路径巡访商城箱子自动凑齐物料...".into()),
         "ai_maintenance_sweep" => ("急救巡检", "AI 工程师正在执行全厂 P0/P1 一键急救巡检（锅炉/炮塔/维修/清卡/清混带）...".into()),
         "plan_belt_route" => ("带路规划", "正在已探索区域计算 A* 传送带与地下带跳跃路线...".into()),
         "plan_pipe_route" => ("管路规划", "正在已探索区域计算 A* 流体管道与地下管路线...".into()),
@@ -512,6 +512,7 @@ fn narrate_start(tool: &str, args: &Map<String, Value>) -> (&'static str, String
         }
         "diagnose_stalled_machines" => ("卡机体检", "正在一键诊断停工/缺料产线与商城组装机断供根因（未接料/反爪/混带/空道）...".into()),
         "audit_belt_network" => ("带网体检", "正在全图扫描对头带、孤立地下带、单车道混带与撞石断口...".into()),
+        "scan_belt_lines" => ("整线带图扫描", "正在端到端追踪连通传送带上下游源汇、识别孤立余料、错接消费者与废旧支线...".into()),
         "audit_pipe_network" => ("管网体检", "正在扫描流体管段拓扑、可安全压缩地下管直段与断口/错向地下管...".into()),
         "audit_pollution" => ("污染预警", "正在扫描已探索污染云范围、产消速率、虫子进化度与受污染威胁的虫巢...".into()),
         "inspect_rail_network" => ("铁网巡检", "正在检查铁轨、信号灯颜色/闪烁故障、车站连通与列车无路/死锁...".into()),
@@ -597,8 +598,16 @@ fn parse_prod_rows(arr: Option<&Vec<Value>>, max_rows: usize) -> Vec<ProductionR
     arr.iter()
         .filter_map(|r| {
             let name = r.get("name")?.as_str()?.to_owned();
-            let p = r.get("produced_per_min").and_then(Value::as_f64).unwrap_or(0.0);
-            let c = r.get("consumed_per_min").and_then(Value::as_f64).unwrap_or(0.0);
+            let p = r
+                .get("produced_per_min")
+                .or_else(|| r.get("prod_1m"))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let c = r
+                .get("consumed_per_min")
+                .or_else(|| r.get("cons_1m"))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
             let net = r.get("net_per_min").and_then(Value::as_f64).unwrap_or(p - c);
             if p <= 0.0 && c <= 0.0 {
                 return None;
@@ -675,7 +684,7 @@ fn parse_mission_tasks(arr: Option<&Vec<Value>>) -> Option<Vec<MissionItem>> {
     (!out.is_empty()).then_some(out)
 }
 
-fn narrate_success(tool: &str, out: &ToolOutput, duration_ms: u64) -> SuccessInfo {
+fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, duration_ms: u64) -> SuccessInfo {
     let ToolOutput::Json(v) = out else {
         return (
             format!("{tool} 执行完成"),
@@ -748,8 +757,7 @@ fn narrate_success(tool: &str, out: &ToolOutput, duration_ms: u64) -> SuccessInf
             let alert = v
                 .get("action_nudge")
                 .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned);
+                .and_then(sanitize_obs_alert);
             let mut deficits = Vec::new();
             for row in items.iter().chain(fluids.iter()) {
                 if row.net_per_min < -5.0 {
@@ -786,7 +794,10 @@ fn narrate_success(tool: &str, out: &ToolOutput, duration_ms: u64) -> SuccessInf
             } else {
                 format!("产能统计更新完成（{} ms）", duration_ms)
             };
-            let patch = LiveTelemetryPatch {
+            let is_global_1m = window == "one_minute"
+                && args.get("names").is_none()
+                && args.get("sort").and_then(Value::as_str).unwrap_or("produced_per_min") == "produced_per_min";
+            let patch = is_global_1m.then(|| LiveTelemetryPatch {
                 surface: Some(surf.clone()),
                 top_production: Some(items.clone()),
                 top_fluids: Some(fluids.clone()),
@@ -794,22 +805,24 @@ fn narrate_success(tool: &str, out: &ToolOutput, duration_ms: u64) -> SuccessInf
                 alert_banner: alert.clone(),
                 clear_alert: if alert.is_none() { Some(true) } else { None },
                 ..Default::default()
-            };
+            });
             (
                 narration,
                 Some("production".into()),
                 None,
-                Some(VisualPayload::Production(ProductionVisual {
-                    surface: surf,
-                    window,
-                    items,
-                    fluids,
-                    deficits,
-                    alert,
-                })),
+                is_global_1m.then(|| {
+                    VisualPayload::Production(ProductionVisual {
+                        surface: surf,
+                        window,
+                        items,
+                        fluids,
+                        deficits,
+                        alert,
+                    })
+                }),
                 None,
                 metrics,
-                Some(patch),
+                patch,
             )
         }
         "power_networks" => {
@@ -822,13 +835,15 @@ fn narrate_success(tool: &str, out: &ToolOutput, duration_ms: u64) -> SuccessInf
             let sat_pct = (sat_ratio * 100.0).clamp(0.0, 100.0);
             let load_pct = v["active_max_load_pct"].as_f64();
             let headroom_pct = v["min_headroom_pct"].as_f64();
-            let stalled_boilers = v["stalled_boiler_count"].as_i64().unwrap_or(0);
+            let stalled_boilers = v
+                .get("no_fuel_boiler_count")
+                .and_then(Value::as_i64)
+                .unwrap_or_else(|| v["stalled_boiler_count"].as_i64().unwrap_or(0));
             let stalled_generators = v["stalled_generator_count"].as_i64().unwrap_or(0);
             let alert = v
                 .get("action_nudge")
                 .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned);
+                .and_then(sanitize_obs_alert);
 
             let mut prod_w = 0.0_f64;
             let mut cons_w = 0.0_f64;
@@ -949,8 +964,7 @@ fn narrate_success(tool: &str, out: &ToolOutput, duration_ms: u64) -> SuccessInf
             let alert = v
                 .get("action_nudge")
                 .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned);
+                .and_then(sanitize_obs_alert);
             if let Some(ref cr) = current {
                 metrics.push(("当前科技".into(), cr.clone()));
                 metrics.push(("进度".into(), format!("{pct:.1}%")));
@@ -1009,13 +1023,13 @@ fn narrate_success(tool: &str, out: &ToolOutput, duration_ms: u64) -> SuccessInf
             let hp = v["health"].as_f64().unwrap_or(250.0);
             let max_hp = v["max_health"].as_f64().unwrap_or(250.0).max(1.0);
             let hud_state = v.pointer("/hud/state").and_then(Value::as_str).unwrap_or("idle").to_owned();
-            let hud_text = v
-                .pointer("/hud/text")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .or_else(|| v.pointer("/hud/auto_text").and_then(Value::as_str))
-                .unwrap_or("")
-                .to_owned();
+            let hud_text = sanitize_obs_hud_text(
+                v.pointer("/hud/text")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| v.pointer("/hud/auto_text").and_then(Value::as_str))
+                    .unwrap_or(""),
+            );
             let inv_used = v.pointer("/inventory_slots/used").and_then(Value::as_i64);
             let inv_total = v.pointer("/inventory_slots/total").and_then(Value::as_i64);
             let walking = v.pointer("/active_jobs/walking").and_then(Value::as_bool).unwrap_or(false);
@@ -1035,7 +1049,7 @@ fn narrate_success(tool: &str, out: &ToolOutput, duration_ms: u64) -> SuccessInf
                 .get("action_nudge")
                 .and_then(Value::as_str)
                 .filter(|s| s.contains("CRITICAL") || s.contains("[P0]"))
-                .map(ToOwned::to_owned);
+                .and_then(sanitize_obs_alert);
             metrics.push(("坐标".into(), format!("({x:.0}, {y:.0})")));
             metrics.push(("生命".into(), format!("{hp:.0}/{max_hp:.0}")));
             if let (Some(u), Some(t)) = (inv_used, inv_total) {
@@ -1103,6 +1117,7 @@ fn narrate_success(tool: &str, out: &ToolOutput, duration_ms: u64) -> SuccessInf
             let working = v.pointer("/factory/machines_working").and_then(Value::as_i64).unwrap_or(0);
             let stalled = v.pointer("/factory/stalled_count").and_then(Value::as_i64).unwrap_or(total - working);
             let ghosts = v.pointer("/factory/ghosts").and_then(Value::as_i64).unwrap_or(0);
+            let no_fuel_boilers = v.pointer("/factory/no_fuel_boilers").and_then(Value::as_i64).unwrap_or(0);
             let mut issues: Vec<(String, i64)> = v
                 .pointer("/factory/issues_by_status")
                 .and_then(Value::as_object)
@@ -1116,6 +1131,12 @@ fn narrate_success(tool: &str, out: &ToolOutput, duration_ms: u64) -> SuccessInf
             issues.truncate(8);
 
             let top_items = parse_prod_rows(v.pointer("/economy/top_items_1m").and_then(Value::as_array), 8);
+            let snap_deficits: Vec<String> = top_items
+                .iter()
+                .filter(|r| r.net_per_min < -5.0)
+                .take(4)
+                .map(|r| format!("{} {:.0}/m", r.name, r.net_per_min))
+                .collect();
             let res_name = v.pointer("/research/current").and_then(Value::as_str).map(ToOwned::to_owned);
             let res_pct = v.pointer("/research/progress").and_then(Value::as_f64).map(|p| p * 100.0);
             let res_done = v.pointer("/research/researched_count").and_then(Value::as_i64);
@@ -1149,7 +1170,8 @@ fn narrate_success(tool: &str, out: &ToolOutput, duration_ms: u64) -> SuccessInf
                 machines_stalled: Some(stalled),
                 ghosts: Some(ghosts),
                 health_issues: Some(issues.clone()),
-                top_production: (!top_items.is_empty()).then_some(top_items),
+                top_production: (!top_items.is_empty()).then_some(top_items.clone()),
+                deficits: (!top_items.is_empty()).then_some(snap_deficits),
                 research_name: res_name,
                 research_pct: res_pct,
                 research_done: res_done,
@@ -1159,6 +1181,7 @@ fn narrate_success(tool: &str, out: &ToolOutput, duration_ms: u64) -> SuccessInf
                 power_max_mw: pw_max_mw,
                 power_load_pct: pw_load,
                 power_sat_pct: pw_sat,
+                stalled_boilers: Some(no_fuel_boilers),
                 agent_x: v.pointer("/agent/position/x").and_then(Value::as_f64),
                 agent_y: v.pointer("/agent/position/y").and_then(Value::as_f64),
                 agent_hp: v.pointer("/agent/health").and_then(Value::as_f64),
@@ -1209,12 +1232,13 @@ fn narrate_success(tool: &str, out: &ToolOutput, duration_ms: u64) -> SuccessInf
                 .as_array()
                 .and_then(|arr| arr.first())
                 .filter(|t| t["priority"].as_str() == Some("P0"))
-                .map(|t| {
-                    format!(
+                .and_then(|t| {
+                    let raw = format!(
                         "[P0] {}: {}",
                         t["category"].as_str().unwrap_or("alert"),
                         t["action"].as_str().unwrap_or("")
-                    )
+                    );
+                    sanitize_obs_alert(&raw)
                 });
             let patch = LiveTelemetryPatch {
                 surface: Some(surf.clone()),
@@ -1342,15 +1366,25 @@ fn narrate_success(tool: &str, out: &ToolOutput, duration_ms: u64) -> SuccessInf
             )
         }
         "ai_hud" => {
-            let st = v["state"].as_str().unwrap_or("thinking").to_owned();
-            let txt = v["text"].as_str().unwrap_or("").to_owned();
+            let st = v
+                .pointer("/hud/state")
+                .or_else(|| v.get("state"))
+                .and_then(Value::as_str)
+                .unwrap_or("thinking")
+                .to_owned();
+            let txt = sanitize_obs_hud_text(
+                v.pointer("/hud/text")
+                    .or_else(|| v.get("text"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+            );
             let mission_title = v
                 .get("mission")
                 .or_else(|| v.get("objective"))
                 .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .map(ToOwned::to_owned)
-                .or_else(|| (!txt.trim().is_empty()).then(|| txt.trim().to_owned()));
+                .map(sanitize_obs_hud_text)
+                .filter(|s| !s.is_empty())
+                .or_else(|| (!txt.is_empty()).then(|| txt.clone()));
             let mission_cat = v
                 .get("category")
                 .and_then(Value::as_str)
@@ -1866,13 +1900,50 @@ fn narrate_success(tool: &str, out: &ToolOutput, duration_ms: u64) -> SuccessInf
                 None,
             )
         }
+        "scan_belt_lines" => {
+            let total = v["lines_total"].as_u64().unwrap_or(0);
+            let anom = v.pointer("/summary/lines_with_anomalies").and_then(Value::as_u64).unwrap_or(0);
+            let stray = v.pointer("/summary/stray_or_orphan_items").and_then(Value::as_u64).unwrap_or(0);
+            let misw = v.pointer("/summary/miswired_consumers").and_then(Value::as_u64).unwrap_or(0);
+            let dead = v.pointer("/summary/dead_feeder_lines").and_then(Value::as_u64).unwrap_or(0);
+            metrics.push(("连通带线".into(), format!("{total} 条")));
+            metrics.push(("异常带线".into(), format!("{anom} 条")));
+            if misw > 0 {
+                metrics.push(("错接消费".into(), format!("{misw} 处")));
+            }
+            if stray > 0 {
+                metrics.push(("孤立余料".into(), format!("{stray} 类")));
+            }
+            metrics.push(("耗时".into(), format!("{duration_ms} ms")));
+            let narration = if anom > 0 {
+                format!("整线带图扫描完成：共 {total} 条连通带线，检出异常 {anom} 条（错接 {misw} / 余料 {stray} / 废线 {dead}）")
+            } else {
+                format!("整线带图扫描完成：共 {total} 条连通带线，上下游源汇匹配健康")
+            };
+            let items = vec![
+                ("连通带线".into(), format!("{total} 条")),
+                ("异常带线".into(), format!("{anom} 条")),
+                ("错接消费者".into(), format!("{misw} 处")),
+                ("孤立余料".into(), format!("{stray} 类")),
+                ("废旧支线".into(), format!("{dead} 条")),
+            ];
+            (
+                narration,
+                Some("summary".into()),
+                None,
+                Some(VisualPayload::Summary { items }),
+                None,
+                metrics,
+                None,
+            )
+        }
         _ => {
             metrics.push(("耗时".into(), format!("{duration_ms} ms")));
             let alert = v
                 .get("action_nudge")
                 .and_then(Value::as_str)
                 .filter(|s| s.contains("CRITICAL") || s.contains("[P0]"))
-                .map(ToOwned::to_owned);
+                .and_then(sanitize_obs_alert);
             let mut items = Vec::new();
             if let Some(obj) = v.as_object() {
                 for (k, val) in obj.iter() {
@@ -1907,5 +1978,254 @@ fn narrate_success(tool: &str, out: &ToolOutput, duration_ms: u64) -> SuccessInf
                 patch,
             )
         }
+    }
+}
+
+/// Clean viewer-facing HUD / mission captions by fixing common typos and stripping
+/// leaked internal orchestrator filenames or ticket prefixes (`Architect *.json`, `Critic #44`).
+pub fn sanitize_obs_hud_text(raw: &str) -> String {
+    let mut s = raw
+        .replace('\r', " ")
+        .replace('\n', " ")
+        .trim()
+        .replace("去商场", "去商城")
+        .replace("商场箱", "商城箱");
+    if s.is_empty() {
+        return s;
+    }
+    // Strip internal orchestrator wrapper prefixes such as `Claude: ...` or `User [Visual] via supervisor: ...`
+    for prefix in [
+        "claude:",
+        "user [visual] via supervisor:",
+        "user visual via supervisor:",
+        "supervisor:",
+    ] {
+        let low_now = s.to_ascii_lowercase();
+        if low_now.starts_with(prefix) {
+            s = s[prefix.len()..].trim().to_owned();
+        }
+    }
+    let low = s.to_ascii_lowercase();
+    if low.starts_with("architect ") {
+        let rest = s[10..].trim();
+        let (head, tail) = match rest.split_once(':') {
+            Some((h, t)) => (h.trim(), t.trim()),
+            None => match rest.split_once(' ') {
+                Some((h, t)) => (h.trim(), t.trim()),
+                None => (rest, ""),
+            },
+        };
+        let is_internal_head = head.ends_with(".json")
+            || (!head.is_empty()
+                && head.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'));
+        if is_internal_head {
+            let has_cjk_tail = tail.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
+            s = if has_cjk_tail {
+                format!("规划施工：{tail}")
+            } else {
+                "规划产线施工".into()
+            };
+        }
+    } else if low.starts_with("critic #") || low.starts_with("critic#") {
+        let tail = s.split_once(':').map(|(_, t)| t.trim()).unwrap_or("");
+        let has_cjk_tail = tail.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
+        s = if has_cjk_tail {
+            format!("巡检修复：{tail}")
+        } else {
+            "巡检修复异常项".into()
+        };
+    }
+    // Strip bare internal stage-script tokens like `P30f_chain_feed` or `MIL2C5_inserters`
+    let cleaned_tokens: Vec<&str> = s
+        .split_whitespace()
+        .filter(|tok| {
+            let trimmed = tok.trim_matches(|c: char| ",;:()[]".contains(c));
+            let is_stage_id = trimmed.contains('_')
+                && trimmed.len() >= 5
+                && trimmed.bytes().next().is_some_and(|b| b.is_ascii_uppercase())
+                && trimmed.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+            !is_stage_id
+        })
+        .collect();
+    if !cleaned_tokens.is_empty() {
+        s = cleaned_tokens.join(" ");
+    } else if s.contains('_') && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        s = "阶段施工任务".into();
+    }
+    s
+}
+
+/// Convert internal English MCP `action_nudge` / P0 alert strings into concise,
+/// viewer-friendly Chinese broadcast banners with zero raw LLM prompts or tool-call syntax.
+/// Returns `None` for pure idle-nudge reminders that carry no concrete factory fault.
+pub fn sanitize_obs_alert(raw: &str) -> Option<String> {
+    let mut s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some((_, rhs)) = s.split_once("->") {
+        let lhs = s[..s.len() - rhs.len() - 2].trim();
+        let is_wrapper = lhs.starts_with("AI Engineer is idle")
+            || lhs.starts_with("IDLE ALERT")
+            || lhs.starts_with("CRITICAL factory issue");
+        if is_wrapper {
+            s = rhs.trim();
+        }
+    }
+    if s.starts_with("AI Engineer is idle")
+        || s.starts_with("IDLE ALERT")
+        || s.contains("do NOT sleep")
+        || s.contains("do NOT sit idle")
+        || s.contains("Stop waiting/sleeping")
+    {
+        return None;
+    }
+
+    let low = s.to_ascii_lowercase();
+    if low.contains("idle labs") || low.contains("no research in progress") || low.contains("no_research") {
+        return Some("科研空闲：实验室待命中，准备排入下一项科技".into());
+    }
+    if low.contains("research degraded") || low.contains("bottleneck pack") {
+        return Some("科研降速：部分实验室缺科技瓶，正在排查断供产线".into());
+    }
+    if low.contains("no_fuel")
+        || (low.contains("boiler") && (low.contains("fuel") || low.contains("coal") || low.contains("dry")))
+    {
+        return Some("能源告警：锅炉燃料告急，正在优先恢复供煤/供能".into());
+    }
+    if low.contains("empty_turret") || low.contains("empty turret") || low.contains("low_ammo") {
+        return Some("防线告警：部分炮塔弹药告急，正在安排紧急补弹".into());
+    }
+    if low.contains("brownout")
+        || low.contains("power_brownout")
+        || low.contains("power collapse")
+        || low.contains("capacity_drop")
+        || low.contains("power capacity dropped")
+    {
+        return Some("电网告警：主电网供电吃紧或欠压，正在扩容发电".into());
+    }
+    if low.contains("no_power")
+        || low.contains("unpowered_inserter")
+        || low.contains("unpowered_auxiliary")
+        || low.contains("unpowered_island")
+        || low.contains("disconnected pole island")
+    {
+        return Some("电网告警：检测到未通电建筑或孤立电网，正在补架电杆".into());
+    }
+    if low.contains("contaminated")
+        || low.contains("mixed_belt")
+        || low.contains("mixed_lane")
+        || low.contains("consumer_belt_mismatch")
+    {
+        return Some("物流告警：检测到混料传送带，正在原位清渣疏通".into());
+    }
+    if low.contains("delivery_deadlock") {
+        return Some("物流告警：上游满仓与下游缺料堵死，正在疏通卡点".into());
+    }
+    if low.contains("overlapping") {
+        return Some("建筑告警：检测到重叠建筑冲突，正在清理修复".into());
+    }
+    if low.contains("damaged") || low.contains("remnant") || low.contains("under attack") {
+        return Some("战损告警：防线或建筑受损，正在巡检抢修".into());
+    }
+    if low.contains("rocket_launch_milestone") || low.contains("rocket-silo") {
+        return Some("主线推进：火箭发射井与发射物资筹备中".into());
+    }
+    if low.contains("deficit") || low.contains("shortage") {
+        return Some("产耗预警：核心基础原料出现负净产，正在排查扩产".into());
+    }
+
+    if s.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)) {
+        Some(s.chars().take(96).collect())
+    } else {
+        Some("工厂巡检告警：存在高优异常项，正在自动排查处理".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_obs_alert_strips_raw_llm_nudges_and_code() {
+        assert_eq!(
+            sanitize_obs_alert("AI Engineer is idle — do NOT sit idle; call factory_snapshot() or factory_health_check()."),
+            None
+        );
+        assert_eq!(
+            sanitize_obs_alert("IDLE ALERT (25s idle): Stop waiting/sleeping! Call factory_snapshot() now."),
+            None
+        );
+        let turret = sanitize_obs_alert(
+            "AI Engineer is idle — do NOT sleep; execute next optimization immediately -> [P0] empty_turrets: Refill empty turrets via ai_transfer(...)"
+        )
+        .expect("should keep concrete P0 fault");
+        assert!(!turret.contains("ai_transfer"));
+        assert!(!turret.contains("do NOT sleep"));
+        assert!(turret.contains("炮塔"));
+
+        let labs = sanitize_obs_alert("IDLE LABS (26 technologies ready)! Call ai_research(technology='...') immediately.")
+            .expect("should localize idle labs");
+        assert!(!labs.contains("ai_research"));
+        assert!(!labs.contains("IDLE LABS"));
+        assert!(labs.contains("科研"));
+
+        let power = sanitize_obs_alert("[P0] no_power: Place electric poles via plan_pole_route(only_unpowered=true)")
+            .expect("should localize unpowered alert");
+        assert!(!power.contains("plan_pole_route"));
+        assert!(power.contains("未通电"));
+
+        let coal = sanitize_obs_alert(
+            "CRITICAL BOILER FUEL DEFICIT [P0]: coal (-3.6/m, prod 129.4/m < cons 133.0/m across 18 boiler(s)) -> expand coal mining immediately before blackout!"
+        )
+        .expect("should localize boiler fuel deficit");
+        assert!(!coal.contains("expand coal mining"));
+        assert!(coal.contains("锅炉燃料"));
+
+        assert_eq!(sanitize_obs_hud_text("去商场取货 (安全路线)"), "去商城取货 (安全路线)");
+        assert!(!sanitize_obs_hud_text("Architect fix_ac_tap.json: main line").contains(".json"));
+        assert!(!sanitize_obs_hud_text("Architect CIRCUIT_SUPPLY part 2").contains("CIRCUIT_SUPPLY"));
+        assert!(!sanitize_obs_hud_text("Critic #44 item 3: repair (41, 74)").contains("Critic #44"));
+        assert!(!sanitize_obs_hud_text("Claude: Critic #45 P0: far island lost (-270, -140)").contains("Critic #45"));
+        assert!(!sanitize_obs_hud_text("User [Visual] via supervisor: Critic #46 check").contains("supervisor"));
+        assert!(!sanitize_obs_hud_text("军事科技包 MIL2C5_inserters").contains("MIL2C5_inserters"));
+        assert_eq!(sanitize_obs_hud_text("P30f_chain_feed"), "阶段施工任务");
+        assert!(
+            sanitize_obs_alert("CRITICAL: Electric power collapse (0%)")
+                .expect("should localize power collapse")
+                .contains("电网告警")
+        );
+
+        // Verify filtered/non-1m production_stats does not stomp live 1m deck telemetry,
+        // and factory_snapshot atomically updates both top_production and deficits from prod_1m/cons_1m.
+        let prod_10m_args: Map<String, Value> = serde_json::from_value(serde_json::json!({
+            "precision": "ten_minutes",
+            "names": ["copper-ore"]
+        }))
+        .unwrap();
+        let prod_10m_out = ToolOutput::Json(serde_json::json!({
+            "surface": "nauvis",
+            "window": "ten_minutes",
+            "items": [{"name": "copper-ore", "produced_per_min": 80.0, "consumed_per_min": 115.0, "net_per_min": -35.0}],
+            "fluids": []
+        }));
+        let ev_10m = build_finish_event("mcp", "production_stats", &prod_10m_args, 20, &Ok(prod_10m_out));
+        assert!(ev_10m.telemetry.is_none());
+        assert!(ev_10m.visual.is_none());
+
+        let snap_out = ToolOutput::Json(serde_json::json!({
+            "surface": "nauvis",
+            "factory": {"machines_total": 10, "machines_working": 8, "stalled_count": 2, "ghosts": 0, "no_fuel_boilers": 0},
+            "economy": {
+                "top_items_1m": [
+                    {"name": "copper-ore", "prod_1m": 115.0, "cons_1m": 111.0},
+                    {"name": "iron-plate", "prod_1m": 200.0, "cons_1m": 230.0}
+                ]
+            }
+        }));
+        let ev_snap = build_finish_event("mcp", "factory_snapshot", &Map::new(), 50, &Ok(snap_out));
+        let patch = ev_snap.telemetry.expect("snapshot should emit telemetry patch");
+        assert_eq!(patch.top_production.as_ref().map(Vec::len), Some(2));
+        assert_eq!(patch.deficits.as_deref(), Some(&["iron-plate -30/m".to_owned()][..]));
     }
 }

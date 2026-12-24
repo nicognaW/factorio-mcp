@@ -389,6 +389,9 @@ pub fn classify_swimlane(tool: &str) -> u8 {
         || tool.contains("combat")
         || tool.contains("shoot")
         || tool.contains("obstacle")
+        || tool == "audit_pollution"
+        || tool == "ai_equip"
+        || tool == "ai_use_item"
         || tool == "alerts"
     {
         4 // 防御清障

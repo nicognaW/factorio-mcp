@@ -162,6 +162,7 @@ end
 -- Attach per-network generator health (e.g. stalled steam-engines with no_input_fluid) and surface boiler health
 local stalled_generator_count = 0
 local stalled_boiler_count = 0
+local no_fuel_boiler_count = 0
 local stalled_boilers = {}
 local fuel_supply_deficits = {}
 pcall(function()
@@ -169,6 +170,13 @@ pcall(function()
     [defines.entity_status.working] = true,
     [defines.entity_status.normal] = true,
   }
+  local boiler_ok_st = {
+    [defines.entity_status.working] = true,
+    [defines.entity_status.normal] = true,
+  }
+  for _, k in ipairs({ "full_output", "not_enough_space_in_output", "waiting_for_space_in_destination" }) do
+    if defines.entity_status[k] ~= nil then boiler_ok_st[defines.entity_status[k]] = true end
+  end
   local gen_by_net = {}
   local gens = surface.find_entities_filtered({ force = force, type = { "generator", "fusion-generator" } })
   for _, g in ipairs(gens) do
@@ -253,8 +261,11 @@ pcall(function()
         end
       end)
       local st = b.status
-      if st ~= nil and not ok_st[st] then
+      if st ~= nil and not boiler_ok_st[st] then
         stalled_boiler_count = stalled_boiler_count + 1
+        if st == defines.entity_status.no_fuel then
+          no_fuel_boiler_count = no_fuel_boiler_count + 1
+        end
         if #stalled_boilers < 4 then
           stalled_boilers[#stalled_boilers + 1] = {
             name = b.name,
@@ -561,6 +572,7 @@ return {
   fuel_supply_deficits = (#fuel_supply_deficits > 0) and MCP.arr(fuel_supply_deficits) or nil,
   stalled_generator_count = (stalled_generator_count > 0) and stalled_generator_count or nil,
   stalled_boiler_count = (stalled_boiler_count > 0) and stalled_boiler_count or nil,
+  no_fuel_boiler_count = no_fuel_boiler_count,
   stalled_boilers = (#stalled_boilers > 0) and MCP.arr(stalled_boilers) or nil,
   unlinked_island_count = (unlinked_islands > 0) and unlinked_islands or nil,
   unpowered_fragments = (#unpowered_fragments > 0) and MCP.arr(unpowered_fragments) or nil,

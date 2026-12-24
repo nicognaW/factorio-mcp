@@ -806,6 +806,37 @@ pub fn specs() -> Vec<ToolSpec> {
             example_args: r#"{"only_mixed_lanes": true, "max_results": 20}"#,
         },
         ToolSpec {
+            name: "scan_belt_lines",
+            title: "Whole-line connected belt graph, source/sink identity & miswired-consumer scanner",
+            category: ToolCategory::Map,
+            description: "Read-only 1-tick whole-line belt topology scanner across connected `transport-belt` + `underground-belt` + `splitter` components \
+                          (pass `position` to trace ONLY the full connected line(s) touching that tile, `area` for a bounded zone, or omit both for the whole charted surface). \
+                          For each connected belt line, reports `upstream_producers` (mining drills, furnaces, assemblers, chests, loaders with active/depleted status), \
+                          `downstream_consumers` (expected recipe ingredients/fuel/lab inputs & starved status), `observed_items` (per-lane counts), and 3 topological anomaly flags: \
+                          `stray_or_orphan_item` (items sitting on a belt with 0 active upstream producers — leftover contamination, NOT a live trunk), \
+                          `miswired_consumer` (downstream machine expects X while the belt's producers only output Y), and \
+                          `dead_feeder_line` (0 active producers or 0 consumers, returning `bbox`/`deconstruct_area`/`tiles` for safe robot cleanup).",
+            input_schema: obj_schema(
+                json!({
+                    "position": pos_prop(),
+                    "radius": { "type": "number", "default": 1.5, "description": "Seed lookup radius around `position` when tracing specific belt line(s) end-to-end." },
+                    "area": area_prop(),
+                    "max_lines": { "type": "integer", "default": 25, "description": "Max connected belt lines returned (1..100; anomalous lines are ranked first)." },
+                    "anomalies_only": { "type": "boolean", "default": false, "description": "Return only belt lines with stray_or_orphan_item, miswired_consumer, or dead_feeder_line." },
+                    "include_tiles": { "type": "boolean", "default": false, "description": "Include per-tile coordinates (auto-included for dead_feeder_line <= 64 tiles)." },
+                    "sample_limit": { "type": "integer", "default": 8, "description": "Max producer/consumer samples per belt line (1..32)." },
+                    "fresh": { "type": "boolean", "default": false, "description": "Bypass the short server-side full-map scan cache." },
+                    "surface": surface_prop(),
+                    "force": force_prop()
+                }),
+                &[],
+            ),
+            write: false,
+            read_only_hint: true,
+            destructive_hint: false,
+            example_args: r#"{"anomalies_only": true, "max_lines": 15}"#,
+        },
+        ToolSpec {
             name: "audit_pipe_network",
             title: "Fluid-segment pipe topology, safe underground-compression & port audit",
             category: ToolCategory::Map,
@@ -981,7 +1012,12 @@ pub async fn dispatch(
                     Error::Tool("targets/positions must be a non-empty array of up to 32 entries".into())
                 })?;
                 if arr.is_empty() {
-                    return Err(Error::Tool("targets/positions array cannot be empty".into()));
+                    return Ok(ToolOutput::Json(json!({
+                        "ok": true,
+                        "count": 0,
+                        "found_count": 0,
+                        "results": []
+                    })));
                 }
                 if arr.len() > 32 {
                     return Err(Error::Tool("maximum 32 targets per inspect_entity call".into()));
@@ -1235,6 +1271,7 @@ pub async fn dispatch(
         "diagnose_product" => svc.snip("diagnose_product", args, None).await?,
         "diagnose_stalled_machines" => svc.snip("diagnose_stalled", args, None).await?,
         "audit_belt_network" => svc.snip("audit_belts", args, None).await?,
+        "scan_belt_lines" => svc.snip("scan_belt_lines", args, None).await?,
         "audit_pipe_network" => svc.snip("audit_pipes", args, None).await?,
         "audit_pollution" => svc.snip("audit_pollution", args, None).await?,
         "inspect_rail_network" => svc.snip("inspect_rails", args, None).await?,

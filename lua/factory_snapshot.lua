@@ -932,6 +932,7 @@ return {
     machines_total = #machines,
     machines_working = working,
     stalled_count = #stalled_all,
+    no_fuel_boilers = (no_fuel_boilers > 0) and no_fuel_boilers or nil,
     dangling_inserters_count = (dangling_inserters_count > 0) and dangling_inserters_count or nil,
     jammed_inserters_count = (jammed_inserters_count > 0) and jammed_inserters_count or nil,
     mixed_belts_count = (mixed_belts_count > 0) and mixed_belts_count or nil,

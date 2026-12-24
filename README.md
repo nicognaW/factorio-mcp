@@ -12,7 +12,7 @@
 
 **English** · [简体中文](README.zh-CN.md)
 
-[Features](#highlights) · [Screenshots](#desktop-gui--livestream-stage) · [Quick Start](#quick-start) · [Tools (100)](#tool-reference-100-tools) · [Architecture](#architecture) · [Development](#development)
+[Features](#highlights) · [Screenshots](#desktop-gui--livestream-stage) · [Quick Start](#quick-start) · [Tools (101)](#tool-reference-101-tools) · [Architecture](#architecture) · [Development](#development)
 
 <br />
 
@@ -216,7 +216,7 @@ cp -r skills/factorio-autonomous-engineer ~/.claude/skills/
 
 ---
 
-## Tool Reference (100 Tools)
+## Tool Reference (101 Tools)
 
 Tools marked `✏️` perform fair-play writes (AI Engineer actions, player backpack placement, or Helmod sheets) and are omitted in `--read-only` (61 tools). Use `--offline` for 13 guaranteed zero-RCON achievement-safe tools (blueprints, built-in black-box catalog, local library, `lookup_locale`, offline `code_mode`).
 
@@ -276,13 +276,14 @@ Tools marked `✏️` perform fair-play writes (AI Engineer actions, player back
 </details>
 
 <details open>
-<summary><b>Map & Factory Intelligence (25 tools)</b></summary>
+<summary><b>Map & Factory Intelligence (26 tools)</b></summary>
 
 | Tool | Description |
 | :--- | :--- |
 | `factorio_status` | Version, tick, active mods, players, surfaces, forces, research & remote interfaces |
 | `factory_health_check` | One-shot bottleneck scan: stalled machines by reason, brownouts, unpaired underground belts, active ore-patch reserve TTL alerts, ghost backlog, damaged entities & stuck trains |
 | `audit_belt_network` | 1-tick graph-level belt topology & lane-homogeneity audit (head-on collisions, unpaired undergrounds, single-lane contamination, gaps, dead-ends), plus lightweight `only_mixed_lanes=true` fast path returning exact `(x, y, lane, items, flush_pos)` |
+| `scan_belt_lines` | 1-tick whole-line connected belt graph scanner (seed `position`, `area`, or surface): traces connected belts/undergrounds/splitters end-to-end with `upstream_producers`, `downstream_consumers`, per-lane `observed_items`, and anomaly flags (`stray_or_orphan_item`, `miswired_consumer`, `dead_feeder_line`) |
 | `audit_pipe_network` | 1-tick fluid-segment pipe topology, safe straight-run `pipe-to-ground` compression planner (`compressible_runs` + walkable tiles freed without severing branches), compact ASCII overlay & unpaired/misoriented-hood/overextended diagnostics |
 | `audit_pollution` | Fair-play chunk-level pollution/spore cloud bounds, emission vs absorption statistics, enemy evolution factor breakdown & ranked charted spawner raid threats |
 | `inspect_rail_network` | 1-tick rail-network & signal inspector complementing `trains`: Factorio 2.1 track counts, live signal colors (`green`/`red`/`yellow`/`blue`/`flashing`/`disconnected`), disconnected stops, and `no_path`/`wait_signal` deadlock diagnosis |

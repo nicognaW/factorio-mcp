@@ -90,8 +90,9 @@ async def test_zero_cheat_tool_surface_and_guards(tmp_path):
         tool_list = (await client.list_tools()).tools
         assert tool_list[0].name == "code_mode", f"expected code_mode first, got {tool_list[0].name}"
         tools = {t.name for t in tool_list}
-        assert len(tools) == 100, f"expected 100 fair-play tools, got {len(tools)}: {sorted(tools)}"
+        assert len(tools) == 101, f"expected 101 fair-play tools, got {len(tools)}: {sorted(tools)}"
         assert "verify_entities" in tools
+        assert "scan_belt_lines" in tools
         assert {
             "factory_snapshot",
             "find_build_site",
@@ -603,7 +604,8 @@ async def test_read_only_mode_drops_helmod_writes(tmp_path):
 
     async with Client(_params(tmp_path, read_only=True)) as client:
         tools = {t.name for t in (await client.list_tools()).tools}
-        assert len(tools) == 62
+        assert len(tools) == 63
+        assert "scan_belt_lines" in tools
         assert "trace_item_flow" in tools
         assert "plan_belt_route" in tools
         assert "plan_pipe_route" in tools
@@ -648,7 +650,7 @@ async def test_strict_code_mode_enforces_script_batching(tmp_path):
         tool_list = (await client.list_tools()).tools
         assert tool_list[0].name == "code_mode"
         tools = {t.name for t in tool_list}
-        assert len(tools) == 90, f"expected 90 tools in strict-code-mode, got {len(tools)}"
+        assert len(tools) == 91, f"expected 91 tools in strict-code-mode, got {len(tools)}"
         for hidden in ("ai_walk_to", "ai_mine", "ai_craft", "ai_place", "ai_rotate", "ai_configure", "ai_repair", "ai_transfer", "ai_pickup", "place_from_inventory"):
             assert hidden not in tools
         assert {"code_mode", "factory_snapshot", "find_build_site", "craft_plan", "ai_spawn", "ai_status", "ai_hud"} <= tools
@@ -7494,6 +7496,163 @@ async def test_v0101_safety_guards_alerts_and_rocket_progression(tmp_path):
                     'if t then t.researched = false end'
                 )
             await s.call("ai_spawn", agent_id="test_v0101", dismiss=True)
+
+
+@pytest.mark.anyio
+async def test_v0102_scan_belt_lines_atomic_replace_belt_and_empty_inspect(tmp_path):
+    """Verify v0.10.2 fixes:
+    1) scan_belt_lines (Issue #1 RFC 8037005004): whole-line connected belt graph detecting
+       upstream_producers, stray_or_orphan_item, miswired_consumer, and dead_feeder_line,
+       plus Rhai code_mode binding;
+    2) ai_place auto-enables replace_belt for splitter/underground-belt with atomic rollback
+       when a non-belt blocker sits on the second tile (never snapping a live trunk);
+    3) inspect_entity(targets=[]) is idempotent and returns ok=True with 0 results.
+    """
+    from mcp import Client
+
+    bx, by = 180, -180
+    _raw_rcon_exec(
+        f'/silent-command local s=game.surfaces["nauvis"]; local f=game.forces["player"]; '
+        f'f.chart(s, {{{{{bx-16},{by-16}}},{{{bx+28},{by+20}}}}}); '
+        f'for _, e in pairs(s.find_entities_filtered({{area={{{{{bx-10},{by-10}}},{{{bx+24},{by+16}}}}}}})) do '
+        f'  if e.valid and e.type ~= "character" then e.destroy() end '
+        f'end; '
+        f'local tiles = {{}}; '
+        f'for ty={by-10},{by+16} do for tx={bx-10},{bx+24} do tiles[#tiles+1]={{name="grass-1", position={{tx,ty}}}} end end; '
+        f's.set_tiles(tiles); '
+        # Producer: assembling-machine-2 making iron-gear-wheel -> output inserter (direction=north picks from north, drops south) -> east belt line
+        f'local prod = s.create_entity({{name="assembling-machine-2", position={{{bx+1.5},{by+1.5}}}, force=f, recipe="iron-gear-wheel"}}); '
+        f'local ins_out = s.create_entity({{name="inserter", position={{{bx+1.5},{by+3.5}}}, direction=defines.direction.north, force=f}}); '
+        f'for dx=1,7 do s.create_entity({{name="transport-belt", position={{{bx}+dx+0.5,{by+4.5}}}, direction=defines.direction.east, force=f}}) end; '
+        # Place both legitimate iron-gear-wheel AND stray steel-plate on the belt line
+        f'local b2 = s.find_entities_filtered({{name="transport-belt", position={{{bx+2.5},{by+4.5}}}, limit=1}})[1]; '
+        f'if b2 then b2.get_transport_line(1).insert_at(0.2, {{name="iron-gear-wheel", count=1}}) end; '
+        f'local b4 = s.find_entities_filtered({{name="transport-belt", position={{{bx+4.5},{by+4.5}}}, limit=1}})[1]; '
+        f'if b4 then b4.get_transport_line(2).insert_at(0.5, {{name="steel-plate", count=1}}) end; '
+        # Miswired consumer: steel-chest assembler expecting steel-plate tapped onto the iron-gear-wheel belt
+        f'local ins_in = s.create_entity({{name="inserter", position={{{bx+6.5},{by+5.5}}}, direction=defines.direction.north, force=f}}); '
+        f'local cons = s.create_entity({{name="assembling-machine-2", position={{{bx+6.5},{by+7.5}}}, force=f, recipe="steel-chest"}}); '
+        # Dead feeder line: isolated 3-tile belt stub with 0 producers and 0 consumers
+        f'for dx=12,14 do s.create_entity({{name="transport-belt", position={{{bx}+dx+0.5,{by+4.5}}}, direction=defines.direction.east, force=f}}) end; '
+        # Live trunk for atomic splitter auto-replace & rollback tests
+        f'for dx=1,4 do s.create_entity({{name="transport-belt", position={{{bx}+dx+0.5,{by+11.5}}}, direction=defines.direction.north, force=f}}) end; '
+        f's.create_entity({{name="stone-furnace", position={{{bx+4.5},{by+11.5}}}, force=f}})'
+    )
+    await asyncio.sleep(0.35)
+
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        s = Session(client)
+        try:
+            # 1a) scan_belt_lines seed-position mode on the stray steel-plate tile
+            seed_res = await s.call("scan_belt_lines", position={"x": bx + 4.5, "y": by + 4.5})
+            assert seed_res.get("ok") is True and seed_res.get("lines_returned") == 1, f"seed scan failed: {seed_res}"
+            line = seed_res["lines"][0]
+            assert "iron-gear-wheel" in (line["upstream_producers"].get("active_items") or []), (
+                f"expected iron-gear-wheel active producer: {line}"
+            )
+            stray_items = [x["item"] for x in (line.get("stray_or_orphan_items") or [])]
+            assert "steel-plate" in stray_items, f"expected steel-plate flagged as stray_or_orphan_item: {line}"
+            assert "iron-gear-wheel" not in stray_items, f"live product iron-gear-wheel falsely flagged stray: {line}"
+            miswired = line.get("miswired_consumers") or []
+            assert any(m.get("recipe") == "steel-chest" for m in miswired), (
+                f"expected steel-chest assembler flagged as miswired_consumer: {line}"
+            )
+
+            # 1b) scan_belt_lines area mode catches BOTH the miswired/stray trunk AND the dead_feeder_line stub
+            area_res = await s.call(
+                "scan_belt_lines",
+                area={"left_top": [bx - 2, by - 2], "right_bottom": [bx + 18, by + 10]},
+                anomalies_only=True,
+            )
+            assert area_res.get("ok") is True and area_res["summary"]["dead_feeder_lines"] >= 1, (
+                f"expected dead_feeder_line in area scan: {area_res}"
+            )
+            dead_lines = [ln for ln in area_res["lines"] if ln.get("dead_feeder_line")]
+            assert any(
+                ln["dead_feeder_line"].get("kind") == "orphan_unconnected" and ln["dead_feeder_line"].get("deconstruct_area")
+                for ln in dead_lines
+            ), f"expected orphan_unconnected dead_feeder_line with deconstruct_area: {dead_lines}"
+
+            # 1c) Rhai code_mode SDK binding for scan_belt_lines
+            cm = await s.call(
+                "code_mode",
+                title="v0.10.2 scan_belt_lines code_mode test",
+                script=f'let r = scan_belt_lines(#{{ position: #{{ x: {bx + 4.5}, y: {by + 4.5} }} }}); #{{ ok: r.ok, miswired: r.summary.miswired_consumers, stray: r.summary.stray_or_orphan_items }}',
+            )
+            assert cm.get("ok") is True and cm["result"]["miswired"] >= 1 and cm["result"]["stray"] >= 1, (
+                f"code_mode scan_belt_lines failed: {cm}"
+            )
+
+            # 2a) ai_place auto-enables replace_belt for splitter WITHOUT explicit replace_belt=true!
+            await s.call("ai_spawn", agent_id="test_v0102", force="player", position={"x": bx + 2.0, "y": by + 9.0})
+            _raw_rcon_exec(
+                '/silent-command local rec = storage.__factorio_mcp_agents and storage.__factorio_mcp_agents["test_v0102"]; '
+                'if rec and rec.entity and rec.entity.valid then '
+                '  rec.entity.insert({name="splitter", count=4}); '
+                '  rec.entity.insert({name="underground-belt", count=4}); '
+                '  rec.entity.insert({name="transport-belt", count=10}) '
+                'end'
+            )
+            sp_ok = await s.call(
+                "ai_place",
+                agent_id="test_v0102",
+                name="splitter",
+                x=bx + 2.0,
+                y=by + 11.5,
+                direction="north",
+                auto_walk=True,
+            )
+            assert sp_ok.get("ok") is True and sp_ok.get("placed_count") == 1, (
+                f"splitter auto replace_belt failed: {sp_ok}"
+            )
+            # 2b) Blocked splitter (1 belt + 1 stone-furnace in footprint) must fail WITHOUT deleting the live belt!
+            sp_blk = await s.call(
+                "ai_place",
+                agent_id="test_v0102",
+                name="splitter",
+                x=bx + 4.0,
+                y=by + 11.5,
+                direction="north",
+                auto_walk=True,
+            )
+            assert sp_blk.get("placed_count") == 0, f"blocked splitter should not place: {sp_blk}"
+            belt_still = await s.call(
+                "inspect_entity",
+                position={"x": bx + 3.5, "y": by + 11.5},
+                name="transport-belt",
+            )
+            assert belt_still.get("found") is not False and belt_still.get("name") == "transport-belt", (
+                f"live belt at ({bx+3.5}, {by+11.5}) was broken by failed splitter placement! {belt_still}"
+            )
+
+            # 3) inspect_entity(targets=[]) is idempotent (fixes #1-8037786566)
+            empty_ins = await s.call("inspect_entity", targets=[])
+            assert empty_ins.get("ok") is True and empty_ins.get("count") == 0 and empty_ins.get("results") == [], (
+                f"inspect_entity(targets=[]) failed: {empty_ins}"
+            )
+
+            # 4) ai_hud strips leaked orchestrator prefixes (`Architect *.json`, `Critic #44`) & fixes `商场`->`商城`
+            h_arch = await s.call("ai_hud", agent_id="test_v0102", state="working", text="Architect fix_ac_tap.json: main")
+            arch_txt = ((h_arch.get("hud") or {}).get("text") or "")
+            assert arch_txt and ".json" not in arch_txt, f"leaked .json in HUD: {h_arch}"
+            h_crit = await s.call("ai_hud", agent_id="test_v0102", state="working", text="Critic #44 item 3: repair (41, 74)")
+            crit_txt = ((h_crit.get("hud") or {}).get("text") or "")
+            assert crit_txt and "Critic" not in crit_txt, f"leaked Critic in HUD: {h_crit}"
+            h_mall = await s.call("ai_hud", agent_id="test_v0102", state="working", text="去商场取货 (安全路线)")
+            mall_txt = ((h_mall.get("hud") or {}).get("text") or "")
+            assert "去商城取货" in mall_txt, f"mall typo not fixed in HUD: {h_mall}"
+
+            # 5) power_networks exposes integer `no_fuel_boiler_count` aligned with factory_health_check
+            pw = await s.call("power_networks")
+            assert isinstance(pw.get("no_fuel_boiler_count"), int), f"missing no_fuel_boiler_count: {pw}"
+        finally:
+            await s.call("ai_spawn", agent_id="test_v0102", dismiss=True)
+            _raw_rcon_exec(
+                f'/silent-command local s=game.surfaces["nauvis"]; '
+                f'for _, e in pairs(s.find_entities_filtered({{area={{{{{bx-10},{by-10}}},{{{bx+24},{by+16}}}}}}})) do '
+                f'  if e.valid and e.type ~= "character" then e.destroy() end '
+                f'end'
+            )
 
 
 

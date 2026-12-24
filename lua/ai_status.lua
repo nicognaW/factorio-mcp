@@ -75,11 +75,13 @@ pcall(function()
   end
 end)
 
-local is_busy = jobs.walking or jobs.mining or jobs.crafting or ((hud.busy_until_tick or 0) > game.tick)
+local is_busy = jobs.walking or jobs.mining or jobs.crafting or (hud.state == "walking") or ((hud.busy_until_tick or 0) > game.tick)
 if is_busy or rec.last_active_tick == nil then
   rec.last_active_tick = game.tick
 end
 local idle_secs = is_busy and 0 or MCP.round(math.max(0, (game.tick - rec.last_active_tick) / 60), 1)
+-- Brief 2s grace window after a walk/build step finishes so normal inter-step ticks never flash false "idle" alarms
+local truly_idle = (not is_busy) and (idle_secs >= 2.0)
 
 local pending_opts = nil
 local action_nudge = nil
@@ -96,21 +98,21 @@ pcall(function()
       end
     end
   end
-  if (not is_busy) or has_p0_or_p1 then
+  if truly_idle or has_p0_or_p1 then
     if tasks then
       local top = {}
       for i = 1, math.min(#tasks, 3) do top[#top + 1] = tasks[i] end
       pending_opts = MCP.arr(top)
       local t1 = top[1]
       local summary = string.format("[%s] %s: %s", tostring(t1.priority or "P1"), tostring(t1.category or "task"), tostring(t1.action or ""))
-      if not is_busy and idle_secs >= 15 then
+      if truly_idle and idle_secs >= 15 then
         action_nudge = string.format("IDLE ALERT (%.0fs idle): Stop waiting/sleeping! Execute top optimization now -> %s", idle_secs, summary)
-      elseif not is_busy then
+      elseif truly_idle then
         action_nudge = "AI Engineer is idle — do NOT sleep; execute next optimization immediately -> " .. summary
       elseif t1.priority == "P0" then
         action_nudge = "CRITICAL factory issue active -> " .. summary
       end
-    elseif not is_busy then
+    elseif truly_idle then
       if idle_secs >= 15 then
         action_nudge = string.format("IDLE ALERT (%.0fs idle): Stop waiting/sleeping! Call factory_snapshot() or factory_health_check() now and execute the next throughput/power/science optimization.", idle_secs)
       else

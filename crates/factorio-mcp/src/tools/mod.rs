@@ -80,7 +80,7 @@ MINIMIZE COMMUTING — WALKING IS SLOW (~9 tiles/s; 90 tiles = 10s wasted!):
   * Routing, Obstacles & Layout Compilers (read-only + fair-play clear): `plan_belt_route` (A* + auto underground jumps + optional `walkway_gap_every`), `plan_pipe_route` (A* + auto pipe-to-ground),
     `plan_pole_route` (minimal pole cover + grid bridge for unpowered machines), `plan_mining_outpost` (compact double-row drill array with `exclude_mixed_ore_tiles`, incremental patch packing + `patch_coverage_pct`, and fluid-well `pumpjack` manifolds), `scan_area_obstacles(area, padding=6)` (1-call TSP-sorted tree/rock/cliff/water survey) + `ai_clear_area(area, padding=6)` (single uninterrupted hybrid robot Alt+D + TSP walk+mine clear).
   * Fair-Play Character Combat & Equipment: `ai_equip` (equip armor/weapons/ammo/grid modules from backpack, or `auto_equip=true`), `ai_use_item` (eat `raw-fish` / throw `grenade`/`poison-capsule`/`defender-capsule` within real range & cooldown), `ai_shoot` (native `shooting_state` with `retreat_hp` guard & auto-reload).
-  * End-to-End Bottleneck & Physical Flow Tracers: `diagnose_product(item)` pinpoints the #1 upstream root cause with exact per-ingredient `feed_status` (`no_feed_connected` + `nearest_source`, `inserter_misoriented_or_unpowered`, `same_lane_contamination`, `empty_supply_lane`); `diagnose_stalled_machines(area?)` summarizes ALL stalled/0-per-min mall & intermediate assemblers in one call; `trace_item_flow(item, target_pos?)` traces producer -> output inserters -> multi-hop belts/splitters/undergrounds/hijacking inserters -> inventory hotspots & exact first broken hop!
+  * End-to-End Bottleneck & Physical Flow Tracers: `diagnose_product(item)` pinpoints the #1 upstream root cause with exact per-ingredient `feed_status` (`no_feed_connected` + `nearest_source`, `inserter_misoriented_or_unpowered`, `same_lane_contamination`, `empty_supply_lane`); `diagnose_stalled_machines(area?)` summarizes ALL stalled/0-per-min mall & intermediate assemblers in one call; `trace_item_flow(item, target_pos?)` traces producer -> output inserters -> multi-hop belts/splitters/undergrounds/hijacking inserters -> inventory hotspots & exact first broken hop; `scan_belt_lines(position?|area?|anomalies_only=true)` traces whole connected belt lines to verify real `upstream_producers` vs `stray_or_orphan_item`, `miswired_consumer`, and `dead_feeder_line`!
   * Fair-Play Robot Planners & Blueprint Builder: `ai_order_deconstruct` (Alt+D), `ai_order_upgrade` (Alt+U),
     `ai_build_blueprint` (auto robots if covered, else TSP backpack build with `upgrade_map`).
   * Automation, Circuit & Train Controls: `ai_fetch_items` (mall auto-procurement), `ai_maintenance_sweep` (1-call P0/P1 patrol),
@@ -665,6 +665,7 @@ impl FactorioService {
             "factory_health_check"
                 | "factory_snapshot"
                 | "audit_belt_network"
+                | "scan_belt_lines"
                 | "audit_pipe_network"
                 | "audit_pollution"
                 | "inspect_rail_network"
@@ -672,7 +673,8 @@ impl FactorioService {
                 | "diagnose_product"
                 | "diagnose_stalled_machines"
         ) && !map.contains_key("area")
-            && !map.contains_key("radius");
+            && !map.contains_key("radius")
+            && !map.contains_key("position");
 
         // In-process cache for repeated queries (auto-invalidated on any MCP write tool):
         // - 30s TTL for static prototype/recipe lookups (`recipe_info`, `search_prototypes`)

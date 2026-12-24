@@ -289,7 +289,7 @@ pub fn specs() -> Vec<ToolSpec> {
                     "default_quality": { "type": "string", "description": "Optional default quality applied to plain-string filters across all placed entities (e.g. 'normal' to prevent quality-module jams)." },
                     "default_comparator": { "type": "string", "description": "Optional default quality comparator when default_quality is set (default '='; supports '=', '!=', '>', '<', '>=', '<=')." },
                     "replace_existing": { "type": "boolean", "default": false, "description": "Fair-play own-force replacement into backpack before placing. For in-place chest bar, recipe, filter, or splitter edits without mining, use `ai_configure`." },
-                    "replace_belt": { "type": "boolean", "default": false, "description": "Fair-play belt-only replacement: picks up ONLY own-force plain `transport-belt` tiles under the footprint into the AI backpack before placing (e.g. inserting a 2x1 splitter or underground-belt over live belts without touching adjacent machines)." },
+                    "replace_belt": { "type": "boolean", "description": "Fair-play belt-only replacement: picks up ONLY own-force plain `transport-belt` tiles under the footprint into the AI backpack before placing (auto-enabled by default for `splitter` with atomic rollback if placement fails; pass `true` for `underground-belt` or `false` to opt out)." },
                     "rotate_in_place": { "type": "boolean", "default": false, "description": "When placing the exact same `transport-belt` prototype onto an existing own-force tile with a different `direction`, rotate it in-place for 0 belt items consumed and 0 spilled items." },
                     "clear_obstacles": { "type": "boolean", "default": false, "description": "Fair-play auto-clear: if placement is blocked ONLY by minable natural obstacles (trees/rocks), physically hand-mine them via real ai_mine before retrying placement (real mining time & resource yield)." },
                     "auto_load_ammo": { "description": "For ammo-turrets: automatically load up to N real magazines from AI backpack on placement (default 10; pass false or 0 to skip)." },
@@ -2719,7 +2719,7 @@ pub async fn dispatch(
             let auto_walk = bool_or(&args, "auto_walk", true);
             let stop_on_error = bool_or(&args, "stop_on_error", false);
             let top_replace = bool_or(&args, "replace_existing", false);
-            let top_replace_belt = bool_or(&args, "replace_belt", false);
+            let top_replace_belt = args.get("replace_belt").cloned();
             let top_rotate_in_place = bool_or(&args, "rotate_in_place", false);
             let top_clear_obstacles = bool_or(&args, "clear_obstacles", false);
             let top_auto_load_ammo = args.get("auto_load_ammo").cloned();
@@ -2764,8 +2764,8 @@ pub async fn dispatch(
                 if top_replace {
                     call_args.insert("replace_existing".into(), json!(true));
                 }
-                if top_replace_belt {
-                    call_args.insert("replace_belt".into(), json!(true));
+                if let Some(ref rb) = top_replace_belt {
+                    call_args.insert("replace_belt".into(), rb.clone());
                 }
                 if top_rotate_in_place {
                     call_args.insert("rotate_in_place".into(), json!(true));
