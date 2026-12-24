@@ -238,7 +238,8 @@ if action == "maint_plan" then
     end
   end
 
-  -- 2. P0 Empty ammo turrets
+  -- 2. P0 Empty / low-ammo turrets (default min_turret_ammo = 5 so near-empty turrets are topped up before running dry)
+  local min_turret_ammo = math.max(1, math.min(200, math.floor(tonumber(args.min_turret_ammo) or 5)))
   if args.restock_turrets ~= false then
     local turrets = surface.find_entities_filtered({ force = force, type = "ammo-turret", area = area })
     for _, t in ipairs(turrets) do
@@ -250,12 +251,14 @@ if action == "maint_plan" then
             for _, it in pairs(ti.get_contents()) do cur_a = cur_a + (it.count or 0) end
           end
         end)
-        if cur_a == 0 then
-          if have_ammo >= 5 then
+        if cur_a < min_turret_ammo then
+          local target_ammo = math.max(15, min_turret_ammo + 10)
+          local need_a = math.max(1, target_ammo - cur_a)
+          if have_ammo >= 5 or (cur_a > 0 and have_ammo >= 1) then
             tasks[#tasks + 1] = {
               kind = "restock_turret", priority = 1, unit_number = t.unit_number, name = t.name,
               x = MCP.round(t.position.x, 2), y = MCP.round(t.position.y, 2),
-              put = { [ammo_item] = math.min(15, have_ammo) },
+              put = { [ammo_item] = math.min(need_a, have_ammo) },
             }
           else
             skipped[#skipped + 1] = { kind = "restock_turret", reason = "missing_" .. ammo_item, unit_number = t.unit_number, position = MCP.P(t.position) }
@@ -265,11 +268,14 @@ if action == "maint_plan" then
     end
   end
 
-  -- 3. P0 Damaged own-force buildings (< 85% HP)
+  -- 3. P0 Damaged own-force buildings (default < 99% HP so lightly damaged turrets aren't left unrepaired)
+  local repair_ratio = tonumber(args.repair_health_ratio)
+  if repair_ratio == nil then repair_ratio = 0.99 end
+  repair_ratio = math.max(0.1, math.min(0.9999, repair_ratio))
   if args.repair_damaged ~= false then
     local all_e = surface.find_entities_filtered({ force = force, area = area })
     for _, e in ipairs(all_e) do
-      if e.valid and e.unit_number and e.type ~= "character" and e.max_health and e.max_health > 0 and e.health < e.max_health * 0.85 then
+      if e.valid and e.unit_number and e.type ~= "character" and e.max_health and e.max_health > 0 and e.health < e.max_health * repair_ratio then
         if not fair or MCP.can_see(surface, force, e) then
           if have_repair >= 1 then
             tasks[#tasks + 1] = {

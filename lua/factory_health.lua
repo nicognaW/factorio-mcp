@@ -293,7 +293,7 @@ local backlog = {
   to_be_upgraded = s.count_entities_filtered(u_flt),
 }
 
--- 3. Damaged entities (< 85% HP)
+-- 3. Damaged entities (< 85% HP) & destroyed building remnants (charted tiles only)
 local damaged = {}
 local damaged_total = 0
 local dmg_flt = { force = f }
@@ -313,6 +313,29 @@ for _, e in pairs(s.find_entities_filtered(dmg_flt)) do
     end
   end
 end
+
+local remnants_total = 0
+local remnants_samples = {}
+pcall(function()
+  local rem_flt = { type = "corpse" }
+  if area then rem_flt.area = area end
+  for _, e in pairs(s.find_entities_filtered(rem_flt)) do
+    if e.valid and type(e.name) == "string" and e.name:sub(-9) == "-remnants" then
+      local ep = e.position
+      if ep and (not fair or MCP.is_charted(s, f, ep.x, ep.y)) then
+        remnants_total = remnants_total + 1
+        if #remnants_samples < max_samples then
+          local guess = e.name:sub(1, #e.name - 9)
+          remnants_samples[#remnants_samples + 1] = {
+            name = e.name,
+            entity_guess = guess,
+            position = MCP.P(ep),
+          }
+        end
+      end
+    end
+  end
+end)
 
 -- 4. Stalled trains
 local train_issues = {}
@@ -954,6 +977,9 @@ if args._stream_fx then
   if damaged_total > 0 then
     extra_tail = extra_tail .. string.format(" / 受损 %d", damaged_total)
   end
+  if remnants_total > 0 then
+    extra_tail = extra_tail .. string.format(" / 残骸 %d", remnants_total)
+  end
   if stalled_total > 0 and #status_summary > 0 then
     -- Guarantee high-priority actionable outages (power/fluid/science/depleted drills) are never buried in "其它 N"
     local top_rows = {}
@@ -1084,6 +1110,10 @@ if damaged_total > 0 then
   local sample = damaged[1]
   push_opt("P0", "damaged_buildings", damaged_total, "Repair damaged buildings via ai_repair(radius=32)", sample and sample.position or nil)
 end
+if remnants_total > 0 then
+  local sample = remnants_samples[1]
+  push_opt("P1", "destroyed_remnants", remnants_total, string.format("Rebuild destroyed factory structure (%s) at remnants site and reinforce nearby turrets", tostring(sample and sample.entity_guess or "entity")), sample and sample.position or nil)
+end
 if #delivery_deadlocks > 0 then
   local dd = delivery_deadlocks[1]
   push_opt("P0", "delivery_deadlock:" .. tostring(dd.item), dd.backed_up_producers, dd.hint, dd.producer_position)
@@ -1183,6 +1213,10 @@ return {
     total = damaged_total,
     samples = MCP.arr(damaged),
   },
+  destroyed_remnants = (remnants_total > 0) and {
+    total = remnants_total,
+    samples = MCP.arr(remnants_samples),
+  } or nil,
   stalled_trains = MCP.arr(train_issues),
   power_warnings = MCP.arr(power_warnings),
   dangling_inserters = {

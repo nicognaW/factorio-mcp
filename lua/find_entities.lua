@@ -193,6 +193,7 @@ if type(args.fields) == "table" and #args.fields > 0 then
     held_stack = true, pickup_position = true, drop_position = true,
     pickup_target = true, drop_target = true, belt_items = true,
     status = true, amount = true, backer_name = true, health = true,
+    max_health = true, ammo = true, ammo_count = true,
   }
   for fi = 1, #args.fields do
     local fk = args.fields[fi]
@@ -291,7 +292,33 @@ for i = 1, n do
     if not want_field or want_field.status then r.status = MCP.status_name(e) end
     if (not want_field or want_field.amount) and e.type == "resource" then pcall(function() r.amount = e.amount end) end
     if not want_field or want_field.backer_name then pcall(function() if e.backer_name then r.backer_name = e.backer_name end end) end
-    if not want_field or want_field.health then pcall(function() if e.health and e.max_health and e.health < e.max_health then r.health = MCP.round(e.health, 1) end end) end
+    if (not want_field or want_field.ammo or want_field.ammo_count) and (e.type == "ammo-turret" or e.type == "artillery-turret") then
+      pcall(function()
+        local ainv = e.get_inventory(defines.inventory.turret_ammo)
+        if ainv and ainv.valid then
+          local tot = 0
+          local by_item = {}
+          for _, it in pairs(ainv.get_contents()) do
+            local cnt = it.count or 0
+            tot = tot + cnt
+            if cnt > 0 then
+              by_item[it.name] = (by_item[it.name] or 0) + cnt
+            end
+          end
+          if not want_field or want_field.ammo_count then r.ammo_count = tot end
+          if (not want_field or want_field.ammo) and next(by_item) then r.ammo = by_item end
+        end
+      end)
+    end
+    if not want_field or want_field.health or want_field.max_health then
+      pcall(function()
+        local is_turret = (e.type == "ammo-turret" or e.type == "laser-turret" or e.type == "flamethrower-turret" or e.type == "artillery-turret")
+        if e.health and e.max_health and (e.health < e.max_health or (want_field and (want_field.health or want_field.max_health)) or is_turret) then
+          if not want_field or want_field.health then r.health = MCP.round(e.health, 1) end
+          if not want_field or want_field.max_health then r.max_health = MCP.round(e.max_health, 1) end
+        end
+      end)
+    end
   end
   out[i] = r
   local sk = (e.type == "entity-ghost") and ("ghost:" .. e.ghost_name) or e.name

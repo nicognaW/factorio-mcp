@@ -138,7 +138,8 @@ pub fn specs() -> Vec<ToolSpec> {
                     "timeout_secs": { "type": "number", "default": 20.0, "description": "Max walk time in seconds (1..60)." },
                     "max_detour_ratio": { "type": "number", "default": 4.0, "description": "Safety cap rejecting runaway pathfinder detours exceeding max(120, straight_dist * ratio + 60) tiles and enabling off-course brake (0 disables)." },
                     "avoid_enemy_detour": { "type": "boolean", "default": true, "description": "Reject detours that route within 45 tiles of charted enemy spawners/worms when neither start nor goal is near them." },
-                    "avoid_belts": { "type": "boolean", "default": true, "description": "Route around transport belts/underground belts/splitters via native pathfinding (falls back cleanly if a bus must be crossed), counter-steer belt drift when crossing, and step off belts onto solid ground before stopping." },
+                    "avoid_belts": { "type": "boolean", "default": false, "description": "Opt-in: try a belt-free native C++ path around transport belts, accepting it ONLY when the detour is small (<= +25% and <= +8 tiles vs direct path). Default false crosses belts directly like a real player while still counter-steering drift and stepping off belts on stop." },
+                    "step_off_belt": { "type": "boolean", "default": true, "description": "Counter-steer belt drift at 60Hz while crossing belts and automatically step off belts onto solid ground when arriving or standing idle." },
                     "abort_on_damage": { "type": "boolean", "default": true, "description": "Immediately abort walking and clear path FX if the AI Engineer takes combat damage mid-walk." },
                     "wait": { "type": "boolean", "default": true, "description": "Wait for arrival (true) or return immediately while walking in the background at 60Hz (false) for multitasking." },
                     "hud": { "type": "string", "description": "Optional short overhead HUD caption describing next step." },
@@ -238,7 +239,8 @@ pub fn specs() -> Vec<ToolSpec> {
                                 "output_priority": { "type": "string", "enum": ["left", "right", "none"], "description": "Optional splitter output priority." },
                                 "splitter_filter": { "type": "string", "description": "Optional splitter output filter item name." },
                                 "filter": { "type": "string", "description": "Alias for `splitter_filter` on splitters." },
-                                "replace_existing": { "type": "boolean", "default": false, "description": "Fair-play own-force replacement: pick up blocking own-force minable entity (e.g. belt -> splitter/underground-belt) into backpack before placing." }
+                                "replace_existing": { "type": "boolean", "default": false, "description": "Fair-play own-force replacement: pick up blocking own-force minable entity (e.g. belt -> splitter/underground-belt) into backpack before placing." },
+                                "clear_obstacles": { "type": "boolean", "default": false, "description": "Fair-play auto-clear: if placement is blocked ONLY by minable natural obstacles (trees/rocks), physically hand-mine them via real ai_mine before retrying placement." }
                             }
                         }
                     },
@@ -261,6 +263,7 @@ pub fn specs() -> Vec<ToolSpec> {
                     "filter": { "type": "string", "description": "Alias for `splitter_filter` on splitters." },
                     "replace_existing": { "type": "boolean", "default": false, "description": "Fair-play own-force replacement into backpack before placing. For in-place chest bar, recipe, filter, or splitter edits without mining, use `ai_configure`." },
                     "replace_belt": { "type": "boolean", "default": false, "description": "Fair-play belt-only replacement: picks up ONLY own-force plain `transport-belt` tiles under the footprint into the AI backpack before placing (e.g. inserting a 2x1 splitter or underground-belt over live belts without touching adjacent machines)." },
+                    "clear_obstacles": { "type": "boolean", "default": false, "description": "Fair-play auto-clear: if placement is blocked ONLY by minable natural obstacles (trees/rocks), physically hand-mine them via real ai_mine before retrying placement (real mining time & resource yield)." },
                     "auto_walk": { "type": "boolean", "default": true },
                     "stop_on_error": { "type": "boolean", "default": false },
                     "hud": { "type": "string", "description": "Optional short overhead HUD caption." },
@@ -761,8 +764,8 @@ pub fn specs() -> Vec<ToolSpec> {
             title: "One-call P0/P1 factory first-aid patrol",
             category: ToolCategory::Agent,
             description: "Fair-play single-call factory maintenance sweep: scans charted own-force P0/P1 emergencies within `radius` \
-                          and physically walks a priority TSP route to (1) refuel starving boilers, (2) restock empty ammo turrets, \
-                          (3) repair damaged (<85% HP) buildings with real repair-packs, (4) clear jammed inserter hands, and \
+                          and physically walks a priority TSP route to (1) refuel starving boilers, (2) restock empty or low-ammo turrets (< `min_turret_ammo`), \
+                          (3) repair damaged (< `repair_health_ratio` HP, default 99%) buildings with real repair-packs, (4) clear jammed inserter hands, and \
                           (5) selectively flush contaminated belt items without dismantling belts — 100% real walking & item conservation.",
             input_schema: json!({
                 "type": "object",
@@ -771,7 +774,9 @@ pub fn specs() -> Vec<ToolSpec> {
                     "max_actions": { "type": "integer", "default": 24 },
                     "refuel_boilers": { "type": "boolean", "default": true },
                     "restock_turrets": { "type": "boolean", "default": true },
+                    "min_turret_ammo": { "type": "integer", "default": 5, "description": "Restock ammo turrets holding fewer than this many magazines (default 5)." },
                     "repair_damaged": { "type": "boolean", "default": true },
+                    "repair_health_ratio": { "type": "number", "default": 0.99, "description": "Repair buildings whose health/max_health is below this threshold (0.1..0.9999, default 0.99)." },
                     "clear_jammed_inserters": { "type": "boolean", "default": true },
                     "flush_contaminated_belts": { "type": "boolean", "default": true },
                     "fuel_item": { "type": "string", "default": "coal" },
@@ -1003,24 +1008,31 @@ async fn request_native_path_from(
     avoid_belts: bool,
     no_cache: bool,
 ) -> PathProbe {
+    // Pass 1: standard cached native pathfinder (crosses belts cleanly with 60Hz drift comp & step-off-belt)
+    let normal_probe = request_native_path_mode(svc, agent_id, start_override, tx, ty, radius, false, no_cache).await;
+    if let PathProbe::UnwalkableTarget(info) = normal_probe {
+        return PathProbe::UnwalkableTarget(info);
+    }
     if avoid_belts {
-        // Pass 1: try a 100% belt-free native C++ path first; accept when detour stays reasonable & safe
-        match request_native_path_mode(svc, agent_id, start_override, tx, ty, radius, true, no_cache).await {
-            PathProbe::Found(np) => {
-                let max_belt_detour = (np.straight_distance * 1.85 + 24.0).max(28.0);
-                if np.enemy_warning.is_none() && np.path_length <= max_belt_detour {
-                    return PathProbe::Found(np);
+        // Opt-in belt-free pass: ONLY accept when detour stays small (<= +25% and <= +8 tiles vs normal path,
+        // with a small 4.5-tile slack for tiny short sidesteps) — NEVER force huge factory-wing detours!
+        if let PathProbe::Found(bf) = request_native_path_mode(svc, agent_id, start_override, tx, ty, radius, true, no_cache).await
+            && bf.enemy_warning.is_none()
+        {
+            match &normal_probe {
+                PathProbe::Found(norm) => {
+                    let max_belt_len = (norm.path_length + 8.0)
+                        .min((norm.path_length * 1.25).max(norm.path_length + 6.5));
+                    if bf.path_length <= max_belt_len {
+                        return PathProbe::Found(bf);
+                    }
                 }
+                _ => return PathProbe::Found(bf),
             }
-            PathProbe::UnwalkableTarget(info) => return PathProbe::UnwalkableTarget(info),
-            PathProbe::NotFound => {}
         }
     }
-    // Pass 2 (or avoid_belts=false): standard native pathfinder (crosses belts cleanly with 60Hz drift comp)
-    match request_native_path_mode(svc, agent_id, start_override, tx, ty, radius, false, no_cache).await {
-        PathProbe::Found(np) => return PathProbe::Found(np),
-        PathProbe::UnwalkableTarget(info) => return PathProbe::UnwalkableTarget(info),
-        PathProbe::NotFound => {}
+    if let PathProbe::Found(np) = normal_probe {
+        return PathProbe::Found(np);
     }
     // Pass 3: expanded-radius resilience if target sits inside a dense building/pipe footprint
     if radius < 4.5 {
@@ -1147,7 +1159,7 @@ async fn walk_loop(
     timeout_secs: f64,
     hud_note: Option<&str>,
 ) -> Result<Value> {
-    walk_loop_opts(svc, agent_id, tx, ty, stop_dist, timeout_secs, hud_note, 4.0, true, true, true).await
+    walk_loop_opts(svc, agent_id, tx, ty, stop_dist, timeout_secs, hud_note, 4.0, true, true, false, true).await
 }
 
 fn auto_walk_timeout_for(res: &Value) -> f64 {
@@ -1248,6 +1260,7 @@ async fn walk_loop_opts(
     avoid_enemy_detour: bool,
     abort_on_damage: bool,
     avoid_belts: bool,
+    step_off_belt: bool,
 ) -> Result<Value> {
     walk_loop_legs(
         svc,
@@ -1260,6 +1273,7 @@ async fn walk_loop_opts(
         avoid_enemy_detour,
         abort_on_damage,
         avoid_belts,
+        step_off_belt,
     )
     .await
 }
@@ -1276,6 +1290,7 @@ async fn walk_loop_legs(
     avoid_enemy_detour: bool,
     abort_on_damage: bool,
     avoid_belts: bool,
+    step_off_belt: bool,
 ) -> Result<Value> {
     let &(tx, ty) = legs.last().ok_or_else(|| Error::Tool("walk requires at least one destination".into()))?;
     let clamped_timeout = timeout_secs.clamp(1.0, 60.0);
@@ -1322,6 +1337,7 @@ async fn walk_loop_legs(
     start_args.insert("abort_on_damage".into(), json!(abort_on_damage));
     start_args.insert("avoid_enemy_detour".into(), json!(avoid_enemy_detour));
     start_args.insert("avoid_belts".into(), json!(avoid_belts));
+    start_args.insert("step_off_belt".into(), json!(step_off_belt));
     start_args.insert("used_native".into(), json!(used_native));
     start_args.insert("tight_wps".into(), json!(belt_free_path));
     if planned_path_len > 0.0 {
@@ -1472,7 +1488,7 @@ async fn walk_loop_legs(
             // Segment closest-approach guard: if character crossed within stop_dist between polls, stop immediately
             // (never cut short while stepping off a belt onto solid ground!)
             let seg_dist = point_to_segment_dist(tx, ty, ox, oy, px, py);
-            if !stepping_off_belt && !(avoid_belts && on_belt_now) && seg_dist <= stop_dist.max(1.2) {
+            if !stepping_off_belt && !(step_off_belt && on_belt_now) && seg_dist <= stop_dist.max(1.2) {
                 let mut stop_args = Map::new();
                 stop_args.insert("action".into(), json!("walk_stop"));
                 stop_args.insert("agent_id".into(), json!(agent_id));
@@ -1527,6 +1543,7 @@ async fn walk_loop_legs(
                         re_args.insert("abort_on_damage".into(), json!(abort_on_damage));
                         re_args.insert("avoid_enemy_detour".into(), json!(avoid_enemy_detour));
                         re_args.insert("avoid_belts".into(), json!(avoid_belts));
+                        re_args.insert("step_off_belt".into(), json!(step_off_belt));
                         re_args.insert("tight_wps".into(), json!(fresh.belt_free));
                         if max_detour_ratio <= 0.0 {
                             re_args.insert("max_excursion".into(), json!(0.0));
@@ -1664,7 +1681,8 @@ pub async fn dispatch(
             let timeout = f64_or(&args, "timeout_secs", 20.0).clamp(1.0, 60.0);
             let max_detour_ratio = f64_or(&args, "max_detour_ratio", 4.0);
             let avoid_enemy_detour = bool_or(&args, "avoid_enemy_detour", true);
-            let avoid_belts = bool_or(&args, "avoid_belts", true);
+            let avoid_belts = bool_or(&args, "avoid_belts", false);
+            let step_off_belt = bool_or(&args, "step_off_belt", true);
             let abort_on_damage = bool_or(&args, "abort_on_damage", true);
             let wait = bool_or(&args, "wait", true);
             let hud_note = str_opt(&args, "hud").map(ToOwned::to_owned);
@@ -1705,6 +1723,7 @@ pub async fn dispatch(
                 start_args.insert("abort_on_damage".into(), json!(abort_on_damage));
                 start_args.insert("avoid_enemy_detour".into(), json!(avoid_enemy_detour));
                 start_args.insert("avoid_belts".into(), json!(avoid_belts));
+                start_args.insert("step_off_belt".into(), json!(step_off_belt));
                 start_args.insert("used_native".into(), json!(used_native));
                 start_args.insert("tight_wps".into(), json!(belt_free_path));
                 if planned_path_len > 0.0 {
@@ -1763,6 +1782,7 @@ pub async fn dispatch(
                     avoid_enemy_detour,
                     abort_on_damage,
                     avoid_belts,
+                    step_off_belt,
                 )
                 .await?
             }
@@ -1792,7 +1812,7 @@ pub async fn dispatch(
                         args.get("x").and_then(Value::as_f64),
                         args.get("y").and_then(Value::as_f64),
                     )
-                    && let Some(np) = request_native_path(svc, &agent_id, tx, ty, 2.0, true).await
+                    && let Some(np) = request_native_path(svc, &agent_id, tx, ty, 2.0, false).await
                 {
                     if let Some(rej) = np.safety_rejection(4.0, true) {
                         return Ok(ToolOutput::Json(rej));
@@ -2375,6 +2395,7 @@ pub async fn dispatch(
                     "filter",
                     "replace_existing",
                     "replace_belt",
+                    "clear_obstacles",
                 ] {
                     if let Some(v) = args.get(k) {
                         single.insert(k.into(), v.clone());
@@ -2389,6 +2410,7 @@ pub async fn dispatch(
             let stop_on_error = bool_or(&args, "stop_on_error", false);
             let top_replace = bool_or(&args, "replace_existing", false);
             let top_replace_belt = bool_or(&args, "replace_belt", false);
+            let top_clear_obstacles = bool_or(&args, "clear_obstacles", false);
             let step_delay_ms = if svc.stream_pacing_ms == 0 {
                 0
             } else {
@@ -2404,6 +2426,8 @@ pub async fn dispatch(
             let mut unpowered_island_nets: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
             let mut bridge_hints: Vec<String> = Vec::new();
             let mut dangling_inserter_count: usize = 0;
+            let mut mixed_belt_warning_count: usize = 0;
+            let mut obstacles_cleared_count: usize = 0;
             let mut no_recipe_count: usize = 0;
             let mut recipe_mismatch_count: usize = 0;
             let mut already_placed_count: usize = 0;
@@ -2411,10 +2435,13 @@ pub async fn dispatch(
 
             let hud_note = str_opt(&args, "hud").map(ToOwned::to_owned);
             for (idx, ent) in entities.iter().enumerate() {
+                let want_clear_obs = top_clear_obstacles
+                    || ent.get("clear_obstacles").and_then(Value::as_bool).unwrap_or(false);
                 let mut call_args = Map::new();
                 call_args.insert("action".into(), json!("place"));
                 call_args.insert("agent_id".into(), json!(agent_id.clone()));
                 call_args.insert("entity".into(), ent.clone());
+                call_args.insert("prevent_entrapment".into(), json!(auto_walk));
                 if top_replace {
                     call_args.insert("replace_existing".into(), json!(true));
                 }
@@ -2434,8 +2461,46 @@ pub async fn dispatch(
                     }
                 }
 
-                // Fair-play self-sidestep: if the AI Engineer character itself is standing on the target footprint,
-                // physically walk a couple tiles aside and retry placement once (zero teleporting!).
+                // Fair-play natural obstacle auto-clear: if placement is blocked ONLY by minable trees/rocks
+                // and `clear_obstacles=true`, physically mine them via real ai_mine (real ticks & yield!) then retry.
+                if want_clear_obs
+                    && res.get("reason").and_then(Value::as_str) == Some("placement_blocked")
+                    && let Some(blockers) = res.get("blocked_by").and_then(Value::as_array)
+                    && !blockers.is_empty()
+                    && blockers.iter().all(|b| {
+                        b.get("natural_obstacle").and_then(Value::as_bool) == Some(true)
+                            && b.get("can_mine").and_then(Value::as_bool) == Some(true)
+                    })
+                {
+                    let mut cleared_any = false;
+                    for b in blockers.iter().take(4) {
+                        let Some(bx) = b.pointer("/position/x").and_then(Value::as_f64) else { continue };
+                        let Some(by) = b.pointer("/position/y").and_then(Value::as_f64) else { continue };
+                        let mut m_args = Map::new();
+                        m_args.insert("agent_id".into(), json!(agent_id.clone()));
+                        m_args.insert("x".into(), json!(bx));
+                        m_args.insert("y".into(), json!(by));
+                        if let Some(bn) = b.get("name").and_then(Value::as_str) {
+                            m_args.insert("name".into(), json!(bn));
+                        }
+                        m_args.insert("exact".into(), json!(true));
+                        m_args.insert("count".into(), json!(1));
+                        m_args.insert("auto_walk".into(), json!(auto_walk));
+                        m_args.insert("timeout_secs".into(), json!(12.0));
+                        if let Ok(ToolOutput::Json(mr)) = Box::pin(dispatch(svc, "ai_mine", m_args)).await
+                            && mr.get("ok").and_then(Value::as_bool) == Some(true)
+                        {
+                            cleared_any = true;
+                            obstacles_cleared_count += 1;
+                        }
+                    }
+                    if cleared_any {
+                        res = svc.snip("ai_agent", call_args.clone(), None).await?;
+                    }
+                }
+
+                // Fair-play self-sidestep (standing on target tile OR pre-placement self-entrapment guard):
+                // physically walk aside / out of the pocket and retry placement once (zero teleporting!).
                 if res.get("reason").and_then(Value::as_str) == Some("placement_blocked")
                     && res.get("blocked_by_self").and_then(Value::as_bool) == Some(true)
                     && auto_walk
@@ -2445,7 +2510,9 @@ pub async fn dispatch(
                         res.pointer("/sidestep_position/y").and_then(Value::as_f64),
                     ) {
                         let _ = walk_loop(svc, &agent_id, sx, sy, 0.8, 8.0, hud_note.as_deref()).await?;
-                        res = svc.snip("ai_agent", call_args, None).await?;
+                        let mut retry_args = call_args.clone();
+                        retry_args.insert("prevent_entrapment".into(), json!(false));
+                        res = svc.snip("ai_agent", retry_args, None).await?;
                     }
                 }
 
@@ -2469,6 +2536,9 @@ pub async fn dispatch(
                     }
                     if res.pointer("/entity/inserter_warning").and_then(Value::as_str).is_some() {
                         dangling_inserter_count += 1;
+                    }
+                    if res.pointer("/entity/mixed_belt_warning").is_some() {
+                        mixed_belt_warning_count += 1;
                     }
                     if let Some(rw) = res.get("recipe_warning").and_then(Value::as_str) {
                         if rw == "no_recipe_set" {
@@ -2597,6 +2667,22 @@ pub async fn dispatch(
                         "{dangling_inserter_count} placed inserter(s) have no pickup or drop target (pointing at empty ground); verify 1-tile alignment or place the adjacent belt/machine next."
                     )),
                 );
+            }
+            if mixed_belt_warning_count > 0
+                && let Some(obj) = summary.as_object_mut()
+            {
+                obj.insert("mixed_belt_warning_count".into(), json!(mixed_belt_warning_count));
+                obj.insert(
+                    "mixed_belt_hint".into(),
+                    json!(format!(
+                        "{mixed_belt_warning_count} unfiltered inserter(s) pick from a mixed-item belt; pass `filters=[...]` or call `ai_configure` to prevent belt contamination."
+                    )),
+                );
+            }
+            if obstacles_cleared_count > 0
+                && let Some(obj) = summary.as_object_mut()
+            {
+                obj.insert("obstacles_cleared".into(), json!(obstacles_cleared_count));
             }
             if (no_recipe_count > 0 || recipe_mismatch_count > 0)
                 && let Some(obj) = summary.as_object_mut()

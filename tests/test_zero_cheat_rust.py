@@ -4302,8 +4302,8 @@ async def test_v081_belt_avoidance_and_commute_telemetry(tmp_path: Path):
 
             await s.call("ai_spawn", agent_id="test_v081_belt", name="避带测试AI", position={"x": bx, "y": by})
 
-            # 1) Walk across to (bx+8, by) -> native C++ pathfinder MUST detour around the 7-tile belt wall!
-            w1 = await s.call("ai_walk_to", agent_id="test_v081_belt", x=bx + 8.0, y=by, stop_distance=1.2)
+            # 1) Walk across to (bx+8, by) with opt-in avoid_belts=True -> native C++ pathfinder detours around the 7-tile belt wall!
+            w1 = await s.call("ai_walk_to", agent_id="test_v081_belt", x=bx + 8.0, y=by, stop_distance=1.2, avoid_belts=True)
             assert w1["arrived"] is True, f"belt-avoid walk failed: {w1}"
             assert w1.get("belt_free_path") is True, f"expected belt_free_path=True: {w1}"
             assert isinstance(w1.get("est_walk_secs"), (int, float))
@@ -4923,6 +4923,221 @@ async def test_v093_universal_delivery_deadlock_and_consumer_belt_mismatch(tmp_p
                     f'end'
                 )
             await s.call("ai_spawn", agent_id="test_v093", dismiss=True)
+
+
+@pytest.mark.anyio
+async def test_v094_belt_default_tech_tree_turret_ammo_remnants_and_place_guards(tmp_path: Path):
+    """Real-server verification of v0.9.4 live-playthrough fixes:
+    1) `ai_walk_to` defaults to `avoid_belts=False` (crosses wide belt bus directly without huge detour) while
+       keeping `step_off_belt=True` active; opt-in `avoid_belts=True` also refuses huge >+8 tile detours!
+    2) `research_status(technology=...)` & `technologies=[...]` return full transitive `prerequisite_chain` and
+       deduplicated `required_science_packs`; `ai_research(auto_prereqs=True)` cleanly reports disabled/trigger blocks
+       in `skipped_blocked` instead of silently failing.
+    3) `find_entities(details=True)` returns turret `ammo_count`, `ammo`, `health`, `max_health`;
+       `ai_maintenance_sweep` repairs lightly damaged (90% HP) turrets & restocks low-ammo (<5 mags) turrets;
+       `factory_health_check` detects charted building `destroyed_remnants`.
+    4) `ai_place(clear_obstacles=True)` fair-play hand-mines a blocking tree then places entity;
+       self-entrapment guard steps the AI Engineer out of a 1x1 U-pocket before placing the 4th sealing wall;
+       unfiltered inserter on a mixed belt emits `mixed_belt_warning`.
+    """
+    from mcp import Client
+
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        s = Session(client)
+        clear_area = None
+        saved_tech_states: dict[str, tuple[bool, bool]] = {}
+        try:
+            setup = json.loads(
+                _raw_rcon_exec(
+                    '/silent-command local s = game.surfaces[1] local f = game.forces["player"] '
+                    'local base = s.find_non_colliding_position("rocket-silo", {-140, 120}, 80, 1) '
+                    'local bx, by = math.floor(base.x) + 0.5, math.floor(base.y) + 0.5 '
+                    'for _, e in pairs(s.find_entities_filtered{area={{bx-12,by-20},{bx+32,by+24}}}) do '
+                    '  if e.valid and e.type ~= "character" and e.type ~= "resource" then e.destroy() end '
+                    'end '
+                    '-- 1) Wide 25-tile fast-belt wall at x = bx + 4 (dy = -12..12) to test no-detour crossing!\n'
+                    'for dy = -12, 12 do '
+                    '  s.create_entity{name="fast-transport-belt", position={bx + 4, by + dy}, direction=defines.direction.north, force=f} '
+                    'end '
+                    '-- 2) Low-ammo (2 mags) & lightly damaged (90% HP = 360/400) gun-turret + building remnants\n'
+                    'local tur = s.create_entity{name="gun-turret", position={bx + 14.5, by}, force=f} '
+                    'tur.get_inventory(defines.inventory.turret_ammo).insert{name="firearm-magazine", count=2} '
+                    'tur.health = tur.max_health * 0.90 '
+                    'local rem = s.create_entity{name="inserter-remnants", position={bx + 18.5, by}, force="neutral"} '
+                    '-- 3) Blocking tree at (bx + 14.5, by + 6.5) for clear_obstacles=True\n'
+                    'local tr = s.create_entity{name="tree-01", position={bx + 14.5, by + 6.5}, force="neutral"} '
+                    '-- 4) Real 1x1 U-pocket centered at (bx + 20, by + 6) (bx/by already .5): 3x3 assemblers on W, E, N; open only on S (bx + 20, by + 7)\n'
+                    's.create_entity{name="assembling-machine-1", position={bx + 18, by + 6}, force=f} '
+                    's.create_entity{name="assembling-machine-1", position={bx + 22, by + 6}, force=f} '
+                    's.create_entity{name="assembling-machine-1", position={bx + 20, by + 4}, force=f} '
+                    '-- 5) Mixed-item belt at (bx + 14.5, by + 10.5) carrying iron-plate + copper-plate\n'
+                    'local mb = s.create_entity{name="transport-belt", position={bx + 14.5, by + 10.5}, direction=defines.direction.east, force=f} '
+                    'mb.get_transport_line(1).insert_at(0.25, {name="iron-plate", count=1}) '
+                    'mb.get_transport_line(2).insert_at(0.25, {name="copper-plate", count=1}) '
+                    'rcon.print(helpers.table_to_json({bx=bx, by=by, tur_u=tur.unit_number, has_rem=(rem~=nil), has_tree=(tr~=nil)}))'
+                )
+            )
+            bx, by = float(setup["bx"]), float(setup["by"])
+            clear_area = (bx - 12, by - 20, bx + 32, by + 24)
+            assert setup["has_rem"] and setup["has_tree"], f"test setup failed: {setup}"
+
+            await s.call("ai_spawn", agent_id="test_v094", name="v094测试AI", position={"x": bx, "y": by})
+
+            # Give real items for testing (fair-play backpack inventory)
+            _raw_rcon_exec(
+                '/silent-command local inv = storage.__factorio_mcp_agents["test_v094"].entity.get_main_inventory() '
+                'inv.insert{name="firearm-magazine", count=30} '
+                'inv.insert{name="repair-pack", count=5} '
+                'inv.insert{name="stone-wall", count=4} '
+                'inv.insert{name="wooden-chest", count=4} '
+                'inv.insert{name="inserter", count=4}'
+            )
+
+            # 1a) Default ai_walk_to (avoid_belts=False) crosses 25-tile belt wall directly (~8 tiles, no huge detour!)
+            w_def = await s.call("ai_walk_to", agent_id="test_v094", x=bx + 8.0, y=by, stop_distance=1.2)
+            assert w_def["arrived"] is True, f"default belt-crossing walk failed: {w_def}"
+            assert w_def.get("belt_free_path") is False, f"default walk should cross belt directly: {w_def}"
+            assert (w_def.get("walk_distance_tiles") or 0) <= 13.0, f"default walk made unexpected detour: {w_def}"
+
+            # 1b) Opt-in avoid_belts=True against 25-tile belt wall (>+8 tile detour!) MUST reject detour & cross directly!
+            w_opt = await s.call("ai_walk_to", agent_id="test_v094", x=bx, y=by, stop_distance=1.2, avoid_belts=True)
+            assert w_opt["arrived"] is True, f"opt-in avoid_belts walk failed: {w_opt}"
+            assert w_opt.get("belt_free_path") is False, f"avoid_belts=True accepted absurd >+8 tile detour around 25-tile bus: {w_opt}"
+
+            # 2a) research_status(technology=...) & batch technologies=[...] return full prerequisite_chain + required_science_packs
+            tech_snap = json.loads(
+                _raw_rcon_exec(
+                    '/silent-command local f = game.forces["player"] local out = {} '
+                    'for _, nm in ipairs({"rocket-silo", "rocket-fuel", "concrete", "automation", "automation-2"}) do '
+                    '  local t = f.technologies[nm] '
+                    '  if t then out[nm] = {r = t.researched, e = t.enabled} end '
+                    'end '
+                    'if f.technologies["rocket-silo"] then f.technologies["rocket-silo"].researched = false end '
+                    'if f.technologies["rocket-fuel"] then f.technologies["rocket-fuel"].researched = false end '
+                    'if f.technologies["concrete"] then f.technologies["concrete"].researched = false end '
+                    'rcon.print(helpers.table_to_json(out))'
+                )
+            )
+            for nm, st in tech_snap.items():
+                saved_tech_states[nm] = (bool(st["r"]), bool(st["e"]))
+            rs_silo = await s.call("research_status", technology="rocket-silo")
+            chain_names = [c["name"] for c in (rs_silo.get("prerequisite_chain") or [])]
+            assert "rocket-fuel" in chain_names and "concrete" in chain_names, (
+                f"expected transitive prerequisite_chain for rocket-silo: {rs_silo}"
+            )
+            assert "automation-science-pack" in (rs_silo.get("required_science_packs") or []), (
+                f"expected required_science_packs for rocket-silo: {rs_silo}"
+            )
+            rs_batch = await s.call("research_status", technologies=["automation", "rocket-silo"])
+            assert len(rs_batch.get("technologies") or []) == 2, f"batch research_status failed: {rs_batch}"
+
+            # 2b) ai_research(auto_prereqs=True) cleanly surfaces disabled prereq in skipped_blocked (no silent failure!)
+            _raw_rcon_exec(
+                '/silent-command local f = game.forces["player"] '
+                'if f.technologies["automation-2"] then f.technologies["automation-2"].researched = false end '
+                'if f.technologies["automation"] then f.technologies["automation"].researched = false f.technologies["automation"].enabled = false end'
+            )
+            ar_blk = await s.call("ai_research", technology="automation-2", op="start", auto_prereqs=True)
+            assert ar_blk.get("ok") is False and ar_blk.get("reason") == "technology_disabled", (
+                f"expected structured technology_disabled on disabled prereq: {ar_blk}"
+            )
+            assert any(sb.get("name") == "automation" and sb.get("reason") == "disabled" for sb in (ar_blk.get("skipped_blocked") or [])), (
+                f"expected skipped_blocked to name disabled prereq: {ar_blk}"
+            )
+            _raw_rcon_exec('/silent-command local t = game.forces["player"].technologies["automation"] if t then t.enabled = true end')
+
+            # 3a) find_entities(details=True) returns exact turret ammo_count, ammo map, health & max_health
+            fe = await s.call(
+                "find_entities",
+                name="gun-turret",
+                area={"left_top": [bx + 12, by - 3], "right_bottom": [bx + 17, by + 3]},
+                details=True,
+            )
+            tur_ent = next((e for e in (fe.get("entities") or []) if e.get("unit_number") == setup["tur_u"]), None)
+            assert tur_ent is not None, f"turret not found in find_entities: {fe}"
+            assert tur_ent.get("ammo_count") == 2, f"expected ammo_count=2 on turret: {tur_ent}"
+            assert (tur_ent.get("ammo") or {}).get("firearm-magazine") == 2, f"expected ammo breakdown on turret: {tur_ent}"
+            assert tur_ent.get("max_health") and tur_ent.get("health") < tur_ent.get("max_health"), (
+                f"expected health & max_health on damaged turret: {tur_ent}"
+            )
+
+            # 3b) factory_health_check detects charted destroyed_remnants (inserter-remnants)
+            fh = await s.call("factory_health_check", area={"left_top": [bx + 12, by - 3], "right_bottom": [bx + 22, by + 3]})
+            rems = fh.get("destroyed_remnants") or {}
+            assert rems.get("total", 0) >= 1, f"factory_health_check missed inserter-remnants: {fh}"
+            assert any(r.get("entity_guess") == "inserter" for r in (rems.get("samples") or [])), f"bad remnants sample: {rems}"
+
+            # 3c) ai_maintenance_sweep repairs lightly damaged 90%-HP turret AND restocks low-ammo (2 < 5) turret!
+            sw = await s.call("ai_maintenance_sweep", agent_id="test_v094", radius=28)
+            assert sw.get("ok") is True, f"ai_maintenance_sweep failed: {sw}"
+            assert (sw.get("turrets_restocked") or 0) >= 1, f"expected low-ammo turret restocked: {sw}"
+            assert (sw.get("entities_repaired") or 0) >= 1, f"expected 90%-HP turret repaired: {sw}"
+
+            # 4a) ai_place(clear_obstacles=True) fair-play hand-mines blocking tree-01 and places wooden-chest!
+            pc = await s.call(
+                "ai_place",
+                agent_id="test_v094",
+                name="wooden-chest",
+                x=bx + 14.5,
+                y=by + 6.5,
+                clear_obstacles=True,
+                auto_walk=True,
+            )
+            assert pc.get("ok") is True and pc.get("placed_count") == 1, f"ai_place(clear_obstacles=True) failed: {pc}"
+            assert (pc.get("obstacles_cleared") or 0) >= 1, f"expected obstacles_cleared >= 1: {pc}"
+
+            # 4b) Self-entrapment guard: stand inside 1x1 U-pocket (bx+20, by+6) and place sealing south chest (bx+20, by+7)
+            #     -> AI Engineer MUST physically step OUT of the pocket first and NOT end up trapped inside!
+            _raw_rcon_exec(
+                f'/silent-command storage.__factorio_mcp_agents["test_v094"].entity.teleport({{{bx + 20.0}, {by + 6.0}}})'
+            )
+            pw = await s.call(
+                "ai_place",
+                agent_id="test_v094",
+                name="wooden-chest",
+                x=bx + 20.0,
+                y=by + 7.0,
+                auto_walk=True,
+            )
+            assert pw.get("ok") is True and pw.get("placed_count") == 1, f"self-entrapment sidestep place failed: {pw}"
+            st_after = await s.call("ai_status", agent_id="test_v094")
+            pa = st_after["position"]
+            dist_from_pocket = ((pa["x"] - (bx + 20.0)) ** 2 + (pa["y"] - (by + 6.0)) ** 2) ** 0.5
+            assert dist_from_pocket >= 1.2, f"AI Engineer trapped itself inside 1x1 pocket at {pa}!"
+
+            # 4c) Unfiltered inserter picking from mixed-item belt (iron-plate + copper-plate) emits mixed_belt_warning!
+            pi = await s.call(
+                "ai_place",
+                agent_id="test_v094",
+                name="inserter",
+                x=bx + 14.5,
+                y=by + 11.5,
+                direction="north",
+                auto_walk=True,
+            )
+            assert pi.get("ok") is True and pi.get("placed_count") == 1, f"inserter placement failed: {pi}"
+            assert (pi.get("mixed_belt_warning_count") or 0) >= 1, f"expected mixed_belt_warning_count on unfiltered inserter: {pi}"
+            mbw = (pi["placed"][0].get("entity") or {}).get("mixed_belt_warning") or {}
+            assert "iron-plate" in (mbw.get("belt_items") or []) and "copper-plate" in (mbw.get("belt_items") or []), (
+                f"expected mixed_belt_warning items: {pi}"
+            )
+        finally:
+            if saved_tech_states:
+                parts = []
+                for nm, (was_r, was_e) in saved_tech_states.items():
+                    parts.append(
+                        f'local t = f.technologies["{nm}"] if t then t.enabled = {"true" if was_e else "false"} t.researched = {"true" if was_r else "false"} end'
+                    )
+                _raw_rcon_exec('/silent-command local f = game.forces["player"] ' + " ".join(parts))
+            if clear_area:
+                x0, y0, x1, y1 = clear_area
+                _raw_rcon_exec(
+                    f'/silent-command local s = game.surfaces[1] '
+                    f'for _, e in pairs(s.find_entities_filtered{{area={{{{{x0},{y0}}},{{{x1},{y1}}}}}}}) do '
+                    f'  if e.valid and e.type ~= "character" and e.type ~= "resource" then e.destroy() end '
+                    f'end'
+                )
+            await s.call("ai_spawn", agent_id="test_v094", dismiss=True)
 
 
 

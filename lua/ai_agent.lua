@@ -1342,7 +1342,7 @@ __factorio_mcp_tick_fn = function(ev)
           local fdist = math.sqrt(fdx * fdx + fdy * fdy)
           local last_wp = (job.waypoints and #job.waypoints > 0) and job.waypoints[#job.waypoints] or nil
           local arrived_at_belt_safe_goal = false
-          if job.avoid_belts ~= false and job.tight_wps == true and last_wp and fdist <= math.max(job.stop_dist + 1.2, 2.6) then
+          if job.step_off_belt ~= false and job.tight_wps == true and last_wp and fdist <= math.max(job.stop_dist + 1.2, 2.6) then
             local lw_d = math.sqrt((last_wp.x - p.x)^2 + (last_wp.y - p.y)^2)
             if lw_d <= 0.55 and find_belt_under(c.surface, p.x, p.y, 0.36) == nil and find_belt_under(c.surface, job.tx, job.ty, 0.36) ~= nil then
               arrived_at_belt_safe_goal = true
@@ -1350,7 +1350,7 @@ __factorio_mcp_tick_fn = function(ev)
           end
           local need_step_off = false
           if job.step_off_target or fdist <= job.stop_dist or arrived_at_belt_safe_goal then
-            if job.avoid_belts ~= false and (job.step_off_ticks or 0) < 75 then
+            if job.step_off_belt ~= false and (job.step_off_ticks or 0) < 75 then
               local belt_now = find_belt_under(c.surface, p.x, p.y, 0.36)
               if belt_now then
                 if not job.step_off_target or ((job.step_off_ticks or 0) % 20 == 0) then
@@ -1470,7 +1470,7 @@ __factorio_mcp_tick_fn = function(ev)
                 trim_path_fx(rec, idx, tgt)
               end
               local dx, dy = tgt.x - p.x, tgt.y - p.y
-              local dir = (job.avoid_belts ~= false)
+              local dir = (job.step_off_belt ~= false)
                 and dir_8way_belt_comp(c, dx, dy, job.steer_offset or 0)
                 or dir_8way(dx, dy, job.steer_offset or 0)
               c.walking_state = { walking = true, direction = dir }
@@ -1489,7 +1489,7 @@ __factorio_mcp_tick_fn = function(ev)
   if agents and next(agents) then
     for aid, rec in pairs(agents) do
       local c = rec and rec.entity
-      if c and c.valid and rec.avoid_belts ~= false then
+      if c and c.valid and rec.step_off_belt ~= false then
         local wj = walks and walks[aid]
         local mj = mines and mines[aid]
         local busy_walk = (wj ~= nil and wj.active == true)
@@ -2245,8 +2245,10 @@ if action == "walk_start" then
   if tx == nil or ty == nil then MCP.err("walk_start requires numeric x and y") end
   local stop_dist = math.max(0.4, tonumber(args.stop_distance) or 1.5)
   local max_ticks = math.max(60, math.floor((tonumber(args.timeout_secs) or 20) * 60))
-  local avoid_belts = (args.avoid_belts ~= false)
+  local avoid_belts = (args.avoid_belts == true)
+  local step_off_belt = (args.step_off_belt ~= false)
   rec.avoid_belts = avoid_belts
+  rec.step_off_belt = step_off_belt
   ensure_tick_pilot()
   chart_around_agent(c)
   c.mining_state = { mining = false }
@@ -2255,7 +2257,7 @@ if action == "walk_start" then
   local dist = math.sqrt((tx - p.x)^2 + (ty - p.y)^2)
   local init_step_off = nil
   if dist <= stop_dist then
-    if avoid_belts then
+    if step_off_belt then
       local b_here = find_belt_under(c.surface, p.x, p.y, 0.36)
       if b_here then
         init_step_off = find_nearest_off_belt_spot(c.surface, c, p.x, p.y, tx, ty, 3.2, b_here)
@@ -2339,6 +2341,7 @@ if action == "walk_start" then
     abort_on_damage = (args.abort_on_damage ~= false),
     avoid_enemy_detour = (args.avoid_enemy_detour ~= false),
     avoid_belts = avoid_belts,
+    step_off_belt = step_off_belt,
     tight_wps = (args.tight_wps == true),
     step_off_target = init_step_off,
     step_off_ticks = 0,
@@ -2400,7 +2403,7 @@ if action == "walk_poll" then
   local dist = math.sqrt((job.tx - p.x)^2 + (job.ty - p.y)^2)
   local on_belt_now = (find_belt_under(c.surface, p.x, p.y, 0.36) ~= nil)
   local stepping_off = (job.step_off_target ~= nil)
-  if job.arrived or (dist <= job.stop_dist and not stepping_off and not (job.avoid_belts ~= false and on_belt_now)) then
+  if job.arrived or (dist <= job.stop_dist and not stepping_off and not (job.step_off_belt ~= false and on_belt_now)) then
     local stepped = (job.stepped_off_belt == true) or nil
     local end_t = job.end_tick or game.tick
     local st_t = job.start_tick or end_t
@@ -3742,6 +3745,95 @@ if action == "place" then
     }
   end
 
+  -- Fair-play self-entrapment guard: before placing a player-colliding building right next to the AI Engineer,
+  -- check if placing it would seal the engineer inside a 0-exit 1x1 dead pocket. If so, ask Rust auto_walk to
+  -- physically step out BEFORE placing (zero teleport!).
+  if args.prevent_entrapment == true then
+    local collides_player = false
+    pcall(function()
+      local cm = proto.collision_mask
+      if cm and cm.layers and (cm.layers.player or cm.layers.object) then
+        collides_player = true
+      end
+    end)
+    if proto.type == "transport-belt" or proto.type == "underground-belt" or proto.type == "splitter" or proto.type == "loader" or proto.type == "loader-1x1" then
+      collides_player = false
+    end
+    local cx, cy = c.position.x, c.position.y
+    local d_snap = math.sqrt((snap_x - cx)^2 + (snap_y - cy)^2)
+    if collides_player and d_snap <= (ent_radius + 2.5) then
+      local trapped_escape = nil
+      pcall(function()
+        local pad = 0.22
+        local ex1, ey1, ex2, ey2 = p_tx1 - pad, p_ty1 - pad, p_tx2 + pad, p_ty2 + pad
+        local step = 0.5
+        local R = 5 -- 2.5 tiles escape radius (11x11 max = 121 cells, early-exits in 5 steps in open ground)
+        local walkable_cache = {}
+        local function is_cell_free(ix, iy, block_new)
+          local px, py = cx + ix * step, cy + iy * step
+          if block_new and (px >= ex1 and px <= ex2 and py >= ey1 and py <= ey2) then
+            return false
+          end
+          local key = ix * 32 + iy
+          local cached = walkable_cache[key]
+          if cached ~= nil then return cached end
+          local ok = surface.can_place_entity({ name = "character", position = { px, py }, force = force })
+          walkable_cache[key] = ok
+          return ok
+        end
+        local function bfs_escape(block_new)
+          local vis = { [0] = true }
+          local qx, qy = { 0 }, { 0 }
+          local head = 1
+          while head <= #qx do
+            local ux, uy = qx[head], qy[head]
+            head = head + 1
+            if math.abs(ux) >= R or math.abs(uy) >= R then
+              return { x = cx + ux * step, y = cy + uy * step }
+            end
+            local dirs = { { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 } }
+            for _, d in ipairs(dirs) do
+              local nx, ny = ux + d[1], uy + d[2]
+              if math.abs(nx) <= R and math.abs(ny) <= R then
+                local k = nx * 32 + ny
+                if not vis[k] and is_cell_free(nx, ny, block_new) then
+                  vis[k] = true
+                  qx[#qx + 1] = nx
+                  qy[#qy + 1] = ny
+                end
+              end
+            end
+          end
+          return nil
+        end
+        -- Fast path: if character can still escape WITH the new entity placed, no entrapment!
+        if not bfs_escape(true) then
+          local esc = bfs_escape(false)
+          if esc and MCP.is_charted(surface, force, esc.x, esc.y) then
+            local sp = surface.find_non_colliding_position("character", { esc.x, esc.y }, 1.5, 0.25)
+            if sp and MCP.is_charted(surface, force, sp.x, sp.y) then
+              trapped_escape = MCP.P(sp)
+            else
+              trapped_escape = MCP.P(esc)
+            end
+          end
+        end
+      end)
+      if trapped_escape then
+        return {
+          ok = false,
+          reason = "placement_blocked",
+          name = name,
+          position = { x = x, y = y },
+          blocked_by_self = true,
+          blocked_by_self_entrapment = true,
+          sidestep_position = trapped_escape,
+          hint = string.format("Placing '%s' at (%.1f, %.1f) would seal the AI Engineer into a 0-exit 1x1 pocket; stepping out to (%.1f, %.1f) first.", name, x, y, trapped_escape.x, trapped_escape.y),
+        }
+      end
+    end
+  end
+
   local removed = ainv.remove({ name = chosen_item, count = chosen_count, quality = quality })
   if removed < chosen_count then
     if removed > 0 then ainv.insert({ name = chosen_item, count = removed, quality = quality }) end
@@ -3942,6 +4034,34 @@ if action == "place" then
           ent_out.inserter_warning = ins_info.issue
           if ins_info.nearby_unreached_pickup then
             ent_out.nearby_unreached_pickup = ins_info.nearby_unreached_pickup
+          end
+        end
+      end
+      -- Warn if an unfiltered inserter picks from a live mixed-item belt (prevents silent belt contamination!)
+      if not created.use_filters and created.pickup_position then
+        local ppos = created.pickup_position
+        local pbelts = surface.find_entities_filtered({
+          force = force,
+          type = { "transport-belt", "underground-belt", "splitter", "loader", "loader-1x1" },
+          position = ppos,
+          radius = 0.5,
+        })
+        for _, pb in ipairs(pbelts) do
+          if pb.valid then
+            local tl = MCP.read_transport_lines(pb)
+            if tl and tl.total_items then
+              local inames = {}
+              for k, _ in pairs(tl.total_items) do inames[#inames + 1] = k end
+              if #inames >= 2 then
+                table.sort(inames)
+                ent_out.mixed_belt_warning = {
+                  belt_unit_number = pb.unit_number,
+                  belt_items = MCP.arr(inames),
+                  hint = string.format("Unfiltered inserter picks from mixed belt (%s); pass filters=[...] or call ai_configure(unit_number=%s, filters=[...]) to avoid picking wrong items!", table.concat(inames, ", "), tostring(created.unit_number)),
+                }
+                break
+              end
+            end
           end
         end
       end
@@ -5914,7 +6034,70 @@ if action == "research" then
     end
   end
 
-  local ordered = auto_prereqs and build_topo(pending_targets, base_satisfied, true) or pending_targets
+  local raw_ordered = auto_prereqs and build_topo(pending_targets, base_satisfied, true) or pending_targets
+  -- Factorio 2.x / Space Age resilience: filter out trigger-unlocked or disabled technologies from lab queue
+  -- (and any tech transitively depending on them) while still queueing every valid lab-researchable prerequisite!
+  local ordered = {}
+  local skipped_blocked = {}
+  local trigger_prereqs = {}
+  local blocked_reason_by_name = {}
+  for i = 1, #raw_ordered do
+    local tn = raw_ordered[i]
+    local t = force.technologies[tn]
+    local trig = nil
+    pcall(function()
+      if t and t.prototype and t.prototype.research_trigger then
+        trig = MCP.S(t.prototype.research_trigger)
+      end
+    end)
+    if not t then
+      blocked_reason_by_name[tn] = "unknown"
+      skipped_blocked[#skipped_blocked + 1] = { name = tn, reason = "unknown" }
+    elseif not t.enabled then
+      blocked_reason_by_name[tn] = "disabled"
+      skipped_blocked[#skipped_blocked + 1] = { name = tn, reason = "disabled" }
+    elseif trig ~= nil then
+      blocked_reason_by_name[tn] = "research_trigger"
+      skipped_blocked[#skipped_blocked + 1] = { name = tn, reason = "research_trigger", research_trigger = trig }
+      trigger_prereqs[#trigger_prereqs + 1] = { name = tn, research_trigger = trig }
+    else
+      local dep_blocker = nil
+      local dep_kind = nil
+      for pname, pre in pairs(t.prerequisites or {}) do
+        if not pre.researched and not base_satisfied[pname] and blocked_reason_by_name[pname] then
+          dep_blocker = pname
+          dep_kind = blocked_reason_by_name[pname]
+          break
+        end
+      end
+      if dep_blocker then
+        blocked_reason_by_name[tn] = dep_kind
+        skipped_blocked[#skipped_blocked + 1] = {
+          name = tn,
+          reason = "blocked_by_" .. tostring(dep_kind),
+          blocked_by = dep_blocker,
+        }
+      else
+        ordered[#ordered + 1] = tn
+      end
+    end
+  end
+  if #ordered == 0 then
+    local reason = (#trigger_prereqs > 0) and "trigger_prerequisite_required" or "technology_disabled"
+    local hint = (#trigger_prereqs > 0)
+      and string.format("Cannot queue in labs yet: '%s' requires physical research_trigger (%s) — complete the trigger action in-game first, or inspect via research_status(technology='%s').", tostring(trigger_prereqs[1].name), tostring(trigger_prereqs[1].research_trigger and trigger_prereqs[1].research_trigger.type or "trigger"), tostring(pending_targets[1]))
+      or string.format("Technology '%s' (or a required prerequisite) is currently disabled in this save/scenario.", tostring(pending_targets[1]))
+    return {
+      ok = false,
+      reason = reason,
+      technology = pending_targets[1],
+      trigger_prerequisites = (#trigger_prereqs > 0) and MCP.arr(trigger_prereqs) or nil,
+      skipped_blocked = (#skipped_blocked > 0) and MCP.arr(skipped_blocked) or nil,
+      prerequisite_chain = (#raw_ordered > 1) and MCP.arr(raw_ordered) or nil,
+      hint = hint,
+    }
+  end
+
   local queued_added = {}
   local remaining_chain = {}
 
@@ -5975,7 +6158,10 @@ if action == "research" then
         ok = false,
         reason = "cannot_queue_research",
         technology = pending_targets[1],
+        attempted = MCP.arr(to_add),
+        skipped_blocked = (#skipped_blocked > 0) and MCP.arr(skipped_blocked) or nil,
         queue = MCP.arr(cur_q),
+        hint = "Inspect exact prerequisites and research triggers with research_status(technology='" .. tostring(pending_targets[1]) .. "').",
       }
     end
   else -- op == "insert_next": keep active slot 1 & its progress, insert new chain immediately after slot 1
@@ -6051,6 +6237,8 @@ if action == "research" then
     technology = pending_targets[1],
     queued_added = MCP.arr(queued_added),
     remaining_chain = (#remaining_chain > 0) and MCP.arr(remaining_chain) or nil,
+    skipped_blocked = (#skipped_blocked > 0) and MCP.arr(skipped_blocked) or nil,
+    trigger_prerequisites = (#trigger_prereqs > 0) and MCP.arr(trigger_prereqs) or nil,
     already_researched = (#already_done > 0) and MCP.arr(already_done) or nil,
     current_research = force.current_research and force.current_research.name or nil,
     queue = MCP.arr(qnames),

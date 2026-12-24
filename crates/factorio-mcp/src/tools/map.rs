@@ -309,11 +309,12 @@ pub fn specs() -> Vec<ToolSpec> {
             name: "research_status",
             title: "Research",
             category: ToolCategory::Map,
-            description: "Current research, queue, progress, researchable technologies, or details for one technology.",
+            description: "Current research, queue, progress, researchable technologies, or full details (including transitive `prerequisite_chain`, `required_science_packs`, `trigger_prerequisites`, and `queueable_now`) for one or more technologies.",
             input_schema: obj_schema(
                 json!({
                     "force": force_prop(),
-                    "technology": { "type": "string", "description": "give a technology name for its details (prereqs, cost, effects)" },
+                    "technology": { "type": "string", "description": "Give a technology name for its full details, transitive prerequisite_chain, required_science_packs, triggers, and effects." },
+                    "technologies": { "type": "array", "items": { "type": "string" }, "description": "Optional batch list (up to 24) of technology names to inspect in one call." },
                     "list_researched": { "type": "boolean", "default": false },
                     "limit": { "type": "integer", "default": 100 }
                 }),

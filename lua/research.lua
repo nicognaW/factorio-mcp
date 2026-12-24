@@ -1,14 +1,110 @@
--- research: force research state, queue, available technologies, or a single technology
+-- research: force research state, queue, available technologies, or single/batch technology details
 local force = MCP.force(args)
 local function ing(t)
   local out = {}
   for _, i in pairs(t.research_unit_ingredients) do out[#out + 1] = { name = i.name, amount = i.amount } end
   return MCP.arr(out)
 end
-if args.technology then
-  local t = force.technologies[args.technology]
+
+local function inspect_one_tech(t)
+  local pre, suc, eff = {}, {}, {}
+  for n, p in pairs(t.prerequisites) do pre[#pre + 1] = { name = n, researched = p.researched } end
+  table.sort(pre, function(a, b) return a.name < b.name end)
+  for n, _ in pairs(t.successors) do suc[#suc + 1] = n end
+  table.sort(suc)
+  for _, e in pairs(t.prototype.effects) do eff[#eff + 1] = MCP.S(e) end
+  local r = {
+    name = t.name,
+    researched = t.researched,
+    enabled = t.enabled,
+    level = t.level,
+    prerequisites = MCP.arr(pre),
+    successors = MCP.arr(suc),
+    effects = MCP.arr(eff),
+  }
+  pcall(function()
+    r.unit_count = t.research_unit_count
+    r.unit_time = t.research_unit_energy / 60
+    r.ingredients = ing(t)
+  end)
+  pcall(function()
+    if t.prototype.research_trigger then
+      r.research_trigger = MCP.S(t.prototype.research_trigger)
+    end
+  end)
+  pcall(function() r.saved_progress = t.saved_progress end)
+
+  -- Full transitive unresearched prerequisite chain, trigger blockers & exact required science packs
+  local chain = {}
+  local trigger_prereqs = {}
+  local disabled_prereqs = {}
+  local pack_set = {}
+  local visited = {}
+  local function record_packs(tech_obj)
+    pcall(function()
+      for _, it in pairs(tech_obj.research_unit_ingredients or {}) do
+        if it and it.name then pack_set[it.name] = true end
+      end
+    end)
+  end
+  local function dfs(tname, depth)
+    if depth > 40 or visited[tname] then return end
+    local obj = force.technologies[tname]
+    if not obj or obj.researched then return end
+    visited[tname] = true
+    local pnames = {}
+    for pname, p in pairs(obj.prerequisites or {}) do
+      if not p.researched then pnames[#pnames + 1] = pname end
+    end
+    table.sort(pnames)
+    for i = 1, #pnames do dfs(pnames[i], depth + 1) end
+    record_packs(obj)
+    if tname ~= t.name then
+      local entry = { name = tname, enabled = obj.enabled }
+      local trig = nil
+      pcall(function()
+        if obj.prototype.research_trigger then trig = MCP.S(obj.prototype.research_trigger) end
+      end)
+      if trig then
+        entry.research_trigger = trig
+        trigger_prereqs[#trigger_prereqs + 1] = { name = tname, research_trigger = trig }
+      else
+        pcall(function()
+          entry.unit_count = obj.research_unit_count
+          entry.ingredients = ing(obj)
+        end)
+      end
+      if not obj.enabled then
+        disabled_prereqs[#disabled_prereqs + 1] = tname
+      end
+      chain[#chain + 1] = entry
+    end
+  end
+  if not t.researched then
+    dfs(t.name, 0)
+  else
+    record_packs(t)
+  end
+  local req_packs = {}
+  for pk, _ in pairs(pack_set) do req_packs[#req_packs + 1] = pk end
+  table.sort(req_packs)
+  r.prerequisite_chain = MCP.arr(chain)
+  r.required_science_packs = MCP.arr(req_packs)
+  if #trigger_prereqs > 0 then
+    r.trigger_prerequisites = MCP.arr(trigger_prereqs)
+  end
+  if #disabled_prereqs > 0 then
+    r.disabled_prerequisites = MCP.arr(disabled_prereqs)
+  end
+  r.queueable_now = (not t.researched) and t.enabled and (r.research_trigger == nil) and (#trigger_prereqs == 0) and (#disabled_prereqs == 0)
+  return r
+end
+
+local single_req = args.technology or args.tech
+if single_req then
+  local t = force.technologies[single_req]
   if not t then
-    local req = tostring(args.technology)
+    local req = tostring(single_req)
     local suggestions, unlockers = MCP.suggest_technology(force, req)
     if #unlockers > 0 then
       MCP.err("unknown technology '" .. req .. "' (it is a recipe unlocked by technology: " .. table.concat(unlockers, ", ") .. ")")
@@ -18,15 +114,30 @@ if args.technology then
     end
     MCP.err("unknown technology '" .. req .. "' (use research_status without arguments to list available technologies, or recipe_info for recipes)")
   end
-  local pre, suc, eff = {}, {}, {}
-  for n, p in pairs(t.prerequisites) do pre[#pre + 1] = { name = n, researched = p.researched } end
-  for n, _ in pairs(t.successors) do suc[#suc + 1] = n end
-  for _, e in pairs(t.prototype.effects) do eff[#eff + 1] = MCP.S(e) end
-  local r = { name = t.name, researched = t.researched, enabled = t.enabled, level = t.level, prerequisites = MCP.arr(pre), successors = MCP.arr(suc), effects = MCP.arr(eff) }
-  pcall(function() r.unit_count = t.research_unit_count r.unit_time = t.research_unit_energy / 60 r.ingredients = ing(t) end)
-  pcall(function() if t.prototype.research_trigger then r.research_trigger = MCP.S(t.prototype.research_trigger) end end)
-  pcall(function() r.saved_progress = t.saved_progress end)
-  return r
+  return inspect_one_tech(t)
+end
+if type(args.technologies) == "table" and #args.technologies > 0 then
+  local results = {}
+  local unknown = {}
+  for i = 1, math.min(#args.technologies, 24) do
+    local tn = tostring(args.technologies[i])
+    local t = force.technologies[tn]
+    if t then
+      results[#results + 1] = inspect_one_tech(t)
+    else
+      local suggestions, unlockers = MCP.suggest_technology(force, tn)
+      unknown[#unknown + 1] = {
+        name = tn,
+        suggestions = (#suggestions > 0) and MCP.arr(suggestions) or nil,
+        unlocked_by = (#unlockers > 0) and MCP.arr(unlockers) or nil,
+      }
+    end
+  end
+  return {
+    force = force.name,
+    technologies = MCP.arr(results),
+    unknown = (#unknown > 0) and MCP.arr(unknown) or nil,
+  }
 end
 local r = { force = force.name }
 local cr = force.current_research
@@ -116,9 +227,10 @@ if args.list_researched then
   local l = {}
   for name, t in pairs(force.technologies) do if t.researched then l[#l + 1] = name end end
   table.sort(l)
-  if #l > limit then
+  local rlim = math.max(limit, 500)
+  if #l > rlim then
     local trimmed = {}
-    for i = 1, limit do trimmed[i] = l[i] end
+    for i = 1, rlim do trimmed[i] = l[i] end
     r.researched_truncated = true
     l = trimmed
   end
