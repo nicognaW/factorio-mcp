@@ -90,7 +90,7 @@ async def test_zero_cheat_tool_surface_and_guards(tmp_path):
         tool_list = (await client.list_tools()).tools
         assert tool_list[0].name == "code_mode", f"expected code_mode first, got {tool_list[0].name}"
         tools = {t.name for t in tool_list}
-        assert len(tools) == 86, f"expected 86 fair-play tools, got {len(tools)}: {sorted(tools)}"
+        assert len(tools) == 87, f"expected 87 fair-play tools, got {len(tools)}: {sorted(tools)}"
         assert "verify_entities" in tools
         assert {
             "factory_snapshot",
@@ -596,7 +596,8 @@ async def test_read_only_mode_drops_helmod_writes(tmp_path):
 
     async with Client(_params(tmp_path, read_only=True)) as client:
         tools = {t.name for t in (await client.list_tools()).tools}
-        assert len(tools) == 55
+        assert len(tools) == 56
+        assert "trace_item_flow" in tools
         assert "plan_belt_route" in tools
         assert "plan_pipe_route" in tools
         assert "plan_pole_route" in tools
@@ -639,7 +640,7 @@ async def test_strict_code_mode_enforces_script_batching(tmp_path):
         tool_list = (await client.list_tools()).tools
         assert tool_list[0].name == "code_mode"
         tools = {t.name for t in tool_list}
-        assert len(tools) == 76, f"expected 76 tools in strict-code-mode, got {len(tools)}"
+        assert len(tools) == 77, f"expected 77 tools in strict-code-mode, got {len(tools)}"
         for hidden in ("ai_walk_to", "ai_mine", "ai_craft", "ai_place", "ai_rotate", "ai_configure", "ai_repair", "ai_transfer", "ai_pickup", "place_from_inventory"):
             assert hidden not in tools
         assert {"code_mode", "factory_snapshot", "find_build_site", "craft_plan", "ai_spawn", "ai_status", "ai_hud"} <= tools
@@ -2518,6 +2519,9 @@ async def test_v0710_pole_connectivity_power_headroom_and_map_step(tmp_path):
                 'local bx, by = math.floor(base.x) + 0.5, math.floor(base.y) + 0.5 '
                 'f.chart(s, {{bx - 32, by - 32}, {bx + 32, by + 32}}) '
                 'for _, e in pairs(s.find_entities_filtered{area={{bx - 12, by - 12}, {bx + 24, by + 18}}, type={"tree","simple-entity","cliff"}}) do '
+                '  if e.valid then e.destroy() end '
+                'end '
+                'for _, e in pairs(s.find_entities_filtered{area={{bx - 40, by - 40}, {bx + 40, by + 40}}, force="enemy"}) do '
                 '  if e.valid then e.destroy() end '
                 'end '
                 'local units = {} '
@@ -5138,6 +5142,246 @@ async def test_v094_belt_default_tech_tree_turret_ammo_remnants_and_place_guards
                     f'end'
                 )
             await s.call("ai_spawn", agent_id="test_v094", dismiss=True)
+
+
+@pytest.mark.anyio
+async def test_v095_trace_item_flow_train_configure_power_fragment_and_recipe_ingredients(tmp_path):
+    """v0.9.5 end-to-end live verification:
+    1) trace_item_flow(item, target_pos) maps producer -> output inserter -> belt -> rogue hijack inserter ->
+       diverted chest hotspot AND pinpoints exact 1-tile gap breakpoint for an unreached target chest (+ code_mode binding).
+    2) ai_configure on Factorio 2.0/2.1 train-stop (station_name, trains_limit, priority, color, circuit toggles),
+       locomotive (train_group, schedule with rich wait_conditions, interrupts auto-refuel, manual_mode=false),
+       and cargo-wagon (slot_filters + bar) + trains & inspect_entity readback.
+    3) ai_configure(recipe=...) & inspect_entity return structured recipe_ingredients & live missing_ingredients.
+    4) power_networks exposes primary_network_satisfaction > 0 and does not collapse to 0.0 from an unpowered island.
+    """
+    from mcp import Client
+
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        s = Session(client)
+        await s.call("ai_spawn", agent_id="test_v095", clear_inventory=True)
+        clear_area = None
+        saved_day = None
+        try:
+            setup = json.loads(
+                _raw_rcon_exec(
+                    '/silent-command local rec = storage.__factorio_mcp_agents["test_v095"] '
+                    'local c = rec.entity local s = c.surface local f = c.force '
+                    'local prev_dt, prev_fr = s.daytime, s.freeze_daytime '
+                    's.daytime = 0.0 s.freeze_daytime = true '
+                    'local p = s.find_non_colliding_position("rocket-silo", {c.position.x + 28, c.position.y + 28}, 80, 1) '
+                    'local bx, by = math.floor(p.x / 2) * 2, math.floor(p.y / 2) * 2 '
+                    'for _, e in pairs(s.find_entities_filtered{area={{bx-14,by-14},{bx+30,by+24}}}) do '
+                    '  if e.valid and e.type ~= "character" and e.type ~= "resource" then e.destroy() end '
+                    'end '
+                    'for _, e in pairs(s.find_entities_filtered{area={{bx-40,by-40},{bx+40,by+40}}, force="enemy"}) do '
+                    '  if e.valid then e.destroy() end '
+                    'end '
+                    'c.teleport({bx + 4, by + 2}) '
+                    'local inv = c.get_main_inventory() inv.clear() '
+                    'local pole = s.create_entity{name="medium-electric-pole", position={bx + 2.5, by - 2.5}, force=f} '
+                    'local pole2 = s.create_entity{name="medium-electric-pole", position={bx + 6.5, by - 2.5}, force=f} '
+                    'local sol = s.create_entity{name="solar-panel", position={bx + 0.5, by - 4.5}, force=f} '
+                    'local prod = s.create_entity{name="assembling-machine-2", position={bx - 1.5, by + 0.5}, force=f, recipe="iron-chest"} '
+                    'local out_ins = s.create_entity{name="inserter", position={bx + 0.5, by + 0.5}, direction=defines.direction.west, force=f} '
+                    'local b1 = s.create_entity{name="transport-belt", position={bx + 1.5, by + 0.5}, direction=defines.direction.east, force=f} '
+                    'local b2 = s.create_entity{name="transport-belt", position={bx + 2.5, by + 0.5}, direction=defines.direction.east, force=f} '
+                    'local b3 = s.create_entity{name="transport-belt", position={bx + 3.5, by + 0.5}, direction=defines.direction.east, force=f} '
+                    'local b5 = s.create_entity{name="transport-belt", position={bx + 5.5, by + 0.5}, direction=defines.direction.east, force=f} '
+                    'local tgt_ins = s.create_entity{name="inserter", position={bx + 6.5, by + 0.5}, direction=defines.direction.west, force=f} '
+                    'local tgt_ch = s.create_entity{name="wooden-chest", position={bx + 7.5, by + 0.5}, force=f} '
+                    'local hijack_ins = s.create_entity{name="inserter", position={bx + 2.5, by + 1.5}, direction=defines.direction.north, force=f} '
+                    'local nb1 = s.create_entity{name="transport-belt", position={bx + 2.5, by + 2.5}, direction=defines.direction.south, force=f} '
+                    'local hij_ins2 = s.create_entity{name="inserter", position={bx + 2.5, by + 3.5}, direction=defines.direction.north, force=f} '
+                    'local hij_ch = s.create_entity{name="wooden-chest", position={bx + 2.5, by + 4.5}, force=f} '
+                    'hij_ch.get_inventory(defines.inventory.chest).insert{name="iron-chest", count=7} '
+                    'local ry = by + 10 '
+                    'for x = bx, bx + 18, 2 do s.create_entity{name="straight-rail", position={x, ry}, direction=defines.direction.east, force=f} end '
+                    'local stop = s.create_entity{name="train-stop", position={bx + 16, ry + 2}, direction=defines.direction.east, force=f} '
+                    'local loco = s.create_entity{name="locomotive", position={bx + 4, ry}, direction=defines.direction.east, force=f} '
+                    'local wagon = s.create_entity{name="cargo-wagon", position={bx + 11, ry}, direction=defines.direction.east, force=f} '
+                    'local asm_pump = s.create_entity{name="assembling-machine-2", position={bx - 1.5, by + 5.5}, force=f} '
+                    'local f_pole = s.create_entity{name="small-electric-pole", position={bx + 22.5, by - 6.5}, force=f} '
+                    'local f_asm = s.create_entity{name="assembling-machine-1", position={bx + 22.5, by - 4.5}, force=f, recipe="iron-gear-wheel"} '
+                    'rcon.print(helpers.table_to_json({ '
+                    '  bx=bx, by=by, ry=ry, prev_dt=prev_dt, prev_fr=prev_fr, '
+                    '  prod_u=prod.unit_number, tgt_u=tgt_ch.unit_number, hij_ch_u=hij_ch.unit_number, '
+                    '  hij_ins_u=hijack_ins.unit_number, stop_u=stop.unit_number, loco_u=loco.unit_number, '
+                    '  wagon_u=wagon.unit_number, asm_pump_u=asm_pump.unit_number, f_pole_u=f_pole.unit_number '
+                    '}))'
+                )
+            )
+            bx, by = setup["bx"], setup["by"]
+            clear_area = (bx - 14, by - 14, bx + 30, by + 24)
+            saved_day = (setup["prev_dt"], setup["prev_fr"])
+            await asyncio.sleep(0.35)
+
+            # 1a) trace_item_flow detects producer, belt-to-belt hijack, hotspot chest, and exact 1-tile gap breakpoint!
+            tf = await s.call("trace_item_flow", item="iron-chest", target_unit_number=setup["tgt_u"])
+            assert tf.get("ok") is True, f"trace_item_flow failed: {tf}"
+            assert any(p.get("unit_number") == setup["prod_u"] for p in (tf.get("producers") or [])), f"producer missing: {tf}"
+            hijacks = tf.get("hijacks_and_diversions") or []
+            assert any(h.get("inserter_unit_number") == setup["hij_ins_u"] and h.get("kind") == "belt_to_belt_diversion" for h in hijacks), (
+                f"expected belt_to_belt_diversion hijack inserter: {tf}"
+            )
+            hotspots = tf.get("inventory_hotspots") or []
+            assert any(hs.get("unit_number") == setup["hij_ch_u"] and hs.get("count") == 7 for hs in hotspots), (
+                f"expected hijacked chest hotspot count=7: {tf}"
+            )
+            td = tf.get("target_diagnosis") or {}
+            assert td.get("reached") is False, f"target chest across 1-tile gap must be unreached: {td}"
+            bp = td.get("breakpoint") or {}
+            assert bp.get("kind") == "gap_pos", f"expected exact 1-tile gap_pos breakpoint: {td}"
+            assert abs((bp.get("position") or {}).get("x", 0) - (bx + 4.5)) < 0.6, f"wrong gap X: {bp}"
+
+            # 1b) trace_item_flow Rhai SDK binding in code_mode
+            cm_tf = await s.call(
+                "code_mode",
+                title="v0.9.5 trace_item_flow code_mode test",
+                script=f'let r = trace_item_flow("iron-chest", #{{ target_unit_number: {setup["tgt_u"]} }}); #{{ ok: r.ok, reached: r.target_diagnosis.reached, kind: r.target_diagnosis.breakpoint.kind }}',
+            )
+            assert cm_tf.get("ok") is True and cm_tf["result"]["kind"] == "gap_pos", f"code_mode trace_item_flow failed: {cm_tf}"
+
+            # 2a) ai_configure on train-stop (station_name, trains_limit, priority, color, circuit behaviors)
+            cfg_stop = await s.call(
+                "ai_configure",
+                agent_id="test_v095",
+                unit_number=setup["stop_u"],
+                station_name="Iron Outpost North",
+                trains_limit=2,
+                priority=80,
+                color={"r": 0.2, "g": 0.8, "b": 0.4},
+                read_trains_count=True,
+                set_trains_limit=True,
+            )
+            assert cfg_stop.get("ok") is True, f"train-stop ai_configure failed: {cfg_stop}"
+            se = cfg_stop.get("entity") or {}
+            assert se.get("backer_name") == "Iron Outpost North", f"station name not set: {cfg_stop}"
+            assert se.get("trains_limit") == 2 and se.get("priority") == 80, f"limit/priority mismatch: {cfg_stop}"
+            assert (se.get("circuit") or {}).get("read_trains_count") is True, f"stop circuit mismatch: {cfg_stop}"
+
+            # 2b) ai_configure on cargo-wagon (slot_filters + bar)
+            cfg_wag = await s.call(
+                "ai_configure",
+                agent_id="test_v095",
+                unit_number=setup["wagon_u"],
+                slot_filters=[{"slot": 1, "item": "iron-ore"}, {"slot": 2, "item": "coal"}],
+                bar=10,
+            )
+            assert cfg_wag.get("ok") is True, f"cargo-wagon ai_configure failed: {cfg_wag}"
+            we = cfg_wag.get("entity") or {}
+            assert we.get("bar") == 10, f"wagon bar mismatch: {cfg_wag}"
+            wfs = we.get("slot_filters") or []
+            assert any(f.get("slot") == 1 and f.get("name") == "iron-ore" for f in wfs), f"wagon slot filter missing: {cfg_wag}"
+
+            # 2c) ai_configure on locomotive (train_group, schedule, Factorio 2.0 auto-refuel interrupt, manual_mode=false)
+            cfg_loco = await s.call(
+                "ai_configure",
+                agent_id="test_v095",
+                unit_number=setup["loco_u"],
+                train_group="Iron Express",
+                schedule=[
+                    {
+                        "station": "Iron Outpost North",
+                        "wait_conditions": [
+                            {"type": "full"},
+                            {"type": "inactivity", "compare_type": "or", "seconds": 5},
+                        ],
+                    }
+                ],
+                interrupts=[
+                    {
+                        "name": "AutoRefuel",
+                        "conditions": [
+                            {"type": "fuel_item_count_all", "item": "coal", "comparator": "<", "constant": 10}
+                        ],
+                        "targets": [
+                            {"station": "Refuel", "wait_conditions": [{"type": "inactivity", "seconds": 3}]}
+                        ],
+                    }
+                ],
+                manual_mode=False,
+            )
+            assert cfg_loco.get("ok") is True, f"locomotive ai_configure failed: {cfg_loco}"
+            tr = (cfg_loco.get("entity") or {}).get("train") or {}
+            assert tr.get("train_group") == "Iron Express", f"train_group mismatch: {cfg_loco}"
+            assert tr.get("manual_mode") is False, f"manual_mode not automatic: {cfg_loco}"
+            assert any(i.get("name") == "AutoRefuel" for i in (tr.get("interrupts") or [])), f"interrupt missing: {cfg_loco}"
+
+            # 2d) Verify trains readback exposes priority, locomotive_unit_numbers, and interrupt_details
+            trs = await s.call("trains")
+            assert any(st.get("unit_number") == setup["stop_u"] and st.get("priority") == 80 for st in (trs.get("stops") or [])), (
+                f"trains stop priority missing: {trs}"
+            )
+            assert any(t.get("group") == "Iron Express" and "AutoRefuel" in (t.get("interrupts") or []) for t in (trs.get("trains") or [])), (
+                f"trains group/interrupt missing: {trs}"
+            )
+
+            # 3) ai_configure(recipe="offshore-pump") & inspect_entity return structured recipe_ingredients & missing_ingredients
+            cfg_rec = await s.call(
+                "ai_configure",
+                agent_id="test_v095",
+                unit_number=setup["asm_pump_u"],
+                recipe="offshore-pump",
+            )
+            assert cfg_rec.get("ok") is True, f"set offshore-pump recipe failed: {cfg_rec}"
+            re_ent = cfg_rec.get("entity") or {}
+            rec_ings = re_ent.get("recipe_ingredients") or []
+            miss_ings = re_ent.get("missing_ingredients") or []
+            assert len(rec_ings) > 0, f"expected structured recipe_ingredients on ai_configure: {cfg_rec}"
+            assert len(miss_ings) == len(rec_ings), f"empty assembler should list all ingredients as missing: {cfg_rec}"
+            insp = await s.call("inspect_entity", unit_number=setup["asm_pump_u"])
+            assert len(insp.get("recipe_ingredients") or []) == len(rec_ings), f"inspect_entity missing recipe_ingredients: {insp}"
+            assert len(insp.get("missing_ingredients") or []) == len(rec_ings), f"inspect_entity missing missing_ingredients: {insp}"
+
+            # 4) power_networks exposes primary_network_satisfaction > 0 and doesn't collapse to 0.0 from unpowered island
+            pn = await s.call("power_networks")
+            assert (pn.get("active_min_satisfaction") or 0) > 0.0, f"active_min_satisfaction collapsed: {pn}"
+            assert (pn.get("primary_network_satisfaction") or 0) > 0.0, f"primary_network_satisfaction missing: {pn}"
+
+            # 5) audit_belt_network lightweight `only_mixed_lanes=True` fast path returns exact (x, y, lane, items, flush_pos)
+            #    and unbounded full-map scans coalesce/cache cleanly (with `fresh=True` bypass).
+            _raw_rcon_exec(
+                f'/silent-command local s = game.surfaces[1] '
+                f'local mb = s.create_entity{{name="transport-belt", position={{{bx + 10.5}, {by + 4.5}}}, direction=defines.direction.east, force="player"}} '
+                f'if mb then local l1 = mb.get_transport_line(1) l1.insert_at(0.15, {{name="iron-plate", count=1}}) l1.insert_at(0.75, {{name="copper-plate", count=1}}) end '
+                f'rcon.print("ok")'
+            )
+            fast_aud = await s.call(
+                "audit_belt_network",
+                area={"left_top": {"x": bx + 8, "y": by + 2}, "right_bottom": {"x": bx + 13, "y": by + 7}},
+                only_mixed_lanes=True,
+                max_results=5,
+            )
+            assert fast_aud.get("ok") is True and fast_aud.get("fast_path") == "only_mixed_lanes", f"fast path failed: {fast_aud}"
+            cl = fast_aud.get("contaminated_lanes") or []
+            assert len(cl) >= 1, f"only_mixed_lanes missed single-lane mixed belt: {fast_aud}"
+            hit = cl[0]
+            assert hit.get("lane") == "left" and isinstance(hit.get("flush_pos"), dict), f"missing lane/flush_pos: {hit}"
+            assert abs(hit.get("x", 0) - (bx + 10.5)) < 0.6 and abs(hit.get("y", 0) - (by + 4.5)) < 0.6, f"wrong coords: {hit}"
+            assert "iron-plate" in (hit.get("items") or {}) and "copper-plate" in (hit.get("items") or {}), f"wrong items: {hit}"
+
+            # Heavy full-map scan short TTL cache hit + `fresh=True` bypass
+            hc_a = await s.call("factory_health_check", max_age_secs=10)
+            hc_b = await s.call("factory_health_check", max_age_secs=10)
+            hc_c = await s.call("factory_health_check", fresh=True)
+            assert isinstance(hc_a.get("machines"), dict) and isinstance(hc_b.get("machines"), dict) and isinstance(hc_c.get("machines"), dict)
+            assert hc_a["machines"].get("total") == hc_b["machines"].get("total")
+        finally:
+            if saved_day is not None:
+                dt, fr = saved_day
+                _raw_rcon_exec(
+                    f'/silent-command local s = game.surfaces[1] s.daytime = {dt} s.freeze_daytime = {"true" if fr else "false"}'
+                )
+            if clear_area:
+                x0, y0, x1, y1 = clear_area
+                _raw_rcon_exec(
+                    f'/silent-command local s = game.surfaces[1] '
+                    f'for _, e in pairs(s.find_entities_filtered{{area={{{{{x0},{y0}}},{{{x1},{y1}}}}}}}) do '
+                    f'  if e.valid and e.type ~= "character" and e.type ~= "resource" then e.destroy() end '
+                    f'end'
+                )
+            await s.call("ai_spawn", agent_id="test_v095", dismiss=True)
 
 
 

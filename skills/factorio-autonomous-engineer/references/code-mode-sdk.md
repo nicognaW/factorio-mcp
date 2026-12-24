@@ -23,6 +23,7 @@ let tags = tool("map_tags", #{});
 | :--- | :--- |
 | `snapshot()` | `factory_snapshot` (1-tick executive briefing: AI + jobs + bottlenecks + economy + research + nearest ores/water) |
 | `diagnose_product(item)` | `diagnose_product` (end-to-end 1-tick supply-chain root-cause tracer) |
+| `trace_item_flow(item)` / `trace_item_flow(item, #{target_pos})` | `trace_item_flow` (1-tick physical item-flow graph, hijack/diversion detector, inventory hotspots & exact breakpoint tracer) |
 | `plan_belt_route(opts)` / `plan_pipe_route(opts)` | A* belt/pipe route compilers with auto underground jumps & straight pipe compression |
 | `plan_pole_route(opts)` / `plan_mining_outpost(opts)` | Electric-pole coverage/grid-bridge & compact double-row mining outpost compilers |
 | `find_build_site(opts)` | `find_build_site` (`mode`: `"area"` / `"offshore_pump"` / `"mining_drill"` / `"check"`) |

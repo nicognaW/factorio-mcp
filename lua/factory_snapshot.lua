@@ -268,13 +268,15 @@ pcall(function()
           power_summary.gen_kw = MCP.round(power_summary.gen_kw + g / 1000, 1)
           power_summary.cons_kw = MCP.round(power_summary.cons_kw + c_w / 1000, 1)
         end
-        local rt_sat, rt_load = nil, nil
+        local rt_sat, rt_load, rt_max_prod, rt_acc = nil, nil, nil, nil
         if parent_net then
           pcall(function()
             local fl = parent_net.flow_last_tick
             if fl then
               if fl.consumption_satisfaction ~= nil then rt_sat = fl.consumption_satisfaction end
               if fl.production_satisfaction ~= nil then rt_load = fl.production_satisfaction end
+              if fl.maximum_production ~= nil then rt_max_prod = fl.maximum_production end
+              if fl.accumulator_energy ~= nil then rt_acc = fl.accumulator_energy end
             end
           end)
         end
@@ -295,9 +297,10 @@ pcall(function()
             end
           end)
         end
-        if c_w > 0 then
+        local zero_supply = (g == 0) and ((rt_max_prod or 0) == 0) and ((rt_acc or 0) == 0)
+        if c_w > 0 and not zero_supply then
           power_summary.active_networks = power_summary.active_networks + 1
-          has_active_gen = has_active_gen or (g > 0)
+          has_active_gen = has_active_gen or (g > 0) or ((rt_max_prod or 0) > 0)
           local sat = (rt_sat ~= nil) and rt_sat or (g < c_w and (g / c_w) or 1.0)
           if active_min_sat == nil or sat < active_min_sat then
             active_min_sat = MCP.round(sat, 2)
@@ -311,7 +314,7 @@ pcall(function()
         elseif g > 0 then
           power_summary.active_networks = power_summary.active_networks + 1
           has_active_gen = true
-        elseif stalled_on_net > 0 then
+        elseif stalled_on_net > 0 or (c_w > 0 and zero_supply) then
           unpowered_island_list[#unpowered_island_list + 1] = {
             network_id = nid,
             position = MCP.P(pole.position),

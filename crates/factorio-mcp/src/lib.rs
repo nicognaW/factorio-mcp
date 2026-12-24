@@ -1,5 +1,6 @@
+#![recursion_limit = "256"]
 //! Factorio 2.x MCP core library: RCON client, Lua runtime, offline blueprint codec,
-//! local blueprint library, Factorio config.ini helper, all 50 tools, and MCP transports.
+//! local blueprint library, Factorio config.ini helper, all tools, and MCP transports.
 
 pub mod blueprint;
 pub mod config;

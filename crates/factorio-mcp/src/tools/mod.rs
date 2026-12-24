@@ -72,11 +72,11 @@ MINIMIZE COMMUTING — WALKING IS SLOW (~9 tiles/s; 90 tiles = 10s wasted!):
       flamethrower range, NEVER sealed mazes or pinched lake-shoreline gaps — sealed teeth trigger wall-chewing path-cache lock-in!).
   * Routing & Layout Compilers (read-only): `plan_belt_route` (A* + auto underground jumps + optional `walkway_gap_every`), `plan_pipe_route` (A* + auto pipe-to-ground),
     `plan_pole_route` (minimal pole cover + grid bridge for unpowered machines), `plan_mining_outpost` (compact double-row drill array).
-  * End-to-End Bottleneck Tracer: `diagnose_product(item)` pinpoints the #1 upstream root cause in 1 tick.
+  * End-to-End Bottleneck & Physical Flow Tracers: `diagnose_product(item)` pinpoints the #1 upstream root cause in 1 tick; `trace_item_flow(item, target_pos?)` traces producer -> output inserters -> multi-hop belts/splitters/undergrounds/hijacking inserters -> inventory hotspots & exact first broken hop!
   * Fair-Play Robot Planners & Blueprint Builder: `ai_order_deconstruct` (Alt+D), `ai_order_upgrade` (Alt+U),
     `ai_build_blueprint` (auto robots if covered, else TSP backpack build with `upgrade_map`).
-  * Automation & Circuit Controls: `ai_fetch_items` (mall auto-procurement), `ai_maintenance_sweep` (1-call P0/P1 patrol),
-    `ai_wire` (Alt+R/Alt+G) + `ai_configure(circuit_condition=...)`, `ai_wait(until_events=['any_p0','research_done'])`.
+  * Automation, Circuit & Train Controls: `ai_fetch_items` (mall auto-procurement), `ai_maintenance_sweep` (1-call P0/P1 patrol),
+    `ai_wire` (Alt+R/Alt+G) + `ai_configure` (bar/recipe/filters/splitter/circuit + Factorio 2.0 `train-stop` name/limit/priority/circuits, locomotive `schedule`/`train_group`/`interrupts`/`manual_mode`/`couple`, and `cargo-wagon` `slot_filters`), `ai_wait(until_events=['any_p0','research_done'])`.
 
 ANTI-IDLE & CONTINUOUS OPTIMIZATION POLICY — NEVER SIT IDLE:
 - NEVER run long blind `sleep 60..300` waits just watching a belt fill or checking if a machine produces!
@@ -231,6 +231,10 @@ pub struct FactorioService {
     cached_mods: Arc<RwLock<Option<HashSet<String>>>>,
     cached_game_version: Arc<RwLock<Option<u64>>>,
     static_cache: Arc<RwLock<HashMap<String, (Instant, Value)>>>,
+    /// Serializes & paces uncached full-map read-only scans (`factory_health_check`, `factory_snapshot`,
+    /// `audit_belt_network`, `trace_item_flow`, `diagnose_product`) so concurrent agents coalesce on the
+    /// short TTL cache and never pile back-to-back heavy Lua sweeps into consecutive lockstep game ticks.
+    heavy_scan_gate: Arc<tokio::sync::Mutex<Option<Instant>>>,
     pub ai_agent_active: Arc<AtomicBool>,
     pub default_agent_id: String,
     pub strict_code_mode: bool,
@@ -290,6 +294,7 @@ impl FactorioService {
             cached_mods: Arc::new(RwLock::new(None)),
             cached_game_version: Arc::new(RwLock::new(None)),
             static_cache: Arc::new(RwLock::new(HashMap::new())),
+            heavy_scan_gate: Arc::new(tokio::sync::Mutex::new(None)),
             ai_agent_active: Arc::new(AtomicBool::new(false)),
             default_agent_id: "ai".to_owned(),
             strict_code_mode: false,
@@ -347,6 +352,7 @@ impl FactorioService {
             cached_mods: self.cached_mods.clone(),
             cached_game_version: self.cached_game_version.clone(),
             static_cache: self.static_cache.clone(),
+            heavy_scan_gate: self.heavy_scan_gate.clone(),
             ai_agent_active: self.ai_agent_active.clone(),
             default_agent_id: self.default_agent_id.clone(),
             strict_code_mode: self.strict_code_mode,
@@ -616,16 +622,48 @@ impl FactorioService {
         // Ignore explicit JSON `null` optional arguments (e.g. Python wrappers passing `type=None`).
         map.retain(|_, v| !v.is_null());
 
-        // In-process cache for repeated queries:
+        let bypass_cache = map
+            .remove("fresh")
+            .or_else(|| map.remove("no_cache"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let explicit_max_age_secs = map
+            .remove("max_age_secs")
+            .and_then(|v| v.as_u64())
+            .map(|s| s.min(60));
+
+        let is_heavy_full_scan = matches!(
+            name,
+            "factory_health_check"
+                | "factory_snapshot"
+                | "audit_belt_network"
+                | "trace_item_flow"
+                | "diagnose_product"
+        ) && !map.contains_key("area")
+            && !map.contains_key("radius");
+
+        // In-process cache for repeated queries (auto-invalidated on any MCP write tool):
         // - 30s TTL for static prototype/recipe lookups (`recipe_info`, `search_prototypes`)
+        // - 6s adaptive TTL for unbounded full-map scans on large bases (`ms >= 100` or large entity/belt counts,
+        //   or explicit `max_age_secs`) to prevent MP lockstep client stutter while keeping small bases instant & fresh
         // - 2s TTL for high-frequency concurrent polling (`research_status`, `count_entities`)
-        let cache_ttl_secs: Option<u64> = match name {
-            "recipe_info" | "search_prototypes" => Some(30),
-            "research_status" | "count_entities" => Some(2),
-            _ => None,
+        let cache_ttl_secs: Option<u64> = if bypass_cache {
+            None
+        } else {
+            match name {
+                "recipe_info" | "search_prototypes" => Some(30),
+                _ if is_heavy_full_scan => Some(explicit_max_age_secs.unwrap_or(6)),
+                "research_status" | "count_entities" => Some(2),
+                _ => explicit_max_age_secs,
+            }
         };
-        let cache_key = cache_ttl_secs.map(|_| format!("{name}:{}", Value::Object(map.clone())));
+        let cache_key = if cache_ttl_secs.is_some() || is_heavy_full_scan {
+            Some(format!("{name}:{}", Value::Object(map.clone())))
+        } else {
+            None
+        };
         if let (Some(ck), Some(ttl)) = (cache_key.as_ref(), cache_ttl_secs)
+            && ttl > 0
             && let Ok(guard) = self.static_cache.read()
             && let Some((ts, cached_val)) = guard.get(ck)
             && ts.elapsed() < Duration::from_secs(ttl)
@@ -633,6 +671,31 @@ impl FactorioService {
             self.emit_log(source, name, 0, true, "[cache hit]".into());
             return Ok(ToolOutput::Json(cached_val.clone()));
         }
+
+        // Coalesce & pace concurrent unbounded full-map scans so multiple agents never pile
+        // heavy Lua sweeps into the same or immediately consecutive 16.7ms Factorio game ticks.
+        let mut heavy_guard = if is_heavy_full_scan {
+            let g = self.heavy_scan_gate.lock().await;
+            if let (Some(ck), Some(ttl)) = (cache_key.as_ref(), cache_ttl_secs)
+                && ttl > 0
+                && let Ok(cguard) = self.static_cache.read()
+                && let Some((ts, cached_val)) = cguard.get(ck)
+                && ts.elapsed() < Duration::from_secs(ttl)
+            {
+                self.emit_log(source, name, 0, true, "[coalesced cache hit]".into());
+                return Ok(ToolOutput::Json(cached_val.clone()));
+            }
+            if let Some(last_ts) = *g {
+                let min_gap = Duration::from_millis(100);
+                let elapsed = last_ts.elapsed();
+                if elapsed < min_gap {
+                    tokio::time::sleep(min_gap - elapsed).await;
+                }
+            }
+            Some(g)
+        } else {
+            None
+        };
 
         let emit_feed = source != "gui-probe" && source != "cli";
         if emit_feed {
@@ -717,7 +780,42 @@ impl FactorioService {
                 // Invalidate short-lived state caches whenever a write tool mutates world/research
                 guard.retain(|k, _| k.starts_with("recipe_info:") || k.starts_with("search_prototypes:"));
             }
-            if let Some(ref ck) = cache_key
+            let should_store_cache = if is_heavy_full_scan {
+                if explicit_max_age_secs.is_some() {
+                    explicit_max_age_secs.unwrap_or(0) > 0
+                } else {
+                    // Only populate the 6s heavy-scan cache when the factory/scan is actually heavy
+                    // (>= 100ms RCON/Lua time, >= 400 belts, >= 150 machines, or >= 500 built entities)
+                    // so tiny maps stay 100% real-time even across external edits while large bases never hitch!
+                    let machines_total = val
+                        .get("machines")
+                        .and_then(|m| m.get("total"))
+                        .and_then(Value::as_u64)
+                        .or_else(|| {
+                            val.get("factory")
+                                .and_then(|f| f.get("machines"))
+                                .and_then(|m| m.get("total"))
+                                .and_then(Value::as_u64)
+                        })
+                        .unwrap_or(0);
+                    let belts_total = val
+                        .get("belts_total")
+                        .or_else(|| val.get("belts_scanned"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let entity_sum: u64 = val
+                        .get("factory")
+                        .and_then(|f| f.get("entity_counts"))
+                        .and_then(Value::as_object)
+                        .map(|m| m.values().filter_map(Value::as_u64).sum())
+                        .unwrap_or(0);
+                    ms >= 100 || machines_total >= 150 || belts_total >= 400 || entity_sum >= 500
+                }
+            } else {
+                true
+            };
+            if should_store_cache
+                && let Some(ref ck) = cache_key
                 && let Ok(mut guard) = self.static_cache.write()
             {
                 if guard.len() > 256 {
@@ -725,6 +823,10 @@ impl FactorioService {
                 }
                 guard.insert(ck.clone(), (Instant::now(), val.clone()));
             }
+            if let Some(ref mut hg) = heavy_guard {
+                **hg = Some(Instant::now());
+            }
+            drop(heavy_guard);
             if name == "factorio_status" || name == "list_mods" {
                 if let Some(mods_obj) = val.get("mods").and_then(Value::as_object)
                     && let Ok(mut g) = self.cached_mods.write()

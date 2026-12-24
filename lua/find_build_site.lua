@@ -204,14 +204,17 @@ if mode == "check" then
         force = force,
         type = { "generator", "solar-panel", "accumulator", "fusion-generator", "electric-energy-interface" },
       })
+      -- Factorio 2.1: keep 1-based electric_network_id and 0-based LuaElectricSubNetwork.id separate!
+      local gen_sub_nets = {}
       for _, g in ipairs(gens) do
         if g.valid and g.electric_network_id then
           gen_nets[g.electric_network_id] = true
           pcall(function()
             local sub = g.electric_network
+            if sub and sub.id ~= nil then gen_sub_nets[sub.id] = true end
             if sub and sub.parent_network then
               for _, sn in pairs(sub.parent_network.sub_networks or {}) do
-                if sn.id ~= nil then gen_nets[sn.id] = true end
+                if sn.id ~= nil then gen_sub_nets[sn.id] = true end
               end
             end
           end)
@@ -226,14 +229,17 @@ if mode == "check" then
         if not powered then
           pcall(function()
             local sub = pe.electric_network
+            if sub and sub.id ~= nil and gen_sub_nets[sub.id] then
+              powered = true
+            end
             local pnet = sub and sub.parent_network
-            if pnet then
+            if not powered and pnet then
               if pnet.flow_last_tick and (pnet.flow_last_tick.consumption_satisfaction or 0) > 0 then
                 powered = true
               end
               if not powered and pnet.sub_networks then
                 for _, sn in pairs(pnet.sub_networks) do
-                  if sn.id ~= nil and gen_nets[sn.id] then powered = true; break end
+                  if sn.id ~= nil and gen_sub_nets[sn.id] then powered = true; break end
                 end
               end
             end

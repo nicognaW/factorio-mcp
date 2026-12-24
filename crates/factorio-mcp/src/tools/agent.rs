@@ -315,14 +315,17 @@ pub fn specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "ai_configure",
-            title: "Configure own building in-place (bar/recipe/filters/splitter)",
+            title: "Configure own building/train in-place (bar/recipe/filters/splitter/circuit/train-stop/train)",
             category: ToolCategory::Agent,
-            description: "Fair-play in-place GUI configuration of an own-force building within the AI Engineer's real `reach_distance` \
+            description: "Fair-play in-place GUI configuration of an own-force building or rolling stock within the AI Engineer's real `reach_distance` \
                           (zero cheats, NO mining/re-placing needed, auto-walks into reach when `auto_walk=true`). \
                           Supports: (1) container/chest/wagon inventory slot limit (`bar`: unlocked slot count, or `clear_bar: true` / `bar: -1` to uncap — never dumps chest contents!), \
-                          (2) crafting machine `recipe` (strictly unlocked force recipes; refunded ingredients/products return to AI backpack or spill at feet with 100% item conservation) or `clear_recipe: true`, \
-                          (3) inserter `filters` / `clear_filters` / `filter_mode` ('whitelist'|'blacklist') / `override_stack_size` (automatically transfers any mismatched `held_stack` into the AI Engineer's backpack within reach so setting a filter never deadlocks the hand, unless `clear_mismatched_held_stack=false`), \
-                          (4) splitter `input_priority` / `output_priority` ('left'|'right'|'none') / `splitter_filter` (or `filter`). \
+                          (2) crafting machine `recipe` (strictly unlocked force recipes; returns structured `recipe_ingredients` & live `missing_ingredients`; refunded items return to AI backpack or spill at feet with 100% conservation) or `clear_recipe: true`, \
+                          (3) inserter `filters` / `clear_filters` / `filter_mode` ('whitelist'|'blacklist') / `override_stack_size` (auto-transfers any mismatched `held_stack` into backpack unless `clear_mismatched_held_stack=false`), \
+                          (4) splitter `input_priority` / `output_priority` ('left'|'right'|'none') / `splitter_filter` (or `filter`), \
+                          (5) circuit control (`circuit_enable_disable`, `circuit_condition`, `read_contents`, `read_hand_contents`, `read_mode`), \
+                          (6) Factorio 2.0/2.1 `train-stop` (`station_name`/`backer_name`, `trains_limit`/`clear_trains_limit`, `priority` 0..255, `color`, and circuit toggles `send_to_train`/`read_from_train`/`read_stopped_train`/`set_trains_limit`/`read_trains_count`/`set_priority`), \
+                          (7) Factorio 2.0/2.1 train/locomotive (`manual_mode`, `train_group`, `schedule`, `interrupts`/`clear_interrupts`, `couple`/`uncouple`) and `cargo-wagon` `slot_filters`/`wagon_filters`/`clear_slot_filters`. \
                           Supports single target or batch `targets: [...]` (up to 32).",
             input_schema: json!({
                 "type": "object",
@@ -346,7 +349,7 @@ pub fn specs() -> Vec<ToolSpec> {
                     "output_priority": { "type": "string", "enum": ["left", "right", "none"], "description": "Splitter output priority." },
                     "splitter_filter": { "type": "string", "description": "Splitter output filter item name ('' or 'none' to clear)." },
                     "filter": { "type": "string", "description": "Alias for `splitter_filter` on splitters." },
-                    "circuit_enable_disable": { "type": "boolean", "description": "Enable/disable circuit network condition on pumps, inserters, belts, lamps, etc." },
+                    "circuit_enable_disable": { "type": "boolean", "description": "Enable/disable circuit network condition on pumps, inserters, belts, lamps, train-stops, etc." },
                     "circuit_condition": {
                         "type": "object",
                         "description": "Circuit condition, e.g. {\"first_signal\": {\"type\": \"fluid\", \"name\": \"heavy-oil\"}, \"comparator\": \">\", \"constant\": 15000} (first_signal may also be a plain item/fluid string).",
@@ -361,6 +364,41 @@ pub fn specs() -> Vec<ToolSpec> {
                     "read_contents": { "type": "boolean", "description": "Toggle reading chest/belt/inserter contents to circuit network." },
                     "read_hand_contents": { "type": "boolean", "description": "Toggle reading inserter hand contents to circuit network." },
                     "read_mode": { "type": "string", "enum": ["pulse", "hold", "entire_belt_hold"], "description": "Optional circuit content read mode." },
+                    "station_name": { "type": "string", "description": "Train-stop station name (`backer_name`)." },
+                    "backer_name": { "type": "string", "description": "Alias for `station_name` on train-stop." },
+                    "trains_limit": { "description": "Train-stop trains limit (integer >= 0, or -1 / 'none' to uncap)." },
+                    "clear_trains_limit": { "type": "boolean", "default": false, "description": "Remove train-stop trains_limit cap." },
+                    "priority": { "type": "integer", "minimum": 0, "maximum": 255, "description": "Factorio 2.0 train-stop priority (0..255, default 50)." },
+                    "color": { "type": "object", "description": "RGBA color {r, g, b, a?} (0..1 or 0..255) for train-stop or locomotive." },
+                    "send_to_train": { "type": "boolean", "description": "Train-stop circuit: send signals to stopped train." },
+                    "read_from_train": { "type": "boolean", "description": "Train-stop circuit: read stopped train contents." },
+                    "read_stopped_train": { "type": "boolean", "description": "Train-stop circuit: output stopped train ID." },
+                    "set_trains_limit": { "type": "boolean", "description": "Train-stop circuit: set trains limit from signal." },
+                    "read_trains_count": { "type": "boolean", "description": "Train-stop circuit: output trains heading to/at stop." },
+                    "set_priority": { "type": "boolean", "description": "Train-stop circuit: set priority from signal." },
+                    "trains_limit_signal": { "description": "Optional circuit signal for `set_trains_limit`." },
+                    "trains_count_signal": { "description": "Optional circuit signal for `read_trains_count`." },
+                    "stopped_train_signal": { "description": "Optional circuit signal for `read_stopped_train`." },
+                    "priority_signal": { "description": "Optional circuit signal for `set_priority`." },
+                    "manual_mode": { "type": "boolean", "description": "Train mode: false = Automatic, true = Manual." },
+                    "train_group": { "type": "string", "description": "Factorio 2.0 train schedule group name ('' to leave group)." },
+                    "schedule": {
+                        "type": "array",
+                        "description": "Replace train schedule records: [{station, wait_conditions: [{type: 'full'|'empty'|'inactivity'|'time'|'item_count'|'fluid_count'|'circuit'|'fuel_item_count_all', compare_type?: 'and'|'or', ticks?, seconds?, condition?}]}].",
+                        "items": {}
+                    },
+                    "clear_schedule": { "type": "boolean", "default": false, "description": "Clear all train schedule records." },
+                    "interrupts": {
+                        "type": "array",
+                        "description": "Factorio 2.0 train interrupts: [{name, conditions: [...], targets: [{station, wait_conditions: [...]}], inside_interrupt?: false}].",
+                        "items": { "type": "object" }
+                    },
+                    "clear_interrupts": { "type": "boolean", "default": false, "description": "Clear all Factorio 2.0 train interrupts." },
+                    "slot_filters": { "description": "Cargo-wagon inventory slot filters: array [{slot, item, quality?}] or map {item_name: slot_count}." },
+                    "wagon_filters": { "description": "Alias for `slot_filters` on cargo-wagon." },
+                    "clear_slot_filters": { "type": "boolean", "default": false, "description": "Clear all cargo-wagon slot filters." },
+                    "couple": { "type": "string", "enum": ["front", "back"], "description": "Connect rolling stock at front or back." },
+                    "uncouple": { "type": "string", "enum": ["front", "back"], "description": "Disconnect rolling stock at front or back." },
                     "targets": {
                         "type": "array",
                         "maxItems": 32,

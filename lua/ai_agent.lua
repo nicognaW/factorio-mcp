@@ -4076,7 +4076,10 @@ if action == "place" then
           if np.valid and np.electric_network_id == net_id then p_ent = np break end
         end
       end
-      local sub_ids = { [net_id] = true }
+      -- Factorio 2.1: electric_network_id is 1-based while LuaElectricSubNetwork.id is 0-based!
+      -- Keep the two ID namespaces strictly separate so consecutive IDs (e.g. N and N+1) never collide.
+      local net_ids = { [net_id] = true }
+      local sub_ids = {}
       local parent_net = nil
       if p_ent and p_ent.valid then
         pcall(function()
@@ -4115,8 +4118,18 @@ if action == "place" then
         type = { "generator", "solar-panel", "accumulator", "fusion-generator", "electric-energy-interface" },
       })
       for _, g in ipairs(gens) do
-        if g.valid and g.electric_network_id and sub_ids[g.electric_network_id] then
-          return true
+        if g.valid and g.electric_network_id then
+          if net_ids[g.electric_network_id] then
+            return true
+          end
+          if next(sub_ids) then
+            local matched_sub = false
+            pcall(function()
+              local gsub = g.electric_network
+              if gsub and gsub.id ~= nil and sub_ids[gsub.id] then matched_sub = true end
+            end)
+            if matched_sub then return true end
+          end
         end
       end
       return false
@@ -4622,11 +4635,36 @@ if action == "configure" then
   local has_circuit_en = (args.circuit_enable_disable ~= nil)
   local has_circuit_cond = (type(args.circuit_condition) == "table")
   local has_read_contents = (args.read_contents ~= nil) or (args.read_hand_contents ~= nil) or (args.read_mode ~= nil)
-  local has_circuit = has_circuit_en or has_circuit_cond or has_read_contents
+  local has_stop_cb = (args.send_to_train ~= nil) or (args.read_from_train ~= nil) or (args.read_stopped_train ~= nil)
+    or (args.set_trains_limit ~= nil) or (args.read_trains_count ~= nil) or (args.set_priority ~= nil)
+    or (args.trains_limit_signal ~= nil) or (args.trains_count_signal ~= nil)
+    or (args.stopped_train_signal ~= nil) or (args.priority_signal ~= nil)
+  local has_circuit = has_circuit_en or has_circuit_cond or has_read_contents or has_stop_cb
+  local has_station_name = (args.station_name ~= nil) or (args.backer_name ~= nil)
+  local has_trains_limit = (args.trains_limit ~= nil) or (args.clear_trains_limit == true)
+  local has_priority = (args.priority ~= nil) or (args.train_stop_priority ~= nil)
+  local has_color = (type(args.color) == "table")
+  local has_train_stop = has_station_name or has_trains_limit or has_priority or has_stop_cb
+  local has_manual_mode = (args.manual_mode ~= nil)
+  local has_train_group = (args.train_group ~= nil)
+  local has_schedule = (type(args.schedule) == "table") or (args.clear_schedule == true)
+  local has_interrupts = (type(args.interrupts) == "table") or (args.clear_interrupts == true)
+  local has_couple = (args.couple ~= nil) or (args.uncouple ~= nil)
+  local has_train_ctrl = has_manual_mode or has_train_group or has_schedule or has_interrupts or has_couple
+  local has_wagon_filters = (type(args.slot_filters) == "table") or (type(args.wagon_filters) == "table") or (args.clear_slot_filters == true)
   local prefer_fn = nil
   if not args.name then
     if has_recipe then
       prefer_fn = function(e) return e.type == "assembling-machine" end
+    elseif has_train_stop then
+      prefer_fn = function(e) return e.type == "train-stop" end
+    elseif has_train_ctrl then
+      prefer_fn = function(e)
+        local t = e.type
+        return t == "locomotive" or t == "cargo-wagon" or t == "fluid-wagon" or t == "artillery-wagon"
+      end
+    elseif has_wagon_filters then
+      prefer_fn = function(e) return e.type == "cargo-wagon" end
     elseif has_bar then
       prefer_fn = function(e)
         local t = e.type
@@ -4673,11 +4711,11 @@ if action == "configure" then
     }
   end
 
-  if not (has_bar or has_recipe or has_filters or has_filter_mode or has_stack or has_sp_in or has_sp_out or has_sp_filter or has_circuit) then
+  if not (has_bar or has_recipe or has_filters or has_filter_mode or has_stack or has_sp_in or has_sp_out or has_sp_filter or has_circuit or has_train_stop or has_color or has_train_ctrl or has_wagon_filters) then
     return {
       ok = false,
       reason = "no_config_fields_specified",
-      hint = "Provide at least one of: bar, clear_bar, recipe, clear_recipe, filters, clear_filters, filter_mode, override_stack_size, input_priority, output_priority, splitter_filter, circuit_enable_disable, circuit_condition, read_contents.",
+      hint = "Provide at least one of: bar, clear_bar, recipe, clear_recipe, filters, clear_filters, filter_mode, override_stack_size, input_priority, output_priority, splitter_filter, circuit_enable_disable, circuit_condition, read_contents, station_name, trains_limit, priority, color, manual_mode, train_group, schedule, interrupts, slot_filters, couple, uncouple.",
     }
   end
 
@@ -4984,7 +5022,40 @@ if action == "configure" then
     end
   end
 
-  -- 5. Circuit network control behavior (enable/disable condition, pump/inserter thresholds, read contents)
+  local function norm_signal(sig)
+    if type(sig) == "string" and sig ~= "" then
+      if prototypes.fluid[sig] then return { type = "fluid", name = sig }
+      elseif prototypes.item[sig] then return { type = "item", name = sig }
+      else return { type = "virtual", name = sig } end
+    elseif type(sig) == "table" and type(sig.name) == "string" and sig.name ~= "" then
+      local st = sig.type
+      if not st or st == "" then
+        if prototypes.fluid[sig.name] then st = "fluid"
+        elseif prototypes.item[sig.name] then st = "item"
+        else st = "virtual" end
+      end
+      local out = { type = st, name = sig.name }
+      if sig.quality and sig.quality ~= "normal" then out.quality = sig.quality end
+      return out
+    end
+    return nil
+  end
+
+  local function norm_circuit_cond(cc)
+    if type(cc) ~= "table" then return nil end
+    local fs = norm_signal(cc.first_signal or cc.signal)
+    if not fs then return nil end
+    local comp = tostring(cc.comparator or "<")
+    local cond = { first_signal = fs, comparator = comp }
+    if cc.second_signal ~= nil then
+      cond.second_signal = norm_signal(cc.second_signal)
+    else
+      cond.constant = math.floor(tonumber(cc.constant) or 0)
+    end
+    return cond
+  end
+
+  -- 5. Circuit network control behavior (enable/disable condition, pump/inserter thresholds, read contents, train-stop signals)
   if has_circuit then
     local ok_cb, cb = pcall(function() return target.get_or_create_control_behavior() end)
     if not ok_cb or not cb then
@@ -4994,24 +5065,6 @@ if action == "configure" then
         entity = { name = target.name, type = target.type, unit_number = target.unit_number },
       }
     end
-    local function norm_signal(sig)
-      if type(sig) == "string" and sig ~= "" then
-        if prototypes.fluid[sig] then return { type = "fluid", name = sig }
-        elseif prototypes.item[sig] then return { type = "item", name = sig }
-        else return { type = "virtual", name = sig } end
-      elseif type(sig) == "table" and type(sig.name) == "string" and sig.name ~= "" then
-        local st = sig.type
-        if not st or st == "" then
-          if prototypes.fluid[sig.name] then st = "fluid"
-          elseif prototypes.item[sig.name] then st = "item"
-          else st = "virtual" end
-        end
-        local out = { type = st, name = sig.name }
-        if sig.quality and sig.quality ~= "normal" then out.quality = sig.quality end
-        return out
-      end
-      return nil
-    end
     if has_circuit_en then
       local ok_e, err_e = pcall(function() cb.circuit_enable_disable = (args.circuit_enable_disable == true) end)
       if not ok_e then
@@ -5020,17 +5073,9 @@ if action == "configure" then
       changes[#changes + 1] = "circuit_enable=" .. tostring(args.circuit_enable_disable == true)
     end
     if has_circuit_cond then
-      local cc = args.circuit_condition
-      local fs = norm_signal(cc.first_signal or cc.signal)
-      if not fs then
+      local cond = norm_circuit_cond(args.circuit_condition)
+      if not cond then
         return { ok = false, reason = "invalid_circuit_signal", hint = "circuit_condition requires first_signal (e.g. {type:'fluid', name:'heavy-oil'} or 'heavy-oil')" }
-      end
-      local comp = tostring(cc.comparator or "<")
-      local cond = { first_signal = fs, comparator = comp }
-      if cc.second_signal ~= nil then
-        cond.second_signal = norm_signal(cc.second_signal)
-      else
-        cond.constant = math.floor(tonumber(cc.constant) or 0)
       end
       local ok_c, err_c = pcall(function()
         if not has_circuit_en then pcall(function() cb.circuit_enable_disable = true end) end
@@ -5039,7 +5084,7 @@ if action == "configure" then
       if not ok_c then
         return { ok = false, reason = "circuit_condition_failed", detail = tostring(err_c) }
       end
-      changes[#changes + 1] = string.format("circuit(%s %s %s)", fs.name, comp, tostring(cond.constant or (cond.second_signal and cond.second_signal.name) or ""))
+      changes[#changes + 1] = string.format("circuit(%s %s %s)", cond.first_signal.name, cond.comparator, tostring(cond.constant or (cond.second_signal and cond.second_signal.name) or ""))
     end
     if has_read_contents then
       if args.read_hand_contents ~= nil then
@@ -5065,6 +5110,319 @@ if action == "configure" then
         end)
         changes[#changes + 1] = "read_mode=" .. rm
       end
+    end
+    if has_stop_cb then
+      if target.type ~= "train-stop" then
+        return { ok = false, reason = "not_a_train_stop", entity = { name = target.name, type = target.type, unit_number = target.unit_number } }
+      end
+      for _, k in ipairs({ "send_to_train", "read_from_train", "read_stopped_train", "set_trains_limit", "read_trains_count", "set_priority" }) do
+        if args[k] ~= nil then
+          local ok_k, err_k = pcall(function() cb[k] = (args[k] == true) end)
+          if not ok_k then
+            return { ok = false, reason = "train_stop_circuit_failed", field = k, detail = tostring(err_k) }
+          end
+          changes[#changes + 1] = k .. "=" .. tostring(args[k] == true)
+        end
+      end
+      for _, sk in ipairs({ "trains_limit_signal", "trains_count_signal", "stopped_train_signal", "priority_signal" }) do
+        if args[sk] ~= nil then
+          local sig = norm_signal(args[sk])
+          if not sig then
+            return { ok = false, reason = "invalid_signal", field = sk }
+          end
+          local ok_s, err_s = pcall(function() cb[sk] = sig end)
+          if not ok_s then
+            return { ok = false, reason = "train_stop_signal_failed", field = sk, detail = tostring(err_s) }
+          end
+          changes[#changes + 1] = sk .. "=" .. sig.name
+        end
+      end
+    end
+  end
+
+  -- 6. Train-stop configuration (backer_name/station_name, trains_limit, priority, color)
+  if has_station_name or has_trains_limit or has_priority then
+    if target.type ~= "train-stop" then
+      return { ok = false, reason = "not_a_train_stop", entity = { name = target.name, type = target.type, unit_number = target.unit_number } }
+    end
+    if has_station_name then
+      local sname = tostring(args.station_name ~= nil and args.station_name or args.backer_name)
+      local ok_sn, err_sn = pcall(function() target.backer_name = sname end)
+      if not ok_sn then
+        return { ok = false, reason = "station_name_failed", detail = tostring(err_sn) }
+      end
+      changes[#changes + 1] = "station=" .. sname
+    end
+    if has_trains_limit then
+      local clear_lim = (args.clear_trains_limit == true)
+        or (type(args.trains_limit) == "number" and args.trains_limit < 0)
+        or (type(args.trains_limit) == "string" and (args.trains_limit == "" or string.lower(args.trains_limit) == "none"))
+      if clear_lim then
+        local ok_tl, err_tl = pcall(function() target.trains_limit = 4294967295 end)
+        if not ok_tl then return { ok = false, reason = "trains_limit_failed", detail = tostring(err_tl) } end
+        changes[#changes + 1] = "clear_trains_limit"
+      else
+        local tl = math.floor(tonumber(args.trains_limit) or -1)
+        if tl < 0 then return { ok = false, reason = "invalid_trains_limit", trains_limit = tostring(args.trains_limit) } end
+        local ok_tl, err_tl = pcall(function() target.trains_limit = tl end)
+        if not ok_tl then return { ok = false, reason = "trains_limit_failed", detail = tostring(err_tl) } end
+        changes[#changes + 1] = "trains_limit=" .. tostring(tl)
+      end
+    end
+    if has_priority then
+      local pr = math.floor(tonumber(args.priority ~= nil and args.priority or args.train_stop_priority) or -1)
+      if pr < 0 or pr > 255 then
+        return { ok = false, reason = "invalid_priority", priority = pr, hint = "train_stop_priority must be integer 0..255 (default 50)" }
+      end
+      local ok_pr, err_pr = pcall(function() target.train_stop_priority = pr end)
+      if not ok_pr then return { ok = false, reason = "priority_failed", detail = tostring(err_pr) } end
+      changes[#changes + 1] = "priority=" .. tostring(pr)
+    end
+  end
+
+  -- 6b. Entity color (train-stop, locomotive, car, spider-vehicle, etc.)
+  if has_color then
+    local col = args.color
+    local function norm_c(v, def)
+      local n = tonumber(v)
+      if n == nil then return def end
+      if n > 1 then n = n / 255.0 end
+      return math.max(0, math.min(1, n))
+    end
+    local ctbl = { r = norm_c(col.r or col[1], 1), g = norm_c(col.g or col[2], 1), b = norm_c(col.b or col[3], 1), a = norm_c(col.a or col[4], 1) }
+    local ok_col, err_col = pcall(function() target.color = ctbl end)
+    if not ok_col then
+      return { ok = false, reason = "color_failed", detail = tostring(err_col) }
+    end
+    changes[#changes + 1] = "color"
+  end
+
+  -- 7. Cargo-wagon inventory slot filters (supports [{slot, item, quality?}] or {item: slot_count} or clear_slot_filters=true)
+  if has_wagon_filters then
+    if target.type ~= "cargo-wagon" then
+      return { ok = false, reason = "not_a_cargo_wagon", entity = { name = target.name, type = target.type, unit_number = target.unit_number } }
+    end
+    local inv = target.get_inventory(defines.inventory.cargo_wagon)
+    if not inv or not inv.valid or not inv.supports_filters() then
+      return { ok = false, reason = "wagon_filters_not_supported" }
+    end
+    if args.clear_slot_filters == true then
+      for i = 1, #inv do inv.set_filter(i, nil) end
+      changes[#changes + 1] = "clear_slot_filters"
+    end
+    local raw_sf = args.slot_filters or args.wagon_filters
+    if type(raw_sf) == "table" then
+      if #raw_sf > 0 then
+        for _, entry in ipairs(raw_sf) do
+          if type(entry) == "table" then
+            local sl = math.floor(tonumber(entry.slot or entry.index) or 0)
+            if sl < 1 or sl > #inv then
+              return { ok = false, reason = "invalid_wagon_slot", slot = sl, max_slots = #inv }
+            end
+            local iname = entry.item or entry.name
+            if iname == nil or iname == "" or iname == false then
+              inv.set_filter(sl, nil)
+            else
+              iname = tostring(iname)
+              if not prototypes.item[iname] then
+                return { ok = false, reason = "unknown_item_filter", item = iname }
+              end
+              local flt = { name = iname }
+              if entry.quality and entry.quality ~= "normal" then flt.quality = tostring(entry.quality) end
+              inv.set_filter(sl, flt)
+            end
+          end
+        end
+        changes[#changes + 1] = "slot_filters(" .. tostring(#raw_sf) .. ")"
+      else
+        -- Map form: { "iron-ore": 20, "coal": 5 } -> clear & pack contiguously from slot 1
+        for i = 1, #inv do inv.set_filter(i, nil) end
+        local cursor = 1
+        local names = {}
+        for k, _ in pairs(raw_sf) do names[#names + 1] = tostring(k) end
+        table.sort(names)
+        for _, iname in ipairs(names) do
+          if not prototypes.item[iname] then
+            return { ok = false, reason = "unknown_item_filter", item = iname }
+          end
+          local cnt = math.floor(tonumber(raw_sf[iname]) or 0)
+          for _ = 1, cnt do
+            if cursor > #inv then break end
+            inv.set_filter(cursor, { name = iname })
+            cursor = cursor + 1
+          end
+        end
+        changes[#changes + 1] = "slot_filters_packed(" .. tostring(cursor - 1) .. ")"
+      end
+    end
+  end
+
+  -- 8. Locomotive / Train schedule, Factorio 2.0 train_group & interrupts, manual_mode, couple/uncouple
+  if has_train_ctrl then
+    local train = nil
+    pcall(function() train = target.train end)
+    if not train or not train.valid then
+      return {
+        ok = false,
+        reason = "not_a_train_carriage",
+        entity = { name = target.name, type = target.type, unit_number = target.unit_number },
+        hint = "Target a locomotive, cargo-wagon, or fluid-wagon belonging to a train.",
+      }
+    end
+    local function norm_wait_cond(wc)
+      if type(wc) == "string" then
+        return { type = wc, compare_type = "and" }
+      elseif type(wc) ~= "table" then
+        return nil
+      end
+      local wt = tostring(wc.type or "full")
+      local out = {
+        type = wt,
+        compare_type = (wc.compare_type == "or") and "or" or "and",
+      }
+      if wc.ticks ~= nil then
+        out.ticks = math.max(0, math.floor(tonumber(wc.ticks) or 0))
+      elseif wc.seconds ~= nil then
+        out.ticks = math.max(0, math.floor((tonumber(wc.seconds) or 0) * 60))
+      end
+      if type(wc.condition) == "table" then
+        local cc = norm_circuit_cond(wc.condition)
+        if cc then out.condition = cc end
+      elseif wc.item ~= nil or wc.fluid ~= nil or wc.signal ~= nil then
+        local sig = wc.item and { type = "item", name = tostring(wc.item) }
+          or (wc.fluid and { type = "fluid", name = tostring(wc.fluid) })
+          or norm_signal(wc.signal)
+        if sig then
+          out.condition = {
+            first_signal = sig,
+            comparator = tostring(wc.comparator or ">="),
+            constant = math.floor(tonumber(wc.constant or wc.count) or 0),
+          }
+        end
+      end
+      if wc.station ~= nil then out.station = tostring(wc.station) end
+      return out
+    end
+
+    local function norm_schedule_record(rec_in)
+      if type(rec_in) == "string" then
+        return { station = rec_in, wait_conditions = {} }
+      elseif type(rec_in) ~= "table" then
+        return nil
+      end
+      local out = {}
+      if rec_in.station ~= nil and rec_in.station ~= "" then
+        out.station = tostring(rec_in.station)
+      elseif type(rec_in.rail_position) == "table" then
+        local rx = tonumber(rec_in.rail_position.x or rec_in.rail_position[1])
+        local ry = tonumber(rec_in.rail_position.y or rec_in.rail_position[2])
+        if rx and ry then
+          local rails = s.find_entities_filtered({
+            force = force,
+            type = { "straight-rail", "curved-rail-a", "curved-rail-b", "half-diagonal-rail", "elevated-straight-rail", "elevated-curved-rail-a", "elevated-curved-rail-b", "elevated-half-diagonal-rail" },
+            position = { rx, ry },
+            radius = 2.5,
+          })
+          if #rails > 0 then out.rail = rails[1] end
+        end
+      end
+      if rec_in.temporary == true then out.temporary = true end
+      if rec_in.allows_unloading ~= nil then out.allows_unloading = (rec_in.allows_unloading == true) end
+      if type(rec_in.wait_conditions) == "table" then
+        local wcs = {}
+        for _, wc in ipairs(rec_in.wait_conditions) do
+          local nw = norm_wait_cond(wc)
+          if nw then wcs[#wcs + 1] = nw end
+        end
+        out.wait_conditions = wcs
+      end
+      return out
+    end
+
+    local sch = nil
+    pcall(function() sch = train.get_schedule() end)
+    if has_train_group then
+      if not sch then return { ok = false, reason = "no_train_schedule" } end
+      local grp = tostring(args.train_group or "")
+      local ok_g, err_g = pcall(function() sch.group = grp end)
+      if not ok_g then return { ok = false, reason = "train_group_failed", detail = tostring(err_g) } end
+      changes[#changes + 1] = (grp == "") and "clear_train_group" or ("train_group=" .. grp)
+    end
+    if has_schedule then
+      if not sch then return { ok = false, reason = "no_train_schedule" } end
+      local ok_cl, err_cl = pcall(function() sch.clear_records() end)
+      if not ok_cl then return { ok = false, reason = "clear_schedule_failed", detail = tostring(err_cl) } end
+      if args.clear_schedule == true then
+        changes[#changes + 1] = "clear_schedule"
+      else
+        local added = 0
+        for idx, r_in in ipairs(args.schedule) do
+          local nr = norm_schedule_record(r_in)
+          if not nr or (not nr.station and not nr.rail) then
+            return { ok = false, reason = "invalid_schedule_record", index = idx, hint = "Each schedule record needs `station` (string) or `rail_position` ({x, y})." }
+          end
+          local ok_add, err_add = pcall(function() sch.add_record(nr) end)
+          if not ok_add then
+            return { ok = false, reason = "add_schedule_record_failed", index = idx, detail = tostring(err_add) }
+          end
+          added = added + 1
+        end
+        changes[#changes + 1] = "schedule(" .. tostring(added) .. ")"
+      end
+    end
+    if has_interrupts then
+      if not sch then return { ok = false, reason = "no_train_schedule" } end
+      if args.clear_interrupts == true then
+        local ok_ci, err_ci = pcall(function() sch.set_interrupts({}) end)
+        if not ok_ci then return { ok = false, reason = "clear_interrupts_failed", detail = tostring(err_ci) } end
+        changes[#changes + 1] = "clear_interrupts"
+      else
+        local intrs = {}
+        for idx, intr in ipairs(args.interrupts) do
+          if type(intr) ~= "table" or type(intr.name) ~= "string" or intr.name == "" then
+            return { ok = false, reason = "invalid_interrupt", index = idx, hint = "Each interrupt requires `name`, `conditions`, and `targets`." }
+          end
+          local conds = {}
+          for _, c_in in ipairs(intr.conditions or {}) do
+            local nc = norm_wait_cond(c_in)
+            if nc then conds[#conds + 1] = nc end
+          end
+          local tgts = {}
+          for _, t_in in ipairs(intr.targets or {}) do
+            local nt = norm_schedule_record(t_in)
+            if nt and (nt.station or nt.rail) then tgts[#tgts + 1] = nt end
+          end
+          intrs[#intrs + 1] = {
+            name = intr.name,
+            conditions = conds,
+            targets = tgts,
+            inside_interrupt = (intr.inside_interrupt == true),
+          }
+        end
+        local ok_si, err_si = pcall(function() sch.set_interrupts(intrs) end)
+        if not ok_si then return { ok = false, reason = "set_interrupts_failed", detail = tostring(err_si) } end
+        changes[#changes + 1] = "interrupts(" .. tostring(#intrs) .. ")"
+      end
+    end
+    if has_couple then
+      if args.couple ~= nil then
+        local rd_dir = (string.lower(tostring(args.couple)) == "back") and defines.rail_direction.back or defines.rail_direction.front
+        local ok_cp, connected = pcall(function() return target.connect_rolling_stock(rd_dir) end)
+        if not ok_cp then return { ok = false, reason = "couple_failed", detail = tostring(connected) } end
+        changes[#changes + 1] = "couple_" .. tostring(args.couple) .. "=" .. tostring(connected)
+      end
+      if args.uncouple ~= nil then
+        local rd_dir = (string.lower(tostring(args.uncouple)) == "back") and defines.rail_direction.back or defines.rail_direction.front
+        local ok_uc, disc = pcall(function() return target.disconnect_rolling_stock(rd_dir) end)
+        if not ok_uc then return { ok = false, reason = "uncouple_failed", detail = tostring(disc) } end
+        changes[#changes + 1] = "uncouple_" .. tostring(args.uncouple) .. "=" .. tostring(disc)
+      end
+    end
+    if has_manual_mode then
+      local mm = (args.manual_mode == true)
+      local ok_mm, err_mm = pcall(function() target.train.manual_mode = mm end)
+      if not ok_mm then return { ok = false, reason = "manual_mode_failed", detail = tostring(err_mm) } end
+      changes[#changes + 1] = "manual_mode=" .. tostring(mm)
     end
   end
 
@@ -5094,7 +5452,37 @@ if action == "configure" then
   end)
   pcall(function()
     local r = target.get_recipe()
-    if r then ent_out.recipe = r.name end
+    if r then
+      ent_out.recipe = r.name
+      if r.ingredients and #r.ingredients > 0 then
+        local ings, miss = {}, {}
+        local inp = nil
+        pcall(function() inp = target.get_inventory(defines.inventory.assembling_machine_input) end)
+        local fluid_have = {}
+        pcall(function()
+          for i = 1, (target.fluids_count or 0) do
+            local fl = target.get_fluid(i)
+            if fl and fl.name then fluid_have[fl.name] = (fluid_have[fl.name] or 0) + (fl.amount or 0) end
+          end
+        end)
+        for _, ing in ipairs(r.ingredients) do
+          ings[#ings + 1] = { name = ing.name, type = ing.type or "item", amount = ing.amount }
+          local have = (ing.type == "fluid") and (fluid_have[ing.name] or 0) or ((inp and inp.valid) and (inp.get_item_count(ing.name) or 0) or 0)
+          if have < (ing.amount or 1) then
+            miss[#miss + 1] = { name = ing.name, type = ing.type or "item", required = ing.amount, have = MCP.round(have, 2), missing = MCP.round((ing.amount or 1) - have, 2) }
+          end
+        end
+        ent_out.recipe_ingredients = MCP.arr(ings)
+        if #miss > 0 then ent_out.missing_ingredients = MCP.arr(miss) end
+      end
+      if r.products and #r.products > 0 then
+        local prods = {}
+        for _, pr in ipairs(r.products) do
+          prods[#prods + 1] = { name = pr.name, type = pr.type or "item", amount = pr.amount or pr.amount_min }
+        end
+        ent_out.recipe_products = MCP.arr(prods)
+      end
+    end
   end)
   if target.type == "inserter" then
     pcall(function()
@@ -5120,6 +5508,55 @@ if action == "configure" then
       local sf = target.splitter_filter
       if sf and sf.name then ent_out.splitter_filter = sf.name end
     end)
+  elseif target.type == "train-stop" then
+    pcall(function()
+      ent_out.backer_name = target.backer_name
+      ent_out.trains_limit = (target.trains_limit and target.trains_limit < 4294967295) and target.trains_limit or nil
+      ent_out.priority = target.train_stop_priority
+      if target.color then ent_out.color = target.color end
+    end)
+  elseif target.type == "cargo-wagon" then
+    pcall(function()
+      local inv = target.get_inventory(defines.inventory.cargo_wagon)
+      if inv and inv.valid and inv.supports_filters() then
+        local sf = {}
+        for i = 1, #inv do
+          local f = inv.get_filter(i)
+          if f and f.name then sf[#sf + 1] = { slot = i, name = f.name, quality = f.quality } end
+        end
+        if #sf > 0 then ent_out.slot_filters = MCP.arr(sf) end
+      end
+    end)
+  end
+  if has_train_ctrl then
+    pcall(function()
+      local tr = target.train
+      if tr and tr.valid then
+        local states = MCP.rev(defines.train_state)
+        local tinfo = {
+          train_id = tr.id,
+          state = states[tr.state],
+          manual_mode = tr.manual_mode,
+          carriages = #tr.carriages,
+        }
+        local sch = tr.get_schedule()
+        if sch then
+          tinfo.train_group = sch.group
+          local recs = {}
+          for _, r in pairs(sch.get_records() or {}) do
+            recs[#recs + 1] = { station = r.station, temporary = r.temporary or nil, wait_conditions = r.wait_conditions and MCP.arr(r.wait_conditions) or nil }
+          end
+          tinfo.schedule = MCP.arr(recs)
+          local ints = sch.get_interrupts()
+          if ints and #ints > 0 then
+            local il = {}
+            for _, intr in pairs(ints) do il[#il + 1] = { name = intr.name, targets = intr.targets and #intr.targets or 0, conditions = intr.conditions and #intr.conditions or 0 } end
+            tinfo.interrupts = MCP.arr(il)
+          end
+        end
+        ent_out.train = tinfo
+      end
+    end)
   end
   if has_circuit then
     pcall(function()
@@ -5133,6 +5570,11 @@ if action == "configure" then
         end)
         pcall(function() cinfo.read_contents = cb.read_contents end)
         pcall(function() cinfo.circuit_read_hand_contents = cb.circuit_read_hand_contents end)
+        if target.type == "train-stop" then
+          for _, k in ipairs({ "send_to_train", "read_from_train", "read_stopped_train", "set_trains_limit", "read_trains_count", "set_priority" }) do
+            pcall(function() cinfo[k] = cb[k] end)
+          end
+        end
         if next(cinfo) then ent_out.circuit = cinfo end
       end
     end)

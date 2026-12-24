@@ -64,16 +64,28 @@ local function summarize_stats(st, net_obj, id, sample_pole, is_global)
       local fl = net_obj.flow_last_tick
       if fl then
         local gload = (fl.production_satisfaction ~= nil) and MCP.round(fl.production_satisfaction * 100, 1) or nil
+        local max_prod_w = (fl.maximum_production ~= nil) and MCP.round(fl.maximum_production * 60, 0) or nil
+        local max_cons_w = (fl.maximum_consumption ~= nil) and MCP.round(fl.maximum_consumption * 60, 0) or nil
         entry.generator_load_pct = gload
         entry.last_tick = {
           consumption_satisfaction = MCP.round(fl.consumption_satisfaction, 3),
           production_satisfaction = MCP.round(fl.production_satisfaction, 3),
           generator_load_pct = gload,
+          maximum_production_watts = max_prod_w,
+          maximum_consumption_watts = max_cons_w,
           accumulator_energy_j = MCP.round(fl.accumulator_energy, 0),
           accumulator_capacity_j = MCP.round(fl.accumulator_capacity, 0),
         }
       end
     end)
+  end
+  if not is_global then
+    local lt = entry.last_tick
+    local zero_supply = (ptot == 0)
+      and (not lt or ((lt.maximum_production_watts or 0) == 0 and (lt.accumulator_energy_j or 0) == 0))
+    if zero_supply and ctot > 0 then
+      entry.is_unpowered_fragment = true
+    end
   end
   return entry
 end
@@ -243,13 +255,26 @@ end)
 local total_nets = #nets
 local active_nets = 0
 local unlinked_islands = 0
+local unpowered_fragments = {}
 local active_min_sat = nil
+local primary_sat = nil
+local fallback_unpowered_sat = nil
 local active_max_load_pct = nil
 local high_load_nets = {}
 for i = 1, total_nets do
   local n = nets[i]
   if n.is_unlinked_island then
     unlinked_islands = unlinked_islands + 1
+  elseif n.is_unpowered_fragment then
+    unlinked_islands = unlinked_islands + 1
+    if #unpowered_fragments < 8 then
+      unpowered_fragments[#unpowered_fragments + 1] = {
+        network_id = n.network_id,
+        consumption_watts = n.consumption_watts,
+        sample_pole = n.sample_pole,
+      }
+    end
+    fallback_unpowered_sat = 0.0
   else
     active_nets = active_nets + 1
     if (n.consumption_watts or 0) > 0 then
@@ -257,8 +282,10 @@ for i = 1, total_nets do
       if sat == nil then
         sat = math.min(1.0, (n.production_watts or 0) / n.consumption_watts)
       end
-      if active_min_sat == nil or sat < active_min_sat then
-        active_min_sat = MCP.round(sat, 3)
+      local sat_r = MCP.round(sat, 3)
+      if primary_sat == nil then primary_sat = sat_r end
+      if active_min_sat == nil or sat_r < active_min_sat then
+        active_min_sat = sat_r
       end
       local gload = n.generator_load_pct
       if gload ~= nil then
@@ -269,13 +296,16 @@ for i = 1, total_nets do
           high_load_nets[#high_load_nets + 1] = {
             network_id = n.network_id,
             generator_load_pct = gload,
-            consumption_satisfaction = MCP.round(sat, 3),
+            consumption_satisfaction = sat_r,
             sample_pole = n.sample_pole,
           }
         end
       end
     end
   end
+end
+if active_min_sat == nil and fallback_unpowered_sat ~= nil then
+  active_min_sat = fallback_unpowered_sat
 end
 local out = nets
 if total_nets > net_limit then
@@ -291,6 +321,8 @@ elseif #high_load_nets > 0 then
   power_nudge = string.format("POWER HEADROOM LOW (generator load %.0f%% >= 85%%): Expand power generation now before adding new factory load!", active_max_load_pct or 85)
 elseif stalled_generator_count > 0 then
   power_nudge = string.format("POWER CAPACITY STALLED: %d generator(s) idle/starved -> inspect upstream boilers/pipes now instead of idling.", stalled_generator_count)
+elseif #unpowered_fragments > 0 then
+  power_nudge = string.format("DISCONNECTED POWER FRAGMENT: %d isolated pole fragment(s) have 0 generators -> reconnect with plan_pole_route(only_unpowered=true).", #unpowered_fragments)
 end
 return {
   surface = surface.name,
@@ -298,6 +330,7 @@ return {
   window = args.precision or "one_minute",
   network_count = total_nets,
   active_network_count = active_nets,
+  primary_network_satisfaction = primary_sat,
   active_min_satisfaction = active_min_sat,
   active_max_load_pct = active_max_load_pct,
   high_load_networks = (#high_load_nets > 0) and MCP.arr(high_load_nets) or nil,
@@ -305,6 +338,7 @@ return {
   stalled_boiler_count = (stalled_boiler_count > 0) and stalled_boiler_count or nil,
   stalled_boilers = (#stalled_boilers > 0) and MCP.arr(stalled_boilers) or nil,
   unlinked_island_count = (unlinked_islands > 0) and unlinked_islands or nil,
+  unpowered_fragments = (#unpowered_fragments > 0) and MCP.arr(unpowered_fragments) or nil,
   action_nudge = power_nudge,
   truncated = total_nets > #out or nil,
   networks = MCP.arr(out),

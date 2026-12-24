@@ -729,13 +729,17 @@ pub fn specs() -> Vec<ToolSpec> {
             description: "Read-only 1-tick belt topology audit across all charted own-force belts (or an area). Detects ALL 5 lethal belt defects \
                           BEFORE downstream machines starve: (1) head-on colliding belts, (2) unpaired underground belts, \
                           (3) single-lane contamination (>=2 item types in one lane), (4) rock/tree-blocked belt ends & 1-tile missing gaps, \
-                          and (5) loaded dead-end belts with no downstream belt/inserter.",
+                          and (5) loaded dead-end belts with no downstream belt/inserter. \
+                          Pass `only_mixed_lanes=true` (with optional `area` and `max_results`) for an ultra-lightweight single-lane contamination sweep returning exact `(x, y, lane, items, flush_pos)` while skipping inserter/topology graph work.",
             input_schema: obj_schema(
                 json!({
                     "area": area_prop(),
                     "position": pos_prop(),
                     "radius": { "type": "number", "description": "Optional scan radius (omit for entire charted surface)." },
+                    "only_mixed_lanes": { "type": "boolean", "default": false, "description": "Fast path: scan ONLY single-lane mixed belts (skips inserter & topology graph scans) and return exact (x, y, lane, items, flush_pos)." },
+                    "max_results": { "type": "integer", "description": "Max results returned (1..200; stops early in `only_mixed_lanes` fast path). Alias/override for `sample_limit`." },
                     "sample_limit": { "type": "integer", "default": 16 },
+                    "fresh": { "type": "boolean", "default": false, "description": "Bypass the short 5s server-side full-map scan cache." },
                     "surface": surface_prop(),
                     "force": force_prop()
                 }),
@@ -744,7 +748,36 @@ pub fn specs() -> Vec<ToolSpec> {
             write: false,
             read_only_hint: true,
             destructive_hint: false,
-            example_args: r#"{"sample_limit": 16}"#,
+            example_args: r#"{"only_mixed_lanes": true, "max_results": 20}"#,
+        },
+        ToolSpec {
+            name: "trace_item_flow",
+            title: "End-to-end physical item-flow graph & breakpoint tracer",
+            category: ToolCategory::Map,
+            description: "Read-only fair-play physical logistics graph tracer for ONE item (producer -> output inserters -> multi-hop belts/splitters/undergrounds AND stealing/transfer inserters -> actual sinks, inventory hotspots & exact breakpoints). \
+                          Flags dropped-on-ground outputs, unpowered/jammed/filtered inserters, belt-to-belt hijacks/diversions, blocked splitter filters, unpaired undergrounds, and chests/dead-ends accumulating stock. \
+                          Pass `target_pos` (or `target_unit_number`) to verify reachability or pinpoint the exact first broken hop (`gap_pos`, `reversed_belt`, `blocked_splitter_filter`, `diverted_by_inserter_at`, `unconnected_underground`, `missing_input_inserter`, `missing_output_inserter`) in ONE call.",
+            input_schema: obj_schema(
+                json!({
+                    "item": { "type": "string", "description": "Solid item prototype name to trace (e.g. 'inserter', 'electronic-circuit')." },
+                    "product": { "type": "string", "description": "Alias for `item`." },
+                    "target_pos": {
+                        "type": "object",
+                        "description": "Optional target chest/machine/belt coordinates {x, y} to verify reachability and pinpoint the exact first broken hop.",
+                        "properties": { "x": { "type": "number" }, "y": { "type": "number" } }
+                    },
+                    "target_unit_number": { "type": "integer", "description": "Optional target entity unit_number to check reachability and breakpoint." },
+                    "max_steps": { "type": "integer", "default": 160, "description": "Max belt tiles to traverse (16..320)." },
+                    "max_hops": { "type": "integer", "default": 4, "description": "Max multi-hop inserter/chest belt-transfer hops (1..8)." },
+                    "surface": surface_prop(),
+                    "force": force_prop()
+                }),
+                &[],
+            ),
+            write: false,
+            read_only_hint: true,
+            destructive_hint: false,
+            example_args: r#"{"item": "inserter", "target_pos": {"x": 20.5, "y": 14.5}}"#,
         },
     ]
 }
@@ -1028,6 +1061,7 @@ pub async fn dispatch(
         }
         "diagnose_product" => svc.snip("diagnose_product", args, None).await?,
         "audit_belt_network" => svc.snip("audit_belts", args, None).await?,
+        "trace_item_flow" => svc.snip("trace_item_flow", args, None).await?,
         _ => return Err(Error::Tool(format!("unknown map tool '{name}'"))),
     };
     Ok(ToolOutput::Json(val))

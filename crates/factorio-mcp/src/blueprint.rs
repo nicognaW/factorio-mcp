@@ -878,6 +878,40 @@ pub fn create_blueprint(entities: &[Value], opts: CreateBlueprintOpts<'_>) -> Re
         if direction != 0 {
             ent.insert("direction".into(), json!(direction));
         }
+        // Normalize friendly Factorio 2.0 train-stop / cargo-wagon aliases while preserving raw blueprint fields
+        if let Some(sn) = e.remove("station_name").or_else(|| e.remove("backer_name")) {
+            e.entry("station".to_owned()).or_insert(sn);
+        }
+        if let Some(tl) = e.remove("trains_limit") {
+            e.entry("manual_trains_limit".to_owned()).or_insert(tl);
+        }
+        if let Some(wf) = e.remove("wagon_filters").or_else(|| e.remove("slot_filters")) {
+            if let Some(arr) = wf.as_array() {
+                let filters: Vec<Value> = arr
+                    .iter()
+                    .filter_map(|item| {
+                        let o = item.as_object()?;
+                        let idx = o.get("slot").or_else(|| o.get("index"))?.as_u64()?;
+                        let nm = o.get("item").or_else(|| o.get("name"))?.as_str()?;
+                        let mut f = Map::new();
+                        f.insert("index".into(), json!(idx));
+                        f.insert("name".into(), json!(nm));
+                        if let Some(q) = o.get("quality").and_then(Value::as_str) {
+                            f.insert("quality".into(), json!(q));
+                        }
+                        Some(Value::Object(f))
+                    })
+                    .collect();
+                if !filters.is_empty() {
+                    let inv = e
+                        .entry("inventory".to_owned())
+                        .or_insert_with(|| json!({}));
+                    if let Some(inv_obj) = inv.as_object_mut() {
+                        inv_obj.insert("filters".into(), Value::Array(filters));
+                    }
+                }
+            }
+        }
         for (k, v) in e {
             ent.insert(k, v);
         }
@@ -1437,5 +1471,34 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("diagonal direction"));
+    }
+
+    #[test]
+    fn create_blueprint_preserves_train_stop_and_wagon_fields() {
+        let ents = vec![
+            json!({
+                "name": "train-stop",
+                "x": 2.0,
+                "y": 2.0,
+                "direction": "east",
+                "station_name": "Iron Ore Load",
+                "trains_limit": 2,
+                "priority": 75
+            }),
+            json!({
+                "name": "cargo-wagon",
+                "x": 8.0,
+                "y": 0.0,
+                "direction": "east",
+                "wagon_filters": [{ "slot": 1, "item": "iron-ore" }]
+            }),
+        ];
+        let bp = create_blueprint(&ents, CreateBlueprintOpts::default()).unwrap();
+        let out_ents = bp["blueprint"]["entities"].as_array().unwrap();
+        assert_eq!(out_ents[0]["station"], "Iron Ore Load");
+        assert_eq!(out_ents[0]["manual_trains_limit"], 2);
+        assert_eq!(out_ents[0]["priority"], 75);
+        assert_eq!(out_ents[1]["inventory"]["filters"][0]["index"], 1);
+        assert_eq!(out_ents[1]["inventory"]["filters"][0]["name"], "iron-ore");
     }
 }

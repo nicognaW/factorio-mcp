@@ -8,7 +8,9 @@
 local surface = MCP.surface(args)
 local force = MCP.force(args)
 local fair = args._fair_play == true
-local sample_limit = math.max(1, math.min(50, math.floor(tonumber(args.sample_limit) or 16)))
+local only_mixed = args.only_mixed_lanes == true
+local max_results = args.max_results and math.max(1, math.min(200, math.floor(tonumber(args.max_results) or 50))) or nil
+local sample_limit = max_results or math.max(1, math.min(200, math.floor(tonumber(args.sample_limit) or 16)))
 
 local area = MCP.area(args)
 local flt = { force = force, type = { "transport-belt", "underground-belt", "splitter" } }
@@ -25,14 +27,16 @@ for i = 1, #raw do
   local e = raw[i]
   if e.valid and (not fair or MCP.can_see(surface, force, e)) then
     belts[#belts + 1] = e
-    local bb = e.bounding_box
-    local x0, y0 = math.floor(bb.left_top.x + 0.05), math.floor(bb.left_top.y + 0.05)
-    local x1, y1 = math.ceil(bb.right_bottom.x - 0.05) - 1, math.ceil(bb.right_bottom.y - 0.05) - 1
-    if x1 < x0 then x1 = x0 end
-    if y1 < y0 then y1 = y0 end
-    for ty = y0, y1 do
-      for tx = x0, x1 do
-        by_tile[tkey(tx, ty)] = e
+    if not only_mixed or e.type == "transport-belt" then
+      local bb = e.bounding_box
+      local x0, y0 = math.floor(bb.left_top.x + 0.05), math.floor(bb.left_top.y + 0.05)
+      local x1, y1 = math.ceil(bb.right_bottom.x - 0.05) - 1, math.ceil(bb.right_bottom.y - 0.05) - 1
+      if x1 < x0 then x1 = x0 end
+      if y1 < y0 then y1 = y0 end
+      for ty = y0, y1 do
+        for tx = x0, x1 do
+          by_tile[tkey(tx, ty)] = e
+        end
       end
     end
   end
@@ -64,6 +68,7 @@ local dead_end_total = 0
 local consumer_mismatch_total = 0
 
 -- Pre-index own-force inserters by pickup tile so dead-end & universal consumer-belt mismatch checks are O(1)!
+-- Skipped completely in `only_mixed_lanes=true` fast path to minimize single-tick Lua cost in large saves.
 local pickup_tiles = {}
 local tile_consumers = {}
 local STARVED_ST = {
@@ -72,6 +77,7 @@ local STARVED_ST = {
   [defines.entity_status.missing_science_packs] = true,
   [defines.entity_status.no_fuel] = true,
 }
+if not only_mixed then
 pcall(function()
   local iflt = { force = force, type = "inserter" }
   if area then iflt.area = { { area[1][1] - 3, area[1][2] - 3 }, { area[2][1] + 3, area[2][2] + 3 } } end
@@ -124,13 +130,23 @@ pcall(function()
     end
   end
 end)
+end
 
+local early_stopped = false
+local scanned_count = 0
 for i = 1, #belts do
+  if only_mixed and #contaminated >= sample_limit then
+    early_stopped = true
+    break
+  end
+  scanned_count = scanned_count + 1
   local e = belts[i]
+  local pos = MCP.P(e.position)
   local tx, ty = math.floor(e.position.x), math.floor(e.position.y)
   local dx, dy = dir_delta(e.direction)
 
   -- 1) Check lane homogeneity & item totals on transport lines 1 (left) and 2 (right)
+  --    Fast O(1) `#line > 0` skip avoids allocating Lua tables for empty belt lines!
   local total_items = 0
   local all_items = {}
   local lane_items = {}
@@ -138,7 +154,7 @@ for i = 1, #belts do
   for li = 1, max_lines do
     pcall(function()
       local line = e.get_transport_line(li)
-      if line and line.valid then
+      if line and line.valid and #line > 0 then
         local lmap = MCP.contents(line) or {}
         lane_items[li] = lmap
         local distinct = 0
@@ -155,7 +171,10 @@ for i = 1, #belts do
             contaminated[#contaminated + 1] = {
               unit_number = e.unit_number,
               name = e.name,
-              position = MCP.P(e.position),
+              x = pos.x,
+              y = pos.y,
+              position = pos,
+              flush_pos = pos,
               direction = MCP.dir(e.direction),
               lane = (li % 2 == 1) and "left" or "right",
               line_index = li,
@@ -167,7 +186,7 @@ for i = 1, #belts do
     end)
   end
   -- Cross-tile same-lane check: catch mixed items spaced >0.5 tiles apart on two consecutive same-direction belts!
-  if e.type == "transport-belt" and (dx ~= 0 or dy ~= 0) then
+  if total_items > 0 and e.type == "transport-belt" and (dx ~= 0 or dy ~= 0) then
     local front = by_tile[tkey(tx + dx, ty + dy)]
     if front and front.valid and front.type == "transport-belt" and front.direction == e.direction then
       for li = 1, 2 do
@@ -175,28 +194,33 @@ for i = 1, #belts do
         if cur_m and next(cur_m) then
           pcall(function()
             local fl = front.get_transport_line(li)
-            local fm = fl and fl.valid and MCP.contents(fl) or nil
-            if fm and next(fm) then
-              local combined = {}
-              local dist_c = 0
-              for k, v in pairs(cur_m) do combined[k] = (combined[k] or 0) + v; dist_c = dist_c + 1 end
-              for k, v in pairs(fm) do
-                if not combined[k] then dist_c = dist_c + 1 end
-                combined[k] = (combined[k] or 0) + v
-              end
-              if dist_c >= 2 then
-                contaminated_total = contaminated_total + 1
-                if #contaminated < sample_limit then
-                  contaminated[#contaminated + 1] = {
-                    unit_number = e.unit_number,
-                    name = e.name,
-                    position = MCP.P(e.position),
-                    direction = MCP.dir(e.direction),
-                    lane = (li == 1) and "left" or "right",
-                    line_index = li,
-                    cross_tile = true,
-                    items = combined,
-                  }
+            if fl and fl.valid and #fl > 0 then
+              local fm = MCP.contents(fl)
+              if fm and next(fm) then
+                local combined = {}
+                local dist_c = 0
+                for k, v in pairs(cur_m) do combined[k] = (combined[k] or 0) + v; dist_c = dist_c + 1 end
+                for k, v in pairs(fm) do
+                  if not combined[k] then dist_c = dist_c + 1 end
+                  combined[k] = (combined[k] or 0) + v
+                end
+                if dist_c >= 2 then
+                  contaminated_total = contaminated_total + 1
+                  if #contaminated < sample_limit then
+                    contaminated[#contaminated + 1] = {
+                      unit_number = e.unit_number,
+                      name = e.name,
+                      x = pos.x,
+                      y = pos.y,
+                      position = pos,
+                      flush_pos = pos,
+                      direction = MCP.dir(e.direction),
+                      lane = (li == 1) and "left" or "right",
+                      line_index = li,
+                      cross_tile = true,
+                      items = combined,
+                    }
+                  end
                 end
               end
             end
@@ -205,6 +229,8 @@ for i = 1, #belts do
       end
     end
   end
+
+  if only_mixed then goto continue_belt end
 
   -- 1b) Universal consumer-belt mismatch: starved consumer picking from a belt carrying foreign items
   --     (zero false positives on shared 2-lane belts: triggers ONLY when consumer is starved AND either
@@ -297,9 +323,16 @@ for i = 1, #belts do
         end
       else
         -- Front tile has no belt: check if blocked by rock/tree, or 1-tile gap before a same-direction belt, or loaded dead-end!
-        local front_ents = surface.find_entities_filtered({
-          area = { { fx + 0.1, fy + 0.1 }, { fx + 0.9, fy + 0.9 } },
-        })
+        local two_ahead = by_tile[tkey(tx + dx * 2, ty + dy * 2)]
+        local is_aligned_next = two_ahead and two_ahead.valid and two_ahead.direction == e.direction
+          and (two_ahead.type == "transport-belt" or two_ahead.type == "underground-belt")
+        local f_flt = { area = { { fx + 0.1, fy + 0.1 }, { fx + 0.9, fy + 0.9 } } }
+        if total_items == 0 and not is_aligned_next then
+          -- Fast typed query when an empty belt cannot be a 1-tile gap or loaded dead-end
+          f_flt.type = { "tree", "simple-entity" }
+          f_flt.limit = 1
+        end
+        local front_ents = surface.find_entities_filtered(f_flt)
         local has_loader = false
         local obs = nil
         local has_other_building = false
@@ -317,9 +350,6 @@ for i = 1, #belts do
           end
         end
         if not has_loader then
-          local two_ahead = by_tile[tkey(tx + dx * 2, ty + dy * 2)]
-          local is_aligned_next = two_ahead and two_ahead.valid and two_ahead.direction == e.direction
-            and (two_ahead.type == "transport-belt" or two_ahead.type == "underground-belt")
           if obs then
             gaps_total = gaps_total + 1
             if #obstacle_gaps < sample_limit then
@@ -350,7 +380,7 @@ for i = 1, #belts do
               dead_ends[#dead_ends + 1] = {
                 unit_number = e.unit_number,
                 name = e.name,
-                position = MCP.P(e.position),
+                position = pos,
                 direction = MCP.dir(e.direction),
                 items = all_items,
               }
@@ -360,6 +390,7 @@ for i = 1, #belts do
       end
     end
   end
+  ::continue_belt::
 end
 
 local hints = {}
@@ -386,8 +417,10 @@ local total_defects = head_on_total + unpaired_total + contaminated_total + gaps
 return {
   ok = true,
   surface = surface.name,
-  belts_scanned = #belts,
-  truncated = (#raw > MAX_SCAN) or nil,
+  fast_path = only_mixed and "only_mixed_lanes" or nil,
+  belts_scanned = scanned_count,
+  belts_total = #belts,
+  truncated = (#raw > MAX_SCAN or early_stopped) or nil,
   healthy = (total_defects == 0),
   summary = {
     head_on_belts = head_on_total,

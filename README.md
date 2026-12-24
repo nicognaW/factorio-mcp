@@ -12,7 +12,7 @@
 
 **English** · [简体中文](README.zh-CN.md)
 
-[Features](#highlights) · [Screenshots](#desktop-gui--livestream-stage) · [Quick Start](#quick-start) · [Tools (86)](#tool-reference-86-tools) · [Architecture](#architecture) · [Development](#development)
+[Features](#highlights) · [Screenshots](#desktop-gui--livestream-stage) · [Quick Start](#quick-start) · [Tools (87)](#tool-reference-87-tools) · [Architecture](#architecture) · [Development](#development)
 
 <br />
 
@@ -213,9 +213,9 @@ cp -r skills/factorio-autonomous-engineer ~/.claude/skills/
 
 ---
 
-## Tool Reference (86 Tools)
+## Tool Reference (87 Tools)
 
-Tools marked `✏️` perform fair-play writes (AI Engineer actions, player backpack placement, or Helmod sheets) and are omitted in `--read-only` (55 tools). Use `--offline` for 13 guaranteed zero-RCON achievement-safe tools (blueprints, built-in black-box catalog, local library, `lookup_locale`, offline `code_mode`).
+Tools marked `✏️` perform fair-play writes (AI Engineer actions, player backpack placement, or Helmod sheets) and are omitted in `--read-only` (56 tools). Use `--offline` for 13 guaranteed zero-RCON achievement-safe tools (blueprints, built-in black-box catalog, local library, `lookup_locale`, offline `code_mode`).
 
 <details open>
 <summary><b>AI Engineer Companion — Autonomous Spectator Mode (32 tools)</b></summary>
@@ -236,7 +236,7 @@ Tools marked `✏️` perform fair-play writes (AI Engineer actions, player back
 | `✏️ ai_craft` | Hand-craft unlocked recipes in the AI Engineer's real crafting queue using its own backpack ingredients |
 | `✏️ ai_place` | Auto-walk into `build_distance` (with belt-free auto-sidestep if self-blocked) and place 1–64 buildings from the AI Engineer's real backpack, supporting underground-belt/loader `type` (`input`/`output`), ghost inheritance, auto `replace_belt` for splitters/undergrounds & fair `replace_existing` |
 | `✏️ ai_rotate` | Fair-play `R` / `Shift+R` rotation of own-force buildings within `reach_distance` (CW/CCW, target `direction`, underground-belt `input`/`output` flip, plus live `carried_by_lane` inspection & optional `guard_loaded_lanes` protection) |
-| `✏️ ai_configure` | Fair-play in-place GUI configuration of own-force buildings within `reach_distance` (chest/container `bar` slot limit, unlocked `recipe` with item refund, inserter `filters`/`filter_mode`/`override_stack_size`, splitter priority/filter, and circuit conditions/content reading — no mining required) |
+| `✏️ ai_configure` | Fair-play in-place GUI configuration of own-force buildings & rolling stock within `reach_distance` (chest/wagon `bar`, unlocked `recipe` with `recipe_ingredients`/`missing_ingredients` readback, inserter filters, splitter priority/filter, circuit conditions, Factorio 2.0 `train-stop` name/limit/priority/circuits, locomotive `schedule`/`train_group`/`interrupts`/`manual_mode`/`couple`, and `cargo-wagon` `slot_filters`) |
 | `✏️ ai_wire` | Fair-play `Alt+R` / `Alt+G` / copper wire connect & disconnect between own-force entities within `reach_distance` (essential for advanced oil cracking & mall caps) |
 | `✏️ ai_repair` | Fair-play repair of damaged own-force entities within `reach_distance` consuming real `repair-pack` durability from the AI backpack (single target, batch, or nearest-neighbor area sweep) |
 | `✏️ ai_transfer` | Load fuel/ingredients into friendly machines or collect outputs/chest items within real `reach_distance` |
@@ -267,13 +267,14 @@ Tools marked `✏️` perform fair-play writes (AI Engineer actions, player back
 </details>
 
 <details open>
-<summary><b>Map & Factory Intelligence (21 tools)</b></summary>
+<summary><b>Map & Factory Intelligence (22 tools)</b></summary>
 
 | Tool | Description |
 | :--- | :--- |
 | `factorio_status` | Version, tick, active mods, players, surfaces, forces, research & remote interfaces |
 | `factory_health_check` | One-shot bottleneck scan: stalled machines by reason, brownouts, unpaired underground belts, ghost backlog, damaged entities & stuck trains |
-| `audit_belt_network` | 1-tick graph-level belt topology & lane-homogeneity audit: detects head-on collisions, unpaired underground belts, single-lane contamination, rock/1-tile gaps & loaded dead-ends |
+| `audit_belt_network` | 1-tick graph-level belt topology & lane-homogeneity audit (head-on collisions, unpaired undergrounds, single-lane contamination, gaps, dead-ends), plus lightweight `only_mixed_lanes=true` fast path returning exact `(x, y, lane, items, flush_pos)` |
+| `trace_item_flow` | 1-tick physical logistics graph tracer for one item: producers -> output inserters -> multi-hop belts/splitters/undergrounds & hijacking inserters -> inventory hotspots & exact `target_pos` breakpoints |
 | `render_map` | Explored-area tile map & legend (rendered as a 2D Tactical Radar Minimap in the Rune GUI) |
 | `list_surfaces` | Planets and space platforms: daytime, seed, size, pollution & chunk/entity counts |
 | `list_players` | Player position, surface, controller, selection, cursor & inventory |

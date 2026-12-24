@@ -14,6 +14,43 @@ local function serialize_entity(e, spec)
   try("ghost_name", function() if e.type == "entity-ghost" then return e.ghost_name end end)
   try("backer_name", function() return e.backer_name end)
   try("recipe", function() local rec, q = e.get_recipe() if rec then return { name = rec.name, quality = q and q.name } end end)
+  try("recipe_ingredients", function()
+    local rec = e.get_recipe()
+    if rec and rec.ingredients and #rec.ingredients > 0 then
+      local out = {}
+      for _, ing in ipairs(rec.ingredients) do
+        out[#out + 1] = { name = ing.name, type = ing.type or "item", amount = ing.amount }
+      end
+      return MCP.arr(out)
+    end
+  end)
+  try("missing_ingredients", function()
+    local rec = e.get_recipe()
+    if rec and rec.ingredients and #rec.ingredients > 0 then
+      local inp = nil
+      pcall(function() inp = e.get_inventory(defines.inventory.assembling_machine_input) end)
+      local fluid_have = {}
+      pcall(function()
+        for i = 1, (e.fluids_count or 0) do
+          local fl = e.get_fluid(i)
+          if fl and fl.name then fluid_have[fl.name] = (fluid_have[fl.name] or 0) + (fl.amount or 0) end
+        end
+      end)
+      local miss = {}
+      for _, ing in ipairs(rec.ingredients) do
+        local have = 0
+        if ing.type == "fluid" then
+          have = fluid_have[ing.name] or 0
+        elseif inp and inp.valid then
+          have = inp.get_item_count(ing.name) or 0
+        end
+        if have < (ing.amount or 1) then
+          miss[#miss + 1] = { name = ing.name, type = ing.type or "item", required = ing.amount, have = MCP.round(have, 2), missing = MCP.round((ing.amount or 1) - have, 2) }
+        end
+      end
+      if #miss > 0 then return MCP.arr(miss) end
+    end
+  end)
   try("crafting_progress", function() return MCP.round(e.crafting_progress, 3) end)
   try("crafting_speed", function() return MCP.round(e.crafting_speed, 4) end)
   try("products_finished", function() return e.products_finished end)
@@ -168,11 +205,44 @@ local function serialize_entity(e, spec)
     local t = e.train
     if t then
       local states = MCP.rev(defines.train_state)
-      return { id = t.id, state = states[t.state], speed = MCP.round(t.speed, 3), manual_mode = t.manual_mode, station = t.station and t.station.backer_name, cargo = t.get_contents(), fluid = t.get_fluid_contents() }
+      local tout = { id = t.id, state = states[t.state], speed = MCP.round(t.speed, 3), manual_mode = t.manual_mode, station = t.station and t.station.backer_name, cargo = t.get_contents(), fluid = t.get_fluid_contents() }
+      pcall(function()
+        local sch = t.get_schedule()
+        if sch then
+          tout.group = sch.group
+          local recs = {}
+          for _, rec in pairs(sch.get_records() or {}) do
+            recs[#recs + 1] = { station = rec.station, temporary = rec.temporary or nil, wait_conditions = rec.wait_conditions and MCP.arr(rec.wait_conditions) or nil }
+          end
+          tout.schedule = MCP.arr(recs)
+          local ints = sch.get_interrupts()
+          if ints and #ints > 0 then
+            local il = {}
+            for _, intr in pairs(ints) do il[#il + 1] = intr.name end
+            tout.interrupts = MCP.arr(il)
+          end
+        end
+      end)
+      return tout
     end
   end)
   try("trains_count", function() if e.type == "train-stop" then return e.trains_count end end)
   try("trains_limit", function() if e.type == "train-stop" then return e.trains_limit < 4294967295 and e.trains_limit or nil end end)
+  try("train_stop_priority", function() if e.type == "train-stop" then return e.train_stop_priority end end)
+  try("color", function() if e.type == "train-stop" or e.type == "locomotive" then return e.color end end)
+  try("wagon_slot_filters", function()
+    if e.type == "cargo-wagon" then
+      local inv = e.get_inventory(defines.inventory.cargo_wagon)
+      if inv and inv.valid and inv.supports_filters() then
+        local out = {}
+        for i = 1, #inv do
+          local f = inv.get_filter(i)
+          if f and f.name then out[#out + 1] = { slot = i, name = f.name, quality = f.quality } end
+        end
+        if #out > 0 then return MCP.arr(out) end
+      end
+    end
+  end)
   local function wire_connector_label(ent, id, wnames)
     local is_comb = (ent.type == "arithmetic-combinator" or ent.type == "decider-combinator" or ent.type == "selector-combinator")
     if id == defines.wire_connector_id.circuit_red then

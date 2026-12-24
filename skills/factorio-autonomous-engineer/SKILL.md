@@ -132,7 +132,8 @@ placed
 ## 4. High-Level Compilers, Construction Robots & Maintenance (`v0.8.0+`)
 
 Stop hand-calculating belt/pipe/pole coordinates or chasing symptoms across 20 tool calls:
-- **End-to-end root-cause tracer**: run `diagnose_product("chemical-science-pack")` (or `"iron-plate"`, `"automation-science-pack"`) to trace starved machines → missing ingredients → contaminated belts / unpowered machines / disconnected pipes / stacked entities in 1 tick.
+- **End-to-end root-cause & physical item-flow tracers**: run `diagnose_product("chemical-science-pack")` to pinpoint the #1 upstream bottleneck in 1 tick, or `trace_item_flow("inserter", #{ target_pos: #{ x: 20.5, y: 14.5 } })` to map the complete producer -> output inserter -> multi-hop belt/splitter/underground/hijacking-inserter flow graph, find inventory hotspots, and pinpoint the exact first broken tile (`gap_pos`, `reversed_belt`, `blocked_splitter_filter`, `diverted_by_inserter_at`, `unconnected_underground`).
+- **Factorio 2.0/2.1 Rail & Train Automation (`ai_configure`)**: configure `train-stop` (`station_name`, `trains_limit`, `priority`, `color`, circuit toggles), `locomotive` (`train_group`, `schedule` with rich `wait_conditions`, Factorio 2.0 `interrupts` for auto-refuel, `manual_mode: false`, `couple`/`uncouple`), and `cargo-wagon` (`slot_filters`, `bar`) in-place within reach!
 - **Auto-routing & outpost compilers** (read-only, charted tiles only):
   - `plan_belt_route(from, to)` / `plan_pipe_route(from, to)` — A* routing with automatic `underground-belt` / `pipe-to-ground` obstacle jumps & straight-pipe compression, returning ready-to-build `entities` + `bom`.
   - `plan_pole_route(only_unpowered=true)` — minimal electric pole coverage + main-grid bridge poles.
