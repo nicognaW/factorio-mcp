@@ -591,6 +591,26 @@ fn push_ring<T>(q: &mut VecDeque<T>, val: T, max_len: usize) {
     q.push_back(val);
 }
 
+/// Derive a canonical deduplication key for a mission item title so repeated or slightly reworded
+/// updates for the same task code (e.g. `✓ P52G ...` / `P52G ...`) overwrite in place instead of duplicating.
+pub fn mission_dedupe_key(title: &str) -> String {
+    let trimmed = title.trim();
+    if let Some(first) = trimmed.split_whitespace().next() {
+        let code = first.trim_matches(|c: char| "✓✗▶•·:-：()[]".contains(c));
+        let looks_task_code = code.len() >= 2
+            && code.len() <= 12
+            && code.bytes().next().is_some_and(|b| b.is_ascii_uppercase())
+            && code.bytes().any(|b| b.is_ascii_digit())
+            && code
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        if looks_task_code {
+            return format!("code:{}", code.to_ascii_uppercase());
+        }
+    }
+    trimmed.to_owned()
+}
+
 impl LiveTelemetryState {
     pub fn apply_event(&mut self, ev: &StreamEvent) {
         self.total_events += 1;
@@ -815,19 +835,30 @@ impl LiveTelemetryState {
 
     pub fn apply_mission_update(&mut self, upd: &MissionUpdate, timestamp: &str) {
         if let Some(ref full_tasks) = upd.tasks {
-            let mut next = Vec::with_capacity(full_tasks.len().min(24));
+            let mut next: Vec<MissionItem> = Vec::with_capacity(full_tasks.len().min(24));
             for item in full_tasks.iter().take(24) {
                 let mut cloned = item.clone();
                 if cloned.started_at.is_empty() {
                     cloned.started_at = timestamp.to_owned();
                 }
+                let key = mission_dedupe_key(&cloned.title);
                 if cloned.ops_count == 0
-                    && let Some(prev) = self.missions.iter().find(|m| m.title == cloned.title)
+                    && let Some(prev) = self
+                        .missions
+                        .iter()
+                        .find(|m| mission_dedupe_key(&m.title) == key)
                 {
                     cloned.ops_count = prev.ops_count;
                     cloned.started_at = prev.started_at.clone();
                 }
-                next.push(cloned);
+                if let Some(pos) = next
+                    .iter()
+                    .position(|existing| mission_dedupe_key(&existing.title) == key)
+                {
+                    next[pos] = cloned;
+                } else {
+                    next.push(cloned);
+                }
             }
             self.missions = next;
         }
@@ -840,7 +871,12 @@ impl LiveTelemetryState {
                     .category
                     .clone()
                     .unwrap_or_else(|| "主控任务".to_owned());
-                if let Some(idx) = self.missions.iter().position(|m| m.title == clean) {
+                let key = mission_dedupe_key(clean);
+                if let Some(idx) = self
+                    .missions
+                    .iter()
+                    .position(|m| mission_dedupe_key(&m.title) == key)
+                {
                     if new_status == MissionStatus::InProgress {
                         for (i, m) in self.missions.iter_mut().enumerate() {
                             if i != idx && m.status == MissionStatus::InProgress {
@@ -850,6 +886,7 @@ impl LiveTelemetryState {
                         }
                     }
                     let m = &mut self.missions[idx];
+                    m.title = clean.to_owned();
                     m.status = new_status;
                     if upd.detail.is_some() {
                         m.detail = upd.detail.clone();
@@ -1026,5 +1063,51 @@ mod tests {
             "research_status",
         );
         assert_eq!(st.research_done, Some(95));
+    }
+
+    #[test]
+    fn mission_updates_dedupe_by_task_code_prefix() {
+        let mut st = LiveTelemetryState::default();
+        st.apply_mission_update(
+            &MissionUpdate {
+                tasks: Some(vec![
+                    MissionItem {
+                        id: "1".into(),
+                        title: "P52G 用虚影扩建".into(),
+                        category: "主控任务".into(),
+                        status: MissionStatus::Done,
+                        detail: None,
+                        progress_pct: None,
+                        started_at: String::new(),
+                        updated_at: None,
+                        ops_count: 0,
+                    },
+                    MissionItem {
+                        id: "2".into(),
+                        title: "P52G 仅用虚影扩建".into(),
+                        category: "主控任务".into(),
+                        status: MissionStatus::Done,
+                        detail: None,
+                        progress_pct: None,
+                        started_at: String::new(),
+                        updated_at: None,
+                        ops_count: 0,
+                    },
+                ]),
+                ..Default::default()
+            },
+            "04:40:00",
+        );
+        assert_eq!(st.missions.len(), 1);
+        st.apply_mission_update(
+            &MissionUpdate {
+                title: Some("P52G 更新描述".into()),
+                status: Some(MissionStatus::Done),
+                ..Default::default()
+            },
+            "04:41:00",
+        );
+        assert_eq!(st.missions.len(), 1);
+        assert_eq!(st.missions[0].title, "P52G 更新描述");
     }
 }

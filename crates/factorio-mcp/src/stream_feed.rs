@@ -730,7 +730,7 @@ fn parse_mission_status(s: &str) -> MissionStatus {
 
 fn parse_mission_tasks(arr: Option<&Vec<Value>>) -> Option<Vec<MissionItem>> {
     let arr = arr?;
-    let mut out = Vec::new();
+    let mut out: Vec<MissionItem> = Vec::new();
     for (idx, item) in arr.iter().take(24).enumerate() {
         let Some(title) = item.get("title").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) else {
             continue;
@@ -759,7 +759,7 @@ fn parse_mission_tasks(arr: Option<&Vec<Value>>) -> Option<Vec<MissionItem>> {
         if clean_title.is_empty() {
             continue;
         }
-        out.push(MissionItem {
+        let next_item = MissionItem {
             id: format!("t-{}", idx + 1),
             title: clean_title,
             category,
@@ -769,7 +769,16 @@ fn parse_mission_tasks(arr: Option<&Vec<Value>>) -> Option<Vec<MissionItem>> {
             started_at: String::new(),
             updated_at: None,
             ops_count: 0,
-        });
+        };
+        let key = factorio_mcp_telemetry::mission_dedupe_key(&next_item.title);
+        if let Some(pos) = out
+            .iter()
+            .position(|existing| factorio_mcp_telemetry::mission_dedupe_key(&existing.title) == key)
+        {
+            out[pos] = next_item;
+        } else {
+            out.push(next_item);
+        }
     }
     (!out.is_empty()).then_some(out)
 }
@@ -997,10 +1006,11 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
             }
             metrics.push(("耗时".into(), format!("{duration_ms} ms")));
             let narration = if let Some(ref a) = alert {
-                a.chars().take(84).collect::<String>()
+                let short: String = a.chars().take(74).collect();
+                format!("{short}（{duration_ms} ms）")
             } else {
                 format!(
-                    "电网实时读数：发电 {} / 满足率 {:.1}%（{} 张活动电网）",
+                    "电网实时读数：发电 {} / 满足率 {:.1}%（{} 张活动电网，{duration_ms} ms）",
                     format_power_mw(prod_mw),
                     sat_pct,
                     active_nets
@@ -1083,14 +1093,14 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
             metrics.push(("耗时".into(), format!("{duration_ms} ms")));
             let narration = if let Some(ref cr) = current {
                 if let Some(d) = done_opt {
-                    format!("科研进度：{cr} {pct:.1}%（已解锁 {d} 项科技）")
+                    format!("科研进度：{cr} {pct:.1}%（已解锁 {d} 项科技，{duration_ms} ms）")
                 } else {
-                    format!("科研进度：{cr} {pct:.1}%")
+                    format!("科研进度：{cr} {pct:.1}%（{duration_ms} ms）")
                 }
             } else if let Some(d) = done_opt {
-                format!("当前无进行中科研（已解锁 {d} 项科技）")
+                format!("当前无进行中科研（已解锁 {d} 项科技，{duration_ms} ms）")
             } else {
-                "科研详情查询完成".into()
+                format!("科研详情查询完成（{duration_ms} ms）")
             };
             let patch = LiveTelemetryPatch {
                 research_name: current.clone(),
@@ -1716,6 +1726,11 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
                 } else {
                     None
                 };
+                // Read real research progress from Factorio so switching/resuming a partially
+                // researched technology never flashes `0%` on the livestream top bar!
+                let real_pct = v["hud_progress_percent"]
+                    .as_f64()
+                    .or_else(|| v["research_progress"].as_f64().map(|p| (p * 100.0).floor()));
                 (
                     narration,
                     None,
@@ -1725,7 +1740,7 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
                     metrics,
                     Some(LiveTelemetryPatch {
                         research_name: Some(tech),
-                        research_pct: if op == "start" { Some(0.0) } else { None },
+                        research_pct: if op == "start" { real_pct } else { None },
                         research_queue: (!queue.is_empty()).then_some(queue),
                         clear_alert: if op == "start" { Some(true) } else { None },
                         mission_update,
@@ -1796,20 +1811,36 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
                 .unwrap_or("工程蓝图");
             let placed = v["placed_count"].as_u64().unwrap_or(0);
             let ghosts = v["ghosts_placed"].as_u64().unwrap_or(0);
+            let wires = v["wires_connected"].as_u64().unwrap_or(0);
             metrics.push(("实建".into(), format!("{placed}")));
             metrics.push(("虚影".into(), format!("{ghosts}")));
-            let has_work = placed > 0 || ghosts > 0;
+            if wires > 0 {
+                metrics.push(("连线".into(), format!("{wires}")));
+            }
+            metrics.push(("耗时".into(), format!("{duration_ms} ms")));
+            let has_work = placed > 0 || ghosts > 0 || wires > 0;
             let narration = if has_work {
-                format!("蓝图「{lbl}」施工完成（实建 {placed} / 虚影 {ghosts}）")
+                if wires > 0 && placed == 0 && ghosts == 0 {
+                    format!("蓝图「{lbl}」连线完成（新增 {wires} 条电路/铜线，{duration_ms} ms）")
+                } else if wires > 0 {
+                    format!("蓝图「{lbl}」施工完成（实建 {placed} / 虚影 {ghosts} / 连线 {wires}，{duration_ms} ms）")
+                } else {
+                    format!("蓝图「{lbl}」施工完成（实建 {placed} / 虚影 {ghosts}，{duration_ms} ms）")
+                }
             } else {
-                format!("蓝图「{lbl}」核验完成（均已就位，无需补建）")
+                format!("蓝图「{lbl}」核验完成（均已就位，无需补建，{duration_ms} ms）")
+            };
+            let detail_str = if wires > 0 {
+                format!("实建 {placed} · 虚影 {ghosts} · 连线 {wires}")
+            } else {
+                format!("实建 {placed} · 虚影 {ghosts}")
             };
             let patch = has_work.then(|| LiveTelemetryPatch {
                 mission_update: Some(MissionUpdate {
                     title: Some(format!("蓝图施工：{lbl}")),
                     category: Some("蓝图工程".into()),
                     status: Some(MissionStatus::Done),
-                    detail: Some(format!("实建 {placed} · 虚影 {ghosts}")),
+                    detail: Some(detail_str),
                     progress_pct: Some(100),
                     tasks: None,
                 }),
@@ -2993,11 +3024,15 @@ pub fn sanitize_obs_hud_text(raw: &str) -> String {
         .replace("幽灵", "虚影")
         .replace("化工包", "化学科技包")
         .replace("批准的冲洗", "传送带清杂")
+        .replace("干线车道", "主干传送带")
+        .replace("主干车道", "主干传送带")
+        .replace("传送车道", "传送带")
         .replace("科研车道", "科研传送带")
         .replace("实验室车道", "实验室传送带")
         .replace("铁板车道", "铁板传送带")
         .replace("单车道", "单侧带道")
         .replace("双车道", "双侧带道")
+        .replace("车道", "带道")
         .replace("二号造物台", "二号组装机")
         .replace("二号制造机", "二号组装机")
         .replace("建筑单元", "建造机器人")
@@ -3160,6 +3195,24 @@ pub fn sanitize_obs_hud_text(raw: &str) -> String {
         || s.contains("读取输出")
         || s.contains("输出和消息")
         || s.contains("刚出结果")
+        || s.contains("接口的源码")
+        || s.contains("接口的实现")
+        || s.contains("翻查工厂接口")
+        || s.contains("接口规则")
+        || s.contains("建造距离规则")
+        || s.contains("消息参数")
+        || s.contains("加入白名单")
+        || s.contains("锚点逻辑")
+        || s.contains("作业边界")
+        || s.contains("工具服务刚升级")
+        || s.contains("切换到新版本")
+        || s.contains("随后读取消息")
+        || s.contains("向架构师")
+        || s.contains("排查参数")
+        || s.contains("确认调用方式")
+        || s.contains("研究调度刚重启")
+        || s.contains("研究队列反复打转")
+        || s.contains("盯进度")
         || s.to_ascii_lowercase().contains("network lacks")
     {
         return "工厂自动化巡检".into();
@@ -3780,5 +3833,44 @@ mod tests {
         let kept = fs::read_to_string(&feed_p).unwrap();
         assert!(!kept.is_empty(), "rotation must retain recent complete lines rather than wiping to 0 bytes");
         assert!(kept.lines().all(|l| serde_json::from_str::<StreamEvent>(l).is_ok()));
+
+        // Verify v0.10.9 fixes: ai_research preserves real progress (no 0% flash!), ai_build_blueprint reports
+        // duration_ms & wires_connected, HUD strips architect layout_gx / 干线车道 / dev-leak phrases,
+        // and parse_mission_tasks deduplicates duplicate task codes (e.g. duplicate P52G).
+        let res_resume = ToolOutput::Json(serde_json::json!({
+            "ok": true,
+            "op": "start",
+            "technology": "worker-robots-speed-4",
+            "current_research": "worker-robots-speed-4",
+            "research_progress": 0.718,
+            "hud_progress_percent": 71,
+            "queue": ["worker-robots-speed-4"]
+        }));
+        let ev_resume = build_finish_event("mcp", "ai_research", &Map::new(), 42, &Ok(res_resume));
+        assert_eq!(ev_resume.telemetry.as_ref().and_then(|p| p.research_pct), Some(71.0));
+
+        let bp_wire_only = ToolOutput::Json(serde_json::json!({
+            "label": "配线蓝图",
+            "placed_count": 0,
+            "ghosts_placed": 0,
+            "wires_connected": 3
+        }));
+        let ev_bpw = build_finish_event("mcp", "ai_build_blueprint", &Map::new(), 64, &Ok(bp_wire_only));
+        assert!(ev_bpw.narration.contains("新增 3 条") && ev_bpw.narration.contains("64 ms"), "got: {}", ev_bpw.narration);
+        assert!(ev_bpw.metrics.iter().any(|(k, v)| k == "耗时" && v == "64 ms"), "metrics: {:?}", ev_bpw.metrics);
+
+        assert!(!sanitize_obs_hud_text("architect layout_gx 阶段施工").contains("layout_gx"));
+        assert_eq!(sanitize_obs_hud_text("修复干线车道供料"), "修复主干传送带供料");
+        assert_eq!(sanitize_obs_hud_text("正在翻查工厂接口的实现，确认建造距离规则和消息参数"), "工厂自动化巡检");
+        assert_eq!(sanitize_obs_hud_text("先解析现有蓝图，再搭建锚点逻辑"), "工厂自动化巡检");
+        assert_eq!(sanitize_obs_hud_text("正在把激光加入白名单"), "工厂自动化巡检");
+
+        let dup_tasks = vec![
+            serde_json::json!({"title": "P52G 仅用虚影扩建", "status": "done"}),
+            serde_json::json!({"title": "P52G 仅用幽灵蓝图扩建", "status": "done"}),
+            serde_json::json!({"title": "P87B 修复煤线", "status": "in_progress"}),
+        ];
+        let parsed_tasks = parse_mission_tasks(Some(&dup_tasks)).expect("tasks");
+        assert_eq!(parsed_tasks.len(), 2, "duplicate P52G must be deduplicated: {parsed_tasks:?}");
     }
 }

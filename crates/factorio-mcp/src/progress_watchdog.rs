@@ -64,6 +64,8 @@ pub struct ProgressWatchdog {
     rocket_next_milestone: Option<String>,
     rocket_missing_summary: Vec<String>,
     rocket_part_bottlenecks: Vec<String>,
+    rocket_unbuilt_chains: Vec<String>,
+    rocket_executable_next_step: Option<String>,
     rocket_stalled_since: Option<Instant>,
 
     // Persistent P0 survival crisis state
@@ -78,6 +80,7 @@ pub struct ProgressWatchdog {
     recent_ops: VecDeque<(Instant, u64)>,
     consecutive_walk_calls: u64,
     consecutive_walk_tiles: f64,
+    calls_since_physical_work: u64,
 
     // Channel F: Core raw-material foundation deficit tracker (iron/copper/ore/coal/steel + depleted drills)
     foundation_deficits: Vec<String>,
@@ -135,6 +138,8 @@ impl ProgressWatchdog {
             rocket_next_milestone: None,
             rocket_missing_summary: Vec::new(),
             rocket_part_bottlenecks: Vec::new(),
+            rocket_unbuilt_chains: Vec::new(),
+            rocket_executable_next_step: None,
             rocket_stalled_since: None,
             no_fuel_boilers: 0,
             power_sat_pct: 100.0,
@@ -145,6 +150,7 @@ impl ProgressWatchdog {
             recent_ops: VecDeque::new(),
             consecutive_walk_calls: 0,
             consecutive_walk_tiles: 0.0,
+            calls_since_physical_work: 0,
             foundation_deficits: Vec::new(),
             depleted_drills: 0,
             foundation_deficit_since: None,
@@ -163,6 +169,7 @@ impl ProgressWatchdog {
     fn mark_macro_progress(&mut self, now: Instant) {
         self.last_macro_progress_at = now;
         self.calls_since_macro_progress = 0;
+        self.calls_since_physical_work = 0;
     }
 
     fn is_non_counting_meta_tool(tool: &str) -> bool {
@@ -419,6 +426,21 @@ impl ProgressWatchdog {
                             .collect()
                     })
                     .unwrap_or_default();
+                let mut unbuilt = Vec::new();
+                for key in ["unbuilt_silo_chains", "unbuilt_part_chains"] {
+                    if let Some(arr) = rp.get(key).and_then(Value::as_array) {
+                        for it in arr.iter().filter_map(Value::as_str) {
+                            if !unbuilt.iter().any(|s: &String| s == it) {
+                                unbuilt.push(it.to_owned());
+                            }
+                        }
+                    }
+                }
+                self.rocket_unbuilt_chains = unbuilt;
+                self.rocket_executable_next_step = rp
+                    .get("executable_next_step")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
 
                 if milestone.as_deref() == Some("ROCKET_OPERATIONAL") {
                     self.rocket_stalled_since = None;
@@ -610,10 +632,33 @@ impl ProgressWatchdog {
             }
         }
         let prod_ops: u64 = match tool {
-            "ai_place" => val.get("placed_count").and_then(Value::as_u64).unwrap_or(1),
-            "ai_build_blueprint" => val.get("placed_count").and_then(Value::as_u64).unwrap_or(4).max(1),
+            "ai_place" => {
+                if let Some(n) = val.get("placed_count").and_then(Value::as_u64) {
+                    n
+                } else if val.get("ok").and_then(Value::as_bool) == Some(false) {
+                    0
+                } else {
+                    1
+                }
+            }
+            "ai_build_blueprint" => {
+                val.get("placed_count").and_then(Value::as_u64).unwrap_or(0)
+                    + val.get("ghosts_placed").and_then(Value::as_u64).unwrap_or(0)
+                    + val.get("wires_connected").and_then(Value::as_u64).unwrap_or(0)
+            }
+            "ai_place_ghosts" => {
+                val.get("ghosts_placed").and_then(Value::as_u64).unwrap_or(0)
+                    + val.get("wires_connected").and_then(Value::as_u64).unwrap_or(0)
+            }
             "ai_mine" | "ai_configure" | "ai_rotate" | "ai_wire" | "ai_repair" | "ai_transfer"
-            | "ai_flush_belt" | "ai_clear_area" | "ai_maintenance_sweep" | "ai_fetch_items" => 1,
+            | "ai_flush_belt" | "ai_clear_area" | "ai_maintenance_sweep" | "ai_fetch_items"
+            | "ai_craft" | "ai_order_deconstruct" | "ai_order_upgrade" | "ai_research" => {
+                if val.get("ok").and_then(Value::as_bool) == Some(false) {
+                    0
+                } else {
+                    1
+                }
+            }
             "code_mode" => val.get("calls_executed").and_then(Value::as_u64).unwrap_or(3).max(1),
             _ => 0,
         };
@@ -621,6 +666,9 @@ impl ProgressWatchdog {
             self.recent_ops.push_back((now, prod_ops));
             self.consecutive_walk_calls = 0;
             self.consecutive_walk_tiles = 0.0;
+            self.calls_since_physical_work = 0;
+        } else if !Self::is_non_counting_meta_tool(tool) {
+            self.calls_since_physical_work = self.calls_since_physical_work.saturating_add(1);
         }
 
         // 5. Channel F & G: Core raw-material/ore foundation deficits, depleted drills & empty roboport network
@@ -1110,24 +1158,42 @@ impl ProgressWatchdog {
                     .as_deref()
                     .unwrap_or("BUILD_ROCKET_SILO");
                 let detail = if self.silo_count == 0 {
-                    if self.rocket_missing_summary.is_empty() {
-                        "0 silos built (materials ready — craft & place rocket-silo NOW)".into()
+                    let unbuilt_suffix = if self.rocket_unbuilt_chains.is_empty() {
+                        String::new()
                     } else {
                         format!(
-                            "0 silos built; missing BOM: {}",
+                            " [0-assembler unbuilt chains: {}]",
+                            self.rocket_unbuilt_chains.join(", ")
+                        )
+                    };
+                    if self.rocket_missing_summary.is_empty() {
+                        format!(
+                            "0 silos built (materials ready — craft rocket-silo in an assembling-machine-2 or backpack & stamp `builtin/rocket/rocket_silo_pad` NOW){unbuilt_suffix}"
+                        )
+                    } else {
+                        format!(
+                            "0 silos built; missing BOM: {}{unbuilt_suffix}",
                             self.rocket_missing_summary.join(", ")
                         )
                     }
                 } else if !self.rocket_part_bottlenecks.is_empty() {
+                    let unbuilt_suffix = if self.rocket_unbuilt_chains.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            " [0-assembler chains: {}]",
+                            self.rocket_unbuilt_chains.join(", ")
+                        )
+                    };
                     format!(
-                        "{} silo(s) built, parts={}, bottleneck(s): {}",
+                        "{} silo(s) built, parts={}, bottleneck(s): {}{unbuilt_suffix}",
                         self.silo_count,
                         self.rocket_parts_total,
                         self.rocket_part_bottlenecks.join(", ")
                     )
                 } else {
                     format!(
-                        "{} silo(s), parts={}, platforms={} — load payload & launch!",
+                        "{} silo(s), parts={}, platforms={} — load payload via `ai_transfer` & launch via `ai_configure(launch_rocket=true / send_to_orbit_automatically=true / create_space_platform=...)`!",
                         self.silo_count, self.rocket_parts_total, self.space_platforms_count
                     )
                 };
@@ -1137,9 +1203,13 @@ impl ProgressWatchdog {
                     calls
                 ));
                 if required_action.is_none() {
-                    required_action = Some(format!(
-                        "Suspend non-P0 side-quests (mall/belt polish) and execute rocket milestone {ms}: {detail}."
-                    ));
+                    required_action = Some(
+                        self.rocket_executable_next_step.clone().unwrap_or_else(|| {
+                            format!(
+                                "Suspend non-P0 side-quests (mall/belt polish) and execute rocket milestone {ms}: {detail}."
+                            )
+                        }),
+                    );
                 }
             }
         }
@@ -1274,6 +1344,33 @@ impl ProgressWatchdog {
                     "Set up ai_personal_logistics (once logistic-robotics is unlocked) or fetch full zone BOM + building staples in ONE ai_fetch_items(round_to_stacks=true) call and execute the whole zone in ONE batched code_mode script."
                         .into(),
                 );
+            }
+        }
+
+        // Channel D3: Read-only / zero-op spin-loop detector (e.g. 40+ calls of find_entities/inspect_entity/research_status
+        // or 0-op ai_build_blueprint with ZERO actual placement, wiring, crafting, mining, or transfers)
+        if self.calls_since_physical_work >= 40 {
+            let lv = if self.calls_since_physical_work >= 80 {
+                PressureLevel::Critical
+            } else {
+                PressureLevel::Escalated
+            };
+            level = level.max(lv);
+            blockers.push(format!(
+                "READ_ONLY_SPIN_LOOP ({} consecutive calls with 0 physical build/wire/transfer/craft/research ops): STOP re-querying find_entities/inspect_entity/research_status or stamping 0-op blueprints — execute a concrete physical action NOW!",
+                self.calls_since_physical_work
+            ));
+            if required_action.is_none() {
+                required_action = Some(if self.empty_roboport_count > 0 {
+                    format!(
+                        "Stop spinning on read-only probes: insert construction-robot(s) into one of your {} empty roboport(s) via ai_transfer (or build/fix the top P0 issue) on your VERY NEXT turn!",
+                        self.empty_roboport_count
+                    )
+                } else if self.silo_researched && self.silo_count == 0 {
+                    "Stop spinning on read-only probes: craft/place your rocket-silo (or fix boiler coal/power) on your VERY NEXT turn!".into()
+                } else {
+                    "Stop spinning on read-only probes: execute a concrete physical action (`ai_place`, `ai_transfer`, `ai_wire`, `ai_mine`, or `code_mode`) on your VERY NEXT turn!".into()
+                });
             }
         }
 
@@ -1797,5 +1894,39 @@ mod tests {
             .maybe_pressure("ai_status", t0 + Duration::from_secs(125))
             .expect("expected fast CRITICAL at 120s for severe empty roboport grid");
         assert_eq!(p_crit["level"], "CRITICAL");
+    }
+
+    #[test]
+    fn detects_read_only_and_zero_op_blueprint_spin_loop() {
+        let t0 = Instant::now();
+        let mut wd = ProgressWatchdog::new_at(t0);
+        // 42 consecutive read-only + 0-op ai_build_blueprint calls with ZERO physical work -> ESCALATED!
+        for i in 0..30 {
+            wd.observe("find_entities", &json!({"entities": []}), t0 + Duration::from_secs(i));
+        }
+        for i in 30..42 {
+            wd.observe(
+                "ai_build_blueprint",
+                &json!({"ok": true, "placed_count": 0, "ghosts_placed": 0, "already_built": 5}),
+                t0 + Duration::from_secs(i),
+            );
+        }
+        let p = wd
+            .maybe_pressure("inspect_entity", t0 + Duration::from_secs(45))
+            .expect("expected READ_ONLY_SPIN_LOOP escalation");
+        assert_eq!(p["level"], "ESCALATED");
+        assert!(p["blockers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b.as_str().unwrap().contains("READ_ONLY_SPIN_LOOP")));
+
+        // Real blueprint wiring resets calls_since_physical_work!
+        wd.observe(
+            "ai_build_blueprint",
+            &json!({"ok": true, "placed_count": 0, "ghosts_placed": 0, "wires_connected": 2}),
+            t0 + Duration::from_secs(46),
+        );
+        assert!(wd.maybe_pressure("inspect_entity", t0 + Duration::from_secs(47)).is_none());
     }
 }

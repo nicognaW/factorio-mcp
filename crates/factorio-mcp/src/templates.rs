@@ -1743,6 +1743,45 @@ fn tmpl_defense_flamethrower_dragon_teeth() -> TemplateDef {
     })
 }
 
+/// 22. Ready-to-launch Rocket Silo Pad (9x9 silo + 3 rocket-part feeder chests/inserters + payload loader + 4 medium poles).
+fn tmpl_rocket_silo_pad() -> TemplateDef {
+    let mut e = Vec::new();
+    // 9x9 rocket-silo centered at (5.5, 5.5) occupies tiles [1..10) x [1..10)
+    e.push(ent("rocket-silo", 5.5, 5.5));
+    // 3 rocket-part input feeders on the South side (y=10.5 inserters picking from South chests at y=11.5 -> drop North into silo at y=9.5)
+    for (x, _) in [(2.5, "processing-unit"), (5.5, "low-density-structure"), (8.5, "rocket-fuel")] {
+        e.push(ent_d("fast-inserter", x, 10.5, S));
+        e.push(chest_bar("steel-chest", x, 11.5, 6));
+    }
+    // 1 payload chest + inserter on the East side (x=10.5 picking East from chest at x=11.5 -> drop West into silo at x=9.5)
+    e.push(ent_d("fast-inserter", 10.5, 5.5, E));
+    e.push(chest_bar("steel-chest", 11.5, 5.5, 1));
+    // 4 medium-electric-poles outside the 9x9 silo footprint covering silo + all 4 inserters
+    e.push(ent("medium-electric-pole", 0.5, 0.5));
+    e.push(ent("medium-electric-pole", 10.5, 0.5));
+    e.push(ent("medium-electric-pole", 0.5, 10.5));
+    e.push(ent("medium-electric-pole", 10.5, 10.5));
+
+    center_template(TemplateDef {
+        id: "rocket/rocket_silo_pad",
+        title: "Ready-to-Launch Rocket Silo Pad (3 Part Feeders + Payload Loader)",
+        category: "rocket",
+        stage: "late",
+        summary: "Plug-and-play 9x9 Rocket Silo launch pad with 3 dedicated fast-inserter + chest feeders (processing-unit, low-density-structure, rocket-fuel), 1 payload loader chest (space-platform-starter-pack / satellite), and full 4-corner medium-electric-pole coverage. Feed chests by belt or ai_transfer, then launch via ai_configure(launch_rocket=true).",
+        tileable_step: None,
+        inputs: vec![
+            port("processing-unit", 2.5, 11.5, N, "belt", Some("both"), Some(60.0), Some("Feed processing-unit chest/belt")),
+            port("low-density-structure", 5.5, 11.5, N, "belt", Some("both"), Some(60.0), Some("Feed low-density-structure chest/belt")),
+            port("rocket-fuel", 8.5, 11.5, N, "belt", Some("both"), Some(60.0), Some("Feed rocket-fuel chest/belt")),
+            port("space-platform-starter-pack", 11.5, 5.5, W, "belt", Some("both"), None, Some("Payload chest (space-platform-starter-pack or satellite)")),
+        ],
+        outputs: vec![],
+        entities: e,
+        wires: vec![],
+        icons: vec!["rocket-silo", "rocket-part"],
+    })
+}
+
 pub fn all_templates() -> Vec<TemplateDef> {
     vec![
         tmpl_smelting_column_12(),
@@ -1766,6 +1805,7 @@ pub fn all_templates() -> Vec<TemplateDef> {
         tmpl_mall_starter(),
         tmpl_defense_turret_wall(),
         tmpl_defense_flamethrower_dragon_teeth(),
+        tmpl_rocket_silo_pad(),
     ]
 }
 
@@ -2031,7 +2071,7 @@ mod tests {
     #[test]
     fn all_builtin_templates_build_zero_overlap_and_rotate_cleanly() {
         let list = all_templates();
-        assert_eq!(list.len(), 21);
+        assert_eq!(list.len(), 22);
         for t in &list {
             for dir in ["north", "east", "south", "west"] {
                 let res = instantiate_json(t.id, Some(40.0), Some(-20.0), Some(&json!(dir)), &BTreeMap::new(), true)

@@ -693,11 +693,11 @@ impl FactorioService {
         let is_coalesced_summary = matches!(
             name,
             "research_status" | "production_stats" | "power_networks" | "logistic_networks"
-        ) && !map.contains_key("technology")
-            && !map.contains_key("technologies")
-            && !map.contains_key("area")
+        ) && !map.contains_key("area")
             && !map.contains_key("position")
             && !map.contains_key("include_coverage");
+
+        let is_short_inspect = name == "inspect_entity";
 
         // In-process cache for repeated queries (auto-invalidated on any real world-mutating write tool):
         // - 30s TTL for static prototype/recipe lookups (`recipe_info`, `search_prototypes`)
@@ -708,6 +708,7 @@ impl FactorioService {
         // - 5s TTL + single-flight coalescing for high-frequency polling (`research_status`, `production_stats`,
         //   `power_networks`, `logistic_networks`, `count_entities`, bounded `audit_belt_network`) so GUI + agent
         //   bursts never double-freeze Factorio ticks
+        // - 3s short TTL for repeated identical `inspect_entity` polls on mature bases (`ms >= 25`)
         let default_heavy_ttl = match name {
             "factory_health_check" => 15,
             "audit_belt_network"
@@ -724,6 +725,7 @@ impl FactorioService {
                 "recipe_info" | "search_prototypes" => Some(30),
                 _ if is_heavy_full_scan => Some(explicit_max_age_secs.unwrap_or(default_heavy_ttl)),
                 _ if is_bounded_belt_audit => Some(explicit_max_age_secs.unwrap_or(5)),
+                _ if is_short_inspect => Some(explicit_max_age_secs.unwrap_or(3)),
                 "research_status"
                 | "count_entities"
                 | "production_stats"
@@ -908,13 +910,21 @@ impl FactorioService {
                         .unwrap_or(0);
                     ms >= 40 || belts_total >= 20
                 }
+            } else if is_short_inspect {
+                if explicit_max_age_secs.is_some() {
+                    explicit_max_age_secs.unwrap_or(0) > 0
+                } else {
+                    // Cache repeated identical `inspect_entity` polls on large/live bases (`ms >= 25`)
+                    // while keeping fast tiny test maps 100% real-time; any write tool invalidates immediately.
+                    ms >= 25
+                }
             } else if is_coalesced_summary {
                 if explicit_max_age_secs.is_some() {
                     explicit_max_age_secs.unwrap_or(0) > 0
                 } else {
                     // Populate the 5s summary cache on real factories (scan cost >= 55ms, mature save
-                    // with >= 15 researched techs, or >= 2 roboports) so high-frequency `research_status`
-                    // and `logistic_networks` polling coalesces cleanly while fresh test maps stay real-time.
+                    // with >= 15 researched techs, tech lookup on busy server, or >= 2 roboports) so
+                    // high-frequency `research_status` and `logistic_networks` polling coalesces cleanly.
                     let researched_cnt = val
                         .get("researched_count")
                         .and_then(Value::as_u64)
@@ -923,7 +933,9 @@ impl FactorioService {
                         .get("total_roboports")
                         .and_then(Value::as_u64)
                         .unwrap_or(0);
-                    ms >= 55 || researched_cnt >= 15 || roboports_cnt >= 2
+                    let is_tech_lookup = name == "research_status"
+                        && (val.get("technology").is_some() || val.get("technologies").is_some());
+                    ms >= 55 || researched_cnt >= 15 || roboports_cnt >= 2 || (is_tech_lookup && ms >= 25)
                 }
             } else {
                 true

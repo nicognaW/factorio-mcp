@@ -369,6 +369,24 @@ local function serialize_entity(e, spec)
     end
     if #sig > 0 then return sig end
   end)
+  if e.type == "rocket-silo" then
+    try("rocket_silo", function()
+      local rs = {
+        rocket_parts = e.rocket_parts or 0,
+      }
+      local sp = prototypes.entity["rocket-silo"]
+      if sp and sp.rocket_parts_required then rs.parts_required = sp.rocket_parts_required end
+      local st_rev = MCP.rev(defines.rocket_silo_status or {})
+      rs.rocket_silo_status = st_rev[e.rocket_silo_status] or tostring(e.rocket_silo_status)
+      pcall(function() rs.send_to_orbit_automatically = e.send_to_orbit_automatically end)
+      pcall(function() rs.use_transitional_requests = e.use_transitional_requests end)
+      pcall(function()
+        local rinv = e.get_inventory(defines.inventory.rocket_silo_rocket)
+        if rinv and rinv.valid then rs.rocket_cargo = MCP.contents(rinv) end
+      end)
+      return rs
+    end)
+  end
   try("control_behavior", function()
     local cb = e.get_control_behavior()
     if not cb then return nil end

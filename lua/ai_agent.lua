@@ -278,8 +278,9 @@ local function sanitize_hud_text(raw)
   if s == "" then return "" end
   -- Fix common Chinese mall typo ("商场" -> "商城"), ghost/lane/science-pack terminology, and inserter mistranslations
   s = s:gsub("商场", "商城"):gsub("幽灵", "虚影"):gsub("化工包", "化学科技包"):gsub("批准的冲洗", "传送带清杂")
+  s = s:gsub("干线车道", "主干传送带"):gsub("主干车道", "主干传送带"):gsub("传送车道", "传送带")
   s = s:gsub("科研车道", "科研传送带"):gsub("实验室车道", "实验室传送带"):gsub("铁板车道", "铁板传送带")
-  s = s:gsub("单车道", "单侧带道"):gsub("双车道", "双侧带道")
+  s = s:gsub("单车道", "单侧带道"):gsub("双车道", "双侧带道"):gsub("车道", "带道")
   s = s:gsub("二号造物台", "二号组装机"):gsub("二号制造机", "二号组装机")
   s = s:gsub("建筑单元", "建造机器人"):gsub("齿轮种子", "齿轮补料")
   s = s:gsub("插入机", "机械臂"):gsub("插入器", "机械臂")
@@ -328,7 +329,10 @@ local function sanitize_hud_text(raw)
       arch_tag, tag_rest = s:match("^[Aa]rchitect%s+([A-Za-z0-9_%-:%.]+)%s*:%s*(.*)$")
     end
     if not arch_tag then
-      arch_tag, tag_rest = s:match("^[Aa]rchitect%s+([A-Z][A-Z0-9_]+)%s*:?%s*(.*)$")
+      arch_tag, tag_rest = s:match("^[Aa]rchitect%s+([A-Za-z][A-Za-z0-9_%-%.]*)%s+(.*)$")
+    end
+    if not arch_tag then
+      arch_tag, tag_rest = s:match("^[Aa]rchitect%s+([A-Za-z][A-Za-z0-9_%-%.]*)$")
     end
     if arch_tag then
       local topic = humanize_snake_words(arch_tag) or "产线规划"
@@ -370,8 +374,9 @@ local function sanitize_hud_text(raw)
   end
   -- Strip any remaining bare internal `.json` plan filenames
   s = s:gsub("[%w_%-]+%.json", function(fn) return humanize_snake_words(fn) or "蓝图方案" end)
-  -- Humanize leaked daemon stage IDs such as `I6e_turrets`, `P30f_chain_feed`, `MIL2C5_inserters`, `PUO_18.5_-134.5`, `ABn1_poles`
+  -- Humanize leaked daemon stage IDs such as `I6e_turrets`, `P30f_chain_feed`, `MIL2C5_inserters`, `layout_gx`, `PUO_18.5_-134.5`, `ABn1_poles`
   s = s:gsub("%f[%w][A-Z][A-Za-z0-9]*_[%w_%-%.]+%f[%W]", humanize_stage_id)
+  s = s:gsub("%f[%w]layout_[%w_%-%.]+%f[%W]", "产线布局")
   if s:find("单元测试") or s:find("单测") or s:find("守护进程") or s:find("架构师") or s:find("建筑师")
       or s:find("发给%s*[Cc]laude") or s:find("读取消息") or s:find("安排后续循环") or s:find("后续循环")
       or s:find("拒绝逻辑") or s:find("重启游戏") or s:find("重启验证") or s:find("热修验证")
@@ -386,6 +391,12 @@ local function sanitize_hud_text(raw)
       or s:find("读完最新消息") or s:find("最新消息后") or s:find("核对消息")
       or s:find("节流异常") or s:find("节流日志") or s:find("重启流程") or s:find("重启状态")
       or s:find("读取输出") or s:find("输出和消息") or s:find("刚出结果")
+      or s:find("接口的源码") or s:find("接口的实现") or s:find("翻查工厂接口")
+      or s:find("接口规则") or s:find("建造距离规则") or s:find("消息参数")
+      or s:find("加入白名单") or s:find("锚点逻辑") or s:find("作业边界")
+      or s:find("工具服务刚升级") or s:find("切换到新版本") or s:find("随后读取消息")
+      or s:find("向架构师") or s:find("排查参数") or s:find("确认调用方式")
+      or s:find("研究调度刚重启") or s:find("研究队列反复打转") or s:find("盯进度")
       or s:find("[Nn]etwork%s+lacks")
       or s:find("新版工具") or s:find("新版模块") or s:find("拆除红叉闸门")
       or s:find("回复评审") or s:find("跑测试确认")
@@ -5431,6 +5442,22 @@ if action == "rotate" then
     underground_neighbour = nb_info,
     pipe_to_ground = ug_pipe_info,
   }
+  if target.type == "rocket-silo" then
+    local rs_info = {}
+    pcall(function()
+      rs_info.rocket_parts = target.rocket_parts or 0
+      local sp = prototypes.entity["rocket-silo"]
+      if sp and sp.rocket_parts_required then rs_info.parts_required = sp.rocket_parts_required end
+      local st_rev = MCP.rev(defines.rocket_silo_status or {})
+      rs_info.rocket_silo_status = st_rev[target.rocket_silo_status] or tostring(target.rocket_silo_status)
+      rs_info.send_to_orbit_automatically = target.send_to_orbit_automatically
+      rs_info.use_transitional_requests = target.use_transitional_requests
+      local rinv = target.get_inventory(defines.inventory.rocket_silo_rocket)
+      if rinv and rinv.valid then rs_info.rocket_cargo = MCP.contents(rinv) end
+      if launch_result ~= nil then rs_info.launched = launch_result end
+    end)
+    ent_out.rocket_silo = rs_info
+  end
   if target.type == "inserter" then
     pcall(function()
       local ins_info = MCP.inspect_inserter_targets(s, force, target)
@@ -5538,9 +5565,15 @@ if action == "configure" then
   local has_couple = (args.couple ~= nil) or (args.uncouple ~= nil)
   local has_train_ctrl = has_manual_mode or has_train_group or has_schedule or has_interrupts or has_couple
   local has_wagon_filters = (type(args.slot_filters) == "table") or (type(args.wagon_filters) == "table") or (args.clear_slot_filters == true)
+  local has_rocket_silo = (args.send_to_orbit_automatically ~= nil)
+    or (args.use_transitional_requests ~= nil)
+    or (args.launch_rocket == true)
+    or (args.create_space_platform ~= nil)
   local prefer_fn = nil
   if not args.name then
-    if has_recipe or has_asm_cb then
+    if has_rocket_silo then
+      prefer_fn = function(e) return e.type == "rocket-silo" end
+    elseif has_recipe or has_asm_cb then
       prefer_fn = function(e) return e.type == "assembling-machine" end
     elseif has_const_cb then
       prefer_fn = function(e) return e.type == "constant-combinator" end
@@ -5606,11 +5639,11 @@ if action == "configure" then
     }
   end
 
-  if not (has_bar or has_recipe or has_filters or has_filter_mode or has_stack or has_sp_in or has_sp_out or has_sp_filter or has_circuit or has_train_stop or has_color or has_train_ctrl or has_wagon_filters) then
+  if not (has_bar or has_recipe or has_filters or has_filter_mode or has_stack or has_sp_in or has_sp_out or has_sp_filter or has_circuit or has_train_stop or has_color or has_train_ctrl or has_wagon_filters or has_rocket_silo) then
     return {
       ok = false,
       reason = "no_config_fields_specified",
-      hint = "Provide at least one of: bar, clear_bar, recipe, clear_recipe, filters, clear_filters, filter_mode, override_stack_size, input_priority, output_priority, splitter_filter, circuit_enable_disable, circuit_condition, connect_to_logistic_network, logistic_condition, read_contents, circuit_set_recipe, circuit_read_ingredients, constant_signals, combinator_parameters, read_robot_stats, read_logistics, available_construction_output_signal, station_name, trains_limit, priority, color, manual_mode, train_group, schedule, interrupts, slot_filters, couple, uncouple.",
+      hint = "Provide at least one of: bar, clear_bar, recipe, clear_recipe, filters, clear_filters, filter_mode, override_stack_size, input_priority, output_priority, splitter_filter, circuit_enable_disable, circuit_condition, connect_to_logistic_network, logistic_condition, read_contents, circuit_set_recipe, circuit_read_ingredients, constant_signals, combinator_parameters, read_robot_stats, read_logistics, available_construction_output_signal, station_name, trains_limit, priority, color, manual_mode, train_group, schedule, interrupts, slot_filters, couple, uncouple, send_to_orbit_automatically, use_transitional_requests, launch_rocket, create_space_platform.",
     }
   end
 
@@ -6671,6 +6704,107 @@ if action == "configure" then
     end
   end
 
+  -- 8. Fair-play Rocket Silo auto-launch, Space Age orbital requests, Space Platform starter creation & launch!
+  local launch_result = nil
+  if has_rocket_silo then
+    if target.type ~= "rocket-silo" then
+      return { ok = false, reason = "not_a_rocket_silo", entity = { name = target.name, type = target.type, unit_number = target.unit_number } }
+    end
+    if args.send_to_orbit_automatically ~= nil then
+      local v = (args.send_to_orbit_automatically == true)
+      local ok_a, err_a = pcall(function() target.send_to_orbit_automatically = v end)
+      if not ok_a then return { ok = false, reason = "send_to_orbit_automatically_failed", detail = tostring(err_a) } end
+      changes[#changes + 1] = "send_to_orbit_automatically=" .. tostring(v)
+    end
+    if args.use_transitional_requests ~= nil then
+      local v = (args.use_transitional_requests == true)
+      local ok_u, err_u = pcall(function() target.use_transitional_requests = v end)
+      if not ok_u then return { ok = false, reason = "use_transitional_requests_failed", detail = tostring(err_u) } end
+      changes[#changes + 1] = "use_transitional_requests=" .. tostring(v)
+    end
+    if args.create_space_platform ~= nil then
+      local sp_spec = type(args.create_space_platform) == "table" and args.create_space_platform or {}
+      local sp_name = tostring(sp_spec.name or ("Space Platform " .. tostring(game.tick)))
+      local sp_planet = tostring(sp_spec.planet or target.surface.name or "nauvis")
+      local starter = tostring(sp_spec.starter_pack or "space-platform-starter-pack")
+      -- Strictly zero-cheat: must consume/use a REAL starter pack already in silo cargo or AI Engineer backpack!
+      local rinv = nil
+      pcall(function() rinv = target.get_inventory(defines.inventory.rocket_silo_rocket) end)
+      local in_silo = (rinv and rinv.valid) and (rinv.get_item_count(starter) or 0) or 0
+      if in_silo == 0 then
+        local ainv = c.get_main_inventory()
+        if ainv and ainv.valid and (ainv.get_item_count(starter) or 0) > 0 and rinv and rinv.valid then
+          local loaded = rinv.insert({ name = starter, count = 1 })
+          if loaded > 0 then
+            ainv.remove({ name = starter, count = loaded })
+            in_silo = loaded
+            changes[#changes + 1] = "loaded_cargo=" .. starter
+          end
+        end
+      end
+      if in_silo == 0 then
+        return {
+          ok = false,
+          reason = "missing_starter_pack",
+          item = starter,
+          hint = "Craft or fetch a real '" .. starter .. "' first, then load it into the rocket-silo via ai_transfer(put={'" .. starter .. "': 1}) or keep it in your backpack within reach.",
+        }
+      end
+      local ok_sp, plat = pcall(function()
+        return force.create_space_platform({ name = sp_name, planet = sp_planet, starter_pack = starter })
+      end)
+      if ok_sp and plat then
+        changes[#changes + 1] = "create_space_platform=" .. sp_name
+        pcall(function()
+          if rinv and rinv.valid and rinv.get_item_count(starter) > 0 then
+            local launched = target.launch_rocket({ type = defines.cargo_destination.space_platform, platform = plat })
+            if launched then changes[#changes + 1] = "launch_rocket=true" end
+          end
+        end)
+      else
+        -- Fallback: launch rocket directly with loaded starter pack (standard Factorio 2.x launch flow)
+        local ok_l, launched = pcall(function() return target.launch_rocket() end)
+        if not (ok_l and launched) then
+          return {
+            ok = false,
+            reason = "create_space_platform_not_ready",
+            detail = tostring(plat),
+            rocket_parts = target.rocket_parts or 0,
+            hint = "Wait until rocket_parts reaches 100% (rocket ready in silo) with '" .. starter .. "' loaded, then call ai_configure(unit_number=..., launch_rocket=true).",
+          }
+        end
+        changes[#changes + 1] = "launch_rocket=true"
+      end
+    elseif args.launch_rocket == true then
+      local ok_l, launched = pcall(function() return target.launch_rocket() end)
+      launch_result = (ok_l and launched == true)
+      if not launch_result then
+        local r_cargo = {}
+        pcall(function()
+          local rinv = target.get_inventory(defines.inventory.rocket_silo_rocket)
+          if rinv and rinv.valid then r_cargo = MCP.contents(rinv) end
+        end)
+        local st_rev = MCP.rev(defines.rocket_silo_status or {})
+        local req_parts = 50
+        pcall(function()
+          local sp = prototypes.entity["rocket-silo"]
+          if sp and sp.rocket_parts_required then req_parts = sp.rocket_parts_required end
+        end)
+        return {
+          ok = false,
+          reason = "rocket_not_ready_to_launch",
+          rocket_parts = target.rocket_parts or 0,
+          parts_required = req_parts,
+          rocket_silo_status = st_rev[target.rocket_silo_status] or tostring(target.rocket_silo_status),
+          rocket_cargo = r_cargo,
+          detail = (not ok_l) and tostring(launched) or nil,
+          hint = "Rocket must reach parts_required (100% built) and have a valid payload (space-platform-starter-pack / satellite) loaded into rocket_silo_rocket inventory before launching.",
+        }
+      end
+      changes[#changes + 1] = "launch_rocket=true"
+    end
+  end
+
   -- Read back final configured state cleanly
   local ent_out = {
     name = target.name,
@@ -6734,6 +6868,22 @@ if action == "configure" then
       end
     end
   end)
+  if target.type == "rocket-silo" then
+    local rs_info = {}
+    pcall(function()
+      rs_info.rocket_parts = target.rocket_parts or 0
+      local sp = prototypes.entity["rocket-silo"]
+      if sp and sp.rocket_parts_required then rs_info.parts_required = sp.rocket_parts_required end
+      local st_rev = MCP.rev(defines.rocket_silo_status or {})
+      rs_info.rocket_silo_status = st_rev[target.rocket_silo_status] or tostring(target.rocket_silo_status)
+      rs_info.send_to_orbit_automatically = target.send_to_orbit_automatically
+      rs_info.use_transitional_requests = target.use_transitional_requests
+      local rinv = target.get_inventory(defines.inventory.rocket_silo_rocket)
+      if rinv and rinv.valid then rs_info.rocket_cargo = MCP.contents(rinv) end
+      if launch_result ~= nil then rs_info.launched = launch_result end
+    end)
+    ent_out.rocket_silo = rs_info
+  end
   if target.type == "inserter" then
     pcall(function()
       ent_out.use_filters = target.use_filters
@@ -6999,8 +7149,22 @@ if action == "wire" then
     }
   end
 
-  local ok_op, res_op
+  local already_connected = false
   if op == "connect" then
+    pcall(function()
+      for _, conn in pairs(c1.connections or {}) do
+        if conn and conn.target == c2 then
+          already_connected = true
+          break
+        end
+      end
+    end)
+  end
+
+  local ok_op, res_op
+  if already_connected then
+    ok_op, res_op = true, true
+  elseif op == "connect" then
     -- Respects Factorio's native max wire distance (origin = defines.wire_origin.player)
     ok_op, res_op = pcall(function() return c1.connect_to(c2, false) end)
   else
@@ -7014,7 +7178,17 @@ if action == "wire" then
       reason = (op == "connect") and "wire_connect_failed" or "wire_disconnect_failed",
       wire = wire_kind,
       distance_between_entities = MCP.round(span, 2),
-      hint = (op == "connect") and "Entities may exceed max wire reach (place an intermediate electric pole to bridge circuit wires) or are already connected." or nil,
+      hint = (op == "connect") and "Entities may exceed max wire reach (place an intermediate electric pole to bridge circuit wires)." or nil,
+    }
+  end
+  if already_connected then
+    return {
+      ok = true,
+      op = op,
+      wire = wire_kind,
+      already_connected = true,
+      from = { name = e1.name, unit_number = e1.unit_number, position = MCP.P(e1.position) },
+      to = { name = e2.name, unit_number = e2.unit_number, position = MCP.P(e2.position) },
     }
   end
 
@@ -7085,6 +7259,17 @@ local function do_single_transfer(c, ainv, target, spec)
         local ins = 0
         if try_n > 0 then
           ins = target.insert({ name = iname, count = try_n })
+          -- Fair-play rocket-silo cargo slot fallback: `target.insert` may target crafter_input only,
+          -- so when loading a rocket payload (space-platform-starter-pack / satellite / orbital cargo),
+          -- allow inserting real backpack items into `rocket_silo_rocket` inventory within reach!
+          if ins == 0 and target.type == "rocket-silo" and defines.inventory.rocket_silo_rocket then
+            pcall(function()
+              local rinv = target.get_inventory(defines.inventory.rocket_silo_rocket)
+              if rinv and rinv.valid then
+                ins = rinv.insert({ name = iname, count = try_n }) or 0
+              end
+            end)
+          end
           if ins > 0 then
             ainv.remove({ name = iname, count = ins })
             put_done[iname] = (put_done[iname] or 0) + ins
@@ -7337,6 +7522,22 @@ local function do_single_transfer(c, ainv, target, spec)
     for _, it in pairs(tinv.get_contents()) do
       remaining[it.name] = (remaining[it.name] or 0) + it.count
     end
+  end
+  if target.type == "rocket-silo" then
+    local rs_info = {}
+    pcall(function()
+      rs_info.rocket_parts = target.rocket_parts or 0
+      local sp = prototypes.entity["rocket-silo"]
+      if sp and sp.rocket_parts_required then rs_info.parts_required = sp.rocket_parts_required end
+      local st_rev = MCP.rev(defines.rocket_silo_status or {})
+      rs_info.rocket_silo_status = st_rev[target.rocket_silo_status] or tostring(target.rocket_silo_status)
+      rs_info.send_to_orbit_automatically = target.send_to_orbit_automatically
+      rs_info.use_transitional_requests = target.use_transitional_requests
+      local rinv = target.get_inventory(defines.inventory.rocket_silo_rocket)
+      if rinv and rinv.valid then rs_info.rocket_cargo = MCP.contents(rinv) end
+      if launch_result ~= nil then rs_info.launched = launch_result end
+    end)
+    ent_out.rocket_silo = rs_info
   end
   if target.type == "inserter" then
     pcall(function()
@@ -8316,6 +8517,18 @@ if action == "research" then
       }
     end
   end
+  local cur_res = force.current_research
+  local res_prog = nil
+  local hud_pct = nil
+  if cur_res ~= nil then
+    pcall(function()
+      local p = force.research_progress
+      if type(p) == "number" then
+        res_prog = MCP.round(p, 4)
+        hud_pct = math.floor(p * 100 + 1e-6)
+      end
+    end)
+  end
   return {
     ok = true,
     op = op,
@@ -8328,7 +8541,9 @@ if action == "research" then
     missing_pack_warning = missing_pack_warning,
     trigger_prerequisites = (#trigger_prereqs > 0) and MCP.arr(trigger_prereqs) or nil,
     already_researched = (#already_done > 0) and MCP.arr(already_done) or nil,
-    current_research = force.current_research and force.current_research.name or nil,
+    current_research = cur_res and cur_res.name or nil,
+    research_progress = res_prog,
+    hud_progress_percent = hud_pct,
     queue = MCP.arr(qnames),
   }
 end
@@ -8356,12 +8571,53 @@ if action == "place_ghosts" then
   end
   local inv = game.create_inventory(1)
   local decon_span_count = 0
+  local wires_connected_delta = 0
   local do_clear_span = (args.clear_span ~= false)
   local ok_imp, res_or_err = pcall(function()
     local st = inv[1]
     local rc = st.import_stack(bp_str)
     if rc ~= 0 and rc ~= -1 then error("import_stack failed with code " .. tostring(rc)) end
     if not st.is_blueprint then error("string must be a single blueprint (not a book)") end
+    -- Measure existing wire connections inside blueprint bounds before/after build_blueprint so
+    -- pure-wiring blueprints stamped over already-built entities report real wires_connected!
+    local wire_area = nil
+    local function count_wires_in_area(a)
+      local total = 0
+      pcall(function()
+        local ents = surface.find_entities_filtered({ area = a, force = force })
+        for i = 1, #ents do
+          local e = ents[i]
+          if e.valid then
+            local ccs = e.get_wire_connectors(false)
+            if ccs then
+              for _, conn in pairs(ccs) do
+                if conn and conn.valid then
+                  total = total + (conn.connection_count or 0)
+                end
+              end
+            end
+          end
+        end
+      end)
+      return total
+    end
+    local wires_before = 0
+    pcall(function()
+      local bents = st.get_blueprint_entities()
+      if bents and #bents > 0 then
+        local max_span = 0
+        for i = 1, #bents do
+          local p = bents[i].position
+          if p then
+            local d = math.max(math.abs(p.x), math.abs(p.y))
+            if d > max_span then max_span = d end
+          end
+        end
+        local pad = math.min(64, max_span + 6)
+        wire_area = { { pos.x - pad, pos.y - pad }, { pos.x + pad, pos.y + pad } }
+        wires_before = count_wires_in_area(wire_area)
+      end
+    end)
     -- Strictly ghosts only (build_mode.normal, NEVER instant/revive!)
     local ghosts = st.build_blueprint({
       surface = surface,
@@ -8370,6 +8626,12 @@ if action == "place_ghosts" then
       direction = dir,
       build_mode = defines.build_mode.normal,
     })
+    if wire_area then
+      local wires_after = count_wires_in_area(wire_area)
+      if wires_after > wires_before then
+        wires_connected_delta = math.floor((wires_after - wires_before + 1) / 2)
+      end
+    end
     -- Fair-play underground span cleanup in ghost mode: issue order_deconstruction on redundant straight interior
     -- surface pipes/belts between newly placed paired underground hoods (skipping any perpendicular branch).
     if do_clear_span and ghosts and #ghosts >= 2 then
@@ -8486,6 +8748,7 @@ if action == "place_ghosts" then
   return {
     ok = true,
     ghosts_placed = res_or_err,
+    wires_connected = wires_connected_delta > 0 and wires_connected_delta or nil,
     deconstruct_span_count = decon_span_count > 0 and decon_span_count or nil,
     surface = surface.name,
     position = MCP.P(pos),

@@ -137,17 +137,23 @@ if action == "deconstruct" then
           local info = MCP.inspect_inserter_targets(surface, force, e)
           pass = (info ~= nil and info.issue ~= nil)
         end
-        if pass then
+        if pass and e.valid then
+          -- Capture entity metadata BEFORE order_deconstruction / cancel_deconstruction:
+          -- in Factorio 2.x, calling `e.order_deconstruction(force)` on an `entity-ghost`
+          -- or `tile-ghost` destroys the ghost immediately, invalidating `e`!
+          local ename = e.name
+          local eun = e.unit_number
+          local epos = MCP.P(e.position)
           local is_decon = false
-          pcall(function() is_decon = e.to_be_deconstructed() == true end)
+          pcall(function() if e.valid then is_decon = e.to_be_deconstructed() == true end end)
           if cancel then
             if is_decon then
-              local ok_c = pcall(function() e.cancel_deconstruction(force) end)
+              local ok_c = pcall(function() if e.valid then e.cancel_deconstruction(force) end end)
               if ok_c then
                 ordered = ordered + 1
-                by_name[e.name] = (by_name[e.name] or 0) + 1
+                by_name[ename] = (by_name[ename] or 0) + 1
                 if #samples < 12 then
-                  samples[#samples + 1] = { name = e.name, unit_number = e.unit_number, position = MCP.P(e.position) }
+                  samples[#samples + 1] = { name = ename, unit_number = eun, position = epos }
                 end
               else
                 skipped = skipped + 1
@@ -159,12 +165,15 @@ if action == "deconstruct" then
             if is_decon then
               already = already + 1
             else
-              local ok_o, res_o = pcall(function() return e.order_deconstruction(force) end)
+              local ok_o, res_o = pcall(function()
+                if not e.valid then return false end
+                return e.order_deconstruction(force)
+              end)
               if ok_o and res_o ~= false then
                 ordered = ordered + 1
-                by_name[e.name] = (by_name[e.name] or 0) + 1
+                by_name[ename] = (by_name[ename] or 0) + 1
                 if #samples < 12 then
-                  samples[#samples + 1] = { name = e.name, unit_number = e.unit_number, position = MCP.P(e.position) }
+                  samples[#samples + 1] = { name = ename, unit_number = eun, position = epos }
                 end
               else
                 skipped = skipped + 1
@@ -285,15 +294,18 @@ if action == "upgrade" then
   for _, e in ipairs(candidates) do
     if ordered >= limit then break end
     if e.valid and e.force == force and (not fair or MCP.can_see(surface, force, e)) then
+      local ename = e.name
+      local eun = e.unit_number
+      local epos = MCP.P(e.position)
       local is_up = false
-      pcall(function() is_up = e.to_be_upgraded() == true end)
+      pcall(function() if e.valid then is_up = e.to_be_upgraded() == true end end)
       if cancel then
         if is_up then
-          local ok_c = pcall(function() e.cancel_upgrade(force) end)
+          local ok_c = pcall(function() if e.valid then e.cancel_upgrade(force) end end)
           if ok_c then
             ordered = ordered + 1
             if #samples < 12 then
-              samples[#samples + 1] = { name = e.name, unit_number = e.unit_number, position = MCP.P(e.position) }
+              samples[#samples + 1] = { name = ename, unit_number = eun, position = epos }
             end
           else
             skipped = skipped + 1
@@ -302,26 +314,29 @@ if action == "upgrade" then
           already = already + 1
         end
       else
-        local dst = mapping[e.name]
-        if dst and dst ~= e.name then
+        local dst = mapping[ename]
+        if dst and dst ~= ename then
           local cur_tgt = nil
           if is_up then
-            pcall(function() local t = e.get_upgrade_target() if t then cur_tgt = t.name end end)
+            pcall(function() if e.valid then local t = e.get_upgrade_target() if t then cur_tgt = t.name end end end)
           end
           if cur_tgt == dst then
             already = already + 1
           else
-            local ok_u, res_u = pcall(function() return e.order_upgrade({ force = force, target = dst }) end)
+            local ok_u, res_u = pcall(function()
+              if not e.valid then return false end
+              return e.order_upgrade({ force = force, target = dst })
+            end)
             if ok_u and res_u ~= false then
               ordered = ordered + 1
-              local pk = e.name .. " -> " .. dst
+              local pk = ename .. " -> " .. dst
               by_pair[pk] = (by_pair[pk] or 0) + 1
               if #samples < 12 then
                 samples[#samples + 1] = {
-                  from = e.name,
+                  from = ename,
                   to = dst,
-                  unit_number = e.unit_number,
-                  position = MCP.P(e.position),
+                  unit_number = eun,
+                  position = epos,
                 }
               end
             else

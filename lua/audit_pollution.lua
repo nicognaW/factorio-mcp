@@ -230,16 +230,72 @@ if args._stream_fx and #threatened > 0 then
   end)
 end
 
+-- Cross-reference own-force active combat alerts (entity_under_attack / entity_destroyed) so
+-- audit_pollution NEVER claims "no threatened spawners" while biters from uncharted/edge nests are actively attacking!
+local active_attack_count = 0
+local active_destroyed_count = 0
+local attack_zones = {}
+pcall(function()
+  local p = nil
+  for _, pl in pairs(game.connected_players) do
+    if pl.valid and pl.force == force then p = pl break end
+  end
+  if not p then
+    for _, pl in pairs(game.players) do
+      if pl.valid and pl.force == force then p = pl break end
+    end
+  end
+  if p then
+    local raw = p.get_alerts({ surface = surface })
+    local by_type = raw and raw[surface.index]
+    if by_type then
+      local function collect(atype, is_dest)
+        for _, al in ipairs(by_type[atype] or {}) do
+          if is_dest then active_destroyed_count = active_destroyed_count + 1 else active_attack_count = active_attack_count + 1 end
+          if al.position and #attack_zones < 6 then
+            local dup = false
+            for _, z in ipairs(attack_zones) do
+              local dx, dy = z.position.x - al.position.x, z.position.y - al.position.y
+              if dx * dx + dy * dy <= 256 then
+                z.count = z.count + 1
+                dup = true
+                break
+              end
+            end
+            if not dup then
+              attack_zones[#attack_zones + 1] = {
+                kind = is_dest and "entity_destroyed" or "entity_under_attack",
+                position = MCP.P(al.position),
+                count = 1,
+              }
+            end
+          end
+        end
+      end
+      if defines.alert_type.entity_destroyed then collect(defines.alert_type.entity_destroyed, true) end
+      if defines.alert_type.entity_under_attack then collect(defines.alert_type.entity_under_attack, false) end
+    end
+  end
+end)
+
+local uncharted_absorbing = (spawner_absorb_1m > 0.5 and in_cloud_count == 0)
 local hint = nil
-if in_cloud_count > 0 then
+if active_destroyed_count > 0 or active_attack_count > 0 then
+  local z1 = attack_zones[1]
+  local ztxt = z1 and string.format(" near (%.0f, %.0f)", z1.position.x, z1.position.y) or ""
+  hint = string.format(
+    "ACTIVE BITER ATTACK IN PROGRESS: %d destroyed / %d under-attack alert(s)%s (charted spawners in cloud=%d, spawner pollution absorption=%.1f/m) — reinforce turrets/ammo immediately and DO NOT send unguarded construction bots into the killzone!",
+    active_destroyed_count, active_attack_count, ztxt, in_cloud_count, spawner_absorb_1m
+  )
+elseif in_cloud_count > 0 then
   local t1 = threatened[1]
   hint = string.format(
     "ACTIVE RAID RISK: %d charted spawner(s) are INSIDE the pollution cloud (worst at (%.0f, %.0f), chunk pollution %.1f; spawner absorption %.1f/m) — fortify nearest defense perimeter or clear nests proactively.",
     in_cloud_count, t1.position.x, t1.position.y, t1.chunk_pollution, spawner_absorb_1m
   )
-elseif spawner_absorb_1m > 0.5 then
+elseif uncharted_absorbing then
   hint = string.format(
-    "POLLUTION REACHING UNCHARTED NESTS: spawners are absorbing %.1f/m pollution outside currently charted chunks — place radars along your perimeter to reveal encroaching nests.",
+    "POLLUTION REACHING UNCHARTED NESTS: spawners are absorbing %.1f/m pollution outside currently charted chunks — place radars along your perimeter to reveal encroaching nests before raids hit.",
     spawner_absorb_1m
   )
 elseif near_cloud_count > 0 then
@@ -277,6 +333,10 @@ return {
   charted_spawners_total = charted_spawners_total,
   spawners_in_cloud_count = in_cloud_count,
   spawners_near_cloud_count = near_cloud_count,
+  uncharted_spawners_absorbing_pollution = uncharted_absorbing,
+  active_attack_alerts_count = active_attack_count + active_destroyed_count,
+  active_destroyed_alerts_count = active_destroyed_count,
+  active_attack_zones = (#attack_zones > 0) and MCP.arr(attack_zones) or nil,
   threat_margin_chunks = margin_chunks,
   threatened_spawners = MCP.arr(threatened),
   hint = hint,

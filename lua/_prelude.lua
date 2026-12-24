@@ -4606,26 +4606,70 @@ function MCP.rocket_progression(surface, force)
       track_recipe(payload_recipe)
     end
 
-    -- Count stock across own-force charted chests + force characters
+    -- Count stock + record top source chest locations across own-force charted chests + force characters
     local stock = {}
-    local function add_inv(inv)
+    local source_chests = {}
+    local backpack_free_slots = nil
+    local function add_inv(inv, chest_pos)
       if not inv or not inv.valid then return end
       for iname, _ in pairs(tracked) do
         local c = inv.get_item_count(iname)
-        if c and c > 0 then stock[iname] = (stock[iname] or 0) + c end
+        if c and c > 0 then
+          stock[iname] = (stock[iname] or 0) + c
+          if chest_pos then
+            local sc = source_chests[iname]
+            if not sc then sc = {}; source_chests[iname] = sc end
+            sc[#sc + 1] = { x = MCP.round(chest_pos.x, 1), y = MCP.round(chest_pos.y, 1), count = c }
+          end
+        end
       end
     end
     local chests = surface.find_entities_filtered({ force = force, type = { "container", "logistic-container" } })
     for _, ch in ipairs(chests) do
       if ch.valid and MCP.is_charted(surface, force, ch.position.x, ch.position.y) then
-        add_inv(ch.get_inventory(defines.inventory.chest))
+        add_inv(ch.get_inventory(defines.inventory.chest), ch.position)
       end
     end
     for _, ch in ipairs(surface.find_entities_filtered({ force = force, type = "character" })) do
       if ch.valid then
-        add_inv(ch.get_inventory(defines.inventory.character_main))
+        local cinv = ch.get_inventory(defines.inventory.character_main)
+        add_inv(cinv, nil)
+        if cinv and cinv.valid then
+          local free_n = cinv.count_empty_stacks()
+          if backpack_free_slots == nil or free_n > backpack_free_slots then
+            backpack_free_slots = free_n
+          end
+        end
       end
     end
+    for iname, sc in pairs(source_chests) do
+      table.sort(sc, function(a, b) return a.count > b.count end)
+      if #sc > 2 then source_chests[iname] = { sc[1], sc[2] } end
+    end
+
+    -- Scan own-force assemblers/chemical-plants to spot UNBUILT vs STALLED chains for silo BOM & rocket parts!
+    local prod_total = {}
+    local prod_working = {}
+    local silo_crafters = 0
+    for _, m in ipairs(surface.find_entities_filtered({ force = force, type = "assembling-machine" })) do
+      if m.valid then
+        local rec = nil
+        pcall(function() rec = m.get_recipe() end)
+        if rec and rec.name then
+          if rec.name == "rocket-silo" then silo_crafters = silo_crafters + 1 end
+          for _, pr in ipairs(rec.products or {}) do
+            if pr and pr.name and tracked[pr.name] then
+              prod_total[pr.name] = (prod_total[pr.name] or 0) + 1
+              if m.status == defines.entity_status.working then
+                prod_working[pr.name] = (prod_working[pr.name] or 0) + 1
+              end
+            end
+          end
+        end
+      end
+    end
+    out.silo_crafters = silo_crafters
+    if backpack_free_slots ~= nil then out.backpack_free_slots = backpack_free_slots end
 
     -- 1-minute production stats (fair-play own force)
     local prod_stats = nil
@@ -4695,32 +4739,54 @@ function MCP.rocket_progression(surface, force)
     elseif silo_recipe then
       local bom = {}
       local missing_summary = {}
+      local unbuilt_chains = {}
+      local stalled_chains = {}
       local can_craft = true
       for _, ing in ipairs(silo_recipe.ingredients or {}) do
         if ing and ing.type ~= "fluid" then
           local have = stock[ing.name] or 0
           local req = ing.amount or 0
           local short = math.max(0, req - have)
+          local prate = prod_rate(ing.name)
+          local p_tot = prod_total[ing.name] or 0
+          local p_wrk = prod_working[ing.name] or 0
           if short > 0 then
             can_craft = false
             missing_summary[#missing_summary + 1] = string.format("%s -%d", ing.name, short)
+            if p_tot == 0 and prate < 0.5 and ing.name ~= "steel-plate" then
+              unbuilt_chains[#unbuilt_chains + 1] = ing.name
+            elseif p_tot > 0 and p_wrk == 0 and prate < 0.5 then
+              stalled_chains[#stalled_chains + 1] = ing.name
+            end
           end
           bom[#bom + 1] = {
             name = ing.name,
             required = req,
             available_in_stock = have,
             shortage = short,
-            prod_per_min = prod_rate(ing.name),
+            prod_per_min = prate,
+            producers_total = p_tot,
+            producers_working = p_wrk,
+            source_chests = source_chests[ing.name] and MCP.arr(source_chests[ing.name]) or nil,
           }
         end
       end
       out.silo_bom = MCP.arr(bom)
       out.can_craft_silo_now = can_craft or (out.silo_in_stock > 0)
       out.silo_missing_summary = MCP.arr(missing_summary)
+      if #unbuilt_chains > 0 then out.unbuilt_silo_chains = MCP.arr(unbuilt_chains) end
+      if #stalled_chains > 0 then out.stalled_silo_chains = MCP.arr(stalled_chains) end
+      if backpack_free_slots ~= nil and backpack_free_slots < 25 and out.silo_in_stock == 0 then
+        out.craft_tip = string.format(
+          "AI backpack only has %d free slots (hand-crafting rocket-silo needs ~25 stacks!). Place/reuse ONE assembling-machine-2 with recipe='rocket-silo' fed by chests/inserters instead of hand-crafting!",
+          backpack_free_slots
+        )
+      end
     end
 
     -- Rocket part ingredient pipeline readiness
     local part_bottlenecks = {}
+    local unbuilt_part_chains = {}
     if part_recipe then
       local rp = {}
       for _, ing in ipairs(part_recipe.ingredients or {}) do
@@ -4729,19 +4795,28 @@ function MCP.rocket_progression(surface, force)
           local per_rocket = per_part * parts_required
           local have = stock[ing.name] or 0
           local rate = prod_rate(ing.name)
+          local p_tot = prod_total[ing.name] or 0
+          local p_wrk = prod_working[ing.name] or 0
           local is_bn = (rate < 1.0 and have < per_rocket)
-          if is_bn then part_bottlenecks[#part_bottlenecks + 1] = ing.name end
+          if is_bn then
+            part_bottlenecks[#part_bottlenecks + 1] = ing.name
+            if p_tot == 0 then unbuilt_part_chains[#unbuilt_part_chains + 1] = ing.name end
+          end
           rp[#rp + 1] = {
             name = ing.name,
             per_part = per_part,
             per_rocket = per_rocket,
             available_in_stock = have,
             prod_per_min = rate,
+            producers_total = p_tot,
+            producers_working = p_wrk,
+            source_chests = source_chests[ing.name] and MCP.arr(source_chests[ing.name]) or nil,
             bottleneck = is_bn,
           }
         end
       end
       out.rocket_part_supply = MCP.arr(rp)
+      if #unbuilt_part_chains > 0 then out.unbuilt_part_chains = MCP.arr(unbuilt_part_chains) end
     end
 
     -- Payload readiness (space-platform-starter-pack in Space Age, or satellite in base)
@@ -4760,28 +4835,40 @@ function MCP.rocket_progression(surface, force)
         in_stock = stock[payload_name] or 0,
         prod_per_min = prod_rate(payload_name),
         missing_for_one = MCP.arr(p_missing),
+        source_chests = source_chests[payload_name] and MCP.arr(source_chests[payload_name]) or nil,
       }
     end
 
-    -- Crisp next_milestone & action_nudge to prevent endless side-quests after rocket-silo tech!
+    -- Crisp next_milestone, executable_next_step & action_nudge to prevent endless side-quests after rocket-silo tech!
     if out.silo_count == 0 then
       if out.silo_in_stock > 0 then
         out.next_milestone = "PLACE_ROCKET_SILO"
-        out.action_nudge = "ROCKET PROGRESSION [P1]: rocket-silo is ALREADY in stock — place it now and belt/feed processing-unit, low-density-structure & rocket-fuel!"
+        out.executable_next_step = "Stamp builtin/rocket/rocket_silo_pad via blueprint_instantiate(id='rocket/rocket_silo_pad', x=..., y=...) + ai_build_blueprint, or ai_place(name='rocket-silo') and feed processing-unit, low-density-structure & rocket-fuel!"
+        out.action_nudge = "ROCKET PROGRESSION [P1]: rocket-silo is ALREADY in stock! " .. out.executable_next_step
       elseif out.can_craft_silo_now then
         out.next_milestone = "CRAFT_AND_PLACE_ROCKET_SILO"
-        out.action_nudge = "ROCKET PROGRESSION [P1]: All materials for rocket-silo are in stock! Fetch via ai_fetch_items, craft & place rocket-silo immediately instead of side-quests."
+        out.executable_next_step = (out.craft_tip ~= nil)
+          and "Set an assembling-machine-2 to recipe='rocket-silo' fed from source_chests (avoids 25-slot backpack limit), then stamp builtin/rocket/rocket_silo_pad!"
+          or "Fetch silo BOM from source_chests via ai_fetch_items, craft rocket-silo, and stamp builtin/rocket/rocket_silo_pad!"
+        out.action_nudge = "ROCKET PROGRESSION [P1]: All materials for rocket-silo are in stock! " .. out.executable_next_step
       else
         out.next_milestone = "COLLECT_ROCKET_SILO_BOM"
         local ms = (#(out.silo_missing_summary or {}) > 0) and table.concat(out.silo_missing_summary, ", ") or "rocket-silo ingredients"
-        out.action_nudge = "ROCKET PROGRESSION [P1]: rocket-silo tech is unlocked but 0 silos built! Focus on missing rocket-silo BOM (" .. ms .. ") and rocket-part supply (" .. ((#part_bottlenecks > 0) and table.concat(part_bottlenecks, ", ") or "all active") .. ") — stop looping on minor mall/belt side-quests!"
+        local unbuilt_txt = (#(out.unbuilt_silo_chains or {}) > 0)
+          and (" UNBUILT assembler chain(s): " .. table.concat(out.unbuilt_silo_chains, ", ") .. " — place dedicated AM2/chem-plant lines for them FIRST!")
+          or ""
+        out.executable_next_step = "Eliminate missing rocket-silo BOM (" .. ms .. ")." .. unbuilt_txt .. " Craft rocket-silo in an assembling-machine-2 (fed by chests) and stamp builtin/rocket/rocket_silo_pad."
+        out.action_nudge = "ROCKET PROGRESSION [P1]: rocket-silo tech is unlocked but 0 silos built! " .. out.executable_next_step
       end
     elseif #part_bottlenecks > 0 then
       out.next_milestone = "SCALE_ROCKET_PARTS"
-      out.action_nudge = "ROCKET PROGRESSION [P1]: rocket-silo is built, but rocket-part ingredient(s) are starved at 0/min: " .. table.concat(part_bottlenecks, ", ") .. " — feed the silo now to launch!"
+      local ub_p = (#unbuilt_part_chains > 0) and (" (0 assemblers built for: " .. table.concat(unbuilt_part_chains, ", ") .. ")") or ""
+      out.executable_next_step = "Feed/build rocket-part ingredient(s) at 0/min: " .. table.concat(part_bottlenecks, ", ") .. ub_p .. " into your rocket-silo!"
+      out.action_nudge = "ROCKET PROGRESSION [P1]: rocket-silo is built, but rocket-part supply is stalled: " .. out.executable_next_step
     elseif out.space_platforms_count == 0 and payload_name == "space-platform-starter-pack" then
       out.next_milestone = "LAUNCH_FIRST_SPACE_PLATFORM"
-      out.action_nudge = "ROCKET PROGRESSION [P1]: rocket-silo & parts ready — craft/load space-platform-starter-pack and launch your first Space Platform to unlock space-science-pack!"
+      out.executable_next_step = "Craft/load 'space-platform-starter-pack' via ai_transfer(unit_number=silo, put={'space-platform-starter-pack': 1}) and launch via ai_configure(unit_number=silo, send_to_orbit_automatically=true, create_space_platform={name='Orbital-1'}) or launch_rocket=true!"
+      out.action_nudge = "ROCKET PROGRESSION [P1]: rocket-silo & parts ready — " .. out.executable_next_step
     else
       out.next_milestone = "ROCKET_OPERATIONAL"
     end

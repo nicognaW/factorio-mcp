@@ -315,7 +315,7 @@ Tools marked `✏️` perform fair-play writes (AI Engineer actions, player back
 
 | Tool | Description |
 | :--- | :--- |
-| `blueprint_catalog` | Browse 21 built-in, engine-verified, port-annotated black-box blueprints (smelting, steam/solar power, 3:2 green/red/blue circuits, anti-deadlock circuit oil cracking, red+green/blue science, 4x4 balancer, 4-lane bus tap, starter mall & zero-chew flamethrower dragon's teeth wall) |
+| `blueprint_catalog` | Browse 22 built-in, engine-verified, port-annotated black-box blueprints (smelting, steam/solar power, 3:2 green/red/blue circuits, anti-deadlock circuit oil cracking, red+green/blue science, 4x4 balancer, 4-lane bus tap, starter mall, zero-chew flamethrower dragon's teeth wall & ready-to-feed rocket silo pad) |
 | `blueprint_instantiate` | Instantiate any built-in black-box blueprint at world `(x, y)` and `direction` with optional `upgrade_map`, returning `blueprint_string`, recalculated `bom`, `entities`, and world-space `inputs[]`/`outputs[]` ports |
 | `blueprint_create` | Build a blueprint offline from compact tile coordinates with overlap checks & optional in-game validation |
 | `blueprint_decode` | Decode a blueprint or book into summary, BOM, recipes, tree or full JSON |

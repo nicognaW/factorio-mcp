@@ -4396,9 +4396,9 @@ async def test_v090_blackbox_blueprints_and_belt_mastery(tmp_path: Path):
         rcon_units: list[int] = []
         clear_area: tuple[float, float, float, float] | None = None
         try:
-            # 1) Validate ALL 21 built-in black-box blueprints inside live Factorio 2.1 memory!
+            # 1) Validate ALL 22 built-in black-box blueprints inside live Factorio 2.1 memory!
             cat = await s.call("blueprint_catalog")
-            assert cat["ok"] is True and cat["count"] == 21, f"unexpected catalog: {cat}"
+            assert cat["ok"] is True and cat["count"] == 22, f"unexpected catalog: {cat}"
             for tmpl in cat["templates"]:
                 tid = tmpl["id"]
                 inst = await s.call("blueprint_instantiate", id=tid, x=10, y=10, direction="north", include_entities=False)
@@ -8640,6 +8640,239 @@ async def test_v0108_trapped_ghost_chest_cache_preservation_and_hud_fixes(tmp_pa
                     f'for _, g in pairs(s.find_entities_filtered{{area={{{{ {bx-8}, {by+2} }},{{ {bx+8}, {by+8} }}}}, type="entity-ghost"}}) do if g.valid then g.destroy() end end'
                 )
             await s.call("ai_spawn", agent_id="test_v0108", dismiss=True)
+
+
+@pytest.mark.anyio
+async def test_v0109_wired_blueprint_research_progress_cache_and_hud_fixes(tmp_path):
+    """Live E2E test for v0.10.9:
+    1) ai_wire is idempotent (already_connected=true) and ai_build_blueprint applies Factorio 2.0 `wires`
+       onto already-built poles in both hand mode and ghosts mode (reporting real wires_connected!).
+    2) ai_research returns real research_progress & hud_progress_percent (eliminating OBS 0% flash).
+    3) ai_hud strips lowercase `architect layout_gx ...`, `干线车道`, and dev/API-rule leak phrases.
+    """
+    from mcp import Client
+
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        s = Session(client)
+        rcon_units: list[int] = []
+        try:
+            setup = json.loads(
+                _raw_rcon_exec(
+                    '/silent-command local s=game.surfaces[1] local f=game.forces["player"] '
+                    'local base=s.find_non_colliding_position("rocket-silo", {-185, 160}, 80, 1) '
+                    'local bx, by = math.floor(base.x)+0.5, math.floor(base.y)+0.5 '
+                    'for _, e in pairs(s.find_entities_filtered{area={{bx-8,by-8},{bx+12,by+8}}, type={"tree","simple-entity"}}) do if e.valid then e.destroy() end end '
+                    'local p1=s.create_entity{name="medium-electric-pole", position={bx, by}, force=f} '
+                    'local p2=s.create_entity{name="medium-electric-pole", position={bx+4, by}, force=f} '
+                    'local p3=s.create_entity{name="medium-electric-pole", position={bx, by+4}, force=f} '
+                    'local p4=s.create_entity{name="medium-electric-pole", position={bx+4, by+4}, force=f} '
+                    'rcon.print(helpers.table_to_json({bx=bx, by=by, units={p1.unit_number, p2.unit_number, p3.unit_number, p4.unit_number}}))'
+                )
+            )
+            bx, by = setup["bx"], setup["by"]
+            p1, p2, p3, p4 = setup["units"]
+            rcon_units.extend(setup["units"])
+
+            await s.call("ai_spawn", agent_id="test_v0109", name="配线测试v0109", position={"x": bx + 2.0, "y": by + 2.0})
+
+            # 1a) ai_wire idempotency check
+            w1 = await s.call("ai_wire", agent_id="test_v0109", wire="green", from_unit=p1, to_unit=p2)
+            assert w1.get("ok") is True and not w1.get("already_connected"), f"first wire failed: {w1}"
+            w2 = await s.call("ai_wire", agent_id="test_v0109", wire="green", from_unit=p1, to_unit=p2)
+            assert w2.get("ok") is True and w2.get("already_connected") is True, f"expected idempotent already_connected: {w2}"
+
+            # 1b) Factorio 2.0 wired blueprint stamped over ALREADY-BUILT poles in hand mode -> connects red wire!
+            bp_hand = await s.call(
+                "blueprint_encode",
+                blueprint_json={
+                    "blueprint": {
+                        "item": "blueprint",
+                        "label": "Wire Test Hand",
+                        "entities": [
+                            {"entity_number": 1, "name": "medium-electric-pole", "position": {"x": 0.0, "y": 0.0}},
+                            {"entity_number": 2, "name": "medium-electric-pole", "position": {"x": 4.0, "y": 0.0}},
+                        ],
+                        "wires": [[1, 1, 2, 1]],
+                        "version": 562949958139904,
+                    }
+                },
+            )
+            bh = await s.call(
+                "ai_build_blueprint",
+                agent_id="test_v0109",
+                blueprint_string=bp_hand["blueprint_string"],
+                x=bx,
+                y=by,
+                mode="hand",
+            )
+            assert bh.get("ok") is True and bh.get("wires_connected") == 1, f"hand wired blueprint failed: {bh}"
+            det_p1 = await s.call("inspect_entity", unit_number=p1, fresh=True)
+            assert "circuit_red" in (det_p1.get("circuit_connected") or {}), f"red wire missing on p1: {det_p1}"
+
+            # Re-running hand wired blueprint is idempotent (wires_connected=0, wires_already_connected=1)
+            bh2 = await s.call(
+                "ai_build_blueprint",
+                agent_id="test_v0109",
+                blueprint_string=bp_hand["blueprint_string"],
+                x=bx,
+                y=by,
+                mode="hand",
+            )
+            assert bh2.get("ok") is True and bh2.get("wires_connected") == 0 and bh2.get("wires_already_connected") == 1, f"not idempotent: {bh2}"
+
+            # 1c) Ghosts mode pure-wiring blueprint stamped over already-built p3-p4 reports real wires_connected!
+            bp_ghost = await s.call(
+                "blueprint_encode",
+                blueprint_json={
+                    "blueprint": {
+                        "item": "blueprint",
+                        "label": "Wire Test Ghosts",
+                        "entities": [
+                            {"entity_number": 1, "name": "medium-electric-pole", "position": {"x": -2.0, "y": 0.0}},
+                            {"entity_number": 2, "name": "medium-electric-pole", "position": {"x": 2.0, "y": 0.0}},
+                        ],
+                        "wires": [[1, 1, 2, 1]],
+                        "version": 562949958139904,
+                    }
+                },
+            )
+            bg = await s.call(
+                "ai_build_blueprint",
+                agent_id="test_v0109",
+                blueprint_string=bp_ghost["blueprint_string"],
+                x=bx + 2.0,
+                y=by + 4.0,
+                mode="ghosts",
+            )
+            assert bg.get("ok") is True and bg.get("wires_connected", 0) >= 1, f"ghosts wired blueprint failed: {bg}"
+            det_p3 = await s.call("inspect_entity", unit_number=p3, fresh=True)
+            assert "circuit_red" in (det_p3.get("circuit_connected") or {}), f"red wire missing on p3: {det_p3}"
+
+            # 2) ai_research returns real research_progress & hud_progress_percent
+            rs_orig = await s.call("research_status", fresh=True)
+            orig_q = rs_orig.get("queue") or []
+            avail_list = [a["name"] for a in (rs_orig.get("available") or []) if not a.get("trigger")]
+            if avail_list:
+                r_res = await s.call("ai_research", op="start", technology=avail_list[0])
+                assert r_res.get("ok") is True and "research_progress" in r_res and "hud_progress_percent" in r_res, f"missing real progress fields: {r_res}"
+                if orig_q:
+                    await s.call("ai_research", op="start", technologies=orig_q)
+                else:
+                    await s.call("ai_research", op="clear")
+
+            # 3) ai_hud strips lowercase architect layout_gx, 干线车道, and dev/API-rule leaks
+            h1 = await s.call("ai_hud", agent_id="test_v0109", state="thinking", text="architect layout_gx 阶段施工")
+            t1 = (h1.get("hud") or {}).get("text") or ""
+            assert "architect" not in t1.lower() and "layout_gx" not in t1.lower(), f"layout_gx leaked: {h1}"
+            h2 = await s.call("ai_hud", agent_id="test_v0109", state="working", text="清理干线车道杂物")
+            t2 = (h2.get("hud") or {}).get("text") or ""
+            assert "主干传送带" in t2 and "车道" not in t2, f"lane mistranslation persisted: {h2}"
+            h3 = await s.call("ai_hud", agent_id="test_v0109", state="thinking", text="正在翻查工厂接口的实现，确认建造距离规则")
+            t3 = (h3.get("hud") or {}).get("text") or ""
+            assert "接口的实现" not in t3 and "距离规则" not in t3, f"dev leak persisted: {h3}"
+        finally:
+            if rcon_units:
+                id_set = ",".join(f"[{u}]=true" for u in rcon_units)
+                _raw_rcon_exec(
+                    f'/silent-command local s=game.surfaces[1] local kill={{{id_set}}} '
+                    'for _, e in pairs(s.find_entities_filtered{force="player"}) do '
+                    'if e.valid and e.unit_number and kill[e.unit_number] then e.destroy() end end'
+                )
+            await s.call("ai_spawn", agent_id="test_v0109", dismiss=True)
+
+
+@pytest.mark.anyio
+async def test_v0109_rocket_launch_deconstruct_ghost_and_pollution_alerts(tmp_path):
+    """Live E2E test for v0.10.9 rocket-launch unblock & stability fixes:
+    1) ai_order_deconstruct on entity-ghost does NOT crash with `LuaEntity API call when LuaEntity was invalid`.
+    2) blueprint_instantiate('rocket/rocket_silo_pad') instantiates the 22nd built-in blueprint cleanly.
+    3) inspect_entity & ai_configure support rocket-silo (`send_to_orbit_automatically`, `launch_rocket` fair-play guard).
+    4) rocket_progression reports `unbuilt_silo_chains` / `executable_next_step` / `backpack_free_slots`.
+    5) audit_pollution exposes `uncharted_spawners_absorbing_pollution` & `active_attack_alerts_count`.
+    """
+    from mcp import Client
+
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        s = Session(client)
+        rcon_units: list[int] = []
+        orig_silo_researched = False
+        bx, by = 0.0, 0.0
+        try:
+            setup = json.loads(
+                _raw_rcon_exec(
+                    '/silent-command local s=game.surfaces[1] local f=game.forces["player"] '
+                    'local orig_res = f.technologies["rocket-silo"] and f.technologies["rocket-silo"].researched or false '
+                    'if f.technologies["rocket-silo"] then f.technologies["rocket-silo"].researched = true end '
+                    'local base=s.find_non_colliding_position("rocket-silo", {-215, 195}, 80, 1) '
+                    'local bx, by = math.floor(base.x)+0.5, math.floor(base.y)+0.5 '
+                    'for _, e in pairs(s.find_entities_filtered{area={{bx-12,by-12},{bx+16,by+16}}, type={"tree","simple-entity"}}) do if e.valid then e.destroy() end end '
+                    'local gh = s.create_entity{name="entity-ghost", inner_name="transport-belt", position={bx-7, by}, force=f} '
+                    'local silo = s.create_entity{name="rocket-silo", position={bx+2, by+2}, force=f} '
+                    'rcon.print(helpers.table_to_json({bx=bx, by=by, orig_res=orig_res, silo_u=silo and silo.unit_number or nil, gh_ok=gh ~= nil}))'
+                )
+            )
+            bx, by = setup["bx"], setup["by"]
+            orig_silo_researched = bool(setup["orig_res"])
+            silo_u = setup["silo_u"]
+            assert silo_u is not None and setup["gh_ok"] is True, f"setup failed: {setup}"
+            rcon_units.append(silo_u)
+
+            await s.call("ai_spawn", agent_id="test_v0109_r", name="火箭测试v0109", position={"x": bx - 4.0, "y": by + 2.0})
+
+            # 1) Regression test for the 30x live crash: ai_order_deconstruct on entity-ghost MUST succeed cleanly!
+            dec = await s.call(
+                "ai_order_deconstruct",
+                agent_id="test_v0109_r",
+                area={"left_top": {"x": bx - 9.0, "y": by - 2.0}, "right_bottom": {"x": bx - 5.0, "y": by + 2.0}},
+                names=["entity-ghost"],
+            )
+            assert dec.get("ok") is True and dec.get("ordered_count", 0) >= 1, f"ghost deconstruct crashed or failed: {dec}"
+
+            # 2) Built-in rocket/rocket_silo_pad blueprint instantiation
+            rpad = await s.call("blueprint_instantiate", id="rocket/rocket_silo_pad", x=bx + 20.0, y=by + 20.0)
+            assert rpad.get("ok") is True and (rpad.get("bom") or {}).get("rocket-silo") == 1, f"rocket_silo_pad failed: {rpad}"
+            assert len(rpad.get("inputs") or []) >= 4
+
+            # 3) inspect_entity + ai_configure on rocket-silo
+            det = await s.call("inspect_entity", unit_number=silo_u, fresh=True)
+            rs_info = det.get("rocket_silo") or {}
+            assert "rocket_parts" in rs_info and "parts_required" in rs_info, f"missing rocket_silo block in inspect_entity: {det}"
+
+            cfg_auto = await s.call("ai_configure", agent_id="test_v0109_r", unit_number=silo_u, send_to_orbit_automatically=True)
+            assert cfg_auto.get("ok") is True, f"rocket-silo send_to_orbit_automatically failed: {cfg_auto}"
+            assert ((cfg_auto.get("entity") or {}).get("rocket_silo") or {}).get("send_to_orbit_automatically") is True
+
+            cfg_launch = await s.call("ai_configure", agent_id="test_v0109_r", unit_number=silo_u, launch_rocket=True)
+            assert cfg_launch.get("ok") is False and cfg_launch.get("reason") == "rocket_not_ready_to_launch", (
+                f"expected fair-play rocket_not_ready_to_launch guard: {cfg_launch}"
+            )
+
+            # 4) rocket_progression includes executable_next_step & backpack_free_slots
+            snap = await s.call("factory_snapshot", agent_id="test_v0109_r")
+            rp = snap.get("rocket_progression") or {}
+            assert rp.get("silo_researched") is True and rp.get("silo_count", 0) >= 1, f"unexpected rocket_progression: {rp}"
+            assert isinstance(rp.get("executable_next_step"), str) and len(rp["executable_next_step"]) > 10
+            assert isinstance(rp.get("backpack_free_slots"), int)
+
+            # 5) audit_pollution includes uncharted spawner warning & active attack alert counters
+            pol = await s.call("audit_pollution")
+            assert "charted_chunks_scanned" in pol
+            assert "uncharted_spawners_absorbing_pollution" in pol
+            assert "active_attack_alerts_count" in pol
+            assert "active_destroyed_alerts_count" in pol
+        finally:
+            restore_bool = "true" if orig_silo_researched else "false"
+            id_set = ",".join(f"[{u}]=true" for u in rcon_units)
+            _raw_rcon_exec(
+                f'/silent-command local s=game.surfaces[1] local f=game.forces["player"] '
+                f'if f.technologies["rocket-silo"] then f.technologies["rocket-silo"].researched = {restore_bool} end '
+                f'local kill={{{id_set}}} '
+                'for _, e in pairs(s.find_entities_filtered{force="player"}) do '
+                'if e.valid and e.unit_number and kill[e.unit_number] then e.destroy() end end '
+                f'for _, g in pairs(s.find_entities_filtered{{area={{{{{bx-10},{by-4}}},{{{bx-4},{by+4}}}}}, type="entity-ghost"}}) do if g.valid then g.destroy() end end'
+            )
+            await s.call("ai_spawn", agent_id="test_v0109_r", dismiss=True)
+
 
 
 

@@ -407,7 +407,8 @@ pub fn specs() -> Vec<ToolSpec> {
                           `arithmetic-combinator` / `decider-combinator` / `selector-combinator` (`combinator_parameters`/`parameters` or top-level `operation`/`conditions`/`outputs`), \
                           & `roboport` circuit behavior (`read_robot_stats`, `read_logistics`, `read_items_mode`, `available_logistic_output_signal`, `total_logistic_output_signal`, `available_construction_output_signal`, `total_construction_output_signal`, `roboport_count_output_signal`), \
                           (6) Factorio 2.0/2.1 `train-stop` (`station_name`/`backer_name`, `trains_limit`/`clear_trains_limit`, `priority` 0..255, `color`, and circuit toggles `send_to_train`/`read_from_train`/`read_stopped_train`/`set_trains_limit`/`read_trains_count`/`set_priority`), \
-                          (7) Factorio 2.0/2.1 train/locomotive (`manual_mode`, `train_group`, `schedule`, `interrupts`/`clear_interrupts`, `couple`/`uncouple`) and `cargo-wagon` `slot_filters`/`wagon_filters`/`clear_slot_filters`. \
+                          (7) Factorio 2.0/2.1 train/locomotive (`manual_mode`, `train_group`, `schedule`, `interrupts`/`clear_interrupts`, `couple`/`uncouple`) and `cargo-wagon` `slot_filters`/`wagon_filters`/`clear_slot_filters`, \
+                          (8) Factorio 2.0/2.1 `rocket-silo` (`send_to_orbit_automatically`, `use_transitional_requests`, `launch_rocket: true` once 100% parts ready, and Space Age `create_space_platform: {name, planet?}` consuming a real `space-platform-starter-pack` from silo cargo or AI backpack within reach). \
                           Supports single target or batch `targets: [...]` (up to 32).",
             input_schema: json!({
                 "type": "object",
@@ -522,6 +523,10 @@ pub fn specs() -> Vec<ToolSpec> {
                     "clear_slot_filters": { "type": "boolean", "default": false, "description": "Clear all cargo-wagon slot filters." },
                     "couple": { "type": "string", "enum": ["front", "back"], "description": "Connect rolling stock at front or back." },
                     "uncouple": { "type": "string", "enum": ["front", "back"], "description": "Disconnect rolling stock at front or back." },
+                    "send_to_orbit_automatically": { "type": "boolean", "description": "Rocket-silo: automatically launch as soon as rocket is ready and cargo is loaded (or Space Age logistic request fulfilled)." },
+                    "use_transitional_requests": { "type": "boolean", "description": "Space Age rocket-silo: fulfill orbital platform requests via logistic network." },
+                    "launch_rocket": { "type": "boolean", "description": "Rocket-silo: trigger fair-play rocket launch once rocket_parts == parts_required (returns structured rocket_not_ready_to_launch if still building)." },
+                    "create_space_platform": { "description": "Space Age rocket-silo: launch a real `space-platform-starter-pack` (from silo cargo or AI backpack within reach) to create a new space platform. Pass true, platform name string, or `{name, planet?}`." },
                     "targets": {
                         "type": "array",
                         "maxItems": 32,
@@ -4374,6 +4379,7 @@ pub async fn dispatch(
 
             // Resolve either raw entities OR decoded blueprint_string/library_path
             let mut bp_str_opt: Option<String> = None;
+            let mut bp_wire_conns: Vec<Value> = Vec::new();
             let mut raw_entities: Vec<Value> = if let Some(arr) = args.get("entities").and_then(Value::as_array) {
                 arr.clone()
             } else {
@@ -4408,7 +4414,8 @@ pub async fn dispatch(
                     },
                     _ => 0,
                 };
-                decoded
+                let mut ent_pos_by_num: BTreeMap<i64, (String, f64, f64)> = BTreeMap::new();
+                let ents_vec: Vec<Value> = decoded
                     .pointer("/blueprint/entities")
                     .and_then(Value::as_array)
                     .cloned()
@@ -4424,10 +4431,15 @@ pub async fn dispatch(
                             3 => (py, -px),
                             _ => (px, py),
                         };
+                        let wx = ax + rx;
+                        let wy = ay + ry;
+                        if let Some(enum_id) = e.get("entity_number").and_then(Value::as_i64) {
+                            ent_pos_by_num.insert(enum_id, (name.clone(), wx, wy));
+                        }
                         let mut out = Map::new();
                         out.insert("name".into(), json!(name));
-                        out.insert("x".into(), json!(ax + rx));
-                        out.insert("y".into(), json!(ay + ry));
+                        out.insert("x".into(), json!(wx));
+                        out.insert("y".into(), json!(wy));
                         if let Some(d) = e.get("direction").and_then(Value::as_i64) {
                             out.insert("direction".into(), json!((d + (rot_steps as i64) * 4).rem_euclid(16)));
                         } else if rot_steps != 0 {
@@ -4454,7 +4466,52 @@ pub async fn dispatch(
                         }
                         Some(Value::Object(out))
                     })
-                    .collect()
+                    .collect();
+                // Extract Factorio 2.0 blueprint wire tuples `[from_ent_num, from_conn_id, to_ent_num, to_conn_id]`
+                // so hand-build mode also applies blueprint wires fairly via `ai_wire` instead of silently skipping them!
+                if let Some(wires) = decoded.pointer("/blueprint/wires").and_then(Value::as_array) {
+                    for w in wires.iter().take(32) {
+                        if let Some(tup) = w.as_array()
+                            && tup.len() >= 4
+                            && let (Some(e1), Some(c1), Some(e2), Some(c2)) = (
+                                tup[0].as_i64(),
+                                tup[1].as_i64(),
+                                tup[2].as_i64(),
+                                tup[3].as_i64(),
+                            )
+                            && let (Some((n1, x1, y1)), Some((n2, x2, y2))) =
+                                (ent_pos_by_num.get(&e1), ent_pos_by_num.get(&e2))
+                        {
+                            let wire_kind = match c1 {
+                                1 | 3 => "red",
+                                2 | 4 => "green",
+                                5 => "copper",
+                                _ => continue,
+                            };
+                            let mut conn = Map::new();
+                            conn.insert("wire".into(), json!(wire_kind));
+                            conn.insert("op".into(), json!("connect"));
+                            conn.insert("from_x".into(), json!(x1));
+                            conn.insert("from_y".into(), json!(y1));
+                            conn.insert("from_name".into(), json!(n1));
+                            conn.insert("to_x".into(), json!(x2));
+                            conn.insert("to_y".into(), json!(y2));
+                            conn.insert("to_name".into(), json!(n2));
+                            if c1 == 3 || c1 == 4 {
+                                conn.insert("from_connector".into(), json!("output"));
+                            } else if c1 == 1 || c1 == 2 {
+                                conn.insert("from_connector".into(), json!("input"));
+                            }
+                            if c2 == 3 || c2 == 4 {
+                                conn.insert("to_connector".into(), json!("output"));
+                            } else if c2 == 1 || c2 == 2 {
+                                conn.insert("to_connector".into(), json!("input"));
+                            }
+                            bp_wire_conns.push(Value::Object(conn));
+                        }
+                    }
+                }
+                ents_vec
             };
 
             // Apply upgrade_map to raw entities as well
@@ -4540,6 +4597,7 @@ pub async fn dispatch(
                 }
                 let gh = svc.snip("ai_agent", gh_args, None).await?;
                 let placed_gh = gh.get("ghosts_placed").and_then(Value::as_u64).unwrap_or(0);
+                let wires_conn = gh.get("wires_connected").and_then(Value::as_u64).unwrap_or(0);
                 let mut out = json!({
                     "ok": gh.get("ok").and_then(Value::as_bool).unwrap_or(false),
                     "mode_used": "ghosts_for_construction_robots",
@@ -4548,6 +4606,16 @@ pub async fn dispatch(
                     "bom": plan.get("bom"),
                     "construction_coverage": plan.get("construction_coverage"),
                 });
+                if (wires_conn > 0 || !bp_wire_conns.is_empty())
+                    && let Some(obj) = out.as_object_mut()
+                {
+                    if !bp_wire_conns.is_empty() {
+                        obj.insert("wires_in_blueprint".into(), json!(bp_wire_conns.len()));
+                    }
+                    if wires_conn > 0 {
+                        obj.insert("wires_connected".into(), json!(wires_conn));
+                    }
+                }
                 if bots == 0 && placed_gh > 0 && let Some(obj) = out.as_object_mut() {
                     obj.insert("empty_roboport_warning".into(), json!(true));
                     obj.insert(
@@ -4626,9 +4694,40 @@ pub async fn dispatch(
                     }
                 }
 
+                // Apply Factorio 2.0 blueprint wires in hand mode via fair-play `ai_wire`
+                // (respects real character reach + auto_walk + native max wire distance; idempotent!).
+                let mut wires_connected = 0u64;
+                let mut wires_already = 0u64;
+                let mut wires_failed: Vec<Value> = Vec::new();
+                if !bp_wire_conns.is_empty() {
+                    let mut w_args = Map::new();
+                    w_args.insert("agent_id".into(), json!(agent_id.clone()));
+                    w_args.insert("connections".into(), Value::Array(bp_wire_conns.clone()));
+                    w_args.insert("auto_walk".into(), json!(true));
+                    if let Some(ref h) = hud_note {
+                        w_args.insert("hud".into(), json!(h));
+                    }
+                    if let Ok(ToolOutput::Json(wr)) = Box::pin(dispatch(svc, "ai_wire", w_args)).await {
+                        if let Some(rarr) = wr.get("results").and_then(Value::as_array) {
+                            for r in rarr {
+                                if r.get("already_connected").and_then(Value::as_bool) == Some(true) {
+                                    wires_already += 1;
+                                } else {
+                                    wires_connected += 1;
+                                }
+                            }
+                        }
+                        if let Some(farr) = wr.get("failed").and_then(Value::as_array) {
+                            for f in farr.iter().take(8) {
+                                wires_failed.push(f.clone());
+                            }
+                        }
+                    }
+                }
+
                 let already_total = plan.get("already_built").and_then(Value::as_u64).unwrap_or(0) + already_extra;
-                let ok_all = missing_items.is_empty() && failed_samples.is_empty();
-                json!({
+                let ok_all = missing_items.is_empty() && failed_samples.is_empty() && wires_failed.is_empty();
+                let mut out = json!({
                     "ok": ok_all,
                     "mode_used": "hand_tsp",
                     "total_requested": plan.get("total_requested"),
@@ -4645,7 +4744,21 @@ pub async fn dispatch(
                     } else {
                         None
                     },
-                })
+                });
+                if !bp_wire_conns.is_empty()
+                    && let Some(obj) = out.as_object_mut()
+                {
+                    obj.insert("wires_in_blueprint".into(), json!(bp_wire_conns.len()));
+                    obj.insert("wires_connected".into(), json!(wires_connected));
+                    if wires_already > 0 {
+                        obj.insert("wires_already_connected".into(), json!(wires_already));
+                    }
+                    if !wires_failed.is_empty() {
+                        obj.insert("wires_failed_count".into(), json!(wires_failed.len()));
+                        obj.insert("wires_failed".into(), Value::Array(wires_failed));
+                    }
+                }
+                out
             }
         }
         "ai_fetch_items" => {
