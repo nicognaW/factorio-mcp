@@ -208,7 +208,7 @@ pcall(function()
   local unpowered_by_net = {}
   local mlist = surface.find_entities_filtered({
     force = force,
-    type = { "assembling-machine", "furnace", "mining-drill", "lab", "rocket-silo", "radar", "inserter" },
+    type = { "assembling-machine", "furnace", "mining-drill", "lab", "rocket-silo", "radar", "inserter", "pump", "roboport", "laser-turret", "beacon" },
   })
   for _, m in ipairs(mlist) do
     local st = m.status
@@ -340,13 +340,29 @@ pcall(function()
   end
 end)
 
--- 3b. Dangling / misaligned & jammed inserters check
+-- 3b. Dangling / misaligned, jammed & unpowered electric inserters + unpowered auxiliary electric buildings
 local dangling_inserters_count = 0
 local dangling_missing_pickup = 0
 local jammed_inserters_count = 0
+local unpowered_inserters_count = 0
+local unpowered_inserter_list = {}
+local unpowered_aux_count = 0
+local unpowered_aux_list = {}
 pcall(function()
   local inserters = surface.find_entities_filtered({ force = force, type = "inserter" })
   for _, ins in ipairs(inserters) do
+    if ins.status == defines.entity_status.no_power then
+      unpowered_inserters_count = unpowered_inserters_count + 1
+      local p = ins.position
+      local d = math.sqrt((p.x - ref_x)^2 + (p.y - ref_y)^2)
+      unpowered_inserter_list[#unpowered_inserter_list + 1] = {
+        unit_number = ins.unit_number,
+        name = ins.name,
+        position = MCP.P(p),
+        distance = MCP.round(d, 1),
+        est_walk_secs = MCP.est_walk_secs(d, agent_run_tps),
+      }
+    end
     local info = MCP.inspect_inserter_targets(surface, force, ins)
     if info and info.issue then
       dangling_inserters_count = dangling_inserters_count + 1
@@ -356,6 +372,31 @@ pcall(function()
       jammed_inserters_count = jammed_inserters_count + 1
     end
   end
+  if #unpowered_inserter_list > 1 then
+    table.sort(unpowered_inserter_list, function(a, b) return a.distance < b.distance end)
+  end
+  while #unpowered_inserter_list > sample_limit do table.remove(unpowered_inserter_list) end
+
+  local aux_ents = surface.find_entities_filtered({ force = force, type = { "pump", "radar", "roboport", "laser-turret", "beacon" } })
+  for _, ae in ipairs(aux_ents) do
+    if ae.status == defines.entity_status.no_power then
+      unpowered_aux_count = unpowered_aux_count + 1
+      local p = ae.position
+      local d = math.sqrt((p.x - ref_x)^2 + (p.y - ref_y)^2)
+      unpowered_aux_list[#unpowered_aux_list + 1] = {
+        unit_number = ae.unit_number,
+        name = ae.name,
+        type = ae.type,
+        position = MCP.P(p),
+        distance = MCP.round(d, 1),
+        est_walk_secs = MCP.est_walk_secs(d, agent_run_tps),
+      }
+    end
+  end
+  if #unpowered_aux_list > 1 then
+    table.sort(unpowered_aux_list, function(a, b) return a.distance < b.distance end)
+  end
+  while #unpowered_aux_list > sample_limit do table.remove(unpowered_aux_list) end
 end)
 
 -- 3c. Empty ammo turrets check (own force defense gap)
@@ -521,8 +562,20 @@ if (issues_by_status["missing_science_packs"] or 0) > 0 and cr then
 end
 if (issues_by_status["no_power"] or 0) > 0 then
   hints[#hints + 1] = string.format(
-    "%d machine(s) stalled with no_power -> place electric poles connecting them to the main power grid (see actionable_stalled)",
+    "%d machine(s) stalled with no_power -> place electric poles connecting them to the main power grid (use plan_pole_route(only_unpowered=true))",
     issues_by_status["no_power"]
+  )
+end
+if unpowered_inserters_count > 0 then
+  hints[#hints + 1] = string.format(
+    "%d electric inserter(s) have no_power -> call plan_pole_route(only_unpowered=true) and place electric poles to restore feed/ammo lines (see factory.unpowered_inserters)",
+    unpowered_inserters_count
+  )
+end
+if unpowered_aux_count > 0 then
+  hints[#hints + 1] = string.format(
+    "%d auxiliary electric building(s) (pump/radar/roboport/laser-turret/beacon) have no_power -> call plan_pole_route(only_unpowered=true) (see factory.unpowered_auxiliary)",
+    unpowered_aux_count
   )
 end
 if no_fuel_boilers > 0 then
@@ -616,7 +669,13 @@ elseif power_summary.max_generator_load_pct and power_summary.max_generator_load
   push_opt("P0", "power_high_load", 1, string.format("Generator load %.0f%% (>=85%%) -> expand power generation before adding new factory load", power_summary.max_generator_load_pct), nil)
 end
 if (issues_by_status["no_power"] or 0) > 0 then
-  push_opt("P0", "no_power", issues_by_status["no_power"], "Place electric poles linking unpowered machines to the main power grid", nil)
+  push_opt("P0", "no_power", issues_by_status["no_power"], "Place electric poles linking unpowered machines to the main power grid via plan_pole_route(only_unpowered=true)", nil)
+end
+if unpowered_inserters_count > 0 then
+  push_opt("P0", "unpowered_inserters", unpowered_inserters_count, "Place electric poles covering unpowered electric inserters via plan_pole_route(only_unpowered=true)", unpowered_inserter_list[1] and unpowered_inserter_list[1].position or nil)
+end
+if unpowered_aux_count > 0 then
+  push_opt("P0", "unpowered_auxiliary", unpowered_aux_count, "Place electric poles covering unpowered pumps/radars/roboports/laser-turrets via plan_pole_route(only_unpowered=true)", unpowered_aux_list[1] and unpowered_aux_list[1].position or nil)
 end
 if empty_turrets_count > 0 then
   push_opt("P0", "empty_turrets", empty_turrets_count, "Restock ammo into empty turrets via ai_transfer (see factory_health_check().empty_turrets)", nil)
@@ -685,6 +744,10 @@ return {
     stalled_count = #stalled_all,
     dangling_inserters_count = (dangling_inserters_count > 0) and dangling_inserters_count or nil,
     jammed_inserters_count = (jammed_inserters_count > 0) and jammed_inserters_count or nil,
+    unpowered_inserters_count = (unpowered_inserters_count > 0) and unpowered_inserters_count or nil,
+    unpowered_inserters = (unpowered_inserters_count > 0) and MCP.arr(unpowered_inserter_list) or nil,
+    unpowered_auxiliary_count = (unpowered_aux_count > 0) and unpowered_aux_count or nil,
+    unpowered_auxiliary = (unpowered_aux_count > 0) and MCP.arr(unpowered_aux_list) or nil,
     empty_turrets_count = (empty_turrets_count > 0) and empty_turrets_count or nil,
     entity_counts = entity_counts,
     issues_by_status = issues_by_status,

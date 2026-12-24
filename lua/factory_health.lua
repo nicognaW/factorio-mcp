@@ -319,6 +319,40 @@ for _, tr in pairs(game.train_manager.get_trains({ force = f, surface = s })) do
 end
 
 -- 5. Power brownout & unpowered-island check (Factorio 2.1 multi-grid + real-time flow_last_tick)
+-- Pre-collect unpowered electric inserters & auxiliary electric buildings (pumps/radars/roboports/laser-turrets/beacons)
+-- so unpowered pole islands serving only inserters or defense turrets are caught accurately.
+local unpowered_aux_total = 0
+local unpowered_aux_samples = {}
+pcall(function()
+  local aux_flt = { force = f, type = { "inserter", "pump", "radar", "roboport", "laser-turret", "beacon" } }
+  if area then aux_flt.area = area end
+  for _, ae in ipairs(s.find_entities_filtered(aux_flt)) do
+    local st = ae.status
+    if st == defines.entity_status.no_power or st == defines.entity_status.low_power then
+      pcall(function()
+        local enid = ae.electric_network_id
+        if enid then unpowered_by_net[enid] = (unpowered_by_net[enid] or 0) + 1 end
+      end)
+      if st == defines.entity_status.no_power and ae.type ~= "inserter" then
+        unpowered_aux_total = unpowered_aux_total + 1
+        if #unpowered_aux_samples < max_samples then
+          unpowered_aux_samples[#unpowered_aux_samples + 1] = {
+            unit_number = ae.unit_number,
+            name = ae.name,
+            type = ae.type,
+            position = MCP.P(ae.position),
+            power_diagnosis = diagnose_no_power(ae),
+          }
+        end
+        if args._stream_fx and #fx_stalled < 128 then
+          local p = ae.position
+          fx_stalled[#fx_stalled + 1] = { e = ae, status = "no_power", cn = "断电设施", x = p.x, y = p.y }
+        end
+      end
+    end
+  end
+end)
+
 local power_warnings = {}
 local seen_sub = {}
 local seen_pole = {}
@@ -838,6 +872,12 @@ if args._stream_fx then
   if no_fuel_boilers > 0 then
     extra_tail = extra_tail .. string.format(" / 锅炉缺煤 %d", no_fuel_boilers)
   end
+  if unpowered_ins_total > 0 then
+    extra_tail = extra_tail .. string.format(" / 断电臂 %d", unpowered_ins_total)
+  end
+  if unpowered_aux_total > 0 then
+    extra_tail = extra_tail .. string.format(" / 断电设施 %d", unpowered_aux_total)
+  end
   if dangling_total > 0 then
     extra_tail = extra_tail .. string.format(" / 悬空臂 %d", dangling_total)
   end
@@ -969,7 +1009,11 @@ if (issues_by_status["no_power"] or 0) > 0 then
 end
 if unpowered_ins_total > 0 then
   local sample = unpowered_ins_samples[1]
-  push_opt("P0", "unpowered_inserters", unpowered_ins_total, (sample and sample.power_diagnosis and sample.power_diagnosis.hint) or "Place electric poles covering unpowered inserters", sample and sample.position or nil)
+  push_opt("P0", "unpowered_inserters", unpowered_ins_total, (sample and sample.power_diagnosis and sample.power_diagnosis.hint) or "Place electric poles covering unpowered inserters (use plan_pole_route(only_unpowered=true))", sample and sample.position or nil)
+end
+if unpowered_aux_total > 0 then
+  local sample = unpowered_aux_samples[1]
+  push_opt("P0", "unpowered_auxiliary", unpowered_aux_total, (sample and sample.power_diagnosis and sample.power_diagnosis.hint) or "Place electric poles covering unpowered pumps/radars/roboports/laser-turrets (use plan_pole_route(only_unpowered=true))", sample and sample.position or nil)
 end
 if empty_turrets_total > 0 then
   local sample = empty_turrets_samples[1]
@@ -1089,6 +1133,10 @@ return {
   unpowered_inserters = (unpowered_ins_total > 0) and {
     total = unpowered_ins_total,
     samples = MCP.arr(unpowered_ins_samples),
+  } or nil,
+  unpowered_auxiliary = (unpowered_aux_total > 0) and {
+    total = unpowered_aux_total,
+    samples = MCP.arr(unpowered_aux_samples),
   } or nil,
   contaminated_belts = {
     total = #contaminated_belts,

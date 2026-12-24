@@ -1403,6 +1403,205 @@ function MCP.trace_belt_upstream(surface, force, start_belt, target_items, max_s
   return out
 end
 
+-- Fair-play bounded downstream belt tracer: walks own-force charted belt_neighbours.outputs
+-- (and paired underground-belt outputs) to locate the TRUE terminal end(s) of a belt line,
+-- active consumers picking from the belt, backed-up lane stalls, and orphan underground inputs.
+function MCP.trace_belt_downstream(surface, force, start_belt, target_items, max_steps)
+  if not surface or not force or not start_belt or not start_belt.valid then return nil end
+  if not _INSERTER_BELT_TYPES[start_belt.type] then return nil end
+  local cap = tonumber(max_steps) or 96
+  if cap < 1 then cap = 1 elseif cap > 256 then cap = 256 end
+  local filter_set = nil
+  if type(target_items) == "table" then
+    local fs = {}
+    if #target_items > 0 then
+      for i = 1, #target_items do
+        if type(target_items[i]) == "string" then fs[target_items[i]] = true end
+      end
+    else
+      for k, v in pairs(target_items) do
+        if type(k) == "string" and v then fs[k] = true end
+      end
+    end
+    if next(fs) then filter_set = fs end
+  end
+
+  local out = nil
+  pcall(function()
+    local visited = {}
+    local queue = { { ent = start_belt, depth = 0 } }
+    local qhead = 1
+    local scanned = 0
+    local carrying = 0
+    local terminals = {}
+    local consumers = {}
+    local seen_cons = {}
+    local mixed_belts = {}
+    local unpaired_ug_in = nil
+    local loops_detected = false
+
+    local function belt_key(ent)
+      return ent.unit_number or (tostring(ent.position.x) .. "," .. tostring(ent.position.y) .. ":" .. ent.name)
+    end
+    local function matches_items(tl)
+      if not tl or not tl.total_items then return nil end
+      if not filter_set then
+        return next(tl.total_items) and tl.total_items or nil
+      end
+      local matched = {}
+      for k, v in pairs(tl.total_items) do
+        if filter_set[k] then matched[k] = v end
+      end
+      return next(matched) and matched or nil
+    end
+
+    visited[belt_key(start_belt)] = true
+    while qhead <= #queue and scanned < cap do
+      local node = queue[qhead]
+      qhead = qhead + 1
+      local b = node.ent
+      if b and b.valid and b.force == force and MCP.is_charted(surface, force, b.position.x, b.position.y) then
+        scanned = scanned + 1
+        local tl = MCP.read_transport_lines(b)
+        local matched = matches_items(tl)
+        if matched then carrying = carrying + 1 end
+        if tl and tl.mixed_lanes and #mixed_belts < 8 then
+          mixed_belts[#mixed_belts + 1] = {
+            name = b.name,
+            unit_number = b.unit_number,
+            position = P(b.position),
+            mixed_lanes = tl.mixed_lanes,
+            items = tl.total_items,
+            depth = node.depth,
+          }
+        end
+
+        -- Nearby inserters picking directly from this belt tile
+        if #consumers < 12 then
+          local bp = b.position
+          local picks = surface.find_entities_filtered({
+            force = force,
+            type = "inserter",
+            area = { { bp.x - 2.6, bp.y - 2.6 }, { bp.x + 2.6, bp.y + 2.6 } },
+          })
+          for _, ins in ipairs(picks) do
+            if ins.valid and #consumers < 12 then
+              local pt = nil
+              pcall(function() pt = ins.pickup_target end)
+              if pt == b then
+                local ck = tostring(belt_key(ins))
+                if not seen_cons[ck] then
+                  seen_cons[ck] = true
+                  local entry = {
+                    name = ins.name,
+                    unit_number = ins.unit_number,
+                    position = P(ins.position),
+                    belt_position = P(bp),
+                    depth = node.depth,
+                  }
+                  pcall(function()
+                    local dt = ins.drop_target
+                    if dt and dt.valid then
+                      entry.drop_target = { name = dt.name, type = dt.type, unit_number = dt.unit_number, position = P(dt.position) }
+                      local rok, drec = pcall(function() return dt.get_recipe() end)
+                      if rok and drec and drec.name then entry.drop_recipe = drec.name end
+                    end
+                  end)
+                  consumers[#consumers + 1] = entry
+                end
+              end
+            end
+          end
+        end
+
+        -- Collect downstream belt neighbours
+        local next_ents = {}
+        pcall(function()
+          local bn = b.belt_neighbours
+          if bn and bn.outputs then
+            for _, outb in ipairs(bn.outputs) do
+              if outb and outb.valid then next_ents[#next_ents + 1] = outb end
+            end
+          end
+        end)
+        local is_unpaired_ug_in = false
+        if b.type == "underground-belt" then
+          pcall(function()
+            if b.belt_to_ground_type == "input" then
+              local nb = b.underground_belt_neighbour
+              if nb and nb.valid then
+                next_ents[#next_ents + 1] = nb
+              else
+                is_unpaired_ug_in = true
+                unpaired_ug_in = unpaired_ug_in or {}
+                if #unpaired_ug_in < 6 then
+                  unpaired_ug_in[#unpaired_ug_in + 1] = {
+                    name = b.name,
+                    unit_number = b.unit_number,
+                    position = P(b.position),
+                    direction = MCP.dir(b.direction),
+                    belt_to_ground_type = "input",
+                    depth = node.depth,
+                  }
+                end
+              end
+            end
+          end)
+        end
+
+        if #next_ents == 0 then
+          if #terminals < 12 then
+            local lane_counts = {}
+            local backed_up = false
+            if tl and tl.lines then
+              for lidx, items in pairs(tl.lines) do
+                local lsum = 0
+                for _, cnt in pairs(items) do lsum = lsum + (tonumber(cnt) or 0) end
+                lane_counts[lidx] = lsum
+                if lsum >= 4 then backed_up = true end
+              end
+            end
+            terminals[#terminals + 1] = {
+              name = b.name,
+              unit_number = b.unit_number,
+              position = P(b.position),
+              direction = MCP.dir(b.direction),
+              depth = node.depth,
+              items = (tl and tl.total_items and next(tl.total_items)) and tl.total_items or nil,
+              lines = (tl and tl.lines and next(tl.lines)) and tl.lines or nil,
+              backed_up = backed_up,
+              unpaired_underground_input = is_unpaired_ug_in or nil,
+            }
+          end
+        else
+          for _, ne in ipairs(next_ents) do
+            local nk = belt_key(ne)
+            if not visited[nk] then
+              visited[nk] = true
+              queue[#queue + 1] = { ent = ne, depth = node.depth + 1 }
+            else
+              loops_detected = true
+            end
+          end
+        end
+      end
+    end
+
+    local truncated = (qhead <= #queue)
+    out = {
+      scanned_belts = scanned,
+      carrying_belts = carrying,
+      truncated = truncated or nil,
+      loops_detected = loops_detected or nil,
+      terminal_belts = (#terminals > 0) and MCP.arr(terminals) or MCP.arr({}),
+      downstream_consumers = (#consumers > 0) and MCP.arr(consumers) or nil,
+      mixed_lane_belts = (#mixed_belts > 0) and MCP.arr(mixed_belts) or nil,
+      unpaired_underground_inputs = (unpaired_ug_in and #unpaired_ug_in > 0) and MCP.arr(unpaired_ug_in) or nil,
+    }
+  end)
+  return out
+end
+
 -- Detect an inserter jammed holding an item rejected by its drop_target's active recipe or lab inputs.
 function MCP.inspect_inserter_jam(ins)
   if not ins or not ins.valid or ins.type ~= "inserter" then return nil end

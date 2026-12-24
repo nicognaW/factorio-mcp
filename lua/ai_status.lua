@@ -120,6 +120,60 @@ pcall(function()
   end
 end)
 
+-- Fair-play check for own-force character corpses on this surface (so stranded loot is never forgotten!)
+local corpses_out = nil
+pcall(function()
+  local s = c.surface
+  local f = c.force
+  local list = s.find_entities_filtered({ type = "character-corpse" })
+  local found = {}
+  local cp = c.position
+  for _, co in ipairs(list) do
+    if co.valid and MCP.is_charted(s, f, co.position.x, co.position.y) then
+      local inv = co.get_inventory(defines.inventory.character_corpse)
+      local contents = inv and inv.valid and MCP.contents(inv) or {}
+      local total_items = 0
+      local pairs_list = {}
+      for iname, cnt in pairs(contents) do
+        total_items = total_items + (tonumber(cnt) or 0)
+        pairs_list[#pairs_list + 1] = { name = iname, count = cnt }
+      end
+      if total_items > 0 then
+        table.sort(pairs_list, function(a, b) return a.count > b.count end)
+        local top = {}
+        for i = 1, math.min(#pairs_list, 6) do top[pairs_list[i].name] = pairs_list[i].count end
+        local d = math.sqrt((co.position.x - cp.x)^2 + (co.position.y - cp.y)^2)
+        local near_en_d = nil
+        local ens = s.find_entities_filtered({
+          position = co.position,
+          radius = 40,
+          force = "enemy",
+          type = { "unit-spawner", "turret", "unit" },
+        })
+        for _, en in ipairs(ens) do
+          if en.valid and MCP.can_see(s, f, en) then
+            local ed = math.sqrt((en.position.x - co.position.x)^2 + (en.position.y - co.position.y)^2)
+            if near_en_d == nil or ed < near_en_d then near_en_d = ed end
+          end
+        end
+        found[#found + 1] = {
+          position = MCP.P(co.position),
+          distance = MCP.round(d, 1),
+          est_walk_secs = MCP.est_walk_secs(d, run_tps),
+          item_count = total_items,
+          top_items = top,
+          nearest_enemy_distance = near_en_d and MCP.round(near_en_d, 1) or nil,
+          safe_to_recover = (near_en_d == nil or near_en_d >= 32.0),
+        }
+      end
+    end
+  end
+  if #found > 0 then
+    table.sort(found, function(a, b) return a.distance < b.distance end)
+    corpses_out = MCP.arr(found)
+  end
+end)
+
 return {
   active = true,
   agent_id = agent_id,
@@ -142,6 +196,7 @@ return {
   inventory_slots = inv_slots,
   backpack_warning = bp_warn,
   active_jobs = jobs,
+  corpses = corpses_out,
   idle_seconds = idle_secs,
   action_nudge = action_nudge,
   pending_optimizations = pending_opts,

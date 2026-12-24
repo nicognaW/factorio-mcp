@@ -521,18 +521,23 @@ if mode == "pole" then
     local area = MCP.area(args, args.radius or 64)
     local flt = {
       force = force,
-      type = { "assembling-machine", "furnace", "mining-drill", "lab", "inserter", "radar", "beacon", "pump", "roboport" },
+      type = { "assembling-machine", "furnace", "mining-drill", "lab", "inserter", "radar", "beacon", "pump", "roboport", "laser-turret" },
     }
     if area then flt.area = area end
     local ents = surface.find_entities_filtered(flt)
     for _, e in ipairs(ents) do
       if e.valid and (not fair or MCP.can_see(surface, force, e)) then
-        local needs_p = (args.only_unpowered == false)
-          or (e.electric_network_id == nil)
-          or (e.status == defines.entity_status.no_power)
-        if needs_p then
-          targets[#targets + 1] = { x = MCP.round(e.position.x, 2), y = MCP.round(e.position.y, 2), name = e.name, unit_number = e.unit_number }
-          if #targets >= 120 then break end
+        -- Skip purely burner/fuel entities (stone-furnace, burner-inserter, burner-mining-drill) which never use electric power!
+        local uses_electric = false
+        pcall(function() uses_electric = e.prototype.electric_energy_source_prototype ~= nil end)
+        if uses_electric then
+          local needs_p = (args.only_unpowered == false)
+            or (e.electric_network_id == nil)
+            or (e.status == defines.entity_status.no_power)
+          if needs_p then
+            targets[#targets + 1] = { x = MCP.round(e.position.x, 2), y = MCP.round(e.position.y, 2), name = e.name, unit_number = e.unit_number }
+            if #targets >= 120 then break end
+          end
         end
       end
     end

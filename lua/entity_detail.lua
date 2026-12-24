@@ -62,6 +62,14 @@ local function serialize_entity(e, spec)
       return MCP.trace_belt_upstream(e.surface, e.force, e, t_items, m_steps)
     end
   end)
+  try("downstream_trace", function()
+    local do_trace = (spec and spec.trace_downstream == true) or (args.trace_downstream == true)
+    if do_trace and (e.type == "transport-belt" or e.type == "underground-belt" or e.type == "splitter" or e.type == "loader" or e.type == "loader-1x1") then
+      local t_items = (spec and spec.trace_items) or args.trace_items
+      local m_steps = (spec and spec.max_steps) or args.max_steps or 96
+      return MCP.trace_belt_downstream(e.surface, e.force, e, t_items, m_steps)
+    end
+  end)
   try("splitter", function()
     if e.type == "splitter" then
       local sf = e.splitter_filter

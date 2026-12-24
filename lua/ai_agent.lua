@@ -1402,16 +1402,16 @@ __factorio_mcp_tick_fn = function(ev)
                 aborted = true
               end
             end
-            -- Runtime charted-enemy proximity brake (every 20 ticks, fair-play visible only):
-            -- stops the AI Engineer before walking into biter nests/worms during lake detours or straight-line walks.
+            -- Runtime charted-enemy proximity brake (every 10 ticks, fair-play visible only):
+            -- stops the AI Engineer well outside biter aggro range before walking into nests/worms/swarms.
             -- Never blocks retreating away from an enemy (requires moving strictly closer than start distance).
-            if not aborted and ev.tick % 20 == 0 and job.avoid_enemy_detour ~= false then
-              local en = find_nearby_charted_enemy(c.surface, c.force, p.x, p.y, 26)
+            if not aborted and ev.tick % 10 == 0 and job.avoid_enemy_detour ~= false then
+              local en = find_nearby_charted_enemy(c.surface, c.force, p.x, p.y, 30)
               if en and en.position then
                 local ex, ey = en.position.x, en.position.y
                 local d_now = en.distance or math.sqrt((ex - p.x)^2 + (ey - p.y)^2)
                 local d_start = math.sqrt((ex - (job.sx or p.x))^2 + (ey - (job.sy or p.y))^2)
-                local danger_r = (en.type == "unit-spawner" or en.type == "turret") and 26.0 or 18.0
+                local danger_r = (en.type == "unit-spawner" or en.type == "turret") and 26.0 or 24.0
                 if d_now <= danger_r and d_now < (d_start - 1.5) then
                   job.nearest_enemy = en
                   abort_walk("enemy_proximity_brake")
@@ -2036,7 +2036,9 @@ if action == "path_request" then
 
   local proto = c.prototype
   local cm = proto.collision_mask
-  local req_start = c.position
+  local start_x = tonumber(args.start_x)
+  local start_y = tonumber(args.start_y)
+  local req_start = (start_x ~= nil and start_y ~= nil) and { x = start_x, y = start_y } or c.position
   local req_goal = { tx, ty }
   local prepend_start = nil
 
@@ -2055,16 +2057,16 @@ if action == "path_request" then
     if b_start then
       local ss = find_nearest_off_belt_spot(c.surface, c, req_start.x, req_start.y, tx, ty, 2.4, b_start)
       if not ss then
-        return { ok = true, request_id = 0, immediate_unfound = true, start = MCP.P(c.position), goal = { x = tx, y = ty } }
+        return { ok = true, request_id = 0, immediate_unfound = true, start = MCP.P(req_start), goal = { x = tx, y = ty } }
       end
       req_start = { ss.x, ss.y }
       prepend_start = ss
     end
     local b_goal = find_belt_under(c.surface, tx, ty, 0.38)
     if b_goal then
-      local sg = find_nearest_off_belt_spot(c.surface, c, tx, ty, c.position.x, c.position.y, math.max(1.2, math.min(rad, 5.0)), b_goal)
+      local sg = find_nearest_off_belt_spot(c.surface, c, tx, ty, req_start.x or req_start[1], req_start.y or req_start[2], math.max(1.2, math.min(rad, 5.0)), b_goal)
       if not sg then
-        return { ok = true, request_id = 0, immediate_unfound = true, start = MCP.P(c.position), goal = { x = tx, y = ty } }
+        return { ok = true, request_id = 0, immediate_unfound = true, start = MCP.P(req_start), goal = { x = tx, y = ty } }
       end
       req_goal = { sg.x, sg.y }
     end
@@ -2091,7 +2093,7 @@ if action == "path_request" then
     tight_wps = avoid_belts,
     prepend_start = prepend_start,
   }
-  return { ok = true, request_id = req_id, avoid_belts = avoid_belts, start = MCP.P(c.position), goal = { x = tx, y = ty } }
+  return { ok = true, request_id = req_id, avoid_belts = avoid_belts, start = MCP.P(req_start), goal = { x = tx, y = ty } }
 end
 
 if action == "path_poll" then
@@ -2104,7 +2106,8 @@ if action == "path_poll" then
   if not st.done then return { done = false } end
   tbl[req_id] = nil
   local wps = st.waypoints or {}
-  local sx, sy = c.position.x, c.position.y
+  local sx = tonumber(args.start_x) or c.position.x
+  local sy = tonumber(args.start_y) or c.position.y
   local last_wp = wps[#wps]
   local tx = tonumber(args.x) or (last_wp and last_wp.x) or sx
   local ty = tonumber(args.y) or (last_wp and last_wp.y) or sy
@@ -2137,25 +2140,33 @@ if action == "path_poll" then
       local enemies = c.surface.find_entities_filtered({
         area = { { minx - 50, miny - 50 }, { maxx + 50, maxy + 50 } },
         force = "enemy",
-        type = { "unit-spawner", "turret" },
+        type = { "unit-spawner", "turret", "unit" },
       })
       local best_d = 45.0
       for _, en in ipairs(enemies) do
-        if en.valid and MCP.is_charted(c.surface, c.force, en.position.x, en.position.y) then
+        if en.valid and MCP.can_see(c.surface, c.force, en) then
           local ex, ey = en.position.x, en.position.y
           local ds = math.sqrt((ex - sx)^2 + (ey - sy)^2)
           local dg = math.sqrt((ex - tx)^2 + (ey - ty)^2)
           local min_end = math.min(ds, dg)
           local is_long_detour = path_len > (straight_dist * 1.35 + 15.0)
+          local is_unit = (en.type == "unit")
           for _, wp in ipairs(wps) do
             local dw = math.sqrt((ex - wp.x)^2 + (ey - wp.y)^2)
-            local is_danger_detour = (ds > 50.0 and dg > 50.0 and dw < best_d)
-              or (dw < 26.0 and dw < (min_end - 4.0) and dw < best_d)
-              or (is_long_detour and dw < 36.0 and dw < (min_end - 4.0) and dw < best_d)
+            local is_danger_detour
+            if is_unit then
+              is_danger_detour = (ds > 30.0 and dg > 30.0 and dw < 28.0 and dw < best_d)
+                or (dw < 24.0 and dw < (min_end - 3.0) and dw < best_d)
+            else
+              is_danger_detour = (ds > 50.0 and dg > 50.0 and dw < best_d)
+                or (dw < 26.0 and dw < (min_end - 4.0) and dw < best_d)
+                or (is_long_detour and dw < 36.0 and dw < (min_end - 4.0) and dw < best_d)
+            end
             if is_danger_detour then
               best_d = dw
               enemy_warn = {
                 name = en.name,
+                type = en.type,
                 position = MCP.P(en.position),
                 min_distance = MCP.round(dw, 1),
                 waypoint = { x = wp.x, y = wp.y },
@@ -2215,6 +2226,25 @@ if action == "walk_start" then
     end
   end
 
+  local used_native = (args.used_native ~= false)
+  if not used_native and dist > 18.0 then
+    c.walking_state = { walking = false }
+    clear_path_fx(rec)
+    if storage.__factorio_mcp_walks then storage.__factorio_mcp_walks[agent_id] = nil end
+    local bl = scan_walk_blockers(c.surface, c, tx, ty)
+    return {
+      ok = false,
+      active = false,
+      arrived = false,
+      reason = "no_walkable_path_found",
+      position = MCP.P(p),
+      distance = MCP.round(dist, 2),
+      blocking_entities = (#bl > 0) and MCP.arr(bl) or nil,
+      path_visible = false,
+      hint = "Native C++ pathfinder could not find a walkable path (target may be surrounded by water/pipes/buildings). Pass intermediate `waypoints: [{x, y}, ...]`, increase `stop_distance`, or replace blocking pipes with pipe-to-ground.",
+    }
+  end
+
   local wps = args.waypoints
   if type(wps) ~= "table" or #wps == 0 then wps = { { x = tx, y = ty } } end
   local start_hp = nil
@@ -2262,8 +2292,10 @@ if action == "walk_start" then
     steer_offset = tonumber(args.steer_offset) or 0,
     expire_tick = game.tick + max_ticks,
   }
-  if args._stream_fx then
+  if args._stream_fx and (used_native or dist <= 16.0) then
     draw_path_fx(rec, wps, tx, ty, max_ticks)
+  else
+    clear_path_fx(rec)
   end
   set_hud(rec, {
     state = "working",

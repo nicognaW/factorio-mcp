@@ -58,6 +58,7 @@ if action == "fetch_plan" then
   })
 
   local chest_pool = {}
+  local skipped_unsafe = {}
   for _, ch in ipairs(containers) do
     if ch.valid and ch.unit_number and (not fair or MCP.can_see(surface, force, ch)) then
       local inv = ch.get_inventory(defines.inventory.chest)
@@ -74,13 +75,44 @@ if action == "fetch_plan" then
           end
         end
         if useful then
-          chest_pool[#chest_pool + 1] = {
-            unit_number = ch.unit_number,
-            name = ch.name,
-            x = MCP.round(ch.position.x, 2),
-            y = MCP.round(ch.position.y, 2),
-            avail = avail,
-          }
+          -- Fair-play safety filter: skip distant chests (requiring walking) with visible/charted enemies within 24 tiles
+          local danger_enemy = nil
+          local d_self = math.sqrt((ch.position.x - c.position.x)^2 + (ch.position.y - c.position.y)^2)
+          local reach_now = 10
+          pcall(function() reach_now = c.reach_distance or 10 end)
+          if d_self > (reach_now - 0.5) then
+            pcall(function()
+              local ens = surface.find_entities_filtered({
+                position = ch.position,
+                radius = 24,
+                force = "enemy",
+                type = { "unit-spawner", "turret", "unit" },
+              })
+              for _, en in ipairs(ens) do
+                if en.valid and MCP.can_see(surface, force, en) then
+                  danger_enemy = en.name
+                  break
+                end
+              end
+            end)
+          end
+          if danger_enemy then
+            skipped_unsafe[#skipped_unsafe + 1] = {
+              unit_number = ch.unit_number,
+              name = ch.name,
+              x = MCP.round(ch.position.x, 2),
+              y = MCP.round(ch.position.y, 2),
+              nearby_enemy = danger_enemy,
+            }
+          else
+            chest_pool[#chest_pool + 1] = {
+              unit_number = ch.unit_number,
+              name = ch.name,
+              x = MCP.round(ch.position.x, 2),
+              y = MCP.round(ch.position.y, 2),
+              avail = avail,
+            }
+          end
         end
       end
     end
@@ -147,6 +179,7 @@ if action == "fetch_plan" then
     already_had = already_had,
     stops = MCP.arr(stops),
     still_missing = still_missing,
+    skipped_unsafe_chests = (#skipped_unsafe > 0) and MCP.arr(skipped_unsafe) or nil,
     est_walk_tiles = MCP.round(est_tiles, 1),
     est_walk_secs = MCP.est_walk_secs(est_tiles, run_tps),
   }

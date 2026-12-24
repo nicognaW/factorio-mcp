@@ -4538,6 +4538,168 @@ async def test_v090_blackbox_blueprints_and_belt_mastery(tmp_path: Path):
             await s.call("ai_spawn", agent_id="test_v090", dismiss=True)
 
 
+@pytest.mark.anyio
+async def test_v091_unpowered_inserters_path_resilience_and_downstream_trace(tmp_path):
+    """Real-server regression for v0.9.1 live-stream fixes:
+    1) factory_health_check & factory_snapshot detect unpowered electric inserters and auxiliary
+       electric buildings (radar/pump/roboport/laser-turret), while plan_pole_route(only_unpowered=True)
+       covers them and NEVER tries to power burner entities (stone-furnace / burner-inserter).
+    2) ai_walk_to(waypoints=[...]) smoothly chains multi-leg native C++ paths into ONE walk,
+       and expanded-radius path resilience reaches a target inside a building footprint cleanly.
+    3) inspect_entity(trace_downstream=True) traces belts across paired underground belts to the
+       exact true terminal_belts and downstream_consumers.
+    """
+    from mcp import Client
+
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        s = Session(client)
+        clear_area = None
+        try:
+            sp = await s.call("ai_spawn", agent_id="test_v091", name="测试v091", handover_from_player=False)
+            assert sp.get("spawned") or sp.get("already_existed"), f"ai_spawn failed: {sp}"
+
+            setup = json.loads(
+                _raw_rcon_exec(
+                    '/silent-command local s = game.surfaces[1] local f = game.forces["player"] '
+                    'local c = storage.__factorio_mcp_agents["test_v091"].entity '
+                    'local base = s.find_non_colliding_position("rocket-silo", {c.position.x + 28, c.position.y - 26}, 96, 1) '
+                    'local bx, by = math.floor(base.x), math.floor(base.y) '
+                    'f.chart(s, {{bx - 24, by - 24}, {bx + 36, by + 24}}) '
+                    'for _, e in pairs(s.find_entities_filtered{area={{bx - 16, by - 16}, {bx + 32, by + 20}}, type={"tree","simple-entity","cliff","unit"}}) do '
+                    '  if e.valid then e.destroy() end '
+                    'end '
+                    'local ins = s.create_entity{name="inserter", position={bx + 2.5, by + 2.5}, direction=defines.direction.east, force=f} '
+                    'local rad = s.create_entity{name="radar", position={bx + 6.5, by + 2.5}, force=f} '
+                    'local fur = s.create_entity{name="stone-furnace", position={bx + 2.0, by - 4.0}, force=f} '
+                    'local bins = s.create_entity{name="burner-inserter", position={bx + 3.5, by - 4.5}, direction=defines.direction.east, force=f} '
+                    'local asm = s.create_entity{name="assembling-machine-1", position={bx + 14.5, by + 2.5}, force=f} '
+                    'local b1 = s.create_entity{name="transport-belt", position={bx + 0.5, by + 9.5}, direction=defines.direction.east, force=f} '
+                    'local b2 = s.create_entity{name="transport-belt", position={bx + 1.5, by + 9.5}, direction=defines.direction.east, force=f} '
+                    'local ug1 = s.create_entity{name="underground-belt", position={bx + 2.5, by + 9.5}, direction=defines.direction.east, type="input", force=f} '
+                    'local ug2 = s.create_entity{name="underground-belt", position={bx + 6.5, by + 9.5}, direction=defines.direction.east, type="output", force=f} '
+                    'local b3 = s.create_entity{name="transport-belt", position={bx + 7.5, by + 9.5}, direction=defines.direction.east, force=f} '
+                    'local b4 = s.create_entity{name="transport-belt", position={bx + 8.5, by + 9.5}, direction=defines.direction.east, force=f} '
+                    'for p = 0.05, 0.95, 0.22 do b4.get_transport_line(1).insert_at(p, {name="steel-plate", count=1}) end '
+                    'local cons_ins = s.create_entity{name="inserter", position={bx + 7.5, by + 8.5}, direction=defines.direction.south, force=f} '
+                    'local cons_chest = s.create_entity{name="iron-chest", position={bx + 7.5, by + 7.5}, force=f} '
+                    'rcon.print(helpers.table_to_json({ '
+                    '  bx=bx, by=by, '
+                    '  ins_u=ins.unit_number, rad_u=rad.unit_number, '
+                    '  fur_u=fur.unit_number, bins_u=bins.unit_number, '
+                    '  asm_x=asm.position.x, asm_y=asm.position.y, '
+                    '  b1_u=b1.unit_number, b4_u=b4.unit_number, b4_x=b4.position.x, b4_y=b4.position.y, '
+                    '  cons_u=cons_ins.unit_number '
+                    '}))'
+                )
+            )
+            bx, by = float(setup["bx"]), float(setup["by"])
+            clear_area = (bx - 16, by - 16, bx + 32, by + 20)
+
+            await asyncio.sleep(0.4)
+
+            # 1) factory_health_check & factory_snapshot detect unpowered inserter & radar
+            fh = await s.call("factory_health_check", area={"left_top": [bx - 4, by - 8], "right_bottom": [bx + 12, by + 6]})
+            assert (fh.get("unpowered_inserters") or {}).get("total", 0) >= 1, f"missed unpowered_inserters: {fh}"
+            assert any(x.get("unit_number") == setup["ins_u"] for x in (fh["unpowered_inserters"].get("samples") or []))
+            assert (fh.get("unpowered_auxiliary") or {}).get("total", 0) >= 1, f"missed unpowered_auxiliary: {fh}"
+            assert any(x.get("unit_number") == setup["rad_u"] for x in (fh["unpowered_auxiliary"].get("samples") or []))
+
+            snap = await s.call("factory_snapshot", agent_id="test_v091")
+            fac = snap.get("factory") or {}
+            assert (fac.get("unpowered_inserters_count") or 0) >= 1, f"snapshot missed unpowered inserter: {fac}"
+            assert (fac.get("unpowered_auxiliary_count") or 0) >= 1, f"snapshot missed unpowered auxiliary: {fac}"
+            assert any(o.get("category") == "unpowered_inserters" for o in (snap.get("optimization_queue") or [])), (
+                f"expected unpowered_inserters in optimization_queue: {snap.get('optimization_queue')}"
+            )
+
+            # 1b) plan_pole_route(only_unpowered=True) around burner-only corner returns 0 targets!
+            pr_burner = await s.call(
+                "plan_pole_route",
+                area={"left_top": [bx, by - 6], "right_bottom": [bx + 5, by - 2]},
+                only_unpowered=True,
+                connect_to_main_grid=False,
+            )
+            assert pr_burner.get("ok") is True and pr_burner.get("entity_count") == 0, (
+                f"plan_pole_route should skip burner stone-furnace/burner-inserter: {pr_burner}"
+            )
+            pr_elec = await s.call(
+                "plan_pole_route",
+                area={"left_top": [bx, by], "right_bottom": [bx + 9, by + 5]},
+                only_unpowered=True,
+                connect_to_main_grid=False,
+            )
+            assert pr_elec.get("ok") is True and pr_elec.get("covered_count", 0) >= 2, (
+                f"plan_pole_route should cover unpowered electric inserter + radar: {pr_elec}"
+            )
+
+            # 2) inspect_entity(trace_downstream=True) walks across underground belt to true terminal b4 + consumer
+            ds = await s.call("inspect_entity", unit_number=setup["b1_u"], trace_downstream=True)
+            dt = ds.get("downstream_trace") or {}
+            assert dt.get("scanned_belts") == 6, f"expected 6 belts scanned across underground jump: {dt}"
+            terms = dt.get("terminal_belts") or []
+            assert len(terms) == 1 and terms[0].get("unit_number") == setup["b4_u"], f"wrong terminal belt: {dt}"
+            assert terms[0].get("backed_up") is True, f"expected backed_up=True on steel terminal: {terms}"
+            assert (terms[0].get("items") or {}).get("steel-plate", 0) >= 4
+            cons = dt.get("downstream_consumers") or []
+            assert any(ci.get("unit_number") == setup["cons_u"] for ci in cons), f"missed downstream consumer: {dt}"
+
+            # 3) ai_walk_to with multi-leg waypoints stitches smoothly in ONE call
+            w_legs = await s.call(
+                "ai_walk_to",
+                agent_id="test_v091",
+                waypoints=[
+                    {"x": bx + 11.0, "y": by - 2.0},
+                    {"x": bx + 11.0, "y": by + 6.0},
+                ],
+                stop_distance=2.0,
+                avoid_enemy_detour=False,
+                abort_on_damage=False,
+                timeout_secs=25.0,
+            )
+            assert w_legs.get("arrived") is True, f"multi-leg walk failed: {w_legs}"
+            assert w_legs.get("legs") == 2 and w_legs.get("native_pathfinder") is True, f"expected 2 native legs: {w_legs}"
+
+            # 3b) Expanded-radius resilience reaches target centered directly inside 3x3 assembling-machine-1!
+            w_ent = await s.call(
+                "ai_walk_to",
+                agent_id="test_v091",
+                x=float(setup["asm_x"]),
+                y=float(setup["asm_y"]),
+                stop_distance=2.6,
+                avoid_enemy_detour=False,
+                abort_on_damage=False,
+                timeout_secs=15.0,
+            )
+            assert w_ent.get("arrived") is True and w_ent.get("native_pathfinder") is True, f"building-center walk failed: {w_ent}"
+
+            # 4) ai_fetch_items enemy safety filter (skips chest guarded by visible enemy spawner) + ai_status corpse visibility
+            _raw_rcon_exec(
+                f'/silent-command local s = game.surfaces[1] local f = game.forces["player"] '
+                f'local ch = s.create_entity{{name="iron-chest", position={{{bx + 24.5}, {by + 2.5}}}, force=f}} '
+                f'ch.get_inventory(defines.inventory.chest).insert{{name="splitter", count=5}} '
+                f'local nest = s.create_entity{{name="biter-spawner", position={{{bx + 26.5}, {by + 2.5}}}, force="enemy"}} '
+                f'local co = s.create_entity{{name="character-corpse", position={{{bx + 12.5}, {by + 6.5}}}, inventory_size=10, player_index=1}} '
+                f'co.get_inventory(defines.inventory.character_corpse).insert{{name="radar", count=3}}'
+            )
+            ft = await s.call("ai_fetch_items", agent_id="test_v091", items={"splitter": 2}, radius=64)
+            assert len(ft.get("skipped_unsafe_chests") or []) >= 1, f"ai_fetch_items did not skip enemy-guarded chest: {ft}"
+            assert (ft.get("fetched") or {}).get("splitter", 0) == 0, f"should not walk into nest to fetch: {ft}"
+
+            st = await s.call("ai_status", agent_id="test_v091")
+            corpses = st.get("corpses") or []
+            assert any((co.get("top_items") or {}).get("radar") == 3 for co in corpses), f"ai_status missed character-corpse: {st}"
+        finally:
+            if clear_area:
+                x0, y0, x1, y1 = clear_area
+                _raw_rcon_exec(
+                    f'/silent-command local s = game.surfaces[1] '
+                    f'for _, e in pairs(s.find_entities_filtered{{area={{{{{x0},{y0}}},{{{x1},{y1}}}}}}}) do '
+                    f'  if e.valid and e.type ~= "character" and (e.force.name == "player" or e.force.name == "enemy" or e.type == "character-corpse") then e.destroy() end '
+                    f'end'
+                )
+            await s.call("ai_spawn", agent_id="test_v091", dismiss=True)
+
+
 
 
 

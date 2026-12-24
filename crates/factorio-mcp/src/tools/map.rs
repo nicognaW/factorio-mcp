@@ -186,7 +186,7 @@ pub fn specs() -> Vec<ToolSpec> {
             name: "inspect_entity",
             title: "Inspect entity",
             category: ToolCategory::Map,
-            description: "Deep inspection of one entity (or up to 32 via `targets`): status, recipe & progress, inventories, fluids (with capacity/filter/segment_id), energy, fuel, modules, beacons/effects, splitters, underground belts & pipe-to-ground pairing, transport belt lanes (with mixed_lanes & optional upstream contamination tracer), circuit wires/signals, train info, inserter targets & jams.",
+            description: "Deep inspection of one entity (or up to 32 via `targets`): status, recipe & progress, inventories, fluids (with capacity/filter/segment_id), energy, fuel, modules, beacons/effects, splitters, underground belts & pipe-to-ground pairing, transport belt lanes (with mixed_lanes & optional upstream/downstream belt tracers), circuit wires/signals, train info, inserter targets & jams.",
             input_schema: obj_schema(
                 json!({
                     "unit_number": { "type": "integer", "description": "entity unit_number (from find_entities)" },
@@ -195,8 +195,9 @@ pub fn specs() -> Vec<ToolSpec> {
                     "position": { "type": "object", "description": "alternative to x, y: {x, y}" },
                     "name": { "type": "string", "description": "prototype name to disambiguate at a position" },
                     "trace_upstream": { "type": "boolean", "default": false, "description": "for transport-belt/underground-belt/splitter: walk upstream belt inputs to find mixed_lane_belts and suspected inserter/drill/splitter sources" },
-                    "trace_items": { "type": "array", "items": { "type": "string" }, "description": "optional item names to follow when trace_upstream=true (defaults to all items on the belt)" },
-                    "max_steps": { "type": "integer", "default": 32, "description": "max upstream belt tiles to walk when trace_upstream=true (1..64)" },
+                    "trace_downstream": { "type": "boolean", "default": false, "description": "for transport-belt/underground-belt/splitter: walk downstream belt outputs (including paired underground belts) to locate true terminal_belts, backed_up ends, downstream_consumers, and unpaired_underground_inputs" },
+                    "trace_items": { "type": "array", "items": { "type": "string" }, "description": "optional item names to follow when trace_upstream/trace_downstream=true (defaults to all items on the belt)" },
+                    "max_steps": { "type": "integer", "default": 32, "description": "max belt tiles to walk when trace_upstream=true (1..64) or trace_downstream=true (1..256, defaults 96 for downstream)" },
                     "targets": {
                         "type": "array",
                         "description": "batch inspect up to 32 entities in one call; each entry accepts {unit_number?, x?, y?, position?, name?, radius?, allow_missing?, surface?} (defaults allow_missing=true)",
