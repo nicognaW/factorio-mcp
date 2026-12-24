@@ -931,7 +931,8 @@ fn narrate_success(tool: &str, out: &ToolOutput, duration_ms: u64) -> SuccessInf
                 .as_f64()
                 .unwrap_or_else(|| v["research_progress"].as_f64().unwrap_or(0.0) * 100.0);
             let rate = v["progress_delta_per_min"].as_f64().unwrap_or(0.0);
-            let done = v["researched_count"].as_i64().unwrap_or(0);
+            let done_opt = v["researched_count"].as_i64();
+            let done = done_opt.unwrap_or(0);
             let total = v["technology_count"].as_i64().unwrap_or(0);
             let queue: Vec<String> = v["queue"]
                 .as_array()
@@ -954,22 +955,30 @@ fn narrate_success(tool: &str, out: &ToolOutput, duration_ms: u64) -> SuccessInf
                 metrics.push(("当前科技".into(), cr.clone()));
                 metrics.push(("进度".into(), format!("{pct:.1}%")));
             }
-            metrics.push(("已解锁".into(), format!("{done} 项")));
+            if let Some(d) = done_opt {
+                metrics.push(("已解锁".into(), format!("{d} 项")));
+            }
             metrics.push(("耗时".into(), format!("{duration_ms} ms")));
             let narration = if let Some(ref cr) = current {
-                format!("科研进度：{cr} {pct:.1}%（已解锁 {done} 项科技）")
+                if let Some(d) = done_opt {
+                    format!("科研进度：{cr} {pct:.1}%（已解锁 {d} 项科技）")
+                } else {
+                    format!("科研进度：{cr} {pct:.1}%")
+                }
+            } else if let Some(d) = done_opt {
+                format!("当前无进行中科研（已解锁 {d} 项科技）")
             } else {
-                format!("当前无进行中科研（已解锁 {done} 项科技）")
+                "科研详情查询完成".into()
             };
             let patch = LiveTelemetryPatch {
                 research_name: current.clone(),
-                research_pct: Some(pct),
-                research_rate: Some(rate),
-                research_done: Some(done),
+                research_pct: if done_opt.is_some() || current.is_some() { Some(pct) } else { None },
+                research_rate: if done_opt.is_some() || current.is_some() { Some(rate) } else { None },
+                research_done: done_opt,
                 research_total: (total > 0).then_some(total),
-                research_queue: Some(queue.clone()),
+                research_queue: if done_opt.is_some() || !queue.is_empty() { Some(queue.clone()) } else { None },
                 alert_banner: alert.clone(),
-                clear_alert: if alert.is_none() { Some(true) } else { None },
+                clear_alert: if alert.is_none() && done_opt.is_some() { Some(true) } else { None },
                 ..Default::default()
             };
             (

@@ -7399,6 +7399,103 @@ async def test_v010_mixed_belt_warnings_and_global_detection(tmp_path):
             await s.call("ai_spawn", agent_id="test_mb", dismiss=True)
 
 
+@pytest.mark.anyio
+async def test_v0101_safety_guards_alerts_and_rocket_progression(tmp_path):
+    """Verify v0.10.1 safety, ergonomics, and rocket progression fixes on live Factorio 2.1:
+    1) ai_order_deconstruct rejects empty/unscoped calls and unfiltered area calls without confirm_all=True.
+    2) inspect_entity returns structured {ok: False, found: False, error: 'entity_not_found'} by default on empty tiles.
+    3) ai_walk_to returns structured reason on partial arrival / timeout.
+    4) alerts exposes structured missing_items summary when construction ghosts lack materials.
+    5) Post-rocket-silo progression roadmap (rocket_progression) surfaces in research_status, factory_snapshot,
+       and factory_health_check with dynamic BOM, rocket_part_supply, and P1 rocket_launch_milestone.
+    """
+    from mcp import Client
+
+    prev_silo_researched = None
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        s = Session(client)
+        try:
+            # 1) P0 Safety: ai_order_deconstruct rejects empty {} AND unfiltered area without confirm_all=True
+            err_empty = await s.call_error("ai_order_deconstruct")
+            assert "explicit target scope" in err_empty.lower() or "empty" in err_empty.lower(), (
+                f"expected explicit-scope rejection, got: {err_empty}"
+            )
+            err_unfiltered = await s.call_error(
+                "ai_order_deconstruct",
+                position={"x": 0, "y": 0},
+                radius=4,
+            )
+            assert "confirm_all" in err_unfiltered.lower(), (
+                f"expected confirm_all rejection, got: {err_unfiltered}"
+            )
+
+            # 2) inspect_entity returns structured non-throwing miss by default on empty coordinates
+            miss = await s.call("inspect_entity", x=123.5, y=-123.5)
+            assert miss.get("ok") is False and miss.get("found") is False, f"expected structured miss: {miss}"
+            assert miss.get("error") == "entity_not_found", f"expected entity_not_found error: {miss}"
+            # Explicit allow_missing=False still throws
+            err_strict = await s.call_error("inspect_entity", x=123.5, y=-123.5, allow_missing=False)
+            assert "not found" in err_strict.lower(), f"expected strict throw: {err_strict}"
+
+            # 3) ai_walk_to returns structured reason on short timeout partial arrival
+            sp = await s.call("ai_spawn", agent_id="test_v0101", force="player")
+            pos = sp["position"]
+            wk = await s.call(
+                "ai_walk_to",
+                agent_id="test_v0101",
+                x=pos["x"] + 60.0,
+                y=pos["y"],
+                timeout_secs=0.4,
+            )
+            if not wk.get("arrived"):
+                assert wk.get("reason") in ("timeout", "timed_out", "blocked_by", "stalled", "stuck_blocked", "no_walkable_path_found", "target_in_water"), (
+                    f"expected structured partial-arrival reason, got: {wk}"
+                )
+
+            # 4) alerts returns clean structure (and missing_items when construction alerts exist)
+            al = await s.call("alerts")
+            assert "total" in al and isinstance(al.get("alerts"), list), f"unexpected alerts shape: {al}"
+
+            # 5) Post-rocket-silo progression advisor (temporarily toggle rocket-silo tech on test server and restore)
+            prev_raw = _raw_rcon_exec(
+                '/silent-command local t = game.forces["player"].technologies["rocket-silo"]; '
+                'rcon.print(t and tostring(t.researched) or "nil")'
+            ).strip()
+            prev_silo_researched = (prev_raw == "true")
+            _raw_rcon_exec(
+                '/silent-command local t = game.forces["player"].technologies["rocket-silo"]; '
+                'if t then t.researched = true end'
+            )
+
+            rs = await s.call("research_status")
+            rp_rs = rs.get("rocket_progression") or {}
+            assert rp_rs.get("silo_researched") is True, f"research_status missing rocket_progression: {rs}"
+            assert isinstance(rp_rs.get("rocket_part_supply"), list) and len(rp_rs["rocket_part_supply"]) >= 1, (
+                f"expected dynamic rocket_part_supply: {rp_rs}"
+            )
+            assert rp_rs.get("next_milestone"), f"expected next_milestone: {rp_rs}"
+
+            snap = await s.call("factory_snapshot", fresh=True)
+            rp_snap = snap.get("rocket_progression") or {}
+            assert rp_snap.get("silo_researched") is True, f"factory_snapshot missing rocket_progression: {snap}"
+            opt_cats = [o.get("category") for o in (snap.get("optimization_queue") or [])]
+            if rp_snap.get("silo_count", 0) == 0:
+                assert "rocket_launch_milestone" in opt_cats, (
+                    f"expected P1 rocket_launch_milestone in optimization_queue: {opt_cats}"
+                )
+
+            hc = await s.call("factory_health_check", fresh=True)
+            rp_hc = hc.get("rocket_progression") or {}
+            assert rp_hc.get("silo_researched") is True, f"factory_health_check missing rocket_progression: {hc}"
+        finally:
+            if prev_silo_researched is False:
+                _raw_rcon_exec(
+                    '/silent-command local t = game.forces["player"].technologies["rocket-silo"]; '
+                    'if t then t.researched = false end'
+                )
+            await s.call("ai_spawn", agent_id="test_v0101", dismiss=True)
+
+
 
 
 

@@ -468,7 +468,9 @@ local function inspect_one(spec, default_allow_missing, is_batch, draw_fx)
       if not e and hit_cap then
         if allow_missing then
           return {
+            ok = false,
             found = false,
+            error = "surface_too_large_for_unit_scan",
             reason = "surface_too_large_for_unit_scan",
             unit_number = spec.unit_number,
             name = spec.name,
@@ -494,7 +496,9 @@ local function inspect_one(spec, default_allow_missing, is_batch, draw_fx)
     if allow_missing then
       local pos = spec.position or (spec.x ~= nil and spec.y ~= nil and { x = spec.x, y = spec.y } or nil)
       return {
+        ok = false,
         found = false,
+        error = "entity_not_found",
         reason = "not_found",
         unit_number = spec.unit_number,
         name = spec.name,
@@ -561,5 +565,5 @@ if type(args.targets) == "table" then
   }
 end
 
-local single_res = inspect_one(args, args.allow_missing == true, false, args._stream_fx)
+local single_res = inspect_one(args, args.allow_missing ~= false, false, args._stream_fx)
 return single_res

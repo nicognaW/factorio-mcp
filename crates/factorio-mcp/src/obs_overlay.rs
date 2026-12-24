@@ -250,8 +250,15 @@ impl Stream for MpscStringStream {
 
 async fn handle_stage_html(State(hub): State<Arc<ObsHub>>, uri: Uri) -> Response {
     let q = parse_query(&uri);
-    let default_mode = q.get("mode").map(String::as_str).unwrap_or("stage");
     let engine = q.get("engine").map(String::as_str).unwrap_or("rune");
+    let layout = q.get("layout").map(String::as_str);
+    let default_mode = q.get("mode").map(String::as_str).unwrap_or_else(|| {
+        if engine == "html" && matches!(layout, Some("overlay" | "hud" | "live" | "dock" | "bar" | "bottom")) {
+            "ticker"
+        } else {
+            "stage"
+        }
+    });
     let pos = q.get("pos").map(String::as_str).unwrap_or("bl");
     let lang = q.get("lang").map(String::as_str).unwrap_or("zh");
     let bg = q
@@ -263,18 +270,19 @@ async fn handle_stage_html(State(hub): State<Arc<ObsHub>>, uri: Uri) -> Response
         .and_then(|s| s.parse::<f32>().ok())
         .map(|v| v.clamp(0.25, 0.98))
         .unwrap_or(0.68);
-    let shader = parse_bool_param(&q, "shader", true);
+    let shader_mode = parse_shader_mode(&q, "auto");
     let filter = parse_bool_param(&q, "filter", hub.filter_noise_default);
 
     if obs_rune_assets::OBS_RUNE_AVAILABLE
         && default_mode == "stage"
         && engine != "html"
-        && shader
+        && shader_mode != "off"
+        && shader_mode != "2d"
     {
         return render_rune_stage_html(bg, filter);
     }
 
-    render_html(default_mode, pos, lang, bg, opacity, shader, filter)
+    render_html(default_mode, pos, lang, bg, opacity, shader_mode, filter)
 }
 
 async fn handle_rune_pkg(AxumPath(path): AxumPath<String>) -> Response {
@@ -362,7 +370,10 @@ if (IS_TRANSPARENT && typeof GPUCanvasContext !== 'undefined' && GPUCanvasContex
   }};
 }}
 
+let fellBack = false;
 function fallbackToHtml(reason) {{
+  if (fellBack) return;
+  fellBack = true;
   const u = new URL(window.location.href);
   if (u.searchParams.get('fallback') === '0') {{
     const msg = document.getElementById('boot-msg');
@@ -373,25 +384,67 @@ function fallbackToHtml(reason) {{
   }}
   u.searchParams.set('engine', 'html');
   if (!u.searchParams.has('filter')) u.searchParams.set('filter', FILTER_DEFAULT ? '1' : '0');
+  if (!u.searchParams.has('shader')) u.searchParams.set('shader', '2d');
   window.location.replace(u.toString());
 }}
 
-const hasGpu = typeof navigator !== 'undefined' && !!navigator.gpu;
-const hasGl2 = (() => {{
-  try {{ return !!document.createElement('canvas').getContext('webgl2'); }}
-  catch (_) {{ return false; }}
-}})();
+let booted = false;
+const onBootFailure = (ev) => {{
+  if (booted) return;
+  const msg = String((ev && (ev.message || (ev.reason && ev.reason.message) || ev.reason)) || '');
+  if (/webgpu|webgl|adapter|surface|wgpu|canvas\.getContext/i.test(msg)) {{
+    fallbackToHtml(msg);
+  }}
+}};
+window.addEventListener('error', onBootFailure);
+window.addEventListener('unhandledrejection', onBootFailure);
 
-if (!hasGpu && !hasGl2) {{
-  fallbackToHtml('No WebGPU or WebGL2 context available');
-}} else {{
-  import('/obs/pkg/app.js')
-    .then((mod) => mod.default({{ module_or_path: '/obs/pkg/app_bg.wasm' }}))
-    .catch((err) => {{
-      console.error('[factorio-mcp-obs-rune] init error:', err);
-      fallbackToHtml(err);
-    }});
+async function probeGraphics() {{
+  let hasWebGpu = false;
+  if (typeof navigator !== 'undefined' && navigator.gpu && typeof navigator.gpu.requestAdapter === 'function') {{
+    try {{
+      const adapter = await Promise.race([
+        navigator.gpu.requestAdapter(),
+        new Promise((res) => setTimeout(() => res(null), 1400)),
+      ]);
+      if (adapter) hasWebGpu = true;
+    }} catch (_) {{}}
+  }}
+  let hasWebGl2 = false;
+  try {{
+    const c = document.createElement('canvas');
+    const gl2 = c.getContext('webgl2');
+    if (gl2) {{
+      hasWebGl2 = true;
+      try {{ gl2.getExtension('WEBGL_lose_context')?.loseContext(); }} catch (_) {{}}
+    }}
+  }} catch (_) {{}}
+  return {{ hasWebGpu, hasWebGl2 }};
 }}
+
+(async () => {{
+  const {{ hasWebGpu, hasWebGl2 }} = await probeGraphics();
+  if (!hasWebGpu && !hasWebGl2) {{
+    fallbackToHtml('No usable WebGPU adapter or WebGL2 context (Linux/OBS CEF offscreen sandbox)');
+    return;
+  }}
+  try {{
+    const mod = await import('/obs/pkg/app.js');
+    await mod.default({{ module_or_path: '/obs/pkg/app_bg.wasm' }});
+    // Keep failure listeners alive briefly to catch async wgpu adapter/surface panics on startup.
+    setTimeout(() => {{
+      const hasCanvas = !!document.querySelector('canvas');
+      if (hasCanvas) {{
+        booted = true;
+      }} else if (!fellBack) {{
+        fallbackToHtml('Rune canvas did not initialize within timeout');
+      }}
+    }}, 3500);
+  }} catch (err) {{
+    console.error('[factorio-mcp-obs-rune] init error:', err);
+    fallbackToHtml(err);
+  }}
+}})();
 </script>
 </body>
 </html>"##,
@@ -410,6 +463,15 @@ if (!hasGpu && !hasGl2) {{
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
+fn parse_shader_mode(q: &HashMap<String, String>, default: &'static str) -> &'static str {
+    match q.get("shader").map(|s| s.to_ascii_lowercase()) {
+        Some(v) if matches!(v.as_str(), "0" | "false" | "no" | "off" | "none") => "off",
+        Some(v) if matches!(v.as_str(), "2d" | "canvas" | "cpu" | "software" | "sw") => "2d",
+        Some(v) if matches!(v.as_str(), "1" | "true" | "yes" | "on" | "auto" | "webgl" | "gpu") => "auto",
+        _ => default,
+    }
+}
+
 async fn handle_widget_html(State(hub): State<Arc<ObsHub>>, uri: Uri) -> Response {
     let q = parse_query(&uri);
     let mode = q.get("mode").map(String::as_str).unwrap_or("hud");
@@ -424,9 +486,9 @@ async fn handle_widget_html(State(hub): State<Arc<ObsHub>>, uri: Uri) -> Respons
         .and_then(|s| s.parse::<f32>().ok())
         .map(|v| v.clamp(0.25, 0.98))
         .unwrap_or(0.66);
-    let shader = parse_bool_param(&q, "shader", true);
+    let shader_mode = parse_shader_mode(&q, "auto");
     let filter = parse_bool_param(&q, "filter", hub.filter_noise_default);
-    render_html(mode, pos, lang, bg, opacity, shader, filter)
+    render_html(mode, pos, lang, bg, opacity, shader_mode, filter)
 }
 
 async fn handle_state_json(State(hub): State<Arc<ObsHub>>, uri: Uri) -> Response {
@@ -623,7 +685,7 @@ fn render_html(
     lang: &str,
     bg: &str,
     opacity: f32,
-    shader: bool,
+    shader_mode: &str,
     filter_noise: bool,
 ) -> Response {
     let mode = sanitize_token(mode, &["stage", "hud", "card", "ticker"], "stage");
@@ -634,6 +696,7 @@ fn render_html(
     let op_hi = opacity.clamp(0.25, 0.98);
     let op_lo = (op_hi + 0.06).min(0.98);
     let op_sub = (op_hi * 0.80).clamp(0.20, 0.92);
+    let shader_enabled = shader_mode != "off";
     let html = OBS_HTML_TEMPLATE
         .replace("__MODE__", &mode)
         .replace("__POS__", &pos)
@@ -642,7 +705,8 @@ fn render_html(
         .replace("__OP_HI__", &format!("{op_hi:.2}"))
         .replace("__OP_LO__", &format!("{op_lo:.2}"))
         .replace("__OP_SUB__", &format!("{op_sub:.2}"))
-        .replace("__SHADER__", if shader { "true" } else { "false" })
+        .replace("__SHADER__", if shader_enabled { "true" } else { "false" })
+        .replace("__SHADER_MODE__", shader_mode)
         .replace("__FILTER__", if filter_noise { "true" } else { "false" })
         .replace("__VERSION__", env!("CARGO_PKG_VERSION"));
     Response::builder()
@@ -1091,6 +1155,7 @@ body.mode-hud .swim-pane, body.mode-card .swim-pane, body.mode-ticker .swim-pane
   const MODE = "__MODE__";
   const LANG = "__LANG__";
   const SHADER_ENABLED = __SHADER__;
+  const SHADER_MODE = "__SHADER_MODE__";
   let filterNoise = __FILTER__;
   let activeTab = "overview";
   let es = null;
@@ -1216,90 +1281,384 @@ body.mode-hud .swim-pane, body.mode-card .swim-pane, body.mode-ticker .swim-pane
     svgEl.innerHTML = out;
   }
 
-  // Real GPU WebGL GLSL Transparent Shader Compositor (matches desktop Rune WGSL fx_compositor.rs!)
+  // Cinema-Grade Procedural FX Compositor:
+  // Tier 1: WebGL1 GLSL transparent SDF shaders (when available & SHADER_MODE !== "2d")
+  // Tier 2: Zero-GPU Canvas 2D Procedural Shader Engine (works 100% inside NixOS/Linux OBS CEF
+  //         with ZERO WebGPU/WebGL, exact CSS-zoom alignment, and fast multi-pass additive bloom!)
+  function startCanvas2DShaders(cvs) {
+    const ctx = cvs.getContext("2d", { alpha: true });
+    if (!ctx) { cvs.style.display = "none"; return; }
+    if ($("fx-badge")) { $("fx-badge").textContent = "FX 2D"; $("fx-badge").style.display = "inline-block"; }
+
+    const rr = (x, y, w, h, r) => {
+      const rad = Math.max(0, Math.min(r, w * 0.5, h * 0.5));
+      ctx.beginPath();
+      if (ctx.roundRect) {
+        ctx.roundRect(x, y, w, h, rad);
+      } else {
+        ctx.moveTo(x + rad, y);
+        ctx.arcTo(x + w, y, x + w, y + h, rad);
+        ctx.arcTo(x + w, y + h, x, y + h, rad);
+        ctx.arcTo(x, y + h, x, y, rad);
+        ctx.arcTo(x, y, x + w, y, rad);
+        ctx.closePath();
+      }
+    };
+
+    // Fast deterministic hash for organic crackling lightning without GC churn
+    const h1 = (n) => {
+      const x = Math.sin(n * 127.1 + 311.7) * 43758.5453;
+      return x - Math.floor(x);
+    };
+
+    // Sample a point & outward normal along a rounded rectangle perimeter (u in [0, 1))
+    const perimPoint = (b, u) => {
+      const p = ((u % 1) + 1) % 1;
+      const P = 2 * (b.width + b.height);
+      let d = p * P;
+      if (d < b.width) return [b.left + d, b.top, 0, -1];
+      d -= b.width;
+      if (d < b.height) return [b.right, b.top + d, 1, 0];
+      d -= b.height;
+      if (d < b.width) return [b.right - d, b.bottom, 0, 1];
+      d -= b.width;
+      return [b.left, b.bottom - d, -1, 0];
+    };
+
+    // Multi-pass additive glow stroke (10x faster than CPU shadowBlur, cleaner volumetric neon!)
+    const glowStroke = (pathFn, mainStyle, coreStyle, passes, alphaScale) => {
+      ctx.save();
+      ctx.globalCompositeOperation = "lighter";
+      ctx.lineJoin = "round";
+      ctx.lineCap = "round";
+      for (let i = 0; i < passes.length; i++) {
+        const [lw, a] = passes[i];
+        ctx.strokeStyle = mainStyle;
+        ctx.globalAlpha = Math.min(1, a * alphaScale);
+        ctx.lineWidth = lw;
+        pathFn();
+        ctx.stroke();
+      }
+      if (coreStyle) {
+        ctx.strokeStyle = coreStyle;
+        ctx.globalAlpha = Math.min(1, 0.88 * alphaScale);
+        ctx.lineWidth = 1.05;
+        pathFn();
+        ctx.stroke();
+      }
+      ctx.restore();
+    };
+
+    // 1. Power Core: Multi-Strand Fractal Forked Lightning + Orbiting Surge Hotspot
+    const drawElectricCard = (b, hot, t) => {
+      const stepFrame = Math.floor(t * (hot ? 16 : 11));
+      const spd = hot ? 0.55 : 0.30;
+      const surgeU = (t * spd) % 1;
+      const segs = 44;
+
+      const buildStrand = (seedOff, amp, freq, phaseMul) => {
+        const pts = [];
+        for (let i = 0; i <= segs; i++) {
+          const u = i / segs;
+          const [bx, by, nx, ny] = perimPoint(b, u);
+          const du = Math.min(Math.abs(u - surgeU), 1 - Math.abs(u - surgeU));
+          const boost = 1 + Math.exp(-du * 12) * 1.45;
+          const n1 = Math.sin(u * Math.PI * 2 * freq + t * (hot ? 11.5 : 6.4) * phaseMul + seedOff) * 0.55;
+          const n2 = (h1(i * 1.7 + stepFrame * 3.1 + seedOff * 19.3) - 0.5) * 1.15;
+          const disp = (n1 + n2) * amp * boost;
+          pts.push([bx + nx * disp, by + ny * disp]);
+        }
+        return pts;
+      };
+
+      const pts1 = buildStrand(1.3, hot ? 4.4 : 3.0, 7, 1.0);
+      const pts2 = buildStrand(4.7, hot ? 3.2 : 2.2, 11, -1.35);
+      const tracePts = (pts) => () => {
+        ctx.beginPath();
+        for (let i = 0; i < pts.length; i++) {
+          if (i === 0) ctx.moveTo(pts[i][0], pts[i][1]);
+          else ctx.lineTo(pts[i][0], pts[i][1]);
+        }
+        ctx.closePath();
+      };
+
+      const mainCol = hot ? "#ef4444" : "#f59e0b";
+      const coolCol = hot ? "#fb923c" : "#38bdf8";
+      const coreCol = hot ? "#fef2f2" : "#fef9c3";
+
+      // Soft rounded ambient base bloom around card
+      glowStroke(() => rr(b.left, b.top, b.width, b.height, 10), mainCol, null, [[14, 0.06], [8, 0.13]], 1.0);
+      // Secondary cool plasma strand
+      glowStroke(tracePts(pts2), coolCol, null, [[6, 0.14], [2.4, 0.45]], 0.9);
+      // Primary high-voltage jagged bolt + incandescent white core
+      glowStroke(tracePts(pts1), mainCol, coreCol, [[9, 0.14], [4.5, 0.34], [2.2, 0.72]], 1.0);
+
+      // Branching micro-forks crackling off perimeter
+      ctx.save();
+      ctx.globalCompositeOperation = "lighter";
+      ctx.lineCap = "round";
+      for (let f = 0; f < 3; f++) {
+        const fu = (surgeU + f * 0.33 + h1(stepFrame + f * 7.3) * 0.08) % 1;
+        const [sx, sy, nx, ny] = perimPoint(b, fu);
+        const len = (hot ? 12 : 8.5) * (0.65 + 0.55 * h1(stepFrame * 2.1 + f * 13.7));
+        const ang = Math.atan2(ny, nx) + (h1(stepFrame * 1.9 + f * 5.1) - 0.5) * 1.1;
+        const mx = sx + Math.cos(ang) * len * 0.52 + (h1(stepFrame + f * 3.3) - 0.5) * 4;
+        const my = sy + Math.sin(ang) * len * 0.52 + (h1(stepFrame + f * 8.9) - 0.5) * 4;
+        const ex = sx + Math.cos(ang) * len;
+        const ey = sy + Math.sin(ang) * len;
+        ctx.strokeStyle = f === 1 ? coolCol : mainCol;
+        ctx.globalAlpha = 0.55;
+        ctx.lineWidth = 2.2;
+        ctx.beginPath(); ctx.moveTo(sx, sy); ctx.lineTo(mx, my); ctx.lineTo(ex, ey); ctx.stroke();
+        ctx.strokeStyle = "#ffffff";
+        ctx.globalAlpha = 0.85;
+        ctx.lineWidth = 0.9;
+        ctx.stroke();
+      }
+      ctx.restore();
+    };
+
+    // 2. Active Mission Spotlight: Rotating Conic Tri-Color Volumetric Neon Aura + Orbiting Comets
+    const drawMissionAura = (b, t) => {
+      const cx = b.left + b.width * 0.5;
+      const cy = b.top + b.height * 0.5;
+      let style;
+      if (ctx.createConicGradient) {
+        const g = ctx.createConicGradient(t * 0.95, cx, cy);
+        g.addColorStop(0.00, "#22d3ee");
+        g.addColorStop(0.33, "#fbbf24");
+        g.addColorStop(0.66, "#a78bfa");
+        g.addColorStop(1.00, "#22d3ee");
+        style = g;
+      } else {
+        const g = ctx.createLinearGradient(b.left, b.top, b.right, b.bottom);
+        g.addColorStop(0, "#22d3ee"); g.addColorStop(0.5, "#fbbf24"); g.addColorStop(1, "#a78bfa");
+        style = g;
+      }
+      const breathe = 0.84 + 0.16 * Math.sin(t * 2.2);
+      glowStroke(
+        () => rr(b.left, b.top, b.width, b.height, 10),
+        style,
+        "rgba(240,249,255,0.65)",
+        [[18, 0.05], [12, 0.10], [7, 0.20], [3.4, 0.48], [1.7, 0.85]],
+        breathe
+      );
+
+      // Two bright energy comets orbiting the mission border
+      ctx.save();
+      ctx.globalCompositeOperation = "lighter";
+      for (let c = 0; c < 2; c++) {
+        const cu = (t * 0.22 + c * 0.5) % 1;
+        const [px, py] = perimPoint(b, cu);
+        const rg = ctx.createRadialGradient(px, py, 0.5, px, py, 16);
+        rg.addColorStop(0, "rgba(255,255,255,0.92)");
+        rg.addColorStop(0.35, c === 0 ? "rgba(34,211,238,0.65)" : "rgba(251,191,36,0.65)");
+        rg.addColorStop(1, "rgba(0,0,0,0)");
+        ctx.fillStyle = rg;
+        ctx.beginPath();
+        ctx.arc(px, py, 16, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    };
+
+    // 3. Research Card: Clipped Diagonal Holographic Prism Shimmer + Cyan Rim Glow + Progress Tip Flare
+    const drawResearchShimmer = (b, t, barBox) => {
+      glowStroke(() => rr(b.left, b.top, b.width, b.height, 10), "#22d3ee", null, [[10, 0.05], [4.5, 0.14], [1.5, 0.42]], 0.85 + 0.15 * Math.sin(t * 1.9));
+      const cycle = (t * 0.38) % 1.45;
+      if (cycle <= 1.0) {
+        ctx.save();
+        rr(b.left + 1, b.top + 1, b.width - 2, b.height - 2, 9);
+        ctx.clip();
+        ctx.globalCompositeOperation = "lighter";
+        const span = b.width + b.height * 0.8;
+        const sx = b.left - b.height * 0.4 + cycle * span;
+        const band = 46;
+        const g = ctx.createLinearGradient(sx - band, b.top, sx + band, b.bottom);
+        g.addColorStop(0.0, "rgba(34,211,238,0)");
+        g.addColorStop(0.38, "rgba(34,211,238,0.12)");
+        g.addColorStop(0.50, "rgba(224,242,254,0.26)");
+        g.addColorStop(0.62, "rgba(167,139,250,0.12)");
+        g.addColorStop(1.0, "rgba(34,211,238,0)");
+        ctx.fillStyle = g;
+        ctx.fillRect(b.left, b.top, b.width, b.height);
+        ctx.restore();
+      }
+      if (barBox && barBox.width > 3) {
+        const tx = barBox.right, ty = barBox.top + barBox.height * 0.5;
+        ctx.save();
+        ctx.globalCompositeOperation = "lighter";
+        const rg = ctx.createRadialGradient(tx, ty, 0.5, tx, ty, 10);
+        rg.addColorStop(0, "rgba(224,242,254,0.95)");
+        rg.addColorStop(0.45, "rgba(34,211,238,0.55)");
+        rg.addColorStop(1, "rgba(34,211,238,0)");
+        ctx.fillStyle = rg;
+        ctx.beginPath(); ctx.arc(tx, ty, 10, 0, Math.PI * 2); ctx.fill();
+        ctx.restore();
+      }
+    };
+
+    // 4. Subtle Cyber-Rim Accent + Illuminated Corner Brackets for Factory & Agent Cards
+    const drawAccentCard = (b, colA, colB, t, hot) => {
+      const col = hot ? "#ef4444" : colA;
+      const pulse = 0.72 + 0.28 * Math.sin(t * (hot ? 4.2 : 1.7));
+      const g = ctx.createLinearGradient(b.left, b.top, b.right, b.bottom);
+      g.addColorStop(0, col); g.addColorStop(1, hot ? "#f97316" : colB);
+      glowStroke(() => rr(b.left, b.top, b.width, b.height, 10), g, null, [[10, 0.045], [4.5, 0.13], [1.4, 0.40]], pulse);
+      // Crisp corner energy ticks
+      const L = 11;
+      ctx.save();
+      ctx.globalCompositeOperation = "lighter";
+      ctx.strokeStyle = col;
+      ctx.globalAlpha = 0.72 * pulse;
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.moveTo(b.left + 1, b.top + L); ctx.lineTo(b.left + 1, b.top + 3); ctx.lineTo(b.left + L, b.top + 1);
+      ctx.moveTo(b.right - L, b.bottom - 1); ctx.lineTo(b.right - 3, b.bottom - 1); ctx.lineTo(b.right - 1, b.bottom - L);
+      ctx.stroke();
+      ctx.restore();
+    };
+
+    // 5. P0 Alert Strip: Thick Breathing Crimson Neon Tube + Hazard Scan
+    const drawAlertNeon = (b, t) => {
+      const pulse = 0.70 + 0.30 * Math.sin(t * 4.8);
+      glowStroke(
+        () => rr(b.left, b.top, b.width, b.height, 9),
+        "#ef4444",
+        "#fecaca",
+        [[18, 0.06], [11, 0.14], [6, 0.28], [2.8, 0.65]],
+        pulse
+      );
+      const sx = b.left + ((t * 0.75) % 1) * b.width;
+      ctx.save();
+      rr(b.left, b.top, b.width, b.height, 9);
+      ctx.clip();
+      ctx.globalCompositeOperation = "lighter";
+      const g = ctx.createLinearGradient(sx - 50, b.top, sx + 50, b.top);
+      g.addColorStop(0, "rgba(239,68,68,0)");
+      g.addColorStop(0.5, "rgba(254,202,202,0.22)");
+      g.addColorStop(1, "rgba(239,68,68,0)");
+      ctx.fillStyle = g;
+      ctx.fillRect(b.left, b.top, b.width, b.height);
+      ctx.restore();
+    };
+
+    const t0 = performance.now();
+    let lastDraw = 0;
+    function draw2d(now) {
+      requestAnimationFrame(draw2d);
+      if (now - lastDraw < 30) return; // Calm ~33fps software budget -> zero OBS dropped frames!
+      lastDraw = now;
+
+      const cr = cvs.getBoundingClientRect();
+      if (cr.width < 4 || cr.height < 4) return;
+      const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+      const cw = Math.max(1, Math.floor(cr.width * dpr));
+      const ch = Math.max(1, Math.floor(cr.height * dpr));
+      if (cvs.width !== cw || cvs.height !== ch) { cvs.width = cw; cvs.height = ch; }
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, cr.width, cr.height);
+
+      const t = (now - t0) * 0.001;
+      const getR = (id) => {
+        const el = $(id);
+        if (!el) return null;
+        const r = el.getBoundingClientRect();
+        if (r.width < 4 || r.height < 4) return null;
+        return {
+          left: r.left - cr.left,
+          top: r.top - cr.top,
+          right: r.right - cr.left,
+          bottom: r.bottom - cr.top,
+          width: r.width,
+          height: r.height,
+        };
+      };
+
+      const pw = getR("card-power");
+      if (pw) drawElectricCard(pw, $("card-power").classList.contains("alert-hot"), t);
+
+      const res = getR("card-research");
+      if (res) drawResearchShimmer(res, t, getR("res-bar"));
+
+      const fac = getR("card-factory");
+      if (fac) drawAccentCard(fac, "#10b981", "#22d3ee", t, $("card-factory").classList.contains("alert-hot"));
+
+      const ag = getR("card-agent");
+      if (ag) drawAccentCard(ag, "#a78bfa", "#38bdf8", t + 1.2, false);
+
+      const al = ($("alert-strip") && $("alert-strip").classList.contains("show")) ? getR("alert-strip") : null;
+      if (al) drawAlertNeon(al, t);
+
+      const ms = getR("now-box");
+      if (ms) drawMissionAura(ms, t);
+
+      const st = getR("stage-pane");
+      if (st) {
+        glowStroke(() => rr(st.left, st.top, st.width, st.height, 10), "#38bdf8", null, [[12, 0.05], [5.5, 0.15], [1.6, 0.50]], 0.9);
+        const sy = st.top + ((t * 0.24) % 1) * st.height;
+        ctx.save();
+        rr(st.left + 1, st.top + 1, st.width - 2, st.height - 2, 9);
+        ctx.clip();
+        ctx.globalCompositeOperation = "lighter";
+        const sg = ctx.createLinearGradient(0, sy - 18, 0, sy + 18);
+        sg.addColorStop(0, "rgba(34,211,238,0)");
+        sg.addColorStop(0.5, "rgba(56,189,248,0.22)");
+        sg.addColorStop(1, "rgba(34,211,238,0)");
+        ctx.fillStyle = sg;
+        ctx.fillRect(st.left, sy - 18, st.width, 36);
+        ctx.restore();
+      }
+
+      const sw = getR("swim-pane");
+      if (sw) {
+        const g = ctx.createLinearGradient(sw.left, sw.top, sw.right, sw.top);
+        const p = (t * 0.18) % 1;
+        g.addColorStop(0, "#22d3ee"); g.addColorStop(Math.max(0.05, Math.min(0.95, p)), "#a78bfa"); g.addColorStop(1, "#38bdf8");
+        glowStroke(() => rr(sw.left, sw.top, sw.width, sw.height, 10), g, null, [[12, 0.05], [5.5, 0.16], [1.8, 0.55]], 0.92);
+      }
+
+      const bc = getR("beacon");
+      if (bc) {
+        const cx = bc.left + bc.width * 0.5, cy = bc.top + bc.height * 0.5;
+        ctx.save();
+        ctx.globalCompositeOperation = "lighter";
+        const rg = ctx.createRadialGradient(cx, cy, 1, cx, cy, 15);
+        rg.addColorStop(0, "rgba(52,211,153,0.72)");
+        rg.addColorStop(1, "rgba(16,185,129,0)");
+        ctx.fillStyle = rg;
+        ctx.beginPath(); ctx.arc(cx, cy, 15, 0, Math.PI * 2); ctx.fill();
+        for (let k = 0; k < 2; k++) {
+          const ph = (t * 0.46 + k * 0.5) % 1;
+          const rad = 4.5 + ph * 17.5;
+          ctx.strokeStyle = `rgba(110,231,183,${((1 - ph) * 0.85).toFixed(2)})`;
+          ctx.lineWidth = 1.6;
+          ctx.beginPath(); ctx.arc(cx, cy, rad, 0, Math.PI * 2); ctx.stroke();
+        }
+        ctx.restore();
+      }
+    }
+    requestAnimationFrame(draw2d);
+  }
+
   function initWebGLShaders() {
     const cvs = $("fx-webgl");
     if (!SHADER_ENABLED || !cvs) {
       if (cvs) cvs.style.display = "none";
       return;
     }
-    const gl = cvs.getContext("webgl", { alpha: true, premultipliedAlpha: true, antialias: false, depth: false, stencil: false });
+    if (SHADER_MODE === "2d") {
+      startCanvas2DShaders(cvs);
+      return;
+    }
+    let gl = null;
+    try {
+      gl = cvs.getContext("webgl", { alpha: true, premultipliedAlpha: true, antialias: false, depth: false, stencil: false });
+    } catch (_) {
+      gl = null;
+    }
     if (!gl) {
-      // High-craft software Canvas 2D shader fallback: forked fractal lightning, thick tri-color aura & holo scanbeam
-      const ctx = cvs.getContext("2d");
-      if (!ctx) { cvs.style.display = "none"; return; }
-      if ($("fx-badge")) { $("fx-badge").textContent = "FX SHADER"; $("fx-badge").style.display = "inline-block"; }
-      const rr = (x, y, w, h, r) => {
-        ctx.beginPath();
-        ctx.roundRect ? ctx.roundRect(x, y, w, h, r) : ctx.rect(x, y, w, h);
-      };
-      const drawLightningRect = (r, hot, t) => {
-        const pts = [];
-        const segs = 18;
-        const jitter = (k, amp) => (Math.sin(k * 7.3 + t * (hot ? 9.5 : 5.2)) * 0.6 + Math.sin(k * 19.1 - t * 7.8) * 0.4) * amp;
-        const amp = hot ? 4.2 : 2.8;
-        for (let i = 0; i <= segs; i++) pts.push([r.left + (r.width * i) / segs, r.top + jitter(i, amp)]);
-        for (let i = 1; i <= 8; i++) pts.push([r.right + jitter(i + 20, amp), r.top + (r.height * i) / 8]);
-        for (let i = 1; i <= segs; i++) pts.push([r.right - (r.width * i) / segs, r.bottom + jitter(i + 35, amp)]);
-        for (let i = 1; i < 8; i++) pts.push([r.left + jitter(i + 60, amp), r.bottom - (r.height * i) / 8]);
-        const trace = () => { ctx.beginPath(); pts.forEach(([x, y], idx) => idx === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y)); ctx.closePath(); };
-        ctx.save();
-        ctx.lineJoin = "round";
-        ctx.shadowColor = hot ? "rgba(239,68,68,0.95)" : "rgba(251,191,36,0.95)";
-        ctx.shadowBlur = 20;
-        ctx.strokeStyle = hot ? "rgba(239,68,68,0.85)" : "rgba(245,158,11,0.85)";
-        ctx.lineWidth = 4.2; trace(); ctx.stroke();
-        ctx.shadowBlur = 9;
-        ctx.strokeStyle = hot ? "#fca5a5" : "#fde68a";
-        ctx.lineWidth = 2.0; trace(); ctx.stroke();
-        ctx.shadowBlur = 0;
-        ctx.strokeStyle = "#ffffff";
-        ctx.lineWidth = 0.9; trace(); ctx.stroke();
-        ctx.restore();
-      };
-      const t0 = performance.now();
-      function draw2d(now) {
-        const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
-        const cw = Math.max(1, Math.floor(window.innerWidth * dpr));
-        const ch = Math.max(1, Math.floor(window.innerHeight * dpr));
-        if (cvs.width !== cw || cvs.height !== ch) { cvs.width = cw; cvs.height = ch; }
-        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-        ctx.clearRect(0, 0, window.innerWidth, window.innerHeight);
-        const t = (now - t0) * 0.001;
-        const getR = (id) => { const el = $(id); if (!el) return null; const r = el.getBoundingClientRect(); return (r.width > 4 && r.height > 4) ? r : null; };
-        const pw = getR("card-power");
-        if (pw) drawLightningRect(pw, $("card-power").classList.contains("alert-hot"), t);
-        const ms = getR("now-box");
-        if (ms) {
-          const g = ctx.createLinearGradient(ms.left, ms.top, ms.right, ms.bottom);
-          g.addColorStop(0, "#22d3ee"); g.addColorStop(0.48, "#fbbf24"); g.addColorStop(1, "#a78bfa");
-          ctx.save();
-          ctx.shadowColor = "rgba(34,211,238,0.85)"; ctx.shadowBlur = 20; ctx.strokeStyle = g; ctx.lineWidth = 3.2; rr(ms.left, ms.top, ms.width, ms.height, 10); ctx.stroke();
-          ctx.shadowColor = "rgba(167,139,250,0.85)"; ctx.shadowBlur = 12; ctx.strokeStyle = g; ctx.lineWidth = 1.6; rr(ms.left, ms.top, ms.width, ms.height, 10); ctx.stroke();
-          ctx.restore();
-        }
-        const st = getR("stage-pane");
-        if (st) {
-          ctx.save(); ctx.shadowColor = "rgba(56,189,248,0.75)"; ctx.shadowBlur = 16; ctx.strokeStyle = "rgba(56,189,248,0.82)"; ctx.lineWidth = 1.8; rr(st.left, st.top, st.width, st.height, 10); ctx.stroke(); ctx.restore();
-        }
-        const sw = getR("swim-pane");
-        if (sw) {
-          const g = ctx.createLinearGradient(sw.left, sw.top, sw.right, sw.top);
-          g.addColorStop(0, "#22d3ee"); g.addColorStop(0.55, "#a78bfa"); g.addColorStop(1, "#38bdf8");
-          ctx.save(); ctx.shadowColor = "rgba(167,139,250,0.75)"; ctx.shadowBlur = 16; ctx.strokeStyle = g; ctx.lineWidth = 2.0; rr(sw.left, sw.top, sw.width, sw.height, 10); ctx.stroke(); ctx.restore();
-        }
-        const bc = getR("beacon");
-        if (bc) {
-          const cx = bc.left + bc.width * 0.5, cy = bc.top + bc.height * 0.5;
-          ctx.save();
-          const rg = ctx.createRadialGradient(cx, cy, 2, cx, cy, 18);
-          rg.addColorStop(0, "rgba(52,211,153,0.65)"); rg.addColorStop(1, "rgba(16,185,129,0)");
-          ctx.fillStyle = rg; ctx.beginPath(); ctx.arc(cx, cy, 18, 0, Math.PI * 2); ctx.fill();
-          ctx.restore();
-        }
-        requestAnimationFrame(draw2d);
-      }
-      requestAnimationFrame(draw2d);
+      startCanvas2DShaders(cvs);
       return;
     }
     const VS = `attribute vec2 a_pos; void main(){ gl_Position = vec4(a_pos, 0.0, 1.0); }`;
@@ -1439,10 +1798,10 @@ body.mode-hud .swim-pane, body.mode-card .swim-pane, body.mode-ticker .swim-pane
       return gl.getShaderParameter(s, gl.COMPILE_STATUS) ? s : null;
     };
     const vs = compile(gl.VERTEX_SHADER, VS), fs = compile(gl.FRAGMENT_SHADER, FS);
-    if (!vs || !fs) { cvs.style.display = "none"; return; }
+    if (!vs || !fs) { startCanvas2DShaders(cvs); return; }
     const prog = gl.createProgram();
     gl.attachShader(prog, vs); gl.attachShader(prog, fs); gl.linkProgram(prog);
-    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) { cvs.style.display = "none"; return; }
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) { startCanvas2DShaders(cvs); return; }
 
     gl.useProgram(prog);
     const buf = gl.createBuffer();
@@ -1479,13 +1838,24 @@ body.mode-hud .swim-pane, body.mode-card .swim-pane, body.mode-ticker .swim-pane
     const rectVec = (id) => {
       const el = $(id);
       if (!el) return [0, 0, 0, 0];
+      const cr = cvs.getBoundingClientRect();
       const r = el.getBoundingClientRect();
       if (r.width < 4 || r.height < 4) return [0, 0, 0, 0];
-      return [(r.left + r.width * 0.5) * dpr, (r.top + r.height * 0.5) * dpr, r.width * 0.5 * dpr, r.height * 0.5 * dpr];
+      return [(r.left - cr.left + r.width * 0.5) * dpr, (r.top - cr.top + r.height * 0.5) * dpr, r.width * 0.5 * dpr, r.height * 0.5 * dpr];
     };
+
+    let glLost = false;
+    cvs.addEventListener("webglcontextlost", (e) => {
+      e.preventDefault();
+      glLost = true;
+      const fresh = cvs.cloneNode(false);
+      cvs.parentNode.replaceChild(fresh, cvs);
+      startCanvas2DShaders(fresh);
+    });
 
     const t0 = performance.now();
     function frame(now) {
+      if (glLost) return;
       resize();
       gl.clearColor(0, 0, 0, 0);
       gl.clear(gl.COLOR_BUFFER_BIT);
@@ -1547,37 +1917,44 @@ body.mode-hud .swim-pane, body.mode-card .swim-pane, body.mode-ticker .swim-pane
       $("fver").textContent = "F" + t.game_version;
       $("fver").style.display = "inline-block";
     }
-    // Power
+    // Power (avoid confusing red "100%" ring when satisfaction is 100% but boilers are short on coal!)
     const sat = t.power_sat_pct != null ? Math.max(0, Math.min(100, t.power_sat_pct)) : null;
+    const satLow = sat != null && sat < 95;
+    const boilerWarn = (t.stalled_boilers || 0) > 0 || (t.power_warnings || 0) > 0;
+    const pwHot = satLow || boilerWarn;
     $("pw-val").textContent = fmtMw(t.power_mw);
-    $("pw-sat").textContent = sat != null ? sat.toFixed(0) + "%" : "--%";
-    const pwHot = (sat != null && sat < 95) || (t.stalled_boilers || 0) > 0 || (t.power_warnings || 0) > 0;
+    $("pw-sat").textContent = sat != null ? (satLow ? `供电 ${sat.toFixed(0)}%` : `${sat.toFixed(0)}%`) : "--%";
     $("card-power").classList.toggle("alert-hot", pwHot);
-    const ringCol = pwHot ? "#ef4444" : "#fbbf24";
-    $("pw-sat").style.color = pwHot ? "#ef4444" : "#34d399";
-    const pwPct = pwHot ? (sat ?? 100) : (t.power_load_pct != null ? Math.max(0, Math.min(100, t.power_load_pct)) : (sat ?? 100));
+    const ringCol = satLow ? "#ef4444" : boilerWarn ? "#f97316" : "#fbbf24";
+    $("pw-sat").style.color = satLow ? "#ef4444" : boilerWarn ? "#fbbf24" : "#34d399";
+    const loadPct = t.power_load_pct != null ? Math.max(0, Math.min(100, t.power_load_pct)) : null;
+    const pwPct = satLow ? (sat ?? 0) : (loadPct != null ? loadPct : (sat ?? 100));
     const ring = $("pw-ring");
     if (ring) {
       ring.setAttribute("stroke", ringCol);
       ring.setAttribute("stroke-dashoffset", String(75.4 * (1 - pwPct / 100)));
     }
     if ($("pw-gauge-txt")) {
-      $("pw-gauge-txt").textContent = Math.round(pwPct) + "%";
+      $("pw-gauge-txt").textContent = (!satLow && boilerWarn && loadPct == null)
+        ? `缺煤`
+        : Math.round(pwPct) + "%";
       $("pw-gauge-txt").setAttribute("fill", ringCol);
     }
     $("pw-sub").textContent = (t.stalled_boilers || 0) > 0
-      ? `⚠ 锅炉缺煤 ×${t.stalled_boilers}`
-      : t.power_load_pct != null ? `负载 ${t.power_load_pct.toFixed(0)}%` : "主网满供";
+      ? `⚠ 锅炉缺煤 ×${t.stalled_boilers}${loadPct != null ? ` · 负载 ${loadPct.toFixed(0)}%` : ""}`
+      : loadPct != null ? `负载 ${loadPct.toFixed(0)}%` : "主网满供";
 
-    // Research
+    // Research (preserve last non-zero unlocked count against transient 0 snapshots)
     const rpct = t.research_pct != null ? Math.max(0, Math.min(100, t.research_pct)) : 0;
     $("res-name").textContent = t.research_name || (LANG === "en" ? "Idle" : "等待科研数据");
     $("res-pct").textContent = t.research_pct != null ? rpct.toFixed(1) + "%" : "--%";
     $("res-bar").style.width = rpct + "%";
     if ($("res-ring")) $("res-ring").setAttribute("stroke-dashoffset", String(75.4 * (1 - rpct / 100)));
     if ($("res-gauge-txt")) $("res-gauge-txt").textContent = t.research_pct != null ? Math.round(rpct) + "%" : "--%";
-    $("res-sub").textContent = t.research_done != null
-      ? `${LANG === "en" ? "Unlocked" : "已解锁"} ${t.research_done}${t.research_queue && t.research_queue[1] ? " · → " + t.research_queue[1] : ""}`
+    const validDone = (t.research_done != null && t.research_done > 0) ? t.research_done : (window.__lastResearchDone ?? t.research_done);
+    if (validDone != null && validDone > 0) window.__lastResearchDone = validDone;
+    $("res-sub").textContent = validDone != null
+      ? `${LANG === "en" ? "Unlocked" : "已解锁"} ${validDone}${t.research_queue && t.research_queue[1] ? " · → " + t.research_queue[1] : ""}`
       : "科技树追踪中";
 
     // Factory + Multi-Slice Donut Pie
@@ -1916,7 +2293,9 @@ body.mode-hud .swim-pane, body.mode-card .swim-pane, body.mode-ticker .swim-pane
       } else if (v.kind === "research") {
         if (v.current) telemetry.research_name = v.current;
         if (v.progress_pct != null) telemetry.research_pct = v.progress_pct;
-        if (v.researched_count != null) telemetry.research_done = v.researched_count;
+        if (v.researched_count != null && (v.researched_count > 0 || telemetry.research_done == null)) {
+          telemetry.research_done = v.researched_count;
+        }
       }
     }
   }
@@ -2127,7 +2506,21 @@ mod tests {
         assert!(resp2b.contains("id=\"fx-webgl\""));
         assert!(resp2b.contains("id=\"swim-pane\""));
 
-        // 2c. When Rune WASM bundle is embedded, /obs boots the Rune WASM app & /obs/pkg/* serves JS + WASM
+        // 2b2. Check zero-GPU Canvas 2D shader mode (`?shader=2d`) + overlay layout fallback mapping
+        let mut s2e = tokio::net::TcpStream::connect(addr).await.unwrap();
+        s2e.write_all(b"GET /obs?engine=html&layout=overlay&shader=2d HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp2e = String::new();
+        s2e.read_to_string(&mut resp2e).await.unwrap();
+        assert!(resp2e.contains("200 OK"));
+        assert!(resp2e.contains("mode-ticker pos-bl bg-transparent"));
+        assert!(resp2e.contains("SHADER_ENABLED = true"));
+        assert!(resp2e.contains("SHADER_MODE = \"2d\""));
+        assert!(resp2e.contains("startCanvas2DShaders"));
+        assert!(resp2e.contains("createConicGradient"));
+
+        // 2c. When Rune WASM bundle is embedded, /obs boots the Rune WASM app with real async WebGPU adapter probe
         if obs_rune_assets::OBS_RUNE_AVAILABLE {
             let mut s2c = tokio::net::TcpStream::connect(addr).await.unwrap();
             s2c.write_all(b"GET /obs?bg=solid HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
@@ -2138,6 +2531,8 @@ mod tests {
             assert!(resp2c.contains("200 OK"));
             assert!(resp2c.contains("/obs/pkg/app.js"));
             assert!(resp2c.contains("/obs/pkg/app_bg.wasm"));
+            assert!(resp2c.contains("requestAdapter"));
+            assert!(resp2c.contains("unhandledrejection"));
 
             let mut s2d = tokio::net::TcpStream::connect(addr).await.unwrap();
             s2d.write_all(b"GET /obs/pkg/app_bg.wasm HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")

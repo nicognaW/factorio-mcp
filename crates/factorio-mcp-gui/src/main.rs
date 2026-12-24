@@ -730,6 +730,16 @@ fn parse_start_page(name: &str) -> Option<NavPage> {
     }
 }
 
+fn parse_layout_arg() -> Option<factorio_mcp_obs_web::DeckLayout> {
+    let raw = parse_cli_arg("--layout")?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "stage" | "full" | "studio" => Some(factorio_mcp_obs_web::DeckLayout::Stage),
+        "dock" | "bar" | "bottom" => Some(factorio_mcp_obs_web::DeckLayout::Dock),
+        "overlay" | "hud" | "live" => Some(factorio_mcp_obs_web::DeckLayout::Overlay),
+        _ => None,
+    }
+}
+
 fn has_cli_flag(flags: &[&str]) -> bool {
     std::env::args().skip(1).any(|a| flags.contains(&a.as_str()))
 }
@@ -762,6 +772,7 @@ fn init_state() -> AppState {
     }
     let mut st = AppState::new(cfg.clone(), None);
     if !is_scene {
+        st.stream_layout = parse_layout_arg();
         if transparent_overlay {
             st.transparent_overlay = true;
             st.page = NavPage::Stream;

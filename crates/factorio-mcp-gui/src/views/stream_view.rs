@@ -18,10 +18,10 @@ pub fn view(s: &AppState, k: &Kit) -> El {
         fallback_play_time: s.conn.play_time.as_deref(),
         fallback_latency_ms: s.conn.latency_ms,
     };
-    let layout = if s.transparent_overlay {
+    let layout = s.stream_layout.unwrap_or(if s.transparent_overlay {
         DeckLayout::Overlay
     } else {
         DeckLayout::Stage
-    };
+    });
     factorio_mcp_obs_web::stream_view::view_with_layout(&deck, k, layout)
 }

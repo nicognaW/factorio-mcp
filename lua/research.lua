@@ -257,11 +257,36 @@ local function format_queue_example(list)
   return string.format("ai_research(op='start', technologies=[%s], require_available_packs=true)", table.concat(pick, ", "))
 end
 local ready_cmd = format_queue_example(pack_ready_techs)
+local next_pack_unlocks = nil
+local rocket_prog = nil
+pcall(function()
+  local surf = MCP.surface(args)
+  if surf then
+    rocket_prog = MCP.rocket_progression(surf, force)
+    if rocket_prog then r.rocket_progression = rocket_prog end
+  end
+end)
+if cr == nil and #available > 0 and not ready_cmd then
+  pcall(function()
+    next_pack_unlocks = MCP.next_science_pack_unlocks(force, avail_pack_info and avail_pack_info.present or nil, available)
+    if next_pack_unlocks then r.next_science_pack_unlocks = next_pack_unlocks end
+  end)
+end
 if cr == nil and #available > 0 then
+  local rocket_tail = (rocket_prog and rocket_prog.action_nudge) and (" | " .. rocket_prog.action_nudge) or ""
   if ready_cmd then
-    r.action_nudge = string.format("IDLE LABS: No active research (%d technologies ready)! Queue pack-matched tech(s) now -> %s", #available, ready_cmd)
+    r.action_nudge = string.format("IDLE LABS: No active research (%d technologies ready)! Queue pack-matched tech(s) now -> %s%s", #available, ready_cmd, rocket_tail)
+  elseif next_pack_unlocks and next_pack_unlocks[1] then
+    local np = next_pack_unlocks[1]
+    r.action_nudge = string.format(
+      "NEXT SCIENCE TIER NEEDED: All current-pack techs are done! Automate '%s' (unlocks %d ready techs, e.g. ai_research(op='start', technology='%s'))%s",
+      tostring(np.pack),
+      tonumber(np.unlocks_count) or 0,
+      tostring((np.sample_techs and np.sample_techs[1]) or available[1].name),
+      rocket_tail
+    )
   else
-    r.action_nudge = string.format("IDLE LABS: No active research (%d technologies ready)! Queue research immediately via ai_research(op='start', technology='%s').", #available, tostring(available[1].name))
+    r.action_nudge = string.format("IDLE LABS: No active research (%d technologies ready)! Queue research immediately via ai_research(op='start', technology='%s').%s", #available, tostring(available[1].name), rocket_tail)
   end
 elseif r.pack_diagnosis and type(r.pack_diagnosis.unproduced_missing_packs) == "table" and #r.pack_diagnosis.unproduced_missing_packs > 0 then
   local tail = ready_cmd and (" -> switch immediately via " .. ready_cmd) or " — act immediately instead of sleeping."

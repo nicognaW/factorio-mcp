@@ -716,6 +716,7 @@ pub fn specs() -> Vec<ToolSpec> {
                     "only_dangling_inserters": { "type": "boolean", "default": false },
                     "trees_and_rocks_only": { "type": "boolean", "default": false },
                     "include_trees_and_rocks": { "type": "boolean", "default": false },
+                    "confirm_all": { "type": "boolean", "default": false, "description": "Explicitly confirm unfiltered area deconstruction when no names/types/convenience filter is passed." },
                     "cancel": { "type": "boolean", "default": false },
                     "limit": { "type": "integer", "default": 200 },
                     "surface": { "description": "Optional surface name." }
@@ -1805,12 +1806,43 @@ async fn walk_loop_legs(
         prev_pos = cur_pos;
 
         if !active || Instant::now() >= deadline {
+            let timed_out = Instant::now() >= deadline;
             let mut stop_args = Map::new();
             stop_args.insert("action".into(), json!("walk_stop"));
             stop_args.insert("agent_id".into(), json!(agent_id));
-            let _ = svc.snip("ai_agent", stop_args, None).await;
+            stop_args.insert("inspect_blockers".into(), json!(true));
+            stop_args.insert("x".into(), json!(tx));
+            stop_args.insert("y".into(), json!(ty));
+            let stopped = svc.snip("ai_agent", stop_args, None).await.unwrap_or(json!({}));
+            let blockers = stopped.get("blocking_entities").cloned();
+            let has_blockers = blockers.as_ref().and_then(Value::as_array).is_some_and(|a| !a.is_empty());
+            let reason = poll
+                .get("aborted_reason")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| {
+                    if has_blockers && stuck_ticks > 0 {
+                        "blocked_by".into()
+                    } else if timed_out {
+                        "timeout".into()
+                    } else {
+                        "stalled".into()
+                    }
+                });
+            let hint = if has_blockers {
+                blocker_hint(blockers.as_ref())
+            } else if reason == "timeout" {
+                format!("Walk timed out {:.1} tiles short — re-issue ai_walk_to or increase timeout_secs", cur_dist)
+            } else {
+                format!("Walk stopped early ({reason}) {:.1} tiles short", cur_dist)
+            };
             if let Some(obj) = poll.as_object_mut() {
-                obj.insert("timed_out".into(), json!(true));
+                obj.insert("timed_out".into(), json!(timed_out));
+                obj.insert("reason".into(), json!(reason));
+                if has_blockers {
+                    obj.insert("blocking_entities".into(), blockers.unwrap_or(Value::Null));
+                }
+                obj.insert("hint".into(), json!(hint));
                 obj.insert("native_pathfinder".into(), json!(used_native));
                 obj.insert("waypoints".into(), json!(total_waypoints));
             }

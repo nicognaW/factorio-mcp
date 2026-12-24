@@ -84,6 +84,17 @@ if action == "deconstruct" then
     end
     if #candidates > 0 then center_pos = candidates[1].position end
   else
+    local has_explicit_scope = (args.area ~= nil)
+      or (args.left_top ~= nil and args.right_bottom ~= nil)
+      or (args.position ~= nil)
+      or (args.x ~= nil and args.y ~= nil)
+    if not has_explicit_scope then
+      MCP.err("ai_order_deconstruct requires an explicit target scope: provide `unit_numbers`, `area`, or `position` (`x`+`y`+`radius`). Empty/unscoped calls are rejected to prevent accidental mass deconstruction.")
+    end
+    local has_filter = (name_set ~= nil) or (type_set ~= nil) or only_depleted or only_dangling or trees_rocks_only
+    if not cancel and not has_filter and args.confirm_all ~= true then
+      MCP.err("ai_order_deconstruct without a filter (`names`, `types`, `only_depleted_drills`, `only_dangling_inserters`, or `trees_and_rocks_only`) requires `confirm_all=true` (or pass explicit `unit_numbers`) to prevent accidental area wipe.")
+    end
     area = MCP.area(args, args.radius or 24)
     if not area then MCP.err("provide area, position+radius, or unit_numbers") end
     center_pos = check_area_bounds(area)

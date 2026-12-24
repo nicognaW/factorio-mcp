@@ -815,8 +815,8 @@ if mixed_belts_count > 0 then
 end
 
 local opt_queue = {}
-local function push_opt(prio, cat, cnt, action, target)
-  if #opt_queue >= 6 then return end
+local function push_opt(prio, cat, cnt, action, target, force_slot)
+  if #opt_queue >= (force_slot and 9 or 8) then return end
   opt_queue[#opt_queue + 1] = {
     priority = prio,
     category = cat,
@@ -850,6 +850,11 @@ if unpowered_aux_count > 0 then
 end
 if empty_turrets_count > 0 then
   push_opt("P0", "empty_turrets", empty_turrets_count, "Restock ammo into empty turrets via ai_transfer (see factory_health_check().empty_turrets)", nil)
+end
+local rocket_prog = nil
+pcall(function() rocket_prog = MCP.rocket_progression(surface, force) end)
+if rocket_prog and rocket_prog.action_nudge then
+  push_opt("P1", "rocket_launch_milestone", 1, rocket_prog.action_nudge, nil, true)
 end
 if low_ammo_turrets_count > 0 then
   local t1 = low_ammo_turrets_list[1]
@@ -959,4 +964,5 @@ return {
     pack_diagnosis = pack_diag,
   },
   nearest_resources = nearest_res,
+  rocket_progression = rocket_prog,
 }

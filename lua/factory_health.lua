@@ -1383,8 +1383,8 @@ if #starved_ingredients > 12 then
 end
 
 local opt_queue = {}
-local function push_opt(prio, cat, cnt, action, target)
-  if #opt_queue >= 6 then return end
+local function push_opt(prio, cat, cnt, action, target, force_slot)
+  if #opt_queue >= (force_slot and 9 or 8) then return end
   opt_queue[#opt_queue + 1] = {
     priority = prio,
     category = cat,
@@ -1444,6 +1444,13 @@ end
 if #delivery_deadlocks > 0 then
   local dd = delivery_deadlocks[1]
   push_opt("P0", "delivery_deadlock:" .. tostring(dd.item), dd.backed_up_producers, dd.hint, dd.producer_position)
+end
+local rocket_prog = nil
+if not area then
+  pcall(function() rocket_prog = MCP.rocket_progression(s, f) end)
+  if rocket_prog and rocket_prog.action_nudge then
+    push_opt("P1", "rocket_launch_milestone", 1, rocket_prog.action_nudge, nil, true)
+  end
 end
 -- Direct 1-tick belt-network scan for same-lane mixed-belt contamination ("混带"),
 -- catching legacy/bus/mall mixed belts even when adjacent assemblers are full_output or not in the first 4 starved samples!
@@ -1668,4 +1675,5 @@ return {
   active_ore_reserves = (#active_ore_reserves > 0) and MCP.arr(active_ore_reserves) or nil,
   depleting_ore_patches = (#depleting_ore_patches > 0) and MCP.arr(depleting_ore_patches) or nil,
   research_diagnosis = research_diag,
+  rocket_progression = rocket_prog,
 }

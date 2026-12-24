@@ -664,14 +664,20 @@ impl LiveTelemetryState {
                     }
                 }
                 VisualPayload::Research(rs) => {
-                    self.research_name = rs.current.clone();
-                    self.research_pct = Some(rs.progress_pct);
-                    self.research_rate = Some(rs.rate_pct_per_min);
-                    self.research_done = Some(rs.researched_count);
+                    if rs.current.is_some() || rs.researched_count > 0 || rs.technology_count > 0 {
+                        self.research_name = rs.current.clone();
+                        self.research_pct = Some(rs.progress_pct);
+                        self.research_rate = Some(rs.rate_pct_per_min);
+                    }
+                    if rs.researched_count > 0 || self.research_done.is_none() {
+                        self.research_done = Some(rs.researched_count);
+                    }
                     if rs.technology_count > 0 {
                         self.research_total = Some(rs.technology_count);
                     }
-                    self.research_queue = rs.queue.clone();
+                    if !rs.queue.is_empty() || rs.researched_count > 0 {
+                        self.research_queue = rs.queue.clone();
+                    }
                     if let Some(ref a) = rs.alert {
                         self.alert_banner = Some(a.clone());
                         self.alert_source = Some("research_status".into());
@@ -909,7 +915,11 @@ impl LiveTelemetryState {
         if let Some(ref v) = p.research_name { self.research_name = Some(v.clone()); }
         if let Some(v) = p.research_pct { self.research_pct = Some(v); }
         if let Some(v) = p.research_rate { self.research_rate = Some(v); }
-        if let Some(v) = p.research_done { self.research_done = Some(v); }
+        if let Some(v) = p.research_done {
+            if v > 0 || self.research_done.is_none() {
+                self.research_done = Some(v);
+            }
+        }
         if let Some(v) = p.research_total { self.research_total = Some(v); }
         if let Some(ref v) = p.research_queue { self.research_queue = v.clone(); }
         if let Some(v) = p.machines_working { self.machines_working = Some(v); }
@@ -979,4 +989,30 @@ pub struct ObsInitWire {
     pub visual: Option<VisualPayload>,
     #[serde(default)]
     pub telemetry: LiveTelemetryState,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn research_done_ignores_transient_zero_overwrite() {
+        let mut st = LiveTelemetryState::default();
+        st.apply_patch(
+            &LiveTelemetryPatch {
+                research_done: Some(95),
+                ..Default::default()
+            },
+            "research_status",
+        );
+        assert_eq!(st.research_done, Some(95));
+        st.apply_patch(
+            &LiveTelemetryPatch {
+                research_done: Some(0),
+                ..Default::default()
+            },
+            "research_status",
+        );
+        assert_eq!(st.research_done, Some(95));
+    }
 }

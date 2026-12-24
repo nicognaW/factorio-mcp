@@ -60,8 +60,8 @@
 
 > [!TIP]
 > **如果你正在开直播，或者边玩边看 AI 打工厂，强烈建议使用「直播叠层模式」**：
-> - **OBS 浏览器源**：直接添加 `http://127.0.0.1:<port>/obs`（1920×1080，默认即启用 `?layout=overlay&bg=transparent`）。
-> - **桌面边玩边看**：运行 `factorio-mcp-gui --transparent --always-on-top`，将透明毛玻璃 HUD 直接悬浮在游戏窗口上方。
+> - **OBS 浏览器源**：直接添加 `http://127.0.0.1:<port>/obs`（1920×1080，默认即启用 `?layout=overlay&bg=transparent`）。若在 Linux / NixOS OBS 内嵌 CEF 环境下无 WebGPU/WebGL2 适配器，`/obs` 会自动探测并无缝回退至内置**零 WebGL Canvas 2D 过程式着色器引擎**（分叉闪电电弧、三色旋转霓虹极光、全息扫光、雷达脉冲环；也可直接在 `/obs/widget?mode=ticker&shader=2d` 启用）。
+> - **桌面边玩边看 / 原生 GPU 窗口采集**：运行 `factorio-mcp-gui --transparent --always-on-top`（或通过 `--transparent --layout dock --size 1260x396` / `--layout overlay` 在 OBS 中用 PipeWire/窗口采集直出原生 Vulkan/OpenGL `rune-fx` WGSL 真 GPU 着色器）。
 > - **为什么推荐叠层模式**：它通过真 `alpha=0` 透明画布留出 **80%+ 中央游戏画面完全无遮挡**，精准避开原版左上表面栏与右上小地图，同时在顶部、右侧小地图下方与底部空档展示电弧电网核心、三色极光主线任务、五维战力雷达、双曲线趋势、产耗心电脉冲与 5 泳道 AI 协同执行时间轴。若需副屏全览或暖场画面，可切换至 `?bg=solid&layout=stage`；若只需单条底部栏，可使用 `?layout=dock`。
 
 <table>

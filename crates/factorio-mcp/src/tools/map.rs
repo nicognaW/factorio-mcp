@@ -208,7 +208,7 @@ pub fn specs() -> Vec<ToolSpec> {
                         "description": "alias for `targets`: list of {x, y, name?} or [x, y] coordinates to inspect in one call (up to 32)",
                         "items": {}
                     },
-                    "allow_missing": { "type": "boolean", "default": false, "description": "when true, return {found: false} instead of raising an error if no entity exists at the requested coordinates/unit_number (defaults true for batch targets)" },
+                    "allow_missing": { "type": "boolean", "default": true, "description": "when true (default), return structured {ok: false, found: false, error: 'entity_not_found'} instead of throwing a Lua error if no entity exists at the requested coordinates/unit_number; pass false to force an error" },
                     "surface": surface_prop()
                 }),
                 &[],

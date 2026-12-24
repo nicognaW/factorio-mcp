@@ -173,6 +173,7 @@ pub struct AppState {
 
     // Livestream Stage (zero-interaction broadcast telemetry + high-level Mission Board)
     pub transparent_overlay: bool,
+    pub stream_layout: Option<factorio_mcp_obs_web::DeckLayout>,
     pub stream_current: Option<StreamEvent>,
     pub stream_visual_kind: Option<String>,
     pub stream_visual: Option<VisualPayload>,
@@ -269,6 +270,7 @@ impl AppState {
             http_error: None,
             logs: VecDeque::with_capacity(200),
             transparent_overlay: false,
+            stream_layout: None,
             stream_current: None,
             stream_visual_kind: None,
             stream_visual: None,

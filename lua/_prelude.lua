@@ -4550,3 +4550,276 @@ function MCP.item_matches_filter(item_name, item_quality, f)
   if comp == "<=" then return ilv <= flv end
   return iqn == fqn
 end
+
+-- Fair-play post-rocket-silo progression & launch readiness advisor (zero hardcoding; dynamic prototypes).
+function MCP.rocket_progression(surface, force)
+  if not surface or not surface.valid or not force or not force.valid then return nil end
+  local silo_tech = force.technologies and force.technologies["rocket-silo"]
+  if not silo_tech or not silo_tech.researched then return nil end
+
+  local out = {
+    silo_researched = true,
+    silo_count = 0,
+    silo_ghost_count = 0,
+    space_platforms_count = 0,
+  }
+
+  local ok_run = pcall(function()
+    local silo_recipe = force.recipes and force.recipes["rocket-silo"]
+    local part_recipe = force.recipes and force.recipes["rocket-part"]
+    local payload_name = (force.recipes and force.recipes["space-platform-starter-pack"] and force.recipes["space-platform-starter-pack"].enabled)
+      and "space-platform-starter-pack"
+      or ((force.recipes and force.recipes["satellite"] and force.recipes["satellite"].enabled) and "satellite" or nil)
+    local payload_recipe = payload_name and force.recipes[payload_name] or nil
+
+    -- Collect all relevant item names to count stock in a single own-force charted pass
+    local tracked = { ["rocket-silo"] = true }
+    local function track_recipe(rec)
+      if not rec then return end
+      for _, ing in ipairs(rec.ingredients or {}) do
+        if ing and ing.type ~= "fluid" and ing.name then tracked[ing.name] = true end
+      end
+    end
+    track_recipe(silo_recipe)
+    track_recipe(part_recipe)
+    if payload_name then
+      tracked[payload_name] = true
+      track_recipe(payload_recipe)
+    end
+
+    -- Count stock across own-force charted chests + force characters
+    local stock = {}
+    local function add_inv(inv)
+      if not inv or not inv.valid then return end
+      for iname, _ in pairs(tracked) do
+        local c = inv.get_item_count(iname)
+        if c and c > 0 then stock[iname] = (stock[iname] or 0) + c end
+      end
+    end
+    local chests = surface.find_entities_filtered({ force = force, type = { "container", "logistic-container" } })
+    for _, ch in ipairs(chests) do
+      if ch.valid and MCP.is_charted(surface, force, ch.position.x, ch.position.y) then
+        add_inv(ch.get_inventory(defines.inventory.chest))
+      end
+    end
+    for _, ch in ipairs(surface.find_entities_filtered({ force = force, type = "character" })) do
+      if ch.valid then
+        add_inv(ch.get_inventory(defines.inventory.character_main))
+      end
+    end
+
+    -- 1-minute production stats (fair-play own force)
+    local prod_stats = nil
+    pcall(function() prod_stats = force.get_item_production_statistics(surface) end)
+    local function prod_rate(iname)
+      if not prod_stats then return 0 end
+      local v = 0
+      pcall(function()
+        v = prod_stats.get_flow_count({
+          name = iname,
+          category = "input",
+          precision_index = defines.flow_precision_index.one_minute,
+          count = false,
+        }) or 0
+      end)
+      return MCP.round(v, 1)
+    end
+
+    -- Space platforms count (Space Age 2.x; safely 0 in base game)
+    pcall(function()
+      if force.platforms then
+        local n = 0
+        for _, _ in pairs(force.platforms) do n = n + 1 end
+        out.space_platforms_count = n
+      end
+    end)
+
+    -- Live built rocket silos & ghosts
+    local parts_required = 50
+    pcall(function()
+      local sp = prototypes.entity and prototypes.entity["rocket-silo"]
+      if sp and sp.rocket_parts_required then parts_required = sp.rocket_parts_required end
+    end)
+    out.rocket_parts_required = parts_required
+    out.silo_in_stock = stock["rocket-silo"] or 0
+
+    local silos = surface.find_entities_filtered({ force = force, type = "rocket-silo" })
+    out.silo_count = #silos
+    out.silo_ghost_count = surface.count_entities_filtered({ force = force, type = "entity-ghost", ghost_name = "rocket-silo" })
+
+    if #silos > 0 then
+      local s_list = {}
+      local st_rev = MCP.rev(defines.entity_status)
+      for i = 1, math.min(#silos, 6) do
+        local s_ent = silos[i]
+        if s_ent.valid then
+          local cargo = {}
+          pcall(function()
+            local cinv = s_ent.get_inventory(defines.inventory.rocket_silo_rocket)
+            if cinv and cinv.valid then
+              for _, st in ipairs(cinv.get_contents() or {}) do
+                cargo[st.name] = (cargo[st.name] or 0) + (st.count or 0)
+              end
+            end
+          end)
+          s_list[#s_list + 1] = {
+            unit_number = s_ent.unit_number,
+            position = MCP.P(s_ent.position),
+            rocket_parts = s_ent.rocket_parts or 0,
+            parts_required = parts_required,
+            status = st_rev[s_ent.status] or tostring(s_ent.status),
+            cargo = cargo,
+          }
+        end
+      end
+      out.silos = MCP.arr(s_list)
+    elseif silo_recipe then
+      local bom = {}
+      local missing_summary = {}
+      local can_craft = true
+      for _, ing in ipairs(silo_recipe.ingredients or {}) do
+        if ing and ing.type ~= "fluid" then
+          local have = stock[ing.name] or 0
+          local req = ing.amount or 0
+          local short = math.max(0, req - have)
+          if short > 0 then
+            can_craft = false
+            missing_summary[#missing_summary + 1] = string.format("%s -%d", ing.name, short)
+          end
+          bom[#bom + 1] = {
+            name = ing.name,
+            required = req,
+            available_in_stock = have,
+            shortage = short,
+            prod_per_min = prod_rate(ing.name),
+          }
+        end
+      end
+      out.silo_bom = MCP.arr(bom)
+      out.can_craft_silo_now = can_craft or (out.silo_in_stock > 0)
+      out.silo_missing_summary = MCP.arr(missing_summary)
+    end
+
+    -- Rocket part ingredient pipeline readiness
+    local part_bottlenecks = {}
+    if part_recipe then
+      local rp = {}
+      for _, ing in ipairs(part_recipe.ingredients or {}) do
+        if ing and ing.type ~= "fluid" then
+          local per_part = ing.amount or 0
+          local per_rocket = per_part * parts_required
+          local have = stock[ing.name] or 0
+          local rate = prod_rate(ing.name)
+          local is_bn = (rate < 1.0 and have < per_rocket)
+          if is_bn then part_bottlenecks[#part_bottlenecks + 1] = ing.name end
+          rp[#rp + 1] = {
+            name = ing.name,
+            per_part = per_part,
+            per_rocket = per_rocket,
+            available_in_stock = have,
+            prod_per_min = rate,
+            bottleneck = is_bn,
+          }
+        end
+      end
+      out.rocket_part_supply = MCP.arr(rp)
+    end
+
+    -- Payload readiness (space-platform-starter-pack in Space Age, or satellite in base)
+    if payload_name then
+      local p_missing = {}
+      if payload_recipe then
+        for _, ing in ipairs(payload_recipe.ingredients or {}) do
+          if ing and ing.type ~= "fluid" then
+            local short = math.max(0, (ing.amount or 0) - (stock[ing.name] or 0))
+            if short > 0 then p_missing[#p_missing + 1] = string.format("%s -%d", ing.name, short) end
+          end
+        end
+      end
+      out.payload = {
+        name = payload_name,
+        in_stock = stock[payload_name] or 0,
+        prod_per_min = prod_rate(payload_name),
+        missing_for_one = MCP.arr(p_missing),
+      }
+    end
+
+    -- Crisp next_milestone & action_nudge to prevent endless side-quests after rocket-silo tech!
+    if out.silo_count == 0 then
+      if out.silo_in_stock > 0 then
+        out.next_milestone = "PLACE_ROCKET_SILO"
+        out.action_nudge = "ROCKET PROGRESSION [P1]: rocket-silo is ALREADY in stock — place it now and belt/feed processing-unit, low-density-structure & rocket-fuel!"
+      elseif out.can_craft_silo_now then
+        out.next_milestone = "CRAFT_AND_PLACE_ROCKET_SILO"
+        out.action_nudge = "ROCKET PROGRESSION [P1]: All materials for rocket-silo are in stock! Fetch via ai_fetch_items, craft & place rocket-silo immediately instead of side-quests."
+      else
+        out.next_milestone = "COLLECT_ROCKET_SILO_BOM"
+        local ms = (#(out.silo_missing_summary or {}) > 0) and table.concat(out.silo_missing_summary, ", ") or "rocket-silo ingredients"
+        out.action_nudge = "ROCKET PROGRESSION [P1]: rocket-silo tech is unlocked but 0 silos built! Focus on missing rocket-silo BOM (" .. ms .. ") and rocket-part supply (" .. ((#part_bottlenecks > 0) and table.concat(part_bottlenecks, ", ") or "all active") .. ") — stop looping on minor mall/belt side-quests!"
+      end
+    elseif #part_bottlenecks > 0 then
+      out.next_milestone = "SCALE_ROCKET_PARTS"
+      out.action_nudge = "ROCKET PROGRESSION [P1]: rocket-silo is built, but rocket-part ingredient(s) are starved at 0/min: " .. table.concat(part_bottlenecks, ", ") .. " — feed the silo now to launch!"
+    elseif out.space_platforms_count == 0 and payload_name == "space-platform-starter-pack" then
+      out.next_milestone = "LAUNCH_FIRST_SPACE_PLATFORM"
+      out.action_nudge = "ROCKET PROGRESSION [P1]: rocket-silo & parts ready — craft/load space-platform-starter-pack and launch your first Space Platform to unlock space-science-pack!"
+    else
+      out.next_milestone = "ROCKET_OPERATIONAL"
+    end
+  end)
+
+  if not ok_run then return nil end
+  return out
+end
+
+-- Identify lowest-barrier next science pack(s) to automate when all current-pack technologies are done.
+function MCP.next_science_pack_unlocks(force, avail_present, available_list)
+  if not force or not available_list or #available_list == 0 then return nil end
+  local present = avail_present or {}
+  local pack_buckets = {}
+  for _, item in ipairs(available_list) do
+    if not item.trigger and type(item.ingredients) == "table" and #item.ingredients > 0 then
+      local missing = {}
+      for _, ing in ipairs(item.ingredients) do
+        if ing and ing.name and not present[ing.name] then
+          missing[#missing + 1] = ing.name
+        end
+      end
+      if #missing == 1 then
+        local pk = missing[1]
+        local b = pack_buckets[pk]
+        if not b then
+          b = { pack = pk, unlocks_count = 0, sample_techs = {} }
+          pack_buckets[pk] = b
+        end
+        b.unlocks_count = b.unlocks_count + 1
+        if #b.sample_techs < 4 then b.sample_techs[#b.sample_techs + 1] = item.name end
+      end
+    end
+  end
+  local ranked = {}
+  for pk, b in pairs(pack_buckets) do
+    local rec = force.recipes and force.recipes[pk]
+    local ings = {}
+    if rec and rec.enabled then
+      for _, ing in ipairs(rec.ingredients or {}) do
+        if ing and ing.name then
+          ings[#ings + 1] = { name = ing.name, amount = ing.amount }
+        end
+      end
+    end
+    b.recipe_unlocked = (rec ~= nil and rec.enabled == true)
+    b.recipe_ingredients = MCP.arr(ings)
+    b.sample_techs = MCP.arr(b.sample_techs)
+    ranked[#ranked + 1] = b
+  end
+  table.sort(ranked, function(a, b)
+    if a.recipe_unlocked ~= b.recipe_unlocked then return a.recipe_unlocked end
+    if a.unlocks_count ~= b.unlocks_count then return a.unlocks_count > b.unlocks_count end
+    return a.pack < b.pack
+  end)
+  if #ranked == 0 then return nil end
+  local out = {}
+  for i = 1, math.min(#ranked, 4) do out[i] = ranked[i] end
+  return MCP.arr(out)
+end
