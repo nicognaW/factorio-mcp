@@ -214,16 +214,46 @@ r.researched_count = researched
 r.technology_count = total
 r.available_count = #available
 r.available = MCP.arr(avail_out)
+local avail_pack_info = nil
+local pack_ready_techs = {}
+pcall(function()
+  local surf = MCP.surface(args)
+  if surf then
+    avail_pack_info = MCP.available_science_packs(surf, force)
+    if avail_pack_info and #avail_pack_info.names > 0 then
+      r.available_packs = MCP.arr(avail_pack_info.names)
+      pack_ready_techs = MCP.researchable_with_packs(force, avail_pack_info.present, cr and cr.name or nil, 8)
+      if #pack_ready_techs > 0 then
+        r.researchable_with_current_packs = MCP.arr(pack_ready_techs)
+      end
+    end
+  end
+end)
+local function format_queue_example(list)
+  local pick = {}
+  for i = 1, math.min(#(list or {}), 3) do
+    pick[#pick + 1] = "'" .. tostring(list[i].name) .. "'"
+  end
+  if #pick == 0 then return nil end
+  return string.format("ai_research(op='start', technologies=[%s])", table.concat(pick, ", "))
+end
+local ready_cmd = format_queue_example(pack_ready_techs)
 if cr == nil and #available > 0 then
-  r.action_nudge = string.format("IDLE LABS: No active research (%d technologies ready)! Queue research immediately via ai_research instead of idling.", #available)
+  if ready_cmd then
+    r.action_nudge = string.format("IDLE LABS: No active research (%d technologies ready)! Queue pack-matched tech(s) now -> %s", #available, ready_cmd)
+  else
+    r.action_nudge = string.format("IDLE LABS: No active research (%d technologies ready)! Queue research immediately via ai_research(op='start', technology='%s').", #available, tostring(available[1].name))
+  end
 elseif r.pack_diagnosis and type(r.pack_diagnosis.unproduced_missing_packs) == "table" and #r.pack_diagnosis.unproduced_missing_packs > 0 then
-  r.action_nudge = "RESEARCH BLOCKED: " .. tostring(r.pack_diagnosis.hint or "missing science packs") .. " — act immediately instead of sleeping."
+  local tail = ready_cmd and (" -> switch immediately via " .. ready_cmd) or " — act immediately instead of sleeping."
+  r.action_nudge = "RESEARCH BLOCKED: " .. tostring(r.pack_diagnosis.hint or "missing science packs") .. tail
 elseif r.pack_diagnosis and r.pack_diagnosis.lab_utilization_degraded == true then
   r.action_nudge = "RESEARCH DEGRADED: " .. tostring(r.pack_diagnosis.hint or "most labs starved for science packs") .. " — fix bottleneck science pack supply now!"
 elseif cr ~= nil and (r.stalled_seconds or 0) >= 120 then
   r.action_nudge = string.format("RESEARCH STALLED: '%s' stuck at %.2f%% (HUD %d%%) for %.0fs with zero progress — fix science pack supply / upstream bottlenecks instead of sleeping!", cr.name, r.progress_percent or 0, r.hud_progress_percent or 0, r.stalled_seconds or 0)
 elseif #queue < 2 and #available > 1 then
-  r.action_nudge = "Research queue has <2 technologies — pre-queue your next milestone tech via ai_research so labs never stall."
+  local next_hint = ready_cmd and (" -> e.g. " .. ready_cmd:gsub("op='start'", "op='queue'")) or " via ai_research(op='queue', technologies=[...])"
+  r.action_nudge = "Research queue has <2 technologies — pre-queue your next milestone tech" .. next_hint .. " so labs never stall."
 end
 if args.list_researched then
   local l = {}

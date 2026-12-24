@@ -144,7 +144,8 @@ table.sort(stalled_all, function(a, b)
   return a.dist < b.dist
 end)
 local actionable = {}
-local fluid_unpiped_n, fluid_upstream_n = 0, 0
+local fluid_unpiped_n, fluid_blocked_n, fluid_upstream_n = 0, 0, 0
+local fluid_blocked_hint = nil
 for i = 1, math.min(#stalled_all, sample_limit) do
   local item = stalled_all[i]
   local e = item.e
@@ -153,7 +154,10 @@ for i = 1, math.min(#stalled_all, sample_limit) do
   local is_fluid_issue = (item.status == "no_input_fluid" or item.status == "fluid_ingredient_shortage")
   local fuel_n, out_items, fluids, fluid_diag = read_fuel_and_output(e, is_fluid_issue)
   if is_fluid_issue and fluid_diag then
-    if fluid_diag.likely_cause == "disconnected_no_pipe_attached" then
+    if fluid_diag.sub_cause == "blocked_by_misoriented_pipe" then
+      fluid_blocked_n = fluid_blocked_n + 1
+      if not fluid_blocked_hint and fluid_diag.hint then fluid_blocked_hint = fluid_diag.hint end
+    elseif fluid_diag.likely_cause == "disconnected_no_pipe_attached" then
       fluid_unpiped_n = fluid_unpiped_n + 1
     else
       fluid_upstream_n = fluid_upstream_n + 1
@@ -301,6 +305,9 @@ pcall(function()
         if c_w > 0 and not zero_supply then
           power_summary.active_networks = power_summary.active_networks + 1
           has_active_gen = has_active_gen or (g > 0) or ((rt_max_prod or 0) > 0)
+          if rt_max_prod ~= nil and rt_max_prod > 0 then
+            power_summary.max_production_kw = MCP.round((power_summary.max_production_kw or 0) + (rt_max_prod * 60 / 1000), 1)
+          end
           local sat = (rt_sat ~= nil) and rt_sat or (g < c_w and (g / c_w) or 1.0)
           if active_min_sat == nil or sat < active_min_sat then
             active_min_sat = MCP.round(sat, 2)
@@ -309,11 +316,15 @@ pcall(function()
             local load_pct = MCP.round(rt_load * 100, 1)
             if power_summary.max_generator_load_pct == nil or load_pct > power_summary.max_generator_load_pct then
               power_summary.max_generator_load_pct = load_pct
+              power_summary.min_headroom_pct = MCP.round(math.max(0, 100 - load_pct), 1)
             end
           end
         elseif g > 0 then
           power_summary.active_networks = power_summary.active_networks + 1
           has_active_gen = true
+          if rt_max_prod ~= nil and rt_max_prod > 0 then
+            power_summary.max_production_kw = MCP.round((power_summary.max_production_kw or 0) + (rt_max_prod * 60 / 1000), 1)
+          end
         elseif stalled_on_net > 0 or (c_w > 0 and zero_supply) then
           unpowered_island_list[#unpowered_island_list + 1] = {
             network_id = nid,
@@ -340,6 +351,50 @@ pcall(function()
     power_summary.min_satisfaction = 0.0
   else
     power_summary.min_satisfaction = 1.0
+  end
+  if power_summary.max_production_kw and power_summary.max_production_kw > 0 then
+    power_summary.headroom_kw = MCP.round(math.max(0, power_summary.max_production_kw - (power_summary.gen_kw or 0)), 1)
+  end
+  -- Check boiler fuel production deficit (prevents silent coal depletion -> blackout)
+  local boiler_cnt = 0
+  local bfuels = {}
+  for _, m in ipairs(machines) do
+    if m.valid and m.type == "boiler" then
+      boiler_cnt = boiler_cnt + 1
+      pcall(function()
+        if m.burner then
+          local cb = m.burner.currently_burning
+          if cb and cb.name and cb.name.name then bfuels[cb.name.name] = true end
+          local finv = m.get_fuel_inventory()
+          if finv and finv.valid then
+            for _, it in pairs(finv.get_contents()) do
+              if it and it.name then bfuels[it.name] = true end
+            end
+          end
+        end
+      end)
+    end
+  end
+  if boiler_cnt > 0 then
+    if next(bfuels) == nil then bfuels["coal"] = true end
+    local istats = force.get_item_production_statistics(surface)
+    local prec1m = defines.flow_precision_index.one_minute
+    if istats then
+      for fname, _ in pairs(bfuels) do
+        local p1m = istats.get_flow_count({ name = fname, precision_index = prec1m, count = true, category = "input" }) or 0
+        local c1m = istats.get_flow_count({ name = fname, precision_index = prec1m, count = true, category = "output" }) or 0
+        if c1m >= 10 and p1m < c1m * 0.98 then
+          power_summary.fuel_supply_deficit = {
+            item = fname,
+            prod_1m = MCP.round(p1m, 1),
+            cons_1m = MCP.round(c1m, 1),
+            deficit_1m = MCP.round(c1m - p1m, 1),
+            boilers = boiler_cnt,
+          }
+          break
+        end
+      end
+    end
   end
 end)
 
@@ -614,7 +669,12 @@ elseif (issues_by_status["no_fuel"] or 0) > 0 then
   )
 end
 if (issues_by_status["no_input_fluid"] or 0) > 0 then
-  if fluid_unpiped_n > 0 then
+  if fluid_blocked_n > 0 and fluid_blocked_hint then
+    hints[#hints + 1] = string.format(
+      "%d machine(s) stalled with no_input_fluid (%d blocked by misoriented pipe!) -> %s",
+      issues_by_status["no_input_fluid"], fluid_blocked_n, fluid_blocked_hint
+    )
+  elseif fluid_unpiped_n > 0 then
     hints[#hints + 1] = string.format(
       "%d machine(s) stalled with no_input_fluid (%d disconnected/missing pipe, %d upstream empty/stalled) -> connect pipes to disconnected machines (see actionable_stalled[*].fluid_diagnosis)",
       issues_by_status["no_input_fluid"], fluid_unpiped_n, fluid_upstream_n
@@ -641,8 +701,16 @@ if #unpowered_island_list > 0 then
 end
 if power_summary.max_generator_load_pct and power_summary.max_generator_load_pct >= 85 and (power_summary.min_satisfaction or 1.0) >= 0.95 then
   hints[#hints + 1] = string.format(
-    "power generator load is %.0f%% (>=85%% headroom threshold) -> expand boilers/steam-engines or solar before adding new power-heavy lines",
-    power_summary.max_generator_load_pct
+    "power generator load is %.0f%% (headroom %.0f%%, >=85%% headroom threshold) -> expand boilers/steam-engines or solar before adding new power-heavy lines",
+    power_summary.max_generator_load_pct,
+    power_summary.min_headroom_pct or math.max(0, 100 - power_summary.max_generator_load_pct)
+  )
+end
+if power_summary.fuel_supply_deficit then
+  local fd = power_summary.fuel_supply_deficit
+  hints[#hints + 1] = string.format(
+    "BOILER FUEL DEFICIT: '%s' prod %.1f/m < cons %.1f/m across %d boiler(s) -> expand %s mining before boilers run dry!",
+    fd.item, fd.prod_1m, fd.cons_1m, fd.boilers, fd.item
   )
 end
 if dangling_inserters_count > 0 then
@@ -695,7 +763,12 @@ end
 if (power_summary.min_satisfaction or 1.0) < 0.95 then
   push_opt("P0", "power_brownout", 1, string.format("Power brownout (%.0f%% satisfaction) -> expand boilers/steam-engines/solar immediately", (power_summary.min_satisfaction or 0) * 100), nil)
 elseif power_summary.max_generator_load_pct and power_summary.max_generator_load_pct >= 85 then
-  push_opt("P0", "power_high_load", 1, string.format("Generator load %.0f%% (>=85%%) -> expand power generation before adding new factory load", power_summary.max_generator_load_pct), nil)
+  push_opt("P0", "power_high_load", 1, string.format("Generator load %.0f%% (headroom %.0f%%) -> expand power generation before adding new factory load", power_summary.max_generator_load_pct, power_summary.min_headroom_pct or math.max(0, 100 - power_summary.max_generator_load_pct)), nil)
+end
+if power_summary.fuel_supply_deficit then
+  local fd = power_summary.fuel_supply_deficit
+  local prio = (no_fuel_boilers > 0 or (power_summary.max_generator_load_pct or 0) >= 85) and "P0" or "P1"
+  push_opt(prio, "boiler_fuel_deficit", fd.boilers, string.format("Boiler fuel '%s' deficit (%.1f/m prod < %.1f/m cons) -> expand %s mining before blackout!", fd.item, fd.prod_1m, fd.cons_1m, fd.item), nil)
 end
 if (issues_by_status["no_power"] or 0) > 0 then
   push_opt("P0", "no_power", issues_by_status["no_power"], "Place electric poles linking unpowered machines to the main power grid via plan_pole_route(only_unpowered=true)", nil)

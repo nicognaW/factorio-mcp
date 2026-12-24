@@ -6495,6 +6495,30 @@ if action == "research" then
   end
 
   local raw_ordered = auto_prereqs and build_topo(pending_targets, base_satisfied, true) or pending_targets
+  -- Fair-play science pack availability precheck (prevents blindly queueing techs requiring unproduced packs!)
+  local pack_info = nil
+  pcall(function()
+    local surf = MCP.surface(args)
+    if surf then pack_info = MCP.available_science_packs(surf, force) end
+  end)
+  local require_available_packs = args.require_available_packs == true
+  local skipped_missing_packs = {}
+  local function tech_missing_packs(t)
+    if not pack_info or not t or #pack_info.names == 0 then return nil end
+    local miss = {}
+    pcall(function()
+      for _, ing in pairs(t.research_unit_ingredients or {}) do
+        if ing and ing.name and not pack_info.present[ing.name] then
+          miss[#miss + 1] = ing.name
+        end
+      end
+    end)
+    if #miss > 0 then
+      table.sort(miss)
+      return miss
+    end
+    return nil
+  end
   -- Factorio 2.x / Space Age resilience: filter out trigger-unlocked or disabled technologies from lab queue
   -- (and any tech transitively depending on them) while still queueing every valid lab-researchable prerequisite!
   local ordered = {}
@@ -6538,11 +6562,37 @@ if action == "research" then
           blocked_by = dep_blocker,
         }
       else
-        ordered[#ordered + 1] = tn
+        local miss_p = require_available_packs and tech_missing_packs(t) or nil
+        if miss_p then
+          blocked_reason_by_name[tn] = "missing_packs"
+          skipped_missing_packs[#skipped_missing_packs + 1] = {
+            name = tn,
+            missing_packs = MCP.arr(miss_p),
+          }
+        else
+          ordered[#ordered + 1] = tn
+        end
       end
     end
   end
   if #ordered == 0 then
+    if #skipped_missing_packs > 0 then
+      local alts = MCP.researchable_with_packs(force, pack_info.present, nil, 6)
+      local alt_names = {}
+      for i = 1, math.min(#alts, 3) do alt_names[#alt_names + 1] = "'" .. tostring(alts[i].name) .. "'" end
+      local hint = (#alt_names > 0)
+        and string.format("Skipped all requested tech(s) because required science pack(s) are not in labs or produced (>0/m). Available packs: %s -> call ai_research(op='start', technologies=[%s]).", table.concat(pack_info.names, ", "), table.concat(alt_names, ", "))
+        or string.format("Skipped all requested tech(s) because required science pack(s) are not in labs or produced (>0/m). Available packs: %s.", table.concat(pack_info.names, ", "))
+      return {
+        ok = false,
+        reason = "missing_science_packs",
+        technology = pending_targets[1],
+        skipped_missing_packs = MCP.arr(skipped_missing_packs),
+        available_packs = MCP.arr(pack_info.names),
+        researchable_alternatives = (#alts > 0) and MCP.arr(alts) or nil,
+        hint = hint,
+      }
+    end
     local reason = (#trigger_prereqs > 0) and "trigger_prerequisite_required" or "technology_disabled"
     local hint = (#trigger_prereqs > 0)
       and string.format("Cannot queue in labs yet: '%s' requires physical research_trigger (%s) — complete the trigger action in-game first, or inspect via research_status(technology='%s').", tostring(trigger_prereqs[1].name), tostring(trigger_prereqs[1].research_trigger and trigger_prereqs[1].research_trigger.type or "trigger"), tostring(pending_targets[1]))
@@ -6691,6 +6741,36 @@ if action == "research" then
     end)
     MCP.fx_banner(force, btxt, { r = 0.35, g = 0.88, b = 1.0, a = 0.96 }, 420)
   end
+  local missing_pack_warning = nil
+  if pack_info and #pack_info.names > 0 and #queued_added > 0 then
+    local warn_tech, warn_miss = nil, nil
+    for i = 1, #queued_added do
+      local tn = queued_added[i]
+      local mp = tech_missing_packs(force.technologies[tn])
+      if mp then
+        warn_tech, warn_miss = tn, mp
+        break
+      end
+    end
+    if warn_tech and warn_miss then
+      local alts = MCP.researchable_with_packs(force, pack_info.present, warn_tech, 6)
+      local alt_names = {}
+      for i = 1, math.min(#alts, 3) do alt_names[#alt_names + 1] = "'" .. tostring(alts[i].name) .. "'" end
+      local alt_hint = (#alt_names > 0)
+        and string.format(" Switch immediately via ai_research(op='start', technologies=[%s]) or pass require_available_packs=true.", table.concat(alt_names, ", "))
+        or " Automate those science packs before labs stall at 0%."
+      missing_pack_warning = {
+        technology = warn_tech,
+        missing_packs = MCP.arr(warn_miss),
+        available_packs = MCP.arr(pack_info.names),
+        researchable_alternatives = (#alts > 0) and MCP.arr(alts) or nil,
+        hint = string.format(
+          "WARNING: Queued '%s' requires science pack(s) [%s] which have 0 in labs and 0/min production (available: %s).%s",
+          warn_tech, table.concat(warn_miss, ", "), table.concat(pack_info.names, ", "), alt_hint
+        ),
+      }
+    end
+  end
   return {
     ok = true,
     op = op,
@@ -6698,6 +6778,8 @@ if action == "research" then
     queued_added = MCP.arr(queued_added),
     remaining_chain = (#remaining_chain > 0) and MCP.arr(remaining_chain) or nil,
     skipped_blocked = (#skipped_blocked > 0) and MCP.arr(skipped_blocked) or nil,
+    skipped_missing_packs = (#skipped_missing_packs > 0) and MCP.arr(skipped_missing_packs) or nil,
+    missing_pack_warning = missing_pack_warning,
     trigger_prerequisites = (#trigger_prereqs > 0) and MCP.arr(trigger_prereqs) or nil,
     already_researched = (#already_done > 0) and MCP.arr(already_done) or nil,
     current_research = force.current_research and force.current_research.name or nil,

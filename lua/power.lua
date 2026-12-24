@@ -66,11 +66,17 @@ local function summarize_stats(st, net_obj, id, sample_pole, is_global)
         local gload = (fl.production_satisfaction ~= nil) and MCP.round(fl.production_satisfaction * 100, 1) or nil
         local max_prod_w = (fl.maximum_production ~= nil) and MCP.round(fl.maximum_production * 60, 0) or nil
         local max_cons_w = (fl.maximum_consumption ~= nil) and MCP.round(fl.maximum_consumption * 60, 0) or nil
+        local headroom_w = (max_prod_w ~= nil and max_prod_w > 0) and MCP.round(math.max(0, max_prod_w - ptot), 0) or nil
+        local headroom_pct = (gload ~= nil) and MCP.round(math.max(0, 100 - gload), 1) or nil
         entry.generator_load_pct = gload
+        entry.max_production_watts = max_prod_w
+        entry.headroom_watts = headroom_w
+        entry.headroom_pct = headroom_pct
         entry.last_tick = {
           consumption_satisfaction = MCP.round(fl.consumption_satisfaction, 3),
           production_satisfaction = MCP.round(fl.production_satisfaction, 3),
           generator_load_pct = gload,
+          headroom_pct = headroom_pct,
           maximum_production_watts = max_prod_w,
           maximum_consumption_watts = max_cons_w,
           accumulator_energy_j = MCP.round(fl.accumulator_energy, 0),
@@ -157,6 +163,7 @@ end
 local stalled_generator_count = 0
 local stalled_boiler_count = 0
 local stalled_boilers = {}
+local fuel_supply_deficits = {}
 pcall(function()
   local ok_st = {
     [defines.entity_status.working] = true,
@@ -229,8 +236,22 @@ pcall(function()
   for _, n in ipairs(nets) do n._match_ids = nil end
 
   local boilers = surface.find_entities_filtered({ force = force, type = "boiler" })
+  local boiler_total = #boilers
+  local boiler_fuel_items = {}
   for _, b in ipairs(boilers) do
     if b.valid then
+      pcall(function()
+        if b.burner then
+          local cb = b.burner.currently_burning
+          if cb and cb.name and cb.name.name then boiler_fuel_items[cb.name.name] = true end
+          local finv = b.get_fuel_inventory()
+          if finv and finv.valid then
+            for _, it in pairs(finv.get_contents()) do
+              if it and it.name then boiler_fuel_items[it.name] = true end
+            end
+          end
+        end
+      end)
       local st = b.status
       if st ~= nil and not ok_st[st] then
         stalled_boiler_count = stalled_boiler_count + 1
@@ -243,6 +264,27 @@ pcall(function()
           }
         end
       end
+    end
+  end
+  if boiler_total > 0 then
+    if next(boiler_fuel_items) == nil then boiler_fuel_items["coal"] = true end
+    local istats = force.get_item_production_statistics(surface)
+    local prec1m = defines.flow_precision_index.one_minute
+    if istats then
+      for fname, _ in pairs(boiler_fuel_items) do
+        local p1m = istats.get_flow_count({ name = fname, precision_index = prec1m, count = true, category = "input" }) or 0
+        local c1m = istats.get_flow_count({ name = fname, precision_index = prec1m, count = true, category = "output" }) or 0
+        if c1m >= 10 and p1m < c1m * 0.98 then
+          fuel_supply_deficits[#fuel_supply_deficits + 1] = {
+            item = fname,
+            prod_1m = MCP.round(p1m, 1),
+            cons_1m = MCP.round(c1m, 1),
+            deficit_1m = MCP.round(c1m - p1m, 1),
+            boilers = boiler_total,
+          }
+        end
+      end
+      table.sort(fuel_supply_deficits, function(a, b) return a.deficit_1m > b.deficit_1m end)
     end
   end
 end)
@@ -318,7 +360,11 @@ if active_min_sat ~= nil and active_min_sat < 0.95 then
 elseif stalled_boiler_count > 0 then
   power_nudge = string.format("CRITICAL: %d boiler(s) stalled (power collapse risk) -> restore coal/water feed immediately via ai_transfer or belt fix!", stalled_boiler_count)
 elseif #high_load_nets > 0 then
-  power_nudge = string.format("POWER HEADROOM LOW (generator load %.0f%% >= 85%%): Expand power generation now before adding new factory load!", active_max_load_pct or 85)
+  local ftail = (#fuel_supply_deficits > 0) and string.format(" AND boiler fuel '%s' is in deficit (%.1f/m prod < %.1f/m cons)!", fuel_supply_deficits[1].item, fuel_supply_deficits[1].prod_1m, fuel_supply_deficits[1].cons_1m) or ""
+  power_nudge = string.format("POWER HEADROOM LOW (generator load %.0f%% >= 85%%, headroom %.0f%%)%s Expand power generation now before adding new factory load!", active_max_load_pct or 85, math.max(0, 100 - (active_max_load_pct or 85)), ftail)
+elseif #fuel_supply_deficits > 0 then
+  local fd = fuel_supply_deficits[1]
+  power_nudge = string.format("BOILER FUEL DEFICIT: '%s' prod %.1f/m < cons %.1f/m (deficit %.1f/m across %d boiler(s)) -> expand fuel mining before boilers run dry and trigger a blackout!", fd.item, fd.prod_1m, fd.cons_1m, fd.deficit_1m, fd.boilers)
 elseif stalled_generator_count > 0 then
   power_nudge = string.format("POWER CAPACITY STALLED: %d generator(s) idle/starved -> inspect upstream boilers/pipes now instead of idling.", stalled_generator_count)
 elseif #unpowered_fragments > 0 then
@@ -333,7 +379,9 @@ return {
   primary_network_satisfaction = primary_sat,
   active_min_satisfaction = active_min_sat,
   active_max_load_pct = active_max_load_pct,
+  min_headroom_pct = (active_max_load_pct ~= nil) and MCP.round(math.max(0, 100 - active_max_load_pct), 1) or nil,
   high_load_networks = (#high_load_nets > 0) and MCP.arr(high_load_nets) or nil,
+  fuel_supply_deficits = (#fuel_supply_deficits > 0) and MCP.arr(fuel_supply_deficits) or nil,
   stalled_generator_count = (stalled_generator_count > 0) and stalled_generator_count or nil,
   stalled_boiler_count = (stalled_boiler_count > 0) and stalled_boiler_count or nil,
   stalled_boilers = (#stalled_boilers > 0) and MCP.arr(stalled_boilers) or nil,

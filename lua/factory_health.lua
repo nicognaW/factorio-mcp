@@ -168,7 +168,9 @@ for _, e in pairs(ents) do
         cn = "锅炉缺煤"
         fx_status = "boiler_no_fuel"
       elseif is_fluid_issue and fluid_diag and fluid_diag.likely_cause then
-        if fluid_diag.likely_cause == "disconnected_no_pipe_attached" then
+        if fluid_diag.sub_cause == "blocked_by_misoriented_pipe" then
+          cn = "缺流体(错向管堵口)"
+        elseif fluid_diag.likely_cause == "disconnected_no_pipe_attached" then
           cn = "缺流体(未接管)"
         elseif fluid_diag.likely_cause:sub(1, 17) == "upstream_stalled:" then
           cn = "缺流体(上游停机)"
@@ -393,6 +395,7 @@ pcall(function()
 end)
 
 local power_warnings = {}
+local max_rt_load = 0
 local seen_sub = {}
 local seen_pole = {}
 local poles = s.find_entities_filtered({ force = f, type = "electric-pole" })
@@ -472,13 +475,16 @@ for _, pole in pairs(poles) do
       end
       local zero_supply = (prod == 0) and ((rt_max_prod or 0) == 0) and ((rt_acc or 0) == 0)
       if cons > 0 and not zero_supply then
+        if rt_load ~= nil and rt_load > max_rt_load then max_rt_load = rt_load end
         local sat = (rt_sat ~= nil) and rt_sat or (prod / cons)
+        local headroom_pct = (rt_load ~= nil) and MCP.round(math.max(0, (1 - rt_load) * 100), 1) or nil
         if sat < 0.95 then
           power_warnings[#power_warnings + 1] = {
             network_id = nid,
             reason = "brownout",
             satisfaction_pct = MCP.round(sat * 100, 1),
             generator_load_pct = (rt_load ~= nil) and MCP.round(rt_load * 100, 1) or nil,
+            headroom_pct = headroom_pct,
             stalled_consumers = (stalled_on_net > 0) and stalled_on_net or nil,
             position = MCP.P(pole.position),
           }
@@ -488,10 +494,12 @@ for _, pole in pairs(poles) do
             reason = "high_load",
             satisfaction_pct = MCP.round(sat * 100, 1),
             generator_load_pct = MCP.round(rt_load * 100, 1),
+            headroom_pct = headroom_pct,
+            max_production_kw = (rt_max_prod ~= nil) and MCP.round(rt_max_prod * 60 / 1000, 1) or nil,
             position = MCP.P(pole.position),
             hint = string.format(
-              "Electric network #%d generator load is %.1f%% (>=85%% headroom threshold); expand power generation before adding heavy consumers.",
-              nid, rt_load * 100
+              "Electric network #%d generator load is %.1f%% (headroom %.1f%% <= 15%%); expand power generation before adding heavy consumers.",
+              nid, rt_load * 100, headroom_pct or 0
             ),
           }
         end
@@ -537,7 +545,7 @@ pcall(function()
       end
     end
   end
-  if stalled_g > 0 and rated_w > 0 and (working_w / rated_w) < 0.80 then
+  if stalled_g > 0 and rated_w > 0 and ((working_w / rated_w) < 0.80 or max_rt_load >= 0.75) then
     power_warnings[#power_warnings + 1] = {
       reason = "capacity_drop",
       stalled_generators = stalled_g,
@@ -550,6 +558,52 @@ pcall(function()
         working_w / 1000, rated_w / 1000, stalled_g, total_g
       ),
     }
+  end
+  -- Boiler fuel supply deficit check (catches net-negative coal/solid-fuel before boilers run dry and cause blackout!)
+  local boilers = s.find_entities_filtered({ force = f, type = "boiler" })
+  if #boilers > 0 then
+    local bfuels = {}
+    for _, b in ipairs(boilers) do
+      if b.valid then
+        pcall(function()
+          if b.burner then
+            local cb = b.burner.currently_burning
+            if cb and cb.name and cb.name.name then bfuels[cb.name.name] = true end
+            local finv = b.get_fuel_inventory()
+            if finv and finv.valid then
+              for _, it in pairs(finv.get_contents()) do
+                if it and it.name then bfuels[it.name] = true end
+              end
+            end
+          end
+        end)
+      end
+    end
+    if next(bfuels) == nil then bfuels["coal"] = true end
+    local istats = f.get_item_production_statistics(s)
+    local prec1m = defines.flow_precision_index.one_minute
+    if istats then
+      for fname, _ in pairs(bfuels) do
+        local p1m = istats.get_flow_count({ name = fname, precision_index = prec1m, count = true, category = "input" }) or 0
+        local c1m = istats.get_flow_count({ name = fname, precision_index = prec1m, count = true, category = "output" }) or 0
+        if c1m >= 10 and p1m < c1m * 0.98 then
+          power_warnings[#power_warnings + 1] = {
+            reason = "fuel_supply_deficit",
+            item = fname,
+            prod_1m = MCP.round(p1m, 1),
+            cons_1m = MCP.round(c1m, 1),
+            deficit_1m = MCP.round(c1m - p1m, 1),
+            boilers = #boilers,
+            position = MCP.P(boilers[1].position),
+            hint = string.format(
+              "Boiler fuel '%s' is in net deficit (prod %.1f/m < cons %.1f/m across %d boiler(s)) — expand %s mining/feed before boilers run dry and trigger a blackout!",
+              fname, p1m, c1m, #boilers, fname
+            ),
+          }
+          break
+        end
+      end
+    end
   end
 end)
 
@@ -1214,7 +1268,17 @@ end
 if (issues_by_status["no_input_fluid"] or 0) > 0 or (issues_by_status["fluid_ingredient_shortage"] or 0) > 0 then
   local n_fl = (issues_by_status["no_input_fluid"] or 0) + (issues_by_status["fluid_ingredient_shortage"] or 0)
   local sample = (samples_by_status["no_input_fluid"] and samples_by_status["no_input_fluid"][1]) or (samples_by_status["fluid_ingredient_shortage"] and samples_by_status["fluid_ingredient_shortage"][1]) or nil
-  push_opt("P1", "fluid_shortage", n_fl, "Inspect fluid_diagnosis and connect pipes or scale upstream oil-refinery/boiler/pump", sample and sample.position or nil)
+  local fl_action = "Inspect fluid_diagnosis and connect pipes or scale upstream oil-refinery/boiler/pump"
+  for _, list in ipairs({ samples_by_status["no_input_fluid"] or {}, samples_by_status["fluid_ingredient_shortage"] or {} }) do
+    for _, sm in ipairs(list) do
+      if sm.fluid_diagnosis and sm.fluid_diagnosis.sub_cause == "blocked_by_misoriented_pipe" and sm.fluid_diagnosis.hint then
+        sample = sm
+        fl_action = sm.fluid_diagnosis.hint
+        break
+      end
+    end
+  end
+  push_opt("P1", "fluid_shortage", n_fl, fl_action, sample and sample.position or nil)
 end
 if (issues_by_status["no_research_in_progress"] or 0) > 0 or (issues_by_status["missing_science_packs"] or 0) > 0 then
   local n_res = (issues_by_status["no_research_in_progress"] or 0) + (issues_by_status["missing_science_packs"] or 0)

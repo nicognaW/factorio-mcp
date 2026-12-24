@@ -920,6 +920,7 @@ function MCP.read_fluids(surface, force, e, diagnose)
         end)
         return ports
       end
+      MCP.normal_pipe_ports = MCP.normal_pipe_ports or _normal_pipe_ports
 
       local required_fluid_inputs = 0
       pcall(function()
@@ -934,6 +935,8 @@ function MCP.read_fluids(surface, force, e, diagnose)
       local connected = {}
       local connected_seen = {}
       local connected_input_fbs = {}
+      local blocked_ports = {}
+      local blocked_seen = {}
       local upstream_stalled = nil
       local function _record_neighbor(nb, fb_idx)
         if fb_idx then connected_input_fbs[fb_idx] = true end
@@ -979,6 +982,24 @@ function MCP.read_fluids(surface, force, e, diagnose)
               end
               if matched then
                 _record_neighbor(nb, mp.fb_idx)
+              elseif nb.type == "pipe-to-ground" or nb.type == "pump" or nb.type == "boiler" or nb.type == "storage-tank" then
+                local bkey = tostring(nb.unit_number or nb.name) .. ":" .. tostring(round(mp.tx, 1)) .. "," .. tostring(round(mp.ty, 1))
+                if not blocked_seen[bkey] and #blocked_ports < 4 then
+                  blocked_seen[bkey] = true
+                  blocked_ports[#blocked_ports + 1] = {
+                    entity = nb.name,
+                    unit_number = nb.unit_number,
+                    position = P(nb.position),
+                    direction = MCP.dir(nb.direction),
+                    port_tile = { x = round(mp.tx, 2), y = round(mp.ty, 2) },
+                    expected_facing = MCP.dir(opp_dir),
+                    hint = string.format(
+                      "Misoriented %s (facing %s) at (%.1f, %.1f) sits on this %s's fluid port tile (%.1f, %.1f) without connecting — replace with normal 'pipe' or rotate so its open port faces %s.",
+                      nb.name, tostring(MCP.dir(nb.direction)), nb.position.x, nb.position.y,
+                      e.name, mp.tx, mp.ty, tostring(MCP.dir(opp_dir))
+                    ),
+                  }
+                end
               end
             end
           end
@@ -1033,8 +1054,12 @@ function MCP.read_fluids(surface, force, e, diagnose)
       local missing_pipe_port = (#connected == 0) or (required_fluid_inputs > 0 and connected_input_ports < required_fluid_inputs)
 
       local cause
+      local sub_cause = nil
       if missing_pipe_port then
         cause = "disconnected_no_pipe_attached"
+        if #blocked_ports > 0 then
+          sub_cause = "blocked_by_misoriented_pipe"
+        end
       elseif upstream_stalled then
         cause = "upstream_stalled:" .. upstream_stalled
       else
@@ -1045,6 +1070,9 @@ function MCP.read_fluids(surface, force, e, diagnose)
         connected_neighbors = MCP.arr(connected),
         connected_input_ports = connected_input_ports,
         required_fluid_inputs = req_n,
+        blocked_ports = (#blocked_ports > 0) and MCP.arr(blocked_ports) or nil,
+        sub_cause = sub_cause,
+        hint = (#blocked_ports > 0 and missing_pipe_port) and blocked_ports[1].hint or nil,
         likely_cause = cause,
       }
     end
@@ -2087,6 +2115,99 @@ function MCP.diagnose_placement_failure(surface, force, proto, x, y, dir, blocke
 end
 
 -- Fair-play research science-pack gap diagnosis (own force labs, own production stats, own tech tree).
+-- Fair-play helper: inspect which science pack types are currently present in own labs OR produced (>0/m).
+function MCP.available_science_packs(surface, force)
+  local present = {}
+  local in_labs = {}
+  local prod_1m = {}
+  local lab_count = 0
+  if not surface or not force then
+    return { present = present, names = {}, in_labs = in_labs, prod_1m = prod_1m, lab_count = 0 }
+  end
+  pcall(function()
+    local labs = surface.find_entities_filtered({ force = force, type = "lab" })
+    lab_count = #labs
+    for _, lab in ipairs(labs) do
+      pcall(function()
+        local inv = lab.get_inventory(defines.inventory.lab_input)
+        if inv and inv.valid then
+          for _, it in pairs(inv.get_contents()) do
+            if it and it.name and (it.count or 0) > 0 then
+              in_labs[it.name] = (in_labs[it.name] or 0) + it.count
+              present[it.name] = true
+            end
+          end
+        end
+      end)
+    end
+    local stats = force.get_item_production_statistics(surface)
+    local prec = defines.flow_precision_index.one_minute
+    if stats then
+      for iname, _ in pairs(stats.input_counts or {}) do
+        local p = prototypes.item[iname]
+        if p and p.type == "tool" then
+          local rate = stats.get_flow_count({ name = iname, precision_index = prec, count = true, category = "input" }) or 0
+          if rate > 0 then
+            prod_1m[iname] = round(rate, 1)
+            present[iname] = true
+          end
+        end
+      end
+    end
+  end)
+  local names = {}
+  for pname, _ in pairs(present) do names[#names + 1] = pname end
+  table.sort(names)
+  return { present = present, names = names, in_labs = in_labs, prod_1m = prod_1m, lab_count = lab_count }
+end
+
+-- Fair-play helper: list ready non-trigger technologies whose required packs are all in `present`.
+function MCP.researchable_with_packs(force, present, exclude_name, max_n)
+  local ready = {}
+  if not force or type(present) ~= "table" or next(present) == nil then return ready end
+  pcall(function()
+    for tname, t in pairs(force.technologies) do
+      if tname ~= exclude_name and not t.researched and t.enabled then
+        local is_trig = false
+        pcall(function() is_trig = t.prototype.research_trigger ~= nil end)
+        if not is_trig then
+          local pre_ok = true
+          for _, pre in pairs(t.prerequisites or {}) do
+            if not pre.researched then pre_ok = false break end
+          end
+          if pre_ok then
+            local ok_ing, ings = pcall(function() return t.research_unit_ingredients end)
+            if ok_ing and ings and #ings > 0 then
+              local all_present = true
+              local packs = {}
+              for _, ing in pairs(ings) do
+                packs[#packs + 1] = ing.name
+                if not present[ing.name] then all_present = false break end
+              end
+              if all_present then
+                local cost = 100
+                pcall(function() cost = t.research_unit_count or 100 end)
+                ready[#ready + 1] = { name = tname, unit_count = cost, packs = MCP.arr(packs) }
+              end
+            end
+          end
+        end
+      end
+    end
+    table.sort(ready, function(a, b)
+      if a.unit_count ~= b.unit_count then return a.unit_count < b.unit_count end
+      return a.name < b.name
+    end)
+  end)
+  local cap = max_n or 8
+  if #ready > cap then
+    local trimmed = {}
+    for i = 1, cap do trimmed[i] = ready[i] end
+    return trimmed
+  end
+  return ready
+end
+
 -- Identifies which packs required by current_research are missing from labs / have 0 1m production,
 -- and lists available technologies that can be researched immediately with currently available packs.
 function MCP.diagnose_research_packs(surface, force)
@@ -2461,6 +2582,104 @@ function MCP.inspect_underground_pipe(surface, force, e)
           tostring(MCP.dir(ug_dir)), nearby_unpaired.name, nearby_unpaired.position.x, nearby_unpaired.position.y,
           tostring(MCP.dir(ug_dir)), tostring(MCP.dir(ug_dir)), tostring(MCP.dir(surf_dir))
         )
+      end
+    end
+
+    -- Detect adjacent fluid-bearing entities whose normal fluid port points directly onto this pipe-to-ground's
+    -- closed side/back without connecting (the #1 cause of dry boilers/assemblers next to underground pipes!).
+    if surface and force then
+      local blocked_adj = {}
+      local seen_adj = {}
+      local dir_vecs = { [0] = { 0, -1 }, [4] = { 1, 0 }, [8] = { 0, 1 }, [12] = { -1, 0 } }
+      local near_ents = surface.find_entities_filtered({
+        force = force,
+        area = { { px - 2.6, py - 2.6 }, { px + 2.6, py + 2.6 } },
+      })
+      for _, nb in ipairs(near_ents) do
+        if nb.valid and nb.unit_number ~= e.unit_number and nb.type ~= "pipe" then
+          local nb_has_fluid = false
+          pcall(function() nb_has_fluid = (nb.fluids_count or 0) > 0 end)
+          if not nb_has_fluid then
+            pcall(function() nb_has_fluid = nb.fluidbox ~= nil and #nb.fluidbox > 0 end)
+          end
+          if nb_has_fluid then
+            local nb_ports = {}
+            pcall(function()
+              local ep = nb.position
+              local ed = math.floor((nb.direction or 0) / 4) * 4 % 16
+              local didx = math.floor(ed / 4) + 1
+              local mir = false
+              pcall(function() mir = nb.mirroring == true end)
+              local fb_protos = nb.prototype.fluidbox_prototypes
+              if not fb_protos then return end
+              for _, fbp in ipairs(fb_protos) do
+                if fbp.pipe_connections then
+                  for _, pc in ipairs(fbp.pipe_connections) do
+                    if pc.connection_type == nil or pc.connection_type == "normal" then
+                      local rel = nil
+                      if pc.positions and pc.positions[didx] then
+                        rel = pc.positions[didx]
+                      elseif pc.position then
+                        local rpx, rpy = pc.position.x or 0, pc.position.y or 0
+                        if ed == 0 then rel = { x = rpx, y = rpy }
+                        elseif ed == 4 then rel = { x = -rpy, y = rpx }
+                        elseif ed == 8 then rel = { x = -rpx, y = -rpy }
+                        else rel = { x = rpy, y = -rpx } end
+                      end
+                      if rel then
+                        local rx, ry = rel.x or 0, rel.y or 0
+                        local out_dir = ((pc.direction or 0) + ed) % 16
+                        if mir then
+                          if ed == 0 or ed == 8 then
+                            rx = -rx
+                            if out_dir == 4 then out_dir = 12 elseif out_dir == 12 then out_dir = 4 end
+                          else
+                            ry = -ry
+                            if out_dir == 0 then out_dir = 8 elseif out_dir == 8 then out_dir = 0 end
+                          end
+                        end
+                        local dv = dir_vecs[out_dir]
+                        if dv then
+                          nb_ports[#nb_ports + 1] = { tx = ep.x + rx + dv[1], ty = ep.y + ry + dv[2], out_dir = out_dir }
+                        end
+                      end
+                    end
+                  end
+                end
+              end
+            end)
+            for _, np in ipairs(nb_ports) do
+              if math.abs(np.tx - px) <= 0.45 and math.abs(np.ty - py) <= 0.45 then
+                local need_surf_dir = (np.out_dir + 8) % 16
+                if surf_dir ~= need_surf_dir then
+                  local k = tostring(nb.unit_number or nb.name) .. ":" .. tostring(need_surf_dir)
+                  if not seen_adj[k] and #blocked_adj < 4 then
+                    seen_adj[k] = true
+                    blocked_adj[#blocked_adj + 1] = {
+                      entity = nb.name,
+                      unit_number = nb.unit_number,
+                      position = P(nb.position),
+                      expected_surface_direction = MCP.dir(need_surf_dir),
+                    }
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+      if #blocked_adj > 0 then
+        out.blocked_adjacent_ports = MCP.arr(blocked_adj)
+        if not out.warning then
+          out.warning = "blocking_adjacent_fluid_port"
+        end
+        local b1 = blocked_adj[1]
+        local bhint = string.format(
+          "This pipe-to-ground's above-ground port faces '%s', leaving adjacent %s at (%.1f, %.1f) disconnected (needs open port facing '%s') — replace with regular 'pipe' or rotate to direction='%s'!",
+          tostring(MCP.dir(surf_dir)), b1.entity, b1.position.x, b1.position.y,
+          tostring(b1.expected_surface_direction), tostring(b1.expected_surface_direction)
+        )
+        out.hint = out.hint and (out.hint .. " | " .. bhint) or bhint
       end
     end
   end)

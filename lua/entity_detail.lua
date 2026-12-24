@@ -183,6 +183,20 @@ local function serialize_entity(e, spec)
       return fl
     end
   end)
+  try("fluid_diagnosis", function()
+    local n = e.fluids_count
+    if n and n > 0 then
+      local st = e.status
+      local is_fluid_stalled = (st == defines.entity_status.no_input_fluid or st == defines.entity_status.fluid_ingredient_shortage)
+      local is_fluid_infra = (e.type == "boiler" or e.type == "generator" or e.type == "offshore-pump")
+      if is_fluid_stalled or is_fluid_infra then
+        local _, diag = MCP.read_fluids(e.surface, e.force, e, true)
+        if diag and (is_fluid_stalled or (type(diag.blocked_ports) == "table" and #diag.blocked_ports > 0)) then
+          return diag
+        end
+      end
+    end
+  end)
   try("electric", function()
     if e.type == "electric-pole" then
       local st = e.electric_network_statistics

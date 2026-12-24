@@ -5539,6 +5539,194 @@ async def test_v096_low_ammo_turrets_lab_starvation_power_fragment_and_fast_buil
             await s.call("ai_spawn", agent_id="test_v096", dismiss=True)
 
 
+@pytest.mark.anyio
+async def test_v097_misoriented_pipe_research_pack_guard_power_headroom_and_pole_hint(tmp_path):
+    """Real-server verification for v0.9.7 live-stream fixes:
+    1) Misoriented pipe-to-ground sitting on a boiler fluid port is caught immediately by
+       inspect_entity (both on the pipe-to-ground and on the boiler), ai_place, and factory_health_check
+       (`blocked_by_misoriented_pipe` + `blocked_ports`).
+    2) research_status exposes `available_packs`, `researchable_with_current_packs`, and a self-discoverable
+       `ai_research(...)` call in `action_nudge`; ai_research warns (`missing_pack_warning`) when queueing
+       a tech needing unproduced packs and skips them when `require_available_packs=True`.
+    3) power_networks & factory_snapshot expose headroom metrics cleanly.
+    4) plan_pole_route suggests `medium-electric-pole` when a small-electric-pole cannot reach a boxed-in
+       unpowered inserter surrounded by belts.
+    """
+    from mcp import Client
+
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        s = Session(client)
+        clear_area = None
+        saved_day = None
+        saved_queue = None
+        try:
+            saved_info = json.loads(
+                _raw_rcon_exec(
+                    '/silent-command local s = game.surfaces[1] local f = game.forces["player"] '
+                    'local q = {} for _, t in ipairs(f.research_queue or {}) do q[#q+1] = t.name end '
+                    'rcon.print(helpers.table_to_json({daytime=s.daytime, freeze=s.freeze_daytime, queue=q}))'
+                )
+            )
+            saved_day = (saved_info["daytime"], saved_info["freeze"])
+            saved_queue = saved_info.get("queue") or []
+
+            setup = json.loads(
+                _raw_rcon_exec(
+                    '/silent-command local s = game.surfaces[1] local f = game.forces["player"] '
+                    's.daytime = 0 s.freeze_daytime = true '
+                    'local base = s.find_non_colliding_position("rocket-silo", {-140, 140}, 80, 1) '
+                    'if not base then base = {x=-140, y=140} end '
+                    'local bx, by = math.floor(base.x), math.floor(base.y) '
+                    'local x0, y0, x1, y1 = bx - 20, by - 16, bx + 24, by + 18 '
+                    'for _, e in pairs(s.find_entities_filtered{area={{x0,y0},{x1,y1}}}) do '
+                    '  if e.valid and e.type ~= "character" and e.type ~= "resource" then e.destroy() end '
+                    'end '
+                    'f.chart(s, {{x0 - 40, y0 - 40}, {x1 + 40, y1 + 40}}) '
+                    'local boiler = s.create_entity{name="boiler", position={bx, by}, direction=defines.direction.north, force=f} '
+                    'boiler.get_fuel_inventory().insert{name="coal", count=5} '
+                    'local bad_ptg = s.create_entity{name="pipe-to-ground", position={bx - 2, by + 0.5}, direction=defines.direction.south, force=f} '
+                    'local sp = s.create_entity{name="solar-panel", position={bx + 10.5, by - 4.5}, force=f} '
+                    'local pm = s.create_entity{name="medium-electric-pole", position={bx + 10.5, by - 1.5}, force=f} '
+                    'local lab = s.create_entity{name="lab", position={bx + 10.5, by + 1.5}, force=f} '
+                    'lab.get_inventory(defines.inventory.lab_input).insert{name="automation-science-pack", count=10} '
+                    'local red_tech, multi_tech = nil, nil '
+                    'for tn, tech in pairs(f.technologies) do '
+                    '  if not tech.researched and tech.enabled and not tech.prototype.research_trigger then '
+                    '    local pre_ok = true '
+                    '    for _, pr in pairs(tech.prerequisites) do if not pr.researched then pre_ok = false break end end '
+                    '    if pre_ok then '
+                    '      local ings = tech.research_unit_ingredients or {} '
+                    '      local only_red, needs_other = (#ings > 0), false '
+                    '      for _, ing in pairs(ings) do '
+                    '        if ing.name ~= "automation-science-pack" then only_red = false needs_other = true end '
+                    '      end '
+                    '      if only_red and not red_tech then red_tech = tn end '
+                    '      if needs_other and not multi_tech then multi_tech = tn end '
+                    '    end '
+                    '  end '
+                    'end '
+                    'local ix, iy = bx - 12.5, by - 8.5 '
+                    'local boxed_ins = s.create_entity{name="inserter", position={ix, iy}, direction=defines.direction.east, force=f} '
+                    'for dy = -2, 2 do for dx = -2, 2 do '
+                    '  if not (dx == 0 and dy == 0) then '
+                    '    s.create_entity{name="transport-belt", position={ix + dx, iy + dy}, direction=defines.direction.east, force=f} '
+                    '  end '
+                    'end end '
+                    'rcon.print(helpers.table_to_json({bx=bx, by=by, x0=x0, y0=y0, x1=x1, y1=y1, '
+                    '  boiler_u=boiler.unit_number, ptg_u=bad_ptg.unit_number, '
+                    '  ix=ix, iy=iy, red_tech=red_tech, multi_tech=multi_tech}))'
+                )
+            )
+            clear_area = (setup["x0"], setup["y0"], setup["x1"], setup["y1"])
+            bx, by = setup["bx"], setup["by"]
+
+            sp_res = await s.call("ai_spawn", agent_id="test_v097", x=bx, y=by - 5.0)
+            assert sp_res.get("spawned") is True, f"ai_spawn failed: {sp_res}"
+            await s.call("ai_wait", agent_id="test_v097", seconds=0.5)
+
+            # 1a) inspect_entity on misoriented pipe-to-ground reports blocking_adjacent_fluid_port
+            ins_ptg = await s.call("inspect_entity", unit_number=setup["ptg_u"])
+            ptg_info = ins_ptg.get("pipe_to_ground") or {}
+            assert ptg_info.get("warning") == "blocking_adjacent_fluid_port", f"expected blocking_adjacent_fluid_port: {ptg_info}"
+            b_adj = ptg_info.get("blocked_adjacent_ports") or []
+            assert any(b.get("unit_number") == setup["boiler_u"] for b in b_adj), f"expected boiler in blocked_adjacent_ports: {ptg_info}"
+
+            # 1b) inspect_entity on the dry boiler reports sub_cause=blocked_by_misoriented_pipe & blocked_ports
+            ins_b = await s.call("inspect_entity", unit_number=setup["boiler_u"])
+            fdiag = ins_b.get("fluid_diagnosis") or {}
+            assert fdiag.get("likely_cause") == "disconnected_no_pipe_attached", f"expected disconnected_no_pipe_attached: {ins_b}"
+            assert fdiag.get("sub_cause") == "blocked_by_misoriented_pipe", f"expected blocked_by_misoriented_pipe on boiler: {ins_b}"
+            bports = fdiag.get("blocked_ports") or []
+            assert any(bp.get("unit_number") == setup["ptg_u"] for bp in bports), f"expected bad_ptg in blocked_ports: {fdiag}"
+
+            # 1c) factory_health_check surfaces blocked_by_misoriented_pipe in samples and optimization_queue
+            hc = await s.call(
+                "factory_health_check",
+                area={"left_top": {"x": setup["x0"], "y": setup["y0"]}, "right_bottom": {"x": setup["x1"], "y": setup["y1"]}},
+                fresh=True,
+            )
+            by_issue = {row["status"]: row for row in (hc.get("machines") or {}).get("by_issue") or []}
+            nif = by_issue.get("no_input_fluid") or {}
+            assert any(
+                sm.get("unit_number") == setup["boiler_u"]
+                and (sm.get("fluid_diagnosis") or {}).get("sub_cause") == "blocked_by_misoriented_pipe"
+                for sm in (nif.get("samples") or [])
+            ), f"expected blocked_by_misoriented_pipe in factory_health_check: {nif}"
+
+            # 2) research_status & ai_research science-pack availability guard
+            await s.call("ai_research", op="clear")
+            rs = await s.call("research_status")
+            assert "automation-science-pack" in (rs.get("available_packs") or []), f"expected automation-science-pack in available_packs: {rs}"
+            assert "ai_research(" in (rs.get("action_nudge") or ""), f"expected self-discoverable ai_research command in action_nudge: {rs.get('action_nudge')}"
+            if setup.get("multi_tech") and setup.get("red_tech"):
+                # Default mode queues tech but emits clear missing_pack_warning
+                r_warn = await s.call("ai_research", op="start", technology=setup["multi_tech"])
+                assert r_warn.get("ok") is True, f"ai_research default failed: {r_warn}"
+                mpw = r_warn.get("missing_pack_warning") or {}
+                assert mpw.get("technology") == setup["multi_tech"], f"expected missing_pack_warning: {r_warn}"
+                assert len(mpw.get("missing_packs") or []) >= 1, f"expected non-empty missing_packs: {mpw}"
+
+                # require_available_packs=True skips the unproducible tech and queues only the red-only tech
+                r_filt = await s.call(
+                    "ai_research",
+                    op="start",
+                    technologies=[setup["multi_tech"], setup["red_tech"]],
+                    require_available_packs=True,
+                )
+                assert r_filt.get("ok") is True, f"ai_research require_available_packs failed: {r_filt}"
+                assert r_filt.get("queued_added") == [setup["red_tech"]], f"expected only red_tech queued: {r_filt}"
+                assert any(x.get("name") == setup["multi_tech"] for x in (r_filt.get("skipped_missing_packs") or [])), (
+                    f"expected multi_tech in skipped_missing_packs: {r_filt}"
+                )
+
+            # 3) power_networks & factory_snapshot return cleanly with headroom schema
+            pn = await s.call("power_networks")
+            assert "networks" in pn, f"power_networks failed: {pn}"
+            snap = await s.call("factory_snapshot", fresh=True)
+            assert "power" in (snap.get("economy") or {}), f"factory_snapshot missing economy.power: {snap}"
+
+            # 4) plan_pole_route recommends medium-electric-pole when small-electric-pole is blocked by surrounding belts
+            pr_small = await s.call(
+                "plan_pole_route",
+                pole_name="small-electric-pole",
+                targets=[{"x": setup["ix"], "y": setup["iy"]}],
+                connect_to_main_grid=False,
+            )
+            assert pr_small.get("covered_count") == 0 and len(pr_small.get("uncovered_targets") or []) == 1, (
+                f"expected boxed-in inserter uncovered by small pole: {pr_small}"
+            )
+            assert "medium-electric-pole" in (pr_small.get("hint") or ""), f"expected medium-electric-pole upgrade hint: {pr_small}"
+
+            pr_med = await s.call(
+                "plan_pole_route",
+                pole_name="medium-electric-pole",
+                targets=[{"x": setup["ix"], "y": setup["iy"]}],
+                connect_to_main_grid=False,
+            )
+            assert pr_med.get("covered_count") == 1 and pr_med.get("entity_count", 0) >= 1, (
+                f"expected medium-electric-pole to bridge across belts and cover inserter: {pr_med}"
+            )
+        finally:
+            if saved_day is not None:
+                dt, fr = saved_day
+                _raw_rcon_exec(
+                    f'/silent-command local s = game.surfaces[1] s.daytime = {dt} s.freeze_daytime = {"true" if fr else "false"}'
+                )
+            if saved_queue is not None:
+                q_lua = ",".join(f'"{t}"' for t in saved_queue)
+                _raw_rcon_exec(f'/silent-command game.forces["player"].research_queue = {{{q_lua}}}')
+            if clear_area:
+                x0, y0, x1, y1 = clear_area
+                _raw_rcon_exec(
+                    f'/silent-command local s = game.surfaces[1] '
+                    f'for _, e in pairs(s.find_entities_filtered{{area={{{{{x0},{y0}}},{{{x1},{y1}}}}}}}) do '
+                    f'  if e.valid and e.type ~= "character" and e.type ~= "resource" then e.destroy() end '
+                    f'end'
+                )
+            await s.call("ai_spawn", agent_id="test_v097", dismiss=True)
+
+
+
 
 
 

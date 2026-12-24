@@ -553,6 +553,11 @@ pub fn specs() -> Vec<ToolSpec> {
                         "default": false,
                         "description": "When true, automatically resolves and enqueues all transitive unresearched prerequisites ahead of the target technology (up to 7 slots)."
                     },
+                    "require_available_packs": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "When true, skips technologies requiring science packs with 0 in labs and 0/min production (reports them in `skipped_missing_packs` along with `researchable_alternatives`)."
+                    },
                     "hud": { "type": "string", "description": "Optional short overhead HUD caption." }
                 }
             }),

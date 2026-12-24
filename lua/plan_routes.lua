@@ -490,7 +490,7 @@ end
 
 -- ==================== MODE: ELECTRIC POLE COVERAGE & MAIN-GRID BRIDGE PLANNER ====================
 if mode == "pole" then
-  local pole_name = args.pole_name or "small-electric-pole"
+  local pole_name = args.pole_name or args.pole or "small-electric-pole"
   local proto = prototypes.entity[pole_name]
   if not proto or proto.type ~= "electric-pole" then
     return { ok = false, reason = "unknown_electric_pole", name = pole_name }
@@ -535,7 +535,22 @@ if mode == "pole" then
             or (e.electric_network_id == nil)
             or (e.status == defines.entity_status.no_power)
           if needs_p then
-            targets[#targets + 1] = { x = MCP.round(e.position.x, 2), y = MCP.round(e.position.y, 2), name = e.name, unit_number = e.unit_number }
+            local hw, hh = 0.4, 0.4
+            pcall(function()
+              local bb = e.bounding_box
+              if bb then
+                hw = math.max(0.25, (bb.right_bottom.x - bb.left_top.x) * 0.5)
+                hh = math.max(0.25, (bb.right_bottom.y - bb.left_top.y) * 0.5)
+              end
+            end)
+            targets[#targets + 1] = {
+              x = MCP.round(e.position.x, 2),
+              y = MCP.round(e.position.y, 2),
+              name = e.name,
+              unit_number = e.unit_number,
+              half_w = MCP.round(hw, 2),
+              half_h = MCP.round(hh, 2),
+            }
             if #targets >= 120 then break end
           end
         end
@@ -570,21 +585,26 @@ if mode == "pole" then
   local covered_count = 0
   local uncovered = {}
   local sr_eff = math.max(1.5, supply_r - 0.15)
+  local function covers_target(px, py, tgt)
+    local ex = sr_eff + (tgt.half_w or 0.35) - 0.35
+    local ey = sr_eff + (tgt.half_h or 0.35) - 0.35
+    return math.abs(px - tgt.x) <= math.max(sr_eff, ex) and math.abs(py - tgt.y) <= math.max(sr_eff, ey)
+  end
 
   -- Greedy set-cover: pick each uncovered target, evaluate candidate tiles within supply_r around it, pick tile covering most uncovered targets!
   for ti = 1, #targets do
     if not covered[ti] then
       local t = targets[ti]
       local best_x, best_y, best_cov = nil, nil, 0
-      local r_int = math.ceil(supply_r)
+      local r_int = math.ceil(supply_r + math.max(t.half_w or 0, t.half_h or 0))
       for dy = -r_int, r_int do
         for dx = -r_int, r_int do
           local cx = math.floor(t.x) + dx + 0.5
           local cy = math.floor(t.y) + dy + 0.5
-          if math.abs(cx - t.x) <= sr_eff and math.abs(cy - t.y) <= sr_eff and can_place_pole(cx, cy) then
+          if covers_target(cx, cy, t) and can_place_pole(cx, cy) then
             local cnt = 0
             for j = 1, #targets do
-              if not covered[j] and math.abs(cx - targets[j].x) <= sr_eff and math.abs(cy - targets[j].y) <= sr_eff then
+              if not covered[j] and covers_target(cx, cy, targets[j]) then
                 cnt = cnt + 1
               end
             end
@@ -598,7 +618,7 @@ if mode == "pole" then
       if best_x then
         add_pole(best_x, best_y, "coverage")
         for j = 1, #targets do
-          if not covered[j] and math.abs(best_x - targets[j].x) <= sr_eff and math.abs(best_y - targets[j].y) <= sr_eff then
+          if not covered[j] and covers_target(best_x, best_y, targets[j]) then
             covered[j] = true
             covered_count = covered_count + 1
           end
@@ -677,6 +697,28 @@ if mode == "pole" then
   local bom = {}
   if #planned > 0 then bom[pole_name] = #planned end
 
+  local uncovered_hint = nil
+  if #uncovered > 0 then
+    local alt = nil
+    for _, cand in ipairs({ "medium-electric-pole", "substation" }) do
+      local cp = prototypes.entity[cand]
+      if cp and cand ~= pole_name then
+        local cr = 0
+        pcall(function() cr = cp.get_supply_area_distance() or 0 end)
+        if cr > supply_r + 0.25 then
+          alt = { name = cand, supply_r = cr }
+          break
+        end
+      end
+    end
+    if alt then
+      uncovered_hint = string.format(
+        "%d target(s) are surrounded by belts/entities beyond %s supply radius (%.1f) -> retry plan_pole_route(pole_name='%s', only_unpowered=true) (supply radius %.1f) to bridge across belts!",
+        #uncovered, pole_name, supply_r, alt.name, alt.supply_r
+      )
+    end
+  end
+
   return {
     ok = true,
     mode = "pole",
@@ -686,6 +728,7 @@ if mode == "pole" then
     target_count = #targets,
     covered_count = covered_count,
     uncovered_targets = (#uncovered > 0) and MCP.arr(uncovered) or nil,
+    hint = uncovered_hint,
     bridge_to_pole = bridge_target,
     entity_count = #planned,
     bom = bom,
