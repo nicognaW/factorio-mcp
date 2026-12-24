@@ -1029,7 +1029,10 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
                 })
                 .unwrap_or_default();
             let active_labs = v.pointer("/pack_diagnosis/active_labs").and_then(Value::as_i64);
-            let total_labs = v.pointer("/pack_diagnosis/labs_total").and_then(Value::as_i64);
+            let total_labs = v
+                .pointer("/pack_diagnosis/lab_count")
+                .or_else(|| v.pointer("/pack_diagnosis/labs_total"))
+                .and_then(Value::as_i64);
             let alert = v
                 .get("action_nudge")
                 .and_then(Value::as_str)
@@ -1210,7 +1213,10 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
                 .pointer("/research/current")
                 .and_then(Value::as_str)
                 .map(localize_tech_name);
-            let res_pct = v.pointer("/research/progress").and_then(Value::as_f64).map(|p| p * 100.0);
+            let res_pct = v
+                .pointer("/research/hud_progress_percent")
+                .and_then(Value::as_f64)
+                .or_else(|| v.pointer("/research/progress").and_then(Value::as_f64).map(|p| (p * 100.0).floor()));
             let res_done = v.pointer("/research/researched_count").and_then(Value::as_i64);
             let res_q: Vec<String> = v
                 .pointer("/research/queue")
@@ -1761,15 +1767,39 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
         "logistic_networks" => {
             let nets = v.get("networks").and_then(Value::as_array).map_or(0, Vec::len);
             let cbots: i64 = v
-                .get("networks")
-                .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(|n| n.get("all_construction_robots").and_then(Value::as_i64)).sum())
-                .unwrap_or(0);
+                .get("total_construction_robots")
+                .and_then(Value::as_i64)
+                .unwrap_or_else(|| {
+                    v.get("networks")
+                        .and_then(Value::as_array)
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|n| {
+                                    n.pointer("/robots/construction_total")
+                                        .or_else(|| n.get("all_construction_robots"))
+                                        .and_then(Value::as_i64)
+                                })
+                                .sum()
+                        })
+                        .unwrap_or(0)
+                });
             let lbots: i64 = v
-                .get("networks")
-                .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(|n| n.get("all_logistic_robots").and_then(Value::as_i64)).sum())
-                .unwrap_or(0);
+                .get("total_logistic_robots")
+                .and_then(Value::as_i64)
+                .unwrap_or_else(|| {
+                    v.get("networks")
+                        .and_then(Value::as_array)
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|n| {
+                                    n.pointer("/robots/total")
+                                        .or_else(|| n.get("all_logistic_robots"))
+                                        .and_then(Value::as_i64)
+                                })
+                                .sum()
+                        })
+                        .unwrap_or(0)
+                });
             metrics.push(("网络数".into(), format!("{nets}")));
             metrics.push(("机器人".into(), format!("建 {cbots} / 物 {lbots}")));
             metrics.push(("耗时".into(), format!("{duration_ms} ms")));
@@ -2885,6 +2915,13 @@ pub fn sanitize_obs_hud_text(raw: &str) -> String {
         .replace('\n', " ")
         .trim()
         .replace("商场", "商城")
+        .replace("幽灵", "虚影")
+        .replace("化工包", "化学科技包")
+        .replace("批准的冲洗", "传送带清杂")
+        .replace("科研车道", "科研传送带")
+        .replace("实验室车道", "实验室传送带")
+        .replace("单车道", "单侧带道")
+        .replace("双车道", "双侧带道")
         .replace("插入机", "机械臂")
         .replace("插入器", "机械臂")
         .replace("装弹插件", "装弹机械臂")
@@ -2967,12 +3004,24 @@ pub fn sanitize_obs_hud_text(raw: &str) -> String {
         || s.contains("单测")
         || s.contains("守护进程")
         || s.contains("架构师")
+        || s.contains("建筑师")
+        || s.contains("发给 Claude")
+        || s.contains("发给claude")
+        || s.contains("发给Claude")
         || s.contains("新版工具")
         || s.contains("新版模块")
         || s.contains("拆除红叉闸门")
         || s.contains("回复评审")
         || s.contains("跑测试确认")
-        || s.contains("正在读取消息")
+        || s.contains("读取消息")
+        || s.contains("安排后续循环")
+        || s.contains("后续循环")
+        || s.contains("拒绝逻辑")
+        || s.contains("重启游戏")
+        || s.contains("重启验证")
+        || s.contains("热修验证")
+        || s.contains("修正远程行走规则")
+        || s.contains("远距离行走的拒绝")
         || s.contains("代码里的")
         || s.contains("v0.10.")
         || s.contains("归档旧任务")
@@ -2991,6 +3040,9 @@ pub fn sanitize_obs_hud_text(raw: &str) -> String {
         || s.contains("家用矿区")
         || s.contains("找守卫")
         || s.contains("敌情守卫")
+        || s.contains("放置判定已修好")
+        || s.contains("判定已修好")
+        || s.contains("阶段不会再卡住")
     {
         return "工厂自动化巡检".into();
     }
@@ -3074,7 +3126,9 @@ pub fn sanitize_obs_hud_text(raw: &str) -> String {
         let is_internal_head = head.ends_with(".json")
             || (head.starts_with('(') && head.ends_with(')'))
             || (!head.is_empty()
-                && head.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'));
+                && head.bytes().all(|b| {
+                    b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b':' || b == b'.'
+                }));
         if is_internal_head {
             let has_cjk_tail = tail.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
             s = if has_cjk_tail {
@@ -3504,5 +3558,33 @@ mod tests {
             "got: {}",
             ev_pl.narration
         );
+
+        // Verify v0.10.7 fixes: logistic_networks reads nested robots.construction_total/total,
+        // research_status reads pack_diagnosis.lab_count, architect 11-2x / 建筑师 / 发给 Claude / 重启游戏 / 幽灵 sanitized.
+        let ln_out = ToolOutput::Json(serde_json::json!({
+            "networks": [{"roboports": 9, "robots": {"total": 12, "construction_total": 35}}]
+        }));
+        let ev_ln = build_finish_event("mcp", "logistic_networks", &Map::new(), 45, &Ok(ln_out));
+        assert!(ev_ln.narration.contains("建造机 35 / 物流机 12"), "got: {}", ev_ln.narration);
+
+        let rs_labs = ToolOutput::Json(serde_json::json!({
+            "current_research": "worker-robots-speed-4",
+            "hud_progress_percent": 41.0,
+            "researched_count": 97,
+            "pack_diagnosis": {"active_labs": 4, "lab_count": 12}
+        }));
+        let ev_rs = build_finish_event("mcp", "research_status", &Map::new(), 60, &Ok(rs_labs));
+        if let Some(VisualPayload::Research(rv)) = ev_rs.visual {
+            assert_eq!(rv.total_labs, Some(12));
+            assert_eq!(rv.active_labs, Some(4));
+        } else {
+            panic!("expected Research visual");
+        }
+        assert_eq!(sanitize_obs_hud_text("architect 11-2x: both lanes"), "规划产线施工");
+        assert_eq!(sanitize_obs_hud_text("读取消息并请建筑师安排后续循环"), "工厂自动化巡检");
+        assert_eq!(sanitize_obs_hud_text("已把事实发给 Claude 并重启游戏验证"), "工厂自动化巡检");
+        assert_eq!(sanitize_obs_hud_text("清理幽灵与科研车道"), "清理虚影与科研传送带");
+        assert_eq!(sanitize_obs_hud_text("放置判定已修好，阶段不会再卡住。"), "工厂自动化巡检");
+        assert_eq!(sanitize_obs_hud_text("执行一次批准的冲洗清理化工包"), "执行一次传送带清杂清理化学科技包");
     }
 }

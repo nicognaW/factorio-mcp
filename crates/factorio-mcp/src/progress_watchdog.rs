@@ -72,19 +72,23 @@ pub struct ProgressWatchdog {
     empty_turrets: i64,
     p0_crisis_since: Option<Instant>,
 
-    // Channel E: Commute ping-pong waste tracker (6-minute rolling window)
+    // Channel E: Commute ping-pong waste tracker (6-minute rolling window) + chained walk marathon tracker
     recent_walks: VecDeque<(Instant, f64)>,
     recent_ops: VecDeque<(Instant, u64)>,
+    consecutive_walk_calls: u64,
+    consecutive_walk_tiles: f64,
 
-    // Channel F: Core raw-material foundation deficit tracker (iron/copper/coal/steel + depleted drills)
+    // Channel F: Core raw-material foundation deficit tracker (iron/copper/ore/coal/steel + depleted drills)
     foundation_deficits: Vec<String>,
     depleted_drills: i64,
     foundation_deficit_since: Option<Instant>,
 
     // Channel G: Empty roboport network (roboports deployed with 0 construction bots while ghosts pile up)
+    last_known_ghosts: i64,
     empty_roboport_count: i64,
     empty_roboport_ghosts: i64,
     empty_roboport_unit: Option<i64>,
+    empty_roboport_idle_bots_hint: Option<String>,
     empty_roboport_since: Option<Instant>,
 
     // Channel H: Immediate combat survival alert (AI Engineer actively taking damage / ambushed)
@@ -137,12 +141,16 @@ impl ProgressWatchdog {
             p0_crisis_since: None,
             recent_walks: VecDeque::new(),
             recent_ops: VecDeque::new(),
+            consecutive_walk_calls: 0,
+            consecutive_walk_tiles: 0.0,
             foundation_deficits: Vec::new(),
             depleted_drills: 0,
             foundation_deficit_since: None,
+            last_known_ghosts: 0,
             empty_roboport_count: 0,
             empty_roboport_ghosts: 0,
             empty_roboport_unit: None,
+            empty_roboport_idle_bots_hint: None,
             empty_roboport_since: None,
             under_attack_until: None,
             under_attack_detail: None,
@@ -565,10 +573,13 @@ impl ProgressWatchdog {
         if tool == "ai_walk_to" {
             let d = val
                 .get("walk_distance_tiles")
+                .or_else(|| val.get("distance"))
                 .and_then(Value::as_f64)
                 .unwrap_or(18.0);
             if d >= 6.0 {
                 self.recent_walks.push_back((now, d));
+                self.consecutive_walk_calls = self.consecutive_walk_calls.saturating_add(1);
+                self.consecutive_walk_tiles += d;
             }
         } else if let Some(aw) = val.get("auto_walk_cost") {
             let d = aw.get("tiles").and_then(Value::as_f64).unwrap_or(0.0);
@@ -586,26 +597,47 @@ impl ProgressWatchdog {
         };
         if prod_ops > 0 {
             self.recent_ops.push_back((now, prod_ops));
+            self.consecutive_walk_calls = 0;
+            self.consecutive_walk_tiles = 0.0;
         }
 
-        // 5. Channel F: Core raw-material foundation deficits & depleted mining drills
+        // 5. Channel F & G: Core raw-material/ore foundation deficits, depleted drills & empty roboport network
         let mut saw_foundation = false;
-        if tool == "production_stats" {
+        let collect_core_deficits = |arr: &[Value]| -> Vec<String> {
             let mut defs = Vec::new();
-            if let Some(items) = val.get("items").and_then(Value::as_array) {
-                for it in items {
-                    let nm = it.get("name").and_then(Value::as_str).unwrap_or("");
-                    if matches!(nm, "iron-plate" | "copper-plate" | "coal" | "steel-plate") {
-                        let p = it.get("produced_per_min").and_then(Value::as_f64).unwrap_or(0.0);
-                        let c = it.get("consumed_per_min").and_then(Value::as_f64).unwrap_or(0.0);
-                        let net = it.get("net_per_min").and_then(Value::as_f64).unwrap_or(p - c);
-                        if net <= -30.0 {
-                            defs.push(format!("{nm} {net:.0}/m"));
-                        }
+            for it in arr {
+                let nm = it.get("name").and_then(Value::as_str).unwrap_or("");
+                let thresh = match nm {
+                    "coal" => Some(-10.0),
+                    "iron-plate" | "copper-plate" | "steel-plate" => Some(-30.0),
+                    "iron-ore" | "copper-ore" => Some(-40.0),
+                    _ => None,
+                };
+                if let Some(th) = thresh {
+                    let p = it
+                        .get("produced_per_min")
+                        .or_else(|| it.get("prod_1m"))
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.0);
+                    let c = it
+                        .get("consumed_per_min")
+                        .or_else(|| it.get("cons_1m"))
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.0);
+                    let net = it.get("net_per_min").and_then(Value::as_f64).unwrap_or(p - c);
+                    if net <= th {
+                        defs.push(format!("{nm} {net:.0}/m"));
                     }
                 }
             }
-            self.foundation_deficits = defs;
+            defs
+        };
+        if tool == "production_stats" {
+            self.foundation_deficits = val
+                .get("items")
+                .and_then(Value::as_array)
+                .map(|a| collect_core_deficits(a))
+                .unwrap_or_default();
             saw_foundation = true;
         } else if tool == "factory_health_check" {
             self.depleted_drills = val
@@ -617,9 +649,17 @@ impl ProgressWatchdog {
                         .and_then(|r| r.get("count").and_then(Value::as_i64))
                 })
                 .unwrap_or(0);
+            if let Some(g) = val.pointer("/backlog/ghosts").and_then(Value::as_i64) {
+                self.last_known_ghosts = g;
+            }
             if let Some(ern) = val.get("empty_roboport_network").filter(|v| v.is_object()) {
                 self.empty_roboport_count = ern.get("roboports").and_then(Value::as_i64).unwrap_or(0);
-                self.empty_roboport_ghosts = ern.get("pending_ghosts").and_then(Value::as_i64).unwrap_or(0);
+                let g = ern
+                    .get("pending_ghosts")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(self.last_known_ghosts);
+                self.last_known_ghosts = g;
+                self.empty_roboport_ghosts = g;
                 self.empty_roboport_unit = ern.pointer("/sample_roboport/unit_number").and_then(Value::as_i64);
                 if self.empty_roboport_since.is_none() {
                     self.empty_roboport_since = Some(now);
@@ -628,18 +668,24 @@ impl ProgressWatchdog {
                 self.empty_roboport_count = 0;
                 self.empty_roboport_ghosts = 0;
                 self.empty_roboport_unit = None;
+                self.empty_roboport_idle_bots_hint = None;
                 self.empty_roboport_since = None;
             }
             saw_foundation = true;
         } else if tool == "logistic_networks" {
-            let mut rp = 0i64;
-            let mut cb = 0i64;
-            if let Some(nets) = val.get("networks").and_then(Value::as_array) {
+            let mut rp = val.get("total_roboports").and_then(Value::as_i64).unwrap_or(0);
+            let mut cb = val
+                .get("total_construction_robots")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            if rp == 0
+                && cb == 0
+                && let Some(nets) = val.get("networks").and_then(Value::as_array)
+            {
                 for n in nets {
                     rp += n
                         .get("cells_count")
                         .or_else(|| n.get("roboports"))
-                        .or_else(|| n.get("cells").and_then(Value::as_array).map(|a| a.len() as i64).as_ref().map(|_| &Value::Null).and_then(|_| None))
                         .and_then(Value::as_i64)
                         .or_else(|| n.get("cells").and_then(Value::as_array).map(|a| a.len() as i64))
                         .unwrap_or(0);
@@ -651,13 +697,43 @@ impl ProgressWatchdog {
                         .unwrap_or(0);
                 }
             }
+            if let Some(pg) = val
+                .get("pending_ghosts")
+                .or_else(|| val.pointer("/empty_roboport_warning/pending_ghosts"))
+                .and_then(Value::as_i64)
+            {
+                self.last_known_ghosts = pg;
+            }
             if cb > 0 || rp == 0 {
                 self.empty_roboport_count = 0;
                 self.empty_roboport_ghosts = 0;
                 self.empty_roboport_unit = None;
+                self.empty_roboport_idle_bots_hint = None;
                 self.empty_roboport_since = None;
             } else {
                 self.empty_roboport_count = rp;
+                self.empty_roboport_ghosts = self.last_known_ghosts;
+                if let Some(u) = val
+                    .pointer("/empty_roboport_warning/sample_roboport/unit_number")
+                    .and_then(Value::as_i64)
+                {
+                    self.empty_roboport_unit = Some(u);
+                }
+                let bp_b = val
+                    .pointer("/empty_roboport_warning/idle_construction_robots_found/in_backpack")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let ch_b = val
+                    .pointer("/empty_roboport_warning/idle_construction_robots_found/in_chests")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                self.empty_roboport_idle_bots_hint = if bp_b > 0 {
+                    Some(format!("{bp_b} construction-robot(s) ALREADY in backpack"))
+                } else if ch_b > 0 {
+                    Some(format!("{ch_b} idle construction-robot(s) found in chests"))
+                } else {
+                    None
+                };
                 if self.empty_roboport_since.is_none() {
                     self.empty_roboport_since = Some(now);
                 }
@@ -667,10 +743,33 @@ impl ProgressWatchdog {
                 .pointer("/factory/issues_by_status/no_minable_resources")
                 .and_then(Value::as_i64)
                 .unwrap_or(0);
-            if self.empty_roboport_count > 0
-                && let Some(g) = val.pointer("/factory/ghosts").and_then(Value::as_i64)
+            if let Some(top) = val.pointer("/economy/top_items_1m").and_then(Value::as_array) {
+                let defs = collect_core_deficits(top);
+                if !defs.is_empty() || !top.is_empty() {
+                    self.foundation_deficits = defs;
+                }
+            }
+            if let Some(g) = val.pointer("/factory/ghosts").and_then(Value::as_i64) {
+                self.last_known_ghosts = g;
+                if self.empty_roboport_count > 0 {
+                    self.empty_roboport_ghosts = g;
+                }
+            }
+            if let Some(ern) = val
+                .pointer("/factory/empty_roboport_network")
+                .filter(|v| v.is_object())
             {
+                self.empty_roboport_count = ern.get("roboports").and_then(Value::as_i64).unwrap_or(0);
+                let g = ern
+                    .get("pending_ghosts")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(self.last_known_ghosts);
+                self.last_known_ghosts = g;
                 self.empty_roboport_ghosts = g;
+                self.empty_roboport_unit = ern.pointer("/sample_roboport/unit_number").and_then(Value::as_i64);
+                if self.empty_roboport_since.is_none() {
+                    self.empty_roboport_since = Some(now);
+                }
             }
             saw_foundation = true;
         }
@@ -759,7 +858,19 @@ impl ProgressWatchdog {
         // Channel A: Persistent P0 survival crisis (boilers out of fuel / brownout / empty turrets)
         if let Some(since) = self.p0_crisis_since {
             let secs = now.saturating_duration_since(since).as_secs();
-            let lv = if secs >= 480 {
+            let severe_fuel_crisis = self.no_fuel_boilers >= 3
+                || (self.no_fuel_boilers > 0 && self.boiler_fuel_deficit.is_some());
+            let lv = if severe_fuel_crisis {
+                if secs >= 240 {
+                    PressureLevel::Critical
+                } else if secs >= 90 {
+                    PressureLevel::Escalated
+                } else if secs >= 30 {
+                    PressureLevel::Warning
+                } else {
+                    PressureLevel::None
+                }
+            } else if secs >= 480 {
                 PressureLevel::Critical
             } else if secs >= 240 {
                 PressureLevel::Escalated
@@ -790,7 +901,7 @@ impl ProgressWatchdog {
                 );
                 if required_action.is_none() {
                     required_action = Some(if self.no_fuel_boilers > 0 || self.boiler_fuel_deficit.is_some() {
-                        "Restore boiler coal supply / expand coal mining immediately via ai_transfer(types=['boiler'], refuel=...) or plan_mining_outpost.".into()
+                        "Restore boiler coal supply / expand coal mining IMMEDIATELY: check power_networks() boiler_health.low_fuel_samples + diagnose_product(item='coal'), refuel boilers and expand coal drills before side-quests!".into()
                     } else if self.empty_turrets > 0 {
                         "Restock empty turrets immediately via ai_maintenance_sweep(min_turret_ammo=10).".into()
                     } else {
@@ -1032,15 +1143,18 @@ impl ProgressWatchdog {
         }
 
         // Channel G: Empty roboport network (roboports powered/deployed but 0 construction bots while ghosts pile up)
+        let eff_ghosts = self.empty_roboport_ghosts.max(self.last_known_ghosts);
         if let Some(since) = self.empty_roboport_since
             && self.empty_roboport_count > 0
-            && self.empty_roboport_ghosts >= 10
+            && eff_ghosts >= 10
         {
             let secs = now.saturating_duration_since(since).as_secs();
-            let lv = if secs >= 300 && self.empty_roboport_ghosts >= 60 {
+            let lv = if (secs >= 240 && eff_ghosts >= 50) || (secs >= 300 && eff_ghosts >= 30) {
                 PressureLevel::Critical
-            } else if secs >= 240 && self.empty_roboport_ghosts >= 30 {
+            } else if (secs >= 120 && eff_ghosts >= 50) || (secs >= 240 && eff_ghosts >= 20) {
                 PressureLevel::Escalated
+            } else if secs >= 30 && eff_ghosts >= 50 {
+                PressureLevel::Warning
             } else if secs >= 90 {
                 PressureLevel::Warning
             } else {
@@ -1052,21 +1166,53 @@ impl ProgressWatchdog {
                     .empty_roboport_unit
                     .map(|u| format!(" (e.g. unit_number={u})"))
                     .unwrap_or_default();
+                let idle_hint = self
+                    .empty_roboport_idle_bots_hint
+                    .as_deref()
+                    .map(|h| format!(" [{h}]"))
+                    .unwrap_or_default();
                 blockers.push(format!(
-                    "EMPTY_ROBOPORT_NETWORK ({}m): {} roboport(s) deployed with 0 construction-robots while {} ghost(s) sit unbuilt — insert construction-robot(s) into a roboport{u_hint} so bots build & auto-repair!",
+                    "EMPTY_ROBOPORT_NETWORK ({}m): {} roboport(s) deployed with 0 construction-robots while {} ghost(s) sit unbuilt{idle_hint} — DO NOT claim robots will build/repair ghosts until bots are inserted into a roboport{u_hint}!",
                     secs / 60,
                     self.empty_roboport_count,
-                    self.empty_roboport_ghosts
+                    eff_ghosts
                 ));
                 if required_action.is_none() {
                     required_action = Some(format!(
-                        "Craft or fetch construction-robot(s) and insert them into a roboport{u_hint} via ai_transfer to unlock automated ghost construction & repair."
+                        "Call logistic_networks() / ai_fetch_items(items=['construction-robot']) or diagnose_product(item='construction-robot') and insert construction-robot(s) into roboport{u_hint} via ai_transfer NOW."
                     ));
                 }
             }
         }
 
-        // Channel E: Commute ping-pong waste (long walks doing only 1-2 ops per trip!)
+        // Channel E: Commute ping-pong waste & chained short-hop long marches (e.g. 8x 45-tile hops = 380 tiles)
+        if self.consecutive_walk_calls >= 4 && self.consecutive_walk_tiles >= 120.0 {
+            let lv = if self.consecutive_walk_calls >= 6 && self.consecutive_walk_tiles >= 200.0 {
+                PressureLevel::Escalated
+            } else {
+                PressureLevel::Warning
+            };
+            level = level.max(lv);
+            let bot_note = if self.empty_roboport_count > 0 {
+                format!(
+                    " You already have {} roboport(s) with 0 construction-robots — inserting bots eliminates long manual foot expeditions!",
+                    self.empty_roboport_count
+                )
+            } else {
+                String::new()
+            };
+            blockers.push(format!(
+                "CHAINED_WALK_MARATHON ({} consecutive ai_walk_to calls covering {:.0} tiles with 0 build/work ops): STOP chaining ~40-tile walk hops! Pass the final destination or full corridor `waypoints` in ONE ai_walk_to call — and do NOT march hundreds of tiles toward enemy nests without turret cover.{bot_note}",
+                self.consecutive_walk_calls, self.consecutive_walk_tiles
+            ));
+            if required_action.is_none() {
+                required_action = Some(if self.empty_roboport_count > 0 {
+                    "Stop chaining manual walks: insert construction-robot(s) into a roboport via ai_transfer so bots handle distant ghosts, or pass full `waypoints` in ONE ai_walk_to call.".into()
+                } else {
+                    "Stop splitting long walks into repeated ~40-tile hops — pass full corridor `waypoints` in ONE ai_walk_to call and batch all zone work per trip.".into()
+                });
+            }
+        }
         let walk_trips = self.recent_walks.len() as u64;
         let walk_tiles: f64 = self.recent_walks.iter().map(|(_, d)| *d).sum();
         let total_ops: u64 = self.recent_ops.iter().map(|(_, n)| *n).sum();
@@ -1366,13 +1512,17 @@ mod tests {
             t0,
         );
         let p1 = wd
-            .maybe_pressure("ai_status", t0 + Duration::from_secs(120))
+            .maybe_pressure("ai_status", t0 + Duration::from_secs(45))
             .expect("expected empty roboport warning");
         assert_eq!(p1["level"], "WARNING");
         assert!(p1["blockers"][0]
             .as_str()
             .unwrap()
             .contains("EMPTY_ROBOPORT_NETWORK"));
+        let p2 = wd
+            .maybe_pressure("ai_status", t0 + Duration::from_secs(125))
+            .expect("expected empty roboport escalated");
+        assert_eq!(p2["level"], "ESCALATED");
 
         // Inserting construction robots clears the alert
         wd.observe(
@@ -1430,5 +1580,113 @@ mod tests {
         assert!(wd
             .maybe_pressure("ai_place", t0 + Duration::from_secs(11))
             .is_none());
+    }
+
+    #[test]
+    fn catches_order_independent_empty_roboports_iron_ore_deficit_and_chained_walk_marathon() {
+        let t0 = Instant::now();
+        let mut wd = ProgressWatchdog::new_at(t0);
+        // Order: factory_snapshot (99 ghosts + iron-ore -85/m) BEFORE logistic_networks (9 roboports, 0 bots)
+        wd.observe(
+            "factory_snapshot",
+            &json!({
+                "factory": {"ghosts": 99, "issues_by_status": {}},
+                "economy": {
+                    "top_items_1m": [
+                        {"name": "iron-ore", "prod_1m": 845.0, "cons_1m": 931.0}
+                    ]
+                }
+            }),
+            t0,
+        );
+        wd.observe(
+            "logistic_networks",
+            &json!({
+                "total_roboports": 9,
+                "total_construction_robots": 0,
+                "networks": [{"roboports": 9, "robots": {"total": 0, "construction_total": 0}}],
+                "empty_roboport_warning": {
+                    "pending_ghosts": 99,
+                    "sample_roboport": {"unit_number": 777},
+                    "idle_construction_robots_found": {"in_backpack": 0, "in_chests": 18}
+                }
+            }),
+            t0 + Duration::from_secs(5),
+        );
+        // 50s later with 99 ghosts -> WARNING already fires with unit_number & chest count!
+        let p_rp = wd
+            .maybe_pressure("ai_status", t0 + Duration::from_secs(55))
+            .expect("expected empty roboport warning regardless of tool call order");
+        let b0 = p_rp["blockers"][0].as_str().unwrap();
+        assert!(b0.contains("EMPTY_ROBOPORT_NETWORK") && b0.contains("777") && b0.contains("18 idle"));
+
+        // 5 chained ~45-tile ai_walk_to hops -> CHAINED_WALK_MARATHON
+        for i in 0..5 {
+            wd.observe(
+                "ai_walk_to",
+                &json!({"arrived": true, "distance": 45.0}),
+                t0 + Duration::from_secs(60 + i * 5),
+            );
+        }
+        let p_walk = wd
+            .maybe_pressure("ai_status", t0 + Duration::from_secs(90))
+            .expect("expected chained walk marathon warning");
+        assert!(p_walk["blockers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b.as_str().unwrap().contains("CHAINED_WALK_MARATHON")));
+
+        // 250s after iron-ore -86/m snapshot -> FOUNDATION_DEFICIT catches iron-ore too!
+        let p_ore = wd
+            .maybe_pressure("ai_status", t0 + Duration::from_secs(260))
+            .expect("expected iron-ore foundation deficit");
+        assert!(p_ore["blockers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b.as_str().unwrap().contains("iron-ore -86/m")));
+    }
+
+    #[test]
+    fn fast_escalates_severe_boiler_fuel_crisis_and_coal_deficit() {
+        let t0 = Instant::now();
+        let mut wd = ProgressWatchdog::new_at(t0);
+        wd.observe(
+            "power_networks",
+            &json!({
+                "no_fuel_boiler_count": 4,
+                "primary_network_satisfaction": 1.0,
+                "fuel_supply_deficits": [{"item": "coal", "prod_1m": 335.0, "cons_1m": 346.0}]
+            }),
+            t0,
+        );
+        wd.observe(
+            "production_stats",
+            &json!({
+                "items": [
+                    {"name": "coal", "produced_per_min": 335.0, "consumed_per_min": 346.0, "net_per_min": -11.0}
+                ]
+            }),
+            t0,
+        );
+        // 35s with 4 dry boilers + coal deficit -> WARNING immediately (not waiting 90s!)
+        let p1 = wd
+            .maybe_pressure("ai_status", t0 + Duration::from_secs(35))
+            .expect("expected fast boiler fuel WARNING");
+        assert_eq!(p1["level"], "WARNING");
+        assert!(p1["blockers"][0].as_str().unwrap().contains("4 boiler(s) out of fuel"));
+        assert!(p1["required_action"].as_str().unwrap().contains("diagnose_product(item='coal')"));
+
+        // 245s -> CRITICAL + coal -11/m caught in FOUNDATION_DEFICIT
+        let p2 = wd
+            .maybe_pressure("ai_status", t0 + Duration::from_secs(245))
+            .expect("expected fast boiler fuel CRITICAL");
+        assert_eq!(p2["level"], "CRITICAL");
+        assert!(p2["blockers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b.as_str().unwrap().contains("coal -11/m")));
     }
 }

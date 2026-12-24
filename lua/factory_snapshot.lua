@@ -890,6 +890,49 @@ end
 if (issues_by_status["missing_science_packs"] or 0) > 0 or cr == nil then
   push_opt("P1", "stalled_labs", issues_by_status["missing_science_packs"] or 1, (pack_diag and pack_diag.hint) or "Queue a ready technology via ai_research so labs never idle", nil)
 end
+local ghosts_cnt = surface.count_entities_filtered(area and { force = force, type = "entity-ghost", area = area } or { force = force, type = "entity-ghost" })
+-- O(1) empty roboport network check so factory_snapshot surfaces 0-bot roboport stalemates immediately
+local empty_roboport_network = nil
+if not area then
+  pcall(function()
+    local lnets = force.logistic_networks and force.logistic_networks[surface.name] or nil
+    if lnets and #lnets > 0 then
+      local total_rp, total_cbots, total_lbots = 0, 0, 0
+      local sample_rp = nil
+      for _, ln in ipairs(lnets) do
+        if ln and ln.valid then
+          local cells = ln.cells or {}
+          local ncells = #cells
+          total_rp = total_rp + ncells
+          total_cbots = total_cbots + (ln.all_construction_robots or 0)
+          total_lbots = total_lbots + (ln.all_logistic_robots or 0)
+          if not sample_rp and ncells > 0 and cells[1] and cells[1].owner and cells[1].owner.valid then
+            sample_rp = {
+              name = cells[1].owner.name,
+              unit_number = cells[1].owner.unit_number,
+              position = MCP.P(cells[1].owner.position),
+            }
+          end
+        end
+      end
+      if total_rp > 0 and total_cbots == 0 and ghosts_cnt >= 5 then
+        local rp_pos = sample_rp and sample_rp.position or nil
+        empty_roboport_network = {
+          roboports = total_rp,
+          construction_bots = 0,
+          logistic_bots = total_lbots,
+          pending_ghosts = ghosts_cnt,
+          sample_roboport = sample_rp,
+          hint = string.format(
+            "Roboport network has %d roboport(s) but 0 construction_bots while %d ghost(s) sit unbuilt! DO NOT claim robots will build ghosts — call logistic_networks() to locate idle construction-robots or insert bots into roboport unit_number=%s via ai_transfer!",
+            total_rp, ghosts_cnt, tostring(sample_rp and sample_rp.unit_number or "?")
+          ),
+        }
+        push_opt((ghosts_cnt >= 30) and "P0" or "P1", "empty_roboport_network", ghosts_cnt, empty_roboport_network.hint, rp_pos)
+      end
+    end
+  end)
+end
 local non_boiler_no_fuel = (issues_by_status["no_fuel"] or 0) - no_fuel_boilers
 if non_boiler_no_fuel > 0 then
   push_opt("P1", "no_fuel", non_boiler_no_fuel, "Refuel or belt coal to fuel-starved burners via ai_transfer(refuel=...)", nil)
@@ -959,7 +1002,8 @@ return {
     entity_counts = entity_counts,
     issues_by_status = issues_by_status,
     actionable_stalled = MCP.arr(actionable),
-    ghosts = surface.count_entities_filtered(area and { force = force, type = "entity-ghost", area = area } or { force = force, type = "entity-ghost" }),
+    ghosts = ghosts_cnt,
+    empty_roboport_network = empty_roboport_network,
   },
   economy = {
     top_items_1m = MCP.arr(top_items),

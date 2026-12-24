@@ -8466,3 +8466,78 @@ async def test_v0106_batch_mine_zero_bot_ghost_warn_and_hud_filters(tmp_path):
                 )
             await s.call("ai_spawn", agent_id="test_v0106", dismiss=True)
 
+
+@pytest.mark.anyio
+async def test_v0107_empty_roboport_locator_snapshot_and_hud_sanitize(tmp_path):
+    """Live E2E test for v0.10.7:
+    1) logistic_networks detects 0-bot roboports, locates idle construction-robots in own-force chests,
+       counts pending ghosts, and emits empty_roboport_warning + action_nudge.
+    2) factory_snapshot surfaces factory.empty_roboport_network when roboports have 0 bots and >=5 ghosts.
+    3) ai_hud strips architect 11-2x / 建筑师 / 发给 Claude / 重启游戏 and normalizes 幽灵->虚影 & 科研车道->科研传送带.
+    """
+    from mcp import Client
+
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        s = Session(client)
+        rcon_units: list[int] = []
+        bx, by = 0.0, 0.0
+        try:
+            setup = json.loads(
+                _raw_rcon_exec(
+                    '/silent-command local s=game.surfaces[1] local f=game.forces["player"] '
+                    'local base=s.find_non_colliding_position("rocket-silo", {-150, 155}, 80, 1) '
+                    'local bx, by = math.floor(base.x)+0.5, math.floor(base.y)+0.5 '
+                    'for _, e in pairs(s.find_entities_filtered{area={{bx-12,by-12},{bx+12,by+12}}, type={"tree","simple-entity"}}) do if e.valid then e.destroy() end end '
+                    'local units={} '
+                    'local rp=s.create_entity{name="roboport", position={bx, by}, force=f} '
+                    'if rp then units[#units+1]=rp.unit_number end '
+                    'local ch=s.create_entity{name="iron-chest", position={bx+4, by}, force=f} '
+                    'if ch then ch.insert({name="construction-robot", count=12}) units[#units+1]=ch.unit_number end '
+                    'for i=0,5 do '
+                    '  s.create_entity{name="entity-ghost", inner_name="transport-belt", position={bx-4+i, by+5}, force=f} '
+                    'end '
+                    'rcon.print(helpers.table_to_json({bx=bx, by=by, units=units, rp=rp and rp.unit_number or nil, ch=ch and ch.unit_number or nil}))'
+                )
+            )
+            bx, by = setup["bx"], setup["by"]
+            rcon_units.extend(setup["units"])
+
+            # 1) logistic_networks detects 0 construction bots and pinpoints the 12 idle bots in chest!
+            ln = await s.call("logistic_networks")
+            assert ln.get("total_roboports", 0) >= 1 and ln.get("total_construction_robots") == 0, f"unexpected counts: {ln}"
+            warn = ln.get("empty_roboport_warning") or {}
+            assert warn.get("pending_ghosts", 0) >= 6, f"expected >=6 pending ghosts: {ln}"
+            found = warn.get("idle_construction_robots_found") or {}
+            assert found.get("in_chests", 0) >= 12, f"expected >=12 idle bots in chests: {ln}"
+            assert "DO NOT claim robots" in (ln.get("action_nudge") or ""), f"expected action_nudge: {ln}"
+
+            # 2) factory_snapshot surfaces factory.empty_roboport_network immediately
+            snap = await s.call("factory_snapshot", fresh=True)
+            ern = (snap.get("factory") or {}).get("empty_roboport_network") or {}
+            assert ern.get("roboports", 0) >= 1 and ern.get("construction_bots") == 0 and ern.get("pending_ghosts", 0) >= 6, (
+                f"factory_snapshot missing empty_roboport_network: {snap.get('factory')}"
+            )
+
+            # 3) ai_hud strips new internal leak phrases and normalizes terminology
+            await s.call("ai_spawn", agent_id="test_v0107", name="净词测试AI", position={"x": bx + 4.0, "y": by - 4.0})
+            h1 = await s.call("ai_hud", agent_id="test_v0107", state="thinking", text="architect 11-2x: both lanes")
+            t1 = (h1.get("hud") or {}).get("text") or ""
+            assert "architect" not in t1.lower() and "11-2x" not in t1, f"architect ticket leaked: {h1}"
+            h2 = await s.call("ai_hud", agent_id="test_v0107", state="thinking", text="读取消息并请建筑师安排后续循环")
+            t2 = (h2.get("hud") or {}).get("text") or ""
+            assert "建筑师" not in t2 and "读取消息" not in t2, f"multi-agent leak: {h2}"
+            h3 = await s.call("ai_hud", agent_id="test_v0107", state="working", text="清理幽灵与科研车道")
+            t3 = (h3.get("hud") or {}).get("text") or ""
+            assert "虚影" in t3 and "科研传送带" in t3 and "幽灵" not in t3 and "车道" not in t3, f"terminology drift: {h3}"
+        finally:
+            if rcon_units:
+                id_set = ",".join(f"[{u}]=true" for u in rcon_units)
+                _raw_rcon_exec(
+                    f'/silent-command local s=game.surfaces[1] local kill={{{id_set}}} '
+                    'for _, e in pairs(s.find_entities_filtered{force="player"}) do '
+                    'if e.valid and e.unit_number and kill[e.unit_number] then e.destroy() end end '
+                    f'for _, g in pairs(s.find_entities_filtered{{area={{{{ {bx-8}, {by+2} }},{{ {bx+8}, {by+8} }}}}, type="entity-ghost"}}) do if g.valid then g.destroy() end end'
+                )
+            await s.call("ai_spawn", agent_id="test_v0107", dismiss=True)
+
+

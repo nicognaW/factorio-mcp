@@ -7,20 +7,36 @@ local net_limit = args.network_limit or 25
 local cov_area = MCP.area(args, nil)
 local include_coverage = (args.include_coverage == true) or (cov_area ~= nil)
 local all_nets = {}
+local total_roboports = 0
+local total_construction_robots = 0
+local total_logistic_robots = 0
+local storage_cbots = 0
+local storage_lbots = 0
+local sample_roboport = nil
 for sname, nets in pairs(force.logistic_networks) do
   if not target_surface or sname == target_surface then
     for _, net in pairs(nets) do
-      local robots_total = (net.all_logistic_robots or 0) + (net.all_construction_robots or 0)
+      local cb = net.all_construction_robots or 0
+      local lb = net.all_logistic_robots or 0
+      local ncells = #net.cells
+      total_roboports = total_roboports + ncells
+      total_construction_robots = total_construction_robots + cb
+      total_logistic_robots = total_logistic_robots + lb
+      local robots_total = lb + cb
       local e = {
         surface = sname, network_id = net.network_id,
-        robots = { total = net.all_logistic_robots, available = net.available_logistic_robots, construction_total = net.all_construction_robots, construction_available = net.available_construction_robots },
-        roboports = #net.cells,
-        _score = robots_total * 1000 + #net.cells,
+        robots = { total = lb, available = net.available_logistic_robots, construction_total = cb, construction_available = net.available_construction_robots },
+        roboports = ncells,
+        _score = robots_total * 1000 + ncells,
       }
       pcall(function()
         local c = {}
         local list = {}
-        for _, it in pairs(net.get_contents()) do list[#list + 1] = it end
+        for _, it in pairs(net.get_contents()) do
+          list[#list + 1] = it
+          if it.name == "construction-robot" then storage_cbots = storage_cbots + (it.count or 0) end
+          if it.name == "logistic-robot" then storage_lbots = storage_lbots + (it.count or 0) end
+        end
         table.sort(list, function(a, b) return a.count > b.count end)
         for i = 1, math.min(#list, item_limit) do
           local it = list[i]
@@ -29,7 +45,20 @@ for sname, nets in pairs(force.logistic_networks) do
         e.contents = MCP.arr(c)
         e.distinct_items = #list
       end)
-      pcall(function() if net.cells[1] then e.sample_position = MCP.P(net.cells[1].owner.position) end end)
+      pcall(function()
+        if net.cells[1] and net.cells[1].owner and net.cells[1].owner.valid then
+          local ow = net.cells[1].owner
+          e.sample_position = MCP.P(ow.position)
+          if not sample_roboport then
+            sample_roboport = {
+              name = ow.name,
+              unit_number = ow.unit_number,
+              position = MCP.P(ow.position),
+              surface = sname,
+            }
+          end
+        end
+      end)
       all_nets[#all_nets + 1] = e
     end
   end
@@ -210,9 +239,114 @@ if include_coverage then
   end)
 end
 
+-- Proactive zero-bot roboport diagnostic (O(1) + fast own-force chest/backpack check when 0 construction robots!)
+local pending_ghosts = nil
+local empty_roboport_warning = nil
+local action_nudge = nil
+if total_roboports > 0 and total_construction_robots == 0 then
+  pcall(function()
+    local surf = target_surf_obj or MCP.surface(args)
+    pending_ghosts = surf.count_entities_filtered({ force = force, type = "entity-ghost" })
+    local backpack_cbots = 0
+    local agents = storage and storage.__factorio_mcp_agents
+    local ai_rec = agents and agents["ai"]
+    if ai_rec and ai_rec.entity and ai_rec.entity.valid then
+      local ainv = ai_rec.entity.get_main_inventory()
+      if ainv and ainv.valid then
+        backpack_cbots = ainv.get_item_count("construction-robot") or 0
+      end
+    end
+    local chest_cbots = 0
+    local sample_chest = nil
+    local fair = args._fair_play == true
+    local chests = surf.find_entities_filtered({ force = force, type = { "container", "logistic-container" } })
+    for i = 1, #chests do
+      local ch = chests[i]
+      if ch.valid and (not fair or MCP.can_see(surf, force, ch)) then
+        local inv = ch.get_inventory(defines.inventory.chest)
+        if inv and inv.valid then
+          local cnt = inv.get_item_count("construction-robot") or 0
+          if cnt > 0 then
+            chest_cbots = chest_cbots + cnt
+            if not sample_chest then
+              sample_chest = {
+                name = ch.name,
+                unit_number = ch.unit_number,
+                position = MCP.P(ch.position),
+                count = cnt,
+              }
+            end
+          end
+        end
+      end
+    end
+    local producing_assemblers = 0
+    local asms = surf.find_entities_filtered({ force = force, type = "assembling-machine" })
+    for i = 1, #asms do
+      local am = asms[i]
+      if am.valid then
+        local rec = am.get_recipe()
+        if rec and rec.name == "construction-robot" then
+          producing_assemblers = producing_assemblers + 1
+        end
+      end
+    end
+    local rp_unit = sample_roboport and sample_roboport.unit_number or "?"
+    local loc_hint
+    if backpack_cbots > 0 then
+      loc_hint = string.format(
+        "YOU ALREADY HAVE %d construction-robot(s) in backpack -> insert into roboport unit_number=%s via ai_transfer NOW!",
+        backpack_cbots, tostring(rp_unit)
+      )
+    elseif chest_cbots > 0 and sample_chest then
+      loc_hint = string.format(
+        "FOUND %d idle construction-robot(s) sitting in chest #%s at (%.0f, %.0f) -> fetch via ai_fetch_items(items=['construction-robot']) and insert into roboport unit_number=%s via ai_transfer NOW!",
+        chest_cbots, tostring(sample_chest.unit_number), sample_chest.position.x, sample_chest.position.y, tostring(rp_unit)
+      )
+    elseif producing_assemblers > 0 then
+      loc_hint = string.format(
+        "%d assembler(s) set to construction-robot but 0 bots deployed -> run diagnose_product(item='construction-robot') to unblock output and insert bots into roboport unit_number=%s!",
+        producing_assemblers, tostring(rp_unit)
+      )
+    else
+      loc_hint = string.format(
+        "0 construction-robot(s) in backpack/chests/assemblers -> craft or automate construction-robot and insert into roboport unit_number=%s via ai_transfer!",
+        tostring(rp_unit)
+      )
+    end
+    empty_roboport_warning = {
+      roboports = total_roboports,
+      construction_bots = 0,
+      logistic_bots = total_logistic_robots,
+      pending_ghosts = pending_ghosts,
+      sample_roboport = sample_roboport,
+      idle_construction_robots_found = {
+        in_backpack = backpack_cbots,
+        in_chests = chest_cbots,
+        in_logistic_storage = storage_cbots,
+        sample_chest = sample_chest,
+      },
+      producing_assemblers = producing_assemblers,
+      hint = string.format(
+        "EMPTY ROBOPORT NETWORK: %d roboport(s) deployed with 0 construction_robots while %d ghost(s) wait unbuilt! DO NOT claim robots will build/repair until bots are inserted! %s",
+        total_roboports, pending_ghosts or 0, loc_hint
+      ),
+    }
+    if (pending_ghosts or 0) >= 5 or backpack_cbots > 0 or chest_cbots > 0 then
+      action_nudge = empty_roboport_warning.hint
+    end
+  end)
+end
+
 return {
   force = force.name,
   network_count = #all_nets,
+  total_roboports = total_roboports,
+  total_construction_robots = total_construction_robots,
+  total_logistic_robots = total_logistic_robots,
+  pending_ghosts = pending_ghosts,
+  empty_roboport_warning = empty_roboport_warning,
+  action_nudge = action_nudge,
   truncated = #all_nets > #out or nil,
   networks = MCP.arr(out),
   coverage = coverage,

@@ -276,8 +276,10 @@ local function sanitize_hud_text(raw)
   if type(raw) ~= "string" then return "" end
   local s = raw:gsub("[%c\r\n]+", " "):gsub("[%[%]]", ""):gsub("^%s+", ""):gsub("%s+$", "")
   if s == "" then return "" end
-  -- Fix common Chinese mall typo ("商场" -> "商城") and inserter mistranslations
-  s = s:gsub("商场", "商城")
+  -- Fix common Chinese mall typo ("商场" -> "商城"), ghost/lane/science-pack terminology, and inserter mistranslations
+  s = s:gsub("商场", "商城"):gsub("幽灵", "虚影"):gsub("化工包", "化学科技包"):gsub("批准的冲洗", "传送带清杂")
+  s = s:gsub("科研车道", "科研传送带"):gsub("实验室车道", "实验室传送带")
+  s = s:gsub("单车道", "单侧带道"):gsub("双车道", "双侧带道")
   s = s:gsub("插入机", "机械臂"):gsub("插入器", "机械臂")
   s = s:gsub("装弹插件", "装弹机械臂"):gsub("弹药箱插件", "弹药箱机械臂"):gsub("段的插件", "段的机械臂")
   s = s:gsub("长臂插件", "长臂机械臂"):gsub("抽取插件", "抓取机械臂"):gsub("多余插件", "多余机械臂")
@@ -318,6 +320,9 @@ local function sanitize_hud_text(raw)
     end
   else
     local arch_tag, tag_rest = s:match("^[Aa]rchitect%s+%(([^%)]+)%)%s*:?%s*(.*)$")
+    if not arch_tag then
+      arch_tag, tag_rest = s:match("^[Aa]rchitect%s+([A-Za-z0-9_%-:%.]+)%s*:%s*(.*)$")
+    end
     if not arch_tag then
       arch_tag, tag_rest = s:match("^[Aa]rchitect%s+([A-Z][A-Z0-9_]+)%s*:?%s*(.*)$")
     end
@@ -363,9 +368,13 @@ local function sanitize_hud_text(raw)
   s = s:gsub("[%w_%-]+%.json", function(fn) return humanize_snake_words(fn) or "蓝图方案" end)
   -- Humanize leaked daemon stage IDs such as `I6e_turrets`, `P30f_chain_feed`, `MIL2C5_inserters`, `PUO_18.5_-134.5`, `ABn1_poles`
   s = s:gsub("%f[%w][A-Z][A-Za-z0-9]*_[%w_%-%.]+%f[%W]", humanize_stage_id)
-  if s:find("单元测试") or s:find("单测") or s:find("守护进程") or s:find("架构师")
+  if s:find("单元测试") or s:find("单测") or s:find("守护进程") or s:find("架构师") or s:find("建筑师")
+      or s:find("发给%s*[Cc]laude") or s:find("读取消息") or s:find("安排后续循环") or s:find("后续循环")
+      or s:find("拒绝逻辑") or s:find("重启游戏") or s:find("重启验证") or s:find("热修验证")
+      or s:find("修正远程行走规则") or s:find("远距离行走的拒绝")
+      or s:find("放置判定已修好") or s:find("判定已修好") or s:find("阶段不会再卡住")
       or s:find("新版工具") or s:find("新版模块") or s:find("拆除红叉闸门")
-      or s:find("回复评审") or s:find("跑测试确认") or s:find("正在读取消息")
+      or s:find("回复评审") or s:find("跑测试确认")
       or s:find("代码里的") or s:find("v0%.10%.") or s:find("修复解构")
       or s:find("热重启") or s:find("写进代码")
       or s:find("运行器") or s:find("走位代码") or s:find("守卫逻辑")
