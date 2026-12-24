@@ -354,6 +354,183 @@ if total_nets > net_limit then
   out = {}
   for i = 1, net_limit do out[i] = nets[i] end
 end
+
+-- Optional spatial power layout & bridge analysis (bounded by area/radius or include_layout=true)
+local layout_area = MCP.area(args, nil)
+local include_layout = (args.include_layout == true) or (layout_area ~= nil)
+local spatial_layout = nil
+if include_layout and not surface.has_global_electric_network then
+  pcall(function()
+    local pole_limit = math.max(8, math.min(200, math.floor(tonumber(args.pole_limit) or 64)))
+    local pflt = { type = "electric-pole", force = force }
+    if layout_area then pflt.area = layout_area end
+    local lpoles = surface.find_entities_filtered(pflt)
+    local by_nid = {}
+    local net_ids = {}
+    local fair = args._fair_play == true
+    for i = 1, #lpoles do
+      local p = lpoles[i]
+      if p.valid and (not fair or MCP.can_see(surface, force, p)) then
+        local nid = p.electric_network_id
+        if nid then
+          local grp = by_nid[nid]
+          if not grp then
+            grp = {
+              network_id = nid,
+              pole_total = 0,
+              pole_counts = {},
+              poles = {},
+              _all_pts = {},
+              x0 = nil, y0 = nil, x1 = nil, y1 = nil,
+            }
+            by_nid[nid] = grp
+            net_ids[#net_ids + 1] = nid
+          end
+          local pos = p.position
+          grp.pole_total = grp.pole_total + 1
+          grp.pole_counts[p.name] = (grp.pole_counts[p.name] or 0) + 1
+          if not grp.x0 or pos.x < grp.x0 then grp.x0 = pos.x end
+          if not grp.y0 or pos.y < grp.y0 then grp.y0 = pos.y end
+          if not grp.x1 or pos.x > grp.x1 then grp.x1 = pos.x end
+          if not grp.y1 or pos.y > grp.y1 then grp.y1 = pos.y end
+          local sr, mwd = nil, nil
+          pcall(function() sr = p.prototype.get_supply_area_distance(p.quality) end)
+          pcall(function() mwd = p.prototype.get_max_wire_distance(p.quality) end)
+          if #grp._all_pts < 200 then
+            grp._all_pts[#grp._all_pts + 1] = {
+              name = p.name, unit_number = p.unit_number, x = pos.x, y = pos.y,
+              mwd = mwd or 7.5,
+            }
+          end
+          if #grp.poles < pole_limit then
+            local cn = {}
+            pcall(function()
+              local con = p.get_wire_connector(defines.wire_connector_id.pole_copper, false)
+              if con and con.connections then
+                for _, c in pairs(con.connections) do
+                  local ow = c.target and c.target.owner
+                  if ow and ow.valid and ow.unit_number then cn[#cn + 1] = ow.unit_number end
+                end
+              end
+            end)
+            grp.poles[#grp.poles + 1] = {
+              name = p.name,
+              unit_number = p.unit_number,
+              position = MCP.P(pos),
+              supply_area_distance = sr and MCP.round(sr, 2) or nil,
+              max_wire_distance = mwd and MCP.round(mwd, 2) or nil,
+              copper_neighbours = (#cn > 0) and MCP.arr(cn) or nil,
+            }
+          end
+        end
+      end
+    end
+
+    -- Map active generation status onto spatial groups
+    local active_by_nid = {}
+    for _, n in ipairs(nets) do
+      if n.network_id ~= nil then
+        active_by_nid[n.network_id] = (not n.is_unlinked_island) and (not n.is_unpowered_fragment) and ((n.production_watts or 0) > 0 or (n.max_production_watts or 0) > 0)
+      end
+    end
+
+    table.sort(net_ids, function(a, b)
+      local ga, gb = by_nid[a], by_nid[b]
+      if ga.pole_total ~= gb.pole_total then return ga.pole_total > gb.pole_total end
+      return a < b
+    end)
+
+    -- Compute nearest pole bridge pairs between disconnected networks in the scanned region
+    local bridges = {}
+    local cap_nets = math.min(#net_ids, 12)
+    for i = 1, cap_nets do
+      for j = i + 1, cap_nets do
+        local ga, gb = by_nid[net_ids[i]], by_nid[net_ids[j]]
+        local best_d2, ba, bb = 1e18, nil, nil
+        for _, pa in ipairs(ga._all_pts) do
+          for _, pb in ipairs(gb._all_pts) do
+            local dx, dy = pa.x - pb.x, pa.y - pb.y
+            local d2 = dx * dx + dy * dy
+            if d2 < best_d2 then
+              best_d2 = d2
+              ba, bb = pa, pb
+            end
+          end
+        end
+        if ba and bb then
+          local dist = MCP.round(math.sqrt(best_d2), 2)
+          local wire_reach = math.min(ba.mwd or 7.5, bb.mwd or 7.5)
+          bridges[#bridges + 1] = {
+            from_network_id = ga.network_id,
+            to_network_id = gb.network_id,
+            from_pole = { name = ba.name, unit_number = ba.unit_number, position = MCP.P({ x = ba.x, y = ba.y }) },
+            to_pole = { name = bb.name, unit_number = bb.unit_number, position = MCP.P({ x = bb.x, y = bb.y }) },
+            distance = dist,
+            single_wire_reachable = (dist <= wire_reach),
+            midpoint = { x = MCP.round((ba.x + bb.x) * 0.5, 1), y = MCP.round((ba.y + bb.y) * 0.5, 1) },
+          }
+        end
+      end
+    end
+    table.sort(bridges, function(a, b) return a.distance < b.distance end)
+    if #bridges > 12 then
+      local t = {}
+      for i = 1, 12 do t[i] = bridges[i] end
+      bridges = t
+    end
+
+    -- Detect unpowered entities inside the bounded area (if area given)
+    local unpowered_ents = {}
+    local unpowered_total = 0
+    if layout_area then
+      local ulist = surface.find_entities_filtered({ area = layout_area, force = force })
+      for i = 1, #ulist do
+        local e = ulist[i]
+        if e.valid and e.status == defines.entity_status.no_power then
+          unpowered_total = unpowered_total + 1
+          if #unpowered_ents < 24 then
+            unpowered_ents[#unpowered_ents + 1] = {
+              name = e.name,
+              type = e.type,
+              unit_number = e.unit_number,
+              position = MCP.P(e.position),
+              electric_network_id = e.electric_network_id,
+            }
+          end
+        end
+      end
+    end
+
+    local net_layouts = {}
+    for i = 1, math.min(#net_ids, net_limit) do
+      local g = by_nid[net_ids[i]]
+      net_layouts[#net_layouts + 1] = {
+        network_id = g.network_id,
+        has_generation = active_by_nid[g.network_id] == true,
+        pole_total = g.pole_total,
+        pole_counts = g.pole_counts,
+        bounding_box = g.x0 and {
+          left_top = { x = MCP.round(g.x0, 1), y = MCP.round(g.y0, 1) },
+          right_bottom = { x = MCP.round(g.x1, 1), y = MCP.round(g.y1, 1) },
+        } or nil,
+        poles_truncated = (g.pole_total > #g.poles) or nil,
+        poles = MCP.arr(g.poles),
+      }
+    end
+
+    spatial_layout = {
+      area = layout_area and {
+        left_top = { x = layout_area[1][1], y = layout_area[1][2] },
+        right_bottom = { x = layout_area[2][1], y = layout_area[2][2] },
+      } or nil,
+      networks_in_area = #net_ids,
+      network_layouts = MCP.arr(net_layouts),
+      bridge_candidates = (#bridges > 0) and MCP.arr(bridges) or nil,
+      unpowered_entities_total = (unpowered_total > 0) and unpowered_total or nil,
+      unpowered_entities = (#unpowered_ents > 0) and MCP.arr(unpowered_ents) or nil,
+    }
+  end)
+end
 local power_nudge = nil
 if active_min_sat ~= nil and active_min_sat < 0.95 then
   power_nudge = string.format("CRITICAL BROWNOUT (satisfaction %.0f%%): Expand boilers/steam-engines/solar or restore boiler coal IMMEDIATELY — do not idle!", active_min_sat * 100)
@@ -390,4 +567,5 @@ return {
   action_nudge = power_nudge,
   truncated = total_nets > #out or nil,
   networks = MCP.arr(out),
+  spatial_layout = spatial_layout,
 }

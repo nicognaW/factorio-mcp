@@ -86,6 +86,7 @@ let tags = tool("map_tags", #{});
 | `blueprint_instantiate(id, x, y)` / `blueprint_instantiate_opts(id, #{x, y, direction, upgrade_map})` | Instantiate built-in black-box blueprint with world-space `inputs[]`/`outputs[]` & `entities` |
 | `audit_belt_network()` / `audit_belt_network(#{area, radius})` | 1-tick graph-level belt audit (head-on, unpaired undergrounds, lane contamination, gaps, dead-ends) |
 | `audit_pipe_network()` / `audit_pipe_network(#{position, radius, include_ascii})` | 1-tick fluid-segment pipe topology, safe straight-run `pipe-to-ground` compression plan & misoriented/unpaired underground diagnostics |
+| `audit_pollution()` / `audit_pollution(#{area, radius, threat_margin_chunks})` | Fair-play charted pollution/spore cloud, emission vs absorption stats, enemy evolution breakdown & threatened spawner ranking |
 | `inspect_rail_network()` / `inspect_rail_network(#{position, radius})` | 1-tick rail-network & signal color/flashing/disconnected-stop/no-path deadlock inspector |
 | `trace_item_flow(item)` / `trace_item_flow(item, #{target_pos})` | 1-tick end-to-end physical item logistics graph & exact breakpoint tracer |
 | `ai_flush_belt(#{x, y, remove_items, keep_items, lane})` | Fair-play in-place selective flush along a connected belt segment into backpack |

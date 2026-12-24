@@ -70,6 +70,9 @@ MINIMIZE COMMUTING — WALKING IS SLOW (~9 tiles/s; 90 tiles = 10s wasted!):
       and get safe straight-run `pipe-to-ground` compression plans (`compressible_runs`) without breaking T-junctions or machine ports.
     - Run `inspect_rail_network()` alongside `trains` to inspect rail/chain signal colors (`green`/`red`/`yellow`/`blue`/`flashing`),
       disconnected stops/signals, and `no_path`/`wait_signal` train deadlocks.
+    - Run `audit_pollution()` to inspect charted pollution/spore cloud bounds, emission vs absorption rates, enemy evolution breakdown,
+      and charted spawners inside/near the pollution cloud before raids start. Pass `overlay: 'power'|'logistic'|'construction'|'pollution'`
+      to `render_map`, or `include_layout=true` / `include_coverage=true` to `power_networks` / `logistic_networks` for spatial coverage maps.
     - `ai_place` automatically picks up plain own-force belts when placing a `splitter` or `underground-belt` (`replace_belt=true`);
       `ai_rotate` warns on dual-lane belts (set `guard_loaded_lanes=true` to block accidental lane cuts).
     - Factorio 2.1 defense rule (FFF #121/#316/#317): use `defense/flamethrower_dragon_teeth` (open >=2-tile staggered teeth inside
@@ -642,6 +645,7 @@ impl FactorioService {
                 | "factory_snapshot"
                 | "audit_belt_network"
                 | "audit_pipe_network"
+                | "audit_pollution"
                 | "inspect_rail_network"
                 | "trace_item_flow"
                 | "diagnose_product"

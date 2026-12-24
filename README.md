@@ -213,9 +213,9 @@ cp -r skills/factorio-autonomous-engineer ~/.claude/skills/
 
 ---
 
-## Tool Reference (89 Tools)
+## Tool Reference (90 Tools)
 
-Tools marked `✏️` perform fair-play writes (AI Engineer actions, player backpack placement, or Helmod sheets) and are omitted in `--read-only` (58 tools). Use `--offline` for 13 guaranteed zero-RCON achievement-safe tools (blueprints, built-in black-box catalog, local library, `lookup_locale`, offline `code_mode`).
+Tools marked `✏️` perform fair-play writes (AI Engineer actions, player backpack placement, or Helmod sheets) and are omitted in `--read-only` (59 tools). Use `--offline` for 13 guaranteed zero-RCON achievement-safe tools (blueprints, built-in black-box catalog, local library, `lookup_locale`, offline `code_mode`).
 
 <details open>
 <summary><b>AI Engineer Companion — Autonomous Spectator Mode (32 tools)</b></summary>
@@ -236,14 +236,14 @@ Tools marked `✏️` perform fair-play writes (AI Engineer actions, player back
 | `✏️ ai_craft` | Hand-craft unlocked recipes in the AI Engineer's real crafting queue using its own backpack ingredients |
 | `✏️ ai_place` | Auto-walk into `build_distance` (with belt-free auto-sidestep if self-blocked) and place 1–64 buildings from the AI Engineer's real backpack, supporting underground-belt/loader `type` (`input`/`output`), ghost inheritance, auto `replace_belt` for splitters/undergrounds & fair `replace_existing` |
 | `✏️ ai_rotate` | Fair-play `R` / `Shift+R` rotation of own-force buildings within `reach_distance` (CW/CCW, target `direction`, underground-belt `input`/`output` flip, plus live `carried_by_lane` inspection & optional `guard_loaded_lanes` protection) |
-| `✏️ ai_configure` | Fair-play in-place GUI configuration of own-force buildings & rolling stock within `reach_distance` (chest/wagon `bar`, unlocked `recipe` with `recipe_ingredients`/`missing_ingredients` readback, inserter filters, splitter priority/filter, circuit conditions, Factorio 2.0 `train-stop` name/limit/priority/circuits, locomotive `schedule`/`train_group`/`interrupts`/`manual_mode`/`couple`, and `cargo-wagon` `slot_filters`) |
+| `✏️ ai_configure` | Fair-play in-place GUI configuration of own-force buildings & rolling stock within `reach_distance` (chest/wagon `bar`, unlocked `recipe` with `recipe_ingredients`/`missing_ingredients` readback, inserter filters, splitter priority/filter, circuit conditions, `roboport` `read_robot_stats`/`read_logistics`/output signals, Factorio 2.0 `train-stop` name/limit/priority/circuits, locomotive `schedule`/`train_group`/`interrupts`/`manual_mode`/`couple`, and `cargo-wagon` `slot_filters`) |
 | `✏️ ai_wire` | Fair-play `Alt+R` / `Alt+G` / copper wire connect & disconnect between own-force entities within `reach_distance` (essential for advanced oil cracking & mall caps) |
 | `✏️ ai_repair` | Fair-play repair of damaged own-force entities within `reach_distance` consuming real `repair-pack` durability from the AI backpack (single target, batch, or nearest-neighbor area sweep) |
 | `✏️ ai_transfer` | Load fuel/ingredients into friendly machines or collect outputs/chest items within real `reach_distance` |
 | `✏️ ai_research` | Start, queue, insert right after active research (`op="insert_next"`), or clear technology research — supports `auto_prereqs=true` topological prerequisite chaining & batch `technologies` (strictly fair play; real labs & science packs still do all research) |
 | `✏️ ai_place_ghosts` | Stamp a blueprint as entity GHOSTS ONLY on charted terrain (zero instant build; bots or `ai_place` must supply real items) |
 | `✏️ ai_order_deconstruct` | Fair-play `Alt+D` deconstruction planner marking own-force buildings or charted trees/rocks/cliffs for real construction robots (supports `only_depleted_drills`, `only_dangling_inserters`, `cancel`) |
-| `✏️ ai_order_upgrade` | Fair-play `Alt+U` upgrade planner marking own-force buildings for real construction robot upgrades (`from`/`to` or multi-rule `mapping`) |
+| `✏️ ai_order_upgrade` | Fair-play `Alt+U` upgrade planner marking own-force buildings for real construction robot upgrades (`from`/`to` or multi-rule `mapping`/`upgrade_map`) |
 | `✏️ ai_build_blueprint` | Hybrid whole-blueprint builder: stamps ghosts when covered by construction robots, or executes idempotent TSP hand-building with optional `upgrade_map` and obstacle clearing |
 | `✏️ ai_fetch_items` | Fair-play mall auto-procurement: scans charted chests (automatically protecting dedicated production/defense feeder chests via `skip_feeder_chests=true` + optional `exclude_unit_numbers`/`exclude_positions`) for an item list or blueprint BOM and walks a shortest TSP route to pull real items into the AI backpack |
 | `✏️ ai_maintenance_sweep` | Single-call fair-play P0/P1 patrol: refuels starving boilers, restocks empty ammo turrets, repairs damaged buildings, unjams inserters, and flushes contaminated belts |
@@ -267,17 +267,18 @@ Tools marked `✏️` perform fair-play writes (AI Engineer actions, player back
 </details>
 
 <details open>
-<summary><b>Map & Factory Intelligence (24 tools)</b></summary>
+<summary><b>Map & Factory Intelligence (25 tools)</b></summary>
 
 | Tool | Description |
 | :--- | :--- |
 | `factorio_status` | Version, tick, active mods, players, surfaces, forces, research & remote interfaces |
-| `factory_health_check` | One-shot bottleneck scan: stalled machines by reason, brownouts, unpaired underground belts, ghost backlog, damaged entities & stuck trains |
+| `factory_health_check` | One-shot bottleneck scan: stalled machines by reason, brownouts, unpaired underground belts, active ore-patch reserve TTL alerts, ghost backlog, damaged entities & stuck trains |
 | `audit_belt_network` | 1-tick graph-level belt topology & lane-homogeneity audit (head-on collisions, unpaired undergrounds, single-lane contamination, gaps, dead-ends), plus lightweight `only_mixed_lanes=true` fast path returning exact `(x, y, lane, items, flush_pos)` |
 | `audit_pipe_network` | 1-tick fluid-segment pipe topology, safe straight-run `pipe-to-ground` compression planner (`compressible_runs` + walkable tiles freed without severing branches), compact ASCII overlay & unpaired/misoriented-hood/overextended diagnostics |
+| `audit_pollution` | Fair-play chunk-level pollution/spore cloud bounds, emission vs absorption statistics, enemy evolution factor breakdown & ranked charted spawner raid threats |
 | `inspect_rail_network` | 1-tick rail-network & signal inspector complementing `trains`: Factorio 2.1 track counts, live signal colors (`green`/`red`/`yellow`/`blue`/`flashing`/`disconnected`), disconnected stops, and `no_path`/`wait_signal` deadlock diagnosis |
 | `trace_item_flow` | 1-tick physical logistics graph tracer for one item: producers -> output inserters -> multi-hop belts/splitters/undergrounds & hijacking inserters -> inventory hotspots & exact `target_pos` breakpoints |
-| `render_map` | Explored-area tile map & legend (rendered as a 2D Tactical Radar Minimap in the Rune GUI) |
+| `render_map` | Explored-area tile map & legend with optional spatial `overlay` (`power`, `logistic`, `construction`, `pollution`) — rendered as a 2D Tactical Radar Minimap in the Rune GUI |
 | `list_surfaces` | Planets and space platforms: daytime, seed, size, pollution & chunk/entity counts |
 | `list_players` | Player position, surface, controller, selection, cursor & inventory |
 | `find_entities` | Filtered entity search inside charted chunks (single area, batched `areas`, name/type, optional compact `fields` projection) |
@@ -286,7 +287,7 @@ Tools marked `✏️` perform fair-play writes (AI Engineer actions, player back
 | `inspect_entity` | Deep entity view: status, recipe, progress, inventories, fluids, power, fuel, modules, wires & train schedule |
 | `find_resources` | Clustered ore patches inside charted chunks (total amount, center & bounding box) |
 | `production_stats` | Per-minute item and fluid production/consumption rates, totals, kills & pollution |
-| `power_networks` | Per-network power generation, demand by entity type & accumulator charge |
+| `power_networks` | Per-network power generation, demand by entity type, accumulator charge & optional spatial pole layout / disconnected-grid bridges (`include_layout=true`) |
 | `research_status` | Active research, queue, available technologies & tech prerequisites |
 | `trains` | Train stops (limits, counts) and trains (state, schedule, cargo) |
 | `logistic_networks` | Construction/logistic robots, roboports & stored item totals |

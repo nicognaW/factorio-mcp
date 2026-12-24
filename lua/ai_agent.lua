@@ -4747,7 +4747,11 @@ if action == "configure" then
     or (args.set_trains_limit ~= nil) or (args.read_trains_count ~= nil) or (args.set_priority ~= nil)
     or (args.trains_limit_signal ~= nil) or (args.trains_count_signal ~= nil)
     or (args.stopped_train_signal ~= nil) or (args.priority_signal ~= nil)
-  local has_circuit = has_circuit_en or has_circuit_cond or has_read_contents or has_stop_cb
+  local has_roboport_cb = (args.read_robot_stats ~= nil) or (args.read_logistics ~= nil) or (args.read_items_mode ~= nil)
+    or (args.available_logistic_output_signal ~= nil) or (args.total_logistic_output_signal ~= nil)
+    or (args.available_construction_output_signal ~= nil) or (args.total_construction_output_signal ~= nil)
+    or (args.roboport_count_output_signal ~= nil)
+  local has_circuit = has_circuit_en or has_circuit_cond or has_read_contents or has_stop_cb or has_roboport_cb
   local has_station_name = (args.station_name ~= nil) or (args.backer_name ~= nil)
   local has_trains_limit = (args.trains_limit ~= nil) or (args.clear_trains_limit == true)
   local has_priority = (args.priority ~= nil) or (args.train_stop_priority ~= nil)
@@ -4766,6 +4770,8 @@ if action == "configure" then
       prefer_fn = function(e) return e.type == "assembling-machine" end
     elseif has_train_stop then
       prefer_fn = function(e) return e.type == "train-stop" end
+    elseif has_roboport_cb then
+      prefer_fn = function(e) return e.type == "roboport" end
     elseif has_train_ctrl then
       prefer_fn = function(e)
         local t = e.type
@@ -4823,7 +4829,7 @@ if action == "configure" then
     return {
       ok = false,
       reason = "no_config_fields_specified",
-      hint = "Provide at least one of: bar, clear_bar, recipe, clear_recipe, filters, clear_filters, filter_mode, override_stack_size, input_priority, output_priority, splitter_filter, circuit_enable_disable, circuit_condition, read_contents, station_name, trains_limit, priority, color, manual_mode, train_group, schedule, interrupts, slot_filters, couple, uncouple.",
+      hint = "Provide at least one of: bar, clear_bar, recipe, clear_recipe, filters, clear_filters, filter_mode, override_stack_size, input_priority, output_priority, splitter_filter, circuit_enable_disable, circuit_condition, read_contents, read_robot_stats, read_logistics, available_construction_output_signal, station_name, trains_limit, priority, color, manual_mode, train_group, schedule, interrupts, slot_filters, couple, uncouple.",
     }
   end
 
@@ -5249,6 +5255,81 @@ if action == "configure" then
             return { ok = false, reason = "train_stop_signal_failed", field = sk, detail = tostring(err_s) }
           end
           changes[#changes + 1] = sk .. "=" .. sig.name
+        end
+      end
+    end
+    if has_roboport_cb then
+      if target.type ~= "roboport" then
+        return { ok = false, reason = "not_a_roboport", entity = { name = target.name, type = target.type, unit_number = target.unit_number } }
+      end
+      if args.read_robot_stats ~= nil then
+        local ok_k, err_k = pcall(function() cb.read_robot_stats = (args.read_robot_stats == true) end)
+        if not ok_k then
+          return { ok = false, reason = "roboport_circuit_failed", field = "read_robot_stats", detail = tostring(err_k) }
+        end
+        changes[#changes + 1] = "read_robot_stats=" .. tostring(args.read_robot_stats == true)
+      end
+      if args.read_logistics ~= nil then
+        local rl = (args.read_logistics == true)
+        local ok_k, err_k = pcall(function() cb.read_logistics = rl end)
+        if not ok_k then
+          -- Factorio 2.0/2.1 fallback via read_items_mode if read_logistics is unavailable
+          local ok_m, err_m = pcall(function()
+            local modes = defines.control_behavior.roboport_read_items_mode
+            if modes then
+              cb.read_items_mode = rl and (modes.logistics or 1) or (modes.none or 0)
+            end
+          end)
+          if not ok_m then
+            return { ok = false, reason = "roboport_circuit_failed", field = "read_logistics", detail = tostring(err_k) .. " / " .. tostring(err_m) }
+          end
+        end
+        changes[#changes + 1] = "read_logistics=" .. tostring(rl)
+      end
+      if args.read_items_mode ~= nil then
+        local raw_m = args.read_items_mode
+        local ok_m, err_m = pcall(function()
+          if type(raw_m) == "number" then
+            cb.read_items_mode = math.floor(raw_m)
+          else
+            local modes = defines.control_behavior.roboport_read_items_mode
+            local key = string.lower(tostring(raw_m))
+            local val = modes and modes[key]
+            if val == nil then error("unknown read_items_mode '" .. key .. "'") end
+            cb.read_items_mode = val
+          end
+        end)
+        if not ok_m then
+          return { ok = false, reason = "roboport_circuit_failed", field = "read_items_mode", detail = tostring(err_m) }
+        end
+        changes[#changes + 1] = "read_items_mode=" .. tostring(raw_m)
+      end
+      for _, sk in ipairs({
+        "available_logistic_output_signal",
+        "total_logistic_output_signal",
+        "available_construction_output_signal",
+        "total_construction_output_signal",
+        "roboport_count_output_signal",
+      }) do
+        if args[sk] ~= nil then
+          local raw_s = args[sk]
+          if raw_s == false or raw_s == "" then
+            local ok_s, err_s = pcall(function() cb[sk] = nil end)
+            if not ok_s then
+              return { ok = false, reason = "roboport_signal_failed", field = sk, detail = tostring(err_s) }
+            end
+            changes[#changes + 1] = sk .. "=nil"
+          else
+            local sig = norm_signal(raw_s)
+            if not sig then
+              return { ok = false, reason = "invalid_signal", field = sk }
+            end
+            local ok_s, err_s = pcall(function() cb[sk] = sig end)
+            if not ok_s then
+              return { ok = false, reason = "roboport_signal_failed", field = sk, detail = tostring(err_s) }
+            end
+            changes[#changes + 1] = sk .. "=" .. sig.name
+          end
         end
       end
     end
@@ -5693,6 +5774,22 @@ if action == "configure" then
           for _, k in ipairs({ "send_to_train", "read_from_train", "read_stopped_train", "set_trains_limit", "read_trains_count", "set_priority" }) do
             pcall(function() cinfo[k] = cb[k] end)
           end
+        elseif target.type == "roboport" then
+          pcall(function() cinfo.read_robot_stats = cb.read_robot_stats end)
+          pcall(function() cinfo.read_logistics = cb.read_logistics end)
+          pcall(function() cinfo.read_items_mode = cb.read_items_mode end)
+          for _, sk in ipairs({
+            "available_logistic_output_signal",
+            "total_logistic_output_signal",
+            "available_construction_output_signal",
+            "total_construction_output_signal",
+            "roboport_count_output_signal",
+          }) do
+            pcall(function()
+              local sv = cb[sk]
+              if sv then cinfo[sk] = MCP.S(sv, 3) end
+            end)
+          end
         end
         if next(cinfo) then ent_out.circuit = cinfo end
       end
@@ -5747,8 +5844,8 @@ if action == "wire" then
     return find_friendly_entity(s, force, c.position, un, tx, ty, name_)
   end
 
-  local e1 = resolve_end(args.from_unit or args.source_unit, args.from_position or args.from, args.from_x, args.from_y, args.from_name)
-  local e2 = resolve_end(args.to_unit or args.target_unit, args.to_position or args.to, args.to_x, args.to_y, args.to_name)
+  local e1 = resolve_end(args.from_unit or args.from_unit_number or args.source_unit, args.from_position or args.from, args.from_x, args.from_y, args.from_name)
+  local e2 = resolve_end(args.to_unit or args.to_unit_number or args.target_unit, args.to_position or args.to, args.to_x, args.to_y, args.to_name)
   if not e1 or not e1.valid then return { ok = false, reason = "from_entity_not_found" } end
   if not e2 or not e2.valid then return { ok = false, reason = "to_entity_not_found" } end
   if e1.force ~= force or e2.force ~= force then return { ok = false, reason = "not_own_force" } end

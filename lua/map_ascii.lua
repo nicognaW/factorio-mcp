@@ -40,8 +40,20 @@ for gy = 1, gh do
 end
 local legend = {}
 if any_fog then legend["unexplored (fog of war)"] = "?" end
+local overlay = (type(args.overlay) == "string" and args.overlay ~= "") and string.lower(args.overlay) or nil
+if overlay and overlay ~= "power" and overlay ~= "logistic" and overlay ~= "construction" and overlay ~= "pollution" then
+  MCP.err("invalid overlay '" .. tostring(args.overlay) .. "' (expected 'power', 'logistic', 'construction', or 'pollution')")
+end
 -- pre-reserve fixed symbols so dynamic entity/resource letters never collide with them
 local used = { ["."] = true, ["~"] = true, ["!"] = true, ["_"] = true, [" "] = true, ["?"] = true, ["t"] = true, ["|"] = true, ["r"] = true, ["@"] = true, ["^"] = true, [">"] = true, ["v"] = true, ["<"] = true }
+if overlay == "power" then
+  used["+"] = true
+elseif overlay == "logistic" or overlay == "construction" then
+  used["L"] = true
+  used["C"] = true
+elseif overlay == "pollution" then
+  for _, ch in ipairs({ "1", "2", "3", "4", "5", "6", "7", "8", "9", "#" }) do used[ch] = true end
+end
 local function sym_for(name, preferred)
   if legend[name] then return legend[name] end
   local cands = preferred or ""
@@ -160,6 +172,179 @@ for i = 1, #buildings do
   end
 end
 
+local overlay_summary = nil
+if overlay == "power" then
+  local pad = 18
+  local poles = surface.find_entities_filtered({
+    area = { { x0 - pad, y0 - pad }, { x1 + pad, y1 + pad } },
+    force = force,
+    type = "electric-pole",
+  })
+  local cov = {}
+  local poles_n = 0
+  for i = 1, #poles do
+    local p = poles[i]
+    if p.valid then
+      local sr = 0
+      pcall(function() sr = p.prototype.get_supply_area_distance(p.quality) or 0 end)
+      if sr > 0 then
+        poles_n = poles_n + 1
+        local px, py = p.position.x, p.position.y
+        local gx0 = math.max(1, math.floor((math.floor(px - sr) - x0) / step) + 1)
+        local gx1 = math.min(gw, math.floor((math.ceil(px + sr) - 1 - x0) / step) + 1)
+        local gy0 = math.max(1, math.floor((math.floor(py - sr) - y0) / step) + 1)
+        local gy1 = math.min(gh, math.floor((math.ceil(py + sr) - 1 - y0) / step) + 1)
+        for gy = gy0, gy1 do
+          local crow = cov[gy]
+          if not crow then crow = {} cov[gy] = crow end
+          for gx = gx0, gx1 do crow[gx] = true end
+        end
+      end
+    end
+  end
+  local powered_cells, unpowered_cells = 0, 0
+  for gy = 1, gh do
+    local crow = cov[gy]
+    for gx = 1, gw do
+      if grid[gy][gx] ~= "?" then
+        if crow and crow[gx] then
+          powered_cells = powered_cells + 1
+          if grid[gy][gx] == "." then grid[gy][gx] = "+" end
+        else
+          unpowered_cells = unpowered_cells + 1
+        end
+      end
+    end
+  end
+  legend["powered ground (power overlay)"] = "+"
+  local tot_c = powered_cells + unpowered_cells
+  overlay_summary = {
+    poles_covering_view = poles_n,
+    powered_cells = powered_cells,
+    unpowered_cells = unpowered_cells,
+    coverage_pct = (tot_c > 0) and MCP.round(powered_cells * 100 / tot_c, 1) or 0,
+  }
+elseif overlay == "logistic" or overlay == "construction" then
+  local pad = 64
+  local rports = surface.find_entities_filtered({
+    area = { { x0 - pad, y0 - pad }, { x1 + pad, y1 + pad } },
+    force = force,
+    type = "roboport",
+  })
+  local lcov, ccov = {}, {}
+  local rp_n = 0
+  local function mark_box(dst, cx, cy, rad)
+    if not rad or rad <= 0 then return end
+    local gx0 = math.max(1, math.floor((math.floor(cx - rad) - x0) / step) + 1)
+    local gx1 = math.min(gw, math.floor((math.ceil(cx + rad) - 1 - x0) / step) + 1)
+    local gy0 = math.max(1, math.floor((math.floor(cy - rad) - y0) / step) + 1)
+    local gy1 = math.min(gh, math.floor((math.ceil(cy + rad) - 1 - y0) / step) + 1)
+    for gy = gy0, gy1 do
+      local row = dst[gy]
+      if not row then row = {} dst[gy] = row end
+      for gx = gx0, gx1 do row[gx] = true end
+    end
+  end
+  for i = 1, #rports do
+    local rp = rports[i]
+    if rp.valid then
+      local cell = nil
+      pcall(function() cell = rp.logistic_cell end)
+      if cell and cell.valid then
+        rp_n = rp_n + 1
+        local px, py = rp.position.x, rp.position.y
+        mark_box(lcov, px, py, cell.logistic_radius or 0)
+        if overlay == "construction" then
+          mark_box(ccov, px, py, cell.construction_radius or 0)
+        end
+      end
+    end
+  end
+  local log_cells, con_cells, uncov_cells = 0, 0, 0
+  for gy = 1, gh do
+    local lrow, crow = lcov[gy], ccov[gy]
+    for gx = 1, gw do
+      if grid[gy][gx] ~= "?" then
+        local in_l = lrow and lrow[gx] == true
+        local in_c = crow and crow[gx] == true
+        if in_l then
+          log_cells = log_cells + 1
+          con_cells = con_cells + 1
+          if grid[gy][gx] == "." then grid[gy][gx] = "L" end
+        elseif overlay == "construction" and in_c then
+          con_cells = con_cells + 1
+          if grid[gy][gx] == "." then grid[gy][gx] = "C" end
+        else
+          uncov_cells = uncov_cells + 1
+        end
+      end
+    end
+  end
+  legend["logistic coverage (orange zone)"] = "L"
+  if overlay == "construction" then
+    legend["construction coverage (green zone)"] = "C"
+  end
+  local cov_n = (overlay == "construction") and con_cells or log_cells
+  local tot_c = cov_n + uncov_cells
+  overlay_summary = {
+    roboports_covering_view = rp_n,
+    logistic_cells = log_cells,
+    construction_cells = (overlay == "construction") and con_cells or nil,
+    uncovered_cells = uncov_cells,
+    coverage_pct = (tot_c > 0) and MCP.round(cov_n * 100 / tot_c, 1) or 0,
+  }
+elseif overlay == "pollution" then
+  local chunk_cache = {}
+  local function chunk_poll(wx, wy)
+    local cx, cy = math.floor(wx / 32), math.floor(wy / 32)
+    local key = cx .. "," .. cy
+    local v = chunk_cache[key]
+    if v == nil then
+      v = surface.get_pollution({ cx * 32 + 16, cy * 32 + 16 }) or 0
+      chunk_cache[key] = v
+    end
+    return v
+  end
+  local function poll_char(p)
+    if p < 1 then return nil
+    elseif p < 5 then return "1"
+    elseif p < 15 then return "2"
+    elseif p < 30 then return "3"
+    elseif p < 60 then return "4"
+    elseif p < 120 then return "5"
+    elseif p < 250 then return "6"
+    elseif p < 500 then return "7"
+    elseif p < 1000 then return "8"
+    elseif p < 2000 then return "9"
+    else return "#" end
+  end
+  local poll_cells, max_p, sum_p, visible_cells = 0, 0, 0, 0
+  for gy = 1, gh do
+    local wy = y0 + (gy - 1) * step + math.floor(step * 0.5)
+    for gx = 1, gw do
+      if grid[gy][gx] ~= "?" then
+        visible_cells = visible_cells + 1
+        local wx = x0 + (gx - 1) * step + math.floor(step * 0.5)
+        local p = chunk_poll(wx, wy)
+        if p > max_p then max_p = p end
+        sum_p = sum_p + p
+        if p >= 1 then
+          poll_cells = poll_cells + 1
+          if grid[gy][gx] == "." then
+            grid[gy][gx] = poll_char(p)
+          end
+        end
+      end
+    end
+  end
+  legend["pollution heat (1=1..5 .. 9=1000..2000, #=2000+)"] = "1..9,#"
+  overlay_summary = {
+    polluted_cells = poll_cells,
+    max_chunk_pollution = MCP.round(max_p, 1),
+    avg_chunk_pollution = (visible_cells > 0) and MCP.round(sum_p / visible_cells, 1) or 0,
+  }
+end
+
 local lines = {}
 for gy = 1, gh do lines[gy] = table.concat(grid[gy]) end
 local leg = {}
@@ -176,6 +361,8 @@ return {
   height = gh,
   step = (step > 1) and step or nil,
   area_tiles = (step > 1) and { width = w, height = h } or nil,
+  overlay = overlay,
+  overlay_summary = overlay_summary,
   note = note,
   map = table.concat(lines, "\n"),
   legend = leg,

@@ -90,7 +90,7 @@ async def test_zero_cheat_tool_surface_and_guards(tmp_path):
         tool_list = (await client.list_tools()).tools
         assert tool_list[0].name == "code_mode", f"expected code_mode first, got {tool_list[0].name}"
         tools = {t.name for t in tool_list}
-        assert len(tools) == 89, f"expected 89 fair-play tools, got {len(tools)}: {sorted(tools)}"
+        assert len(tools) == 90, f"expected 90 fair-play tools, got {len(tools)}: {sorted(tools)}"
         assert "verify_entities" in tools
         assert {
             "factory_snapshot",
@@ -596,7 +596,7 @@ async def test_read_only_mode_drops_helmod_writes(tmp_path):
 
     async with Client(_params(tmp_path, read_only=True)) as client:
         tools = {t.name for t in (await client.list_tools()).tools}
-        assert len(tools) == 58
+        assert len(tools) == 59
         assert "trace_item_flow" in tools
         assert "plan_belt_route" in tools
         assert "plan_pipe_route" in tools
@@ -640,7 +640,7 @@ async def test_strict_code_mode_enforces_script_batching(tmp_path):
         tool_list = (await client.list_tools()).tools
         assert tool_list[0].name == "code_mode"
         tools = {t.name for t in tool_list}
-        assert len(tools) == 79, f"expected 79 tools in strict-code-mode, got {len(tools)}"
+        assert len(tools) == 80, f"expected 80 tools in strict-code-mode, got {len(tools)}"
         for hidden in ("ai_walk_to", "ai_mine", "ai_craft", "ai_place", "ai_rotate", "ai_configure", "ai_repair", "ai_transfer", "ai_pickup", "place_from_inventory"):
             assert hidden not in tools
         assert {"code_mode", "factory_snapshot", "find_build_site", "craft_plan", "ai_spawn", "ai_status", "ai_hud"} <= tools
@@ -1532,7 +1532,7 @@ async def test_v076_active_power_satisfaction_dangling_inserters_and_shore_diag(
             cb_units = {cb["belt_unit_number"]: cb for cb in (h_jam["contaminated_belts"].get("samples") or [])}
             assert setup_jam["belt"] in cb_units and "copper-ore" in (cb_units[setup_jam["belt"]].get("unexpected_items") or {})
 
-            snap_jam = await s.call("factory_snapshot")
+            snap_jam = await s.call("factory_snapshot", fresh=True)
             assert (snap_jam["factory"].get("jammed_inserters_count") or 0) >= 1, f"snapshot missed jammed_inserters_count: {snap_jam}"
             assert any("jammed holding wrong item" in h for h in snap_jam["hints"]), f"snapshot missed jam hint: {snap_jam['hints']}"
 
@@ -6192,6 +6192,182 @@ async def test_v099_audit_pipe_network_inspect_rail_network_feeder_guard_and_rai
                     f'end'
                 )
             await s.call("ai_spawn", agent_id="test_v099", dismiss=True)
+
+
+@pytest.mark.anyio
+async def test_v0910_roboport_circuit_pollution_spatial_overlays_and_ore_ttl(tmp_path):
+    """Live server verification of v0.9.10 features:
+    1) ai_configure roboport LuaRoboportControlBehavior (read_robot_stats, read_logistics, virtual output signals)
+       + inspect_entity control_behavior readback + wired inserter virtual circuit_condition (signal-Z < 50)
+    2) audit_pollution read-only tool (direct + Rhai code_mode SDK): charted chunks, stats, evolution, spawners
+    3) render_map spatial overlays ('power', 'construction', 'pollution')
+    4) power_networks(include_layout/area) disconnected-grid bridge candidates & logistic_networks(include_coverage/area)
+       roboport coverage zones + uncovered ghosts
+    5) ai_order_upgrade upgrade_map alias
+    6) factory_health_check active_ore_reserves & depleting_ore_patches TTL alerts
+    """
+    from mcp import Client
+
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        s = Session(client)
+        clear_area = None
+        try:
+            setup = json.loads(
+                _raw_rcon_exec(
+                    '/silent-command local s = game.surfaces[1] local f = game.forces.player '
+                    'local base = s.find_non_colliding_position("rocket-silo", {-220, 140}, 96, 1) '
+                    'local bx, by = math.floor(base.x), math.floor(base.y) '
+                    'f.chart(s, {{bx - 40, by - 40}, {bx + 80, by + 40}}) '
+                    'for _, e in pairs(s.find_entities_filtered{area={{bx - 16, by - 16}, {bx + 72, by + 24}}}) do '
+                    '  if e.valid and e.type ~= "character" then e.destroy() end '
+                    'end '
+                    'local rp = s.create_entity{name="roboport", position={bx + 2, by + 2}, force=f} '
+                    'local ins = s.create_entity{name="inserter", position={bx + 5.5, by + 2.5}, direction=defines.direction.east, force=f} '
+                    'local pole1 = s.create_entity{name="medium-electric-pole", position={bx + 4.5, by + 0.5}, force=f} '
+                    'local sol = s.create_entity{name="solar-panel", position={bx + 6.5, by - 1.5}, force=f} '
+                    'local pole2 = s.create_entity{name="small-electric-pole", position={bx + 18.5, by + 0.5}, force=f} '
+                    'local furn = s.create_entity{name="stone-furnace", position={bx + 10, by + 6}, force=f} '
+                    's.create_entity{name="entity-ghost", inner_name="iron-chest", position={bx + 66.5, by + 2.5}, force=f} '
+                    's.create_entity{name="iron-ore", position={bx + 26.5, by + 8.5}, amount=4000} '
+                    's.create_entity{name="iron-ore", position={bx + 27.5, by + 8.5}, amount=4000} '
+                    'local drill = s.create_entity{name="electric-mining-drill", position={bx + 27.5, by + 8.5}, direction=defines.direction.south, force=f} '
+                    's.create_entity{name="substation", position={bx + 27.5, by + 12.5}, force=f} '
+                    's.create_entity{name="solar-panel", position={bx + 30.5, by + 12.5}, force=f} '
+                    's.pollute({bx + 2, by + 2}, 45) '
+                    'rcon.print(helpers.table_to_json({bx=bx, by=by, rp_u=rp.unit_number, ins_u=ins.unit_number, pole1_u=pole1.unit_number, pole2_u=pole2.unit_number, furn_u=furn.unit_number, drill_u=drill.unit_number}))'
+                )
+            )
+            bx, by = setup["bx"], setup["by"]
+            clear_area = (bx - 16, by - 16, bx + 72, by + 24)
+            await asyncio.sleep(0.5)
+
+            sp = await s.call("ai_spawn", agent_id="test_v0910", x=bx + 4.0, y=by + 5.0)
+            assert sp.get("spawned") is True, f"ai_spawn failed: {sp}"
+
+            # 1) Roboport circuit control + wire + inserter virtual signal-Z < 50
+            cfg_rp = await s.call(
+                "ai_configure",
+                agent_id="test_v0910",
+                unit_number=setup["rp_u"],
+                read_robot_stats=True,
+                read_logistics=False,
+                available_construction_output_signal={"type": "virtual", "name": "signal-Z"},
+                total_construction_output_signal="signal-T",
+                auto_walk=True,
+            )
+            assert cfg_rp.get("ok") is True, f"roboport ai_configure failed: {cfg_rp}"
+            rp_cb = (cfg_rp.get("entity") or {}).get("circuit") or {}
+            assert rp_cb.get("read_robot_stats") is True, f"expected read_robot_stats=True: {cfg_rp}"
+            assert (rp_cb.get("available_construction_output_signal") or {}).get("name") == "signal-Z", f"expected signal-Z: {cfg_rp}"
+            assert (rp_cb.get("total_construction_output_signal") or {}).get("name") == "signal-T", f"expected signal-T: {cfg_rp}"
+
+            insp_rp = await s.call("inspect_entity", unit_number=setup["rp_u"])
+            icb = insp_rp.get("control_behavior") or {}
+            assert icb.get("read_robot_stats") is True and (icb.get("available_construction_output_signal") or {}).get("name") == "signal-Z", (
+                f"inspect_entity control_behavior missing roboport config: {insp_rp}"
+            )
+
+            w_res = await s.call(
+                "ai_wire",
+                agent_id="test_v0910",
+                from_unit_number=setup["rp_u"],
+                to_unit_number=setup["ins_u"],
+                wire="green",
+                auto_walk=True,
+            )
+            assert w_res.get("ok") is True, f"ai_wire roboport->inserter failed: {w_res}"
+
+            cfg_ins = await s.call(
+                "ai_configure",
+                agent_id="test_v0910",
+                unit_number=setup["ins_u"],
+                circuit_condition={"first_signal": {"type": "virtual", "name": "signal-Z"}, "comparator": "<", "constant": 50},
+                auto_walk=True,
+            )
+            assert cfg_ins.get("ok") is True, f"inserter virtual circuit_condition failed: {cfg_ins}"
+            insp_ins = await s.call("inspect_entity", unit_number=setup["ins_u"])
+            ins_cc = ((insp_ins.get("control_behavior") or {}).get("circuit_condition") or {})
+            assert (ins_cc.get("first_signal") or {}).get("name") == "signal-Z" and ins_cc.get("constant") == 50, (
+                f"expected inserter circuit_condition signal-Z < 50: {insp_ins}"
+            )
+
+            # 2) audit_pollution (direct + Rhai code_mode SDK)
+            ap = await s.call("audit_pollution", position={"x": bx + 2, "y": by + 2}, radius=48)
+            assert ap.get("charted_chunks_scanned", 0) >= 1, f"expected charted chunks: {ap}"
+            assert (ap.get("evolution") or {}).get("total") is not None, f"expected evolution breakdown: {ap}"
+            assert isinstance((ap.get("statistics") or {}).get("total_emission_per_min"), (int, float)), f"expected pollution stats: {ap}"
+            assert ap.get("max_chunk_pollution", 0) >= 1.0, f"expected seeded chunk pollution >= 1: {ap}"
+
+            cm = await s.call(
+                "code_mode",
+                script=f'let p = audit_pollution(#{{position: #{{x: {bx + 2}, y: {by + 2}}}, radius: 48}}); p["charted_chunks_scanned"] >= 1',
+            )
+            assert cm.get("ok") is True and cm.get("result") is True, f"code_mode audit_pollution failed: {cm}"
+
+            # 3) render_map spatial overlays ('power', 'construction', 'pollution')
+            rm_pow = await s.call("render_map", position={"x": bx + 6, "y": by + 2}, radius=8, overlay="power")
+            assert rm_pow.get("overlay") == "power" and "+" in (rm_pow.get("map") or ""), f"expected power overlay '+': {rm_pow}"
+            assert ((rm_pow.get("overlay_summary") or {}).get("powered_cells") or 0) > 0, f"expected powered_cells > 0: {rm_pow}"
+
+            rm_con = await s.call("render_map", position={"x": bx + 6, "y": by + 2}, radius=8, overlay="construction")
+            assert rm_con.get("overlay") == "construction" and "L" in (rm_con.get("map") or ""), f"expected logistic/construction overlay 'L': {rm_con}"
+            assert ((rm_con.get("overlay_summary") or {}).get("roboports_covering_view") or 0) >= 1, f"expected roboports_covering_view >= 1: {rm_con}"
+
+            rm_pol = await s.call("render_map", position={"x": bx + 2, "y": by + 2}, radius=6, overlay="pollution")
+            assert rm_pol.get("overlay") == "pollution" and ((rm_pol.get("overlay_summary") or {}).get("max_chunk_pollution") or 0) >= 1.0, (
+                f"expected pollution overlay summary: {rm_pol}"
+            )
+
+            # 4) Spatial power_networks & logistic_networks coverage
+            pn = await s.call(
+                "power_networks",
+                area={"left_top": {"x": bx - 2, "y": by - 4}, "right_bottom": {"x": bx + 22, "y": by + 8}},
+            )
+            sl = pn.get("spatial_layout") or {}
+            assert sl.get("networks_in_area", 0) >= 2, f"expected >=2 power networks in area: {pn}"
+            assert len(sl.get("bridge_candidates") or []) >= 1, f"expected disconnected-grid bridge candidate: {pn}"
+
+            ln = await s.call(
+                "logistic_networks",
+                area={"left_top": {"x": bx - 4, "y": by - 4}, "right_bottom": {"x": bx + 70, "y": by + 10}},
+            )
+            cov = ln.get("coverage") or {}
+            assert cov.get("roboport_count", 0) >= 1, f"expected roboport in coverage: {ln}"
+            cell0 = (cov.get("cells") or [{}])[0]
+            assert cell0.get("logistic_area") and cell0.get("construction_area"), f"expected coverage rects: {ln}"
+            assert (cov.get("uncovered_ghosts_total") or 0) >= 1, f"expected uncovered ghost outside 55-tile radius: {ln}"
+
+            # 5) ai_order_upgrade upgrade_map alias
+            up = await s.call(
+                "ai_order_upgrade",
+                upgrade_map={"stone-furnace": "steel-furnace"},
+                area={"left_top": {"x": bx + 8, "y": by + 4}, "right_bottom": {"x": bx + 13, "y": by + 9}},
+            )
+            assert up.get("ok") is True and up.get("ordered_count", 0) >= 1, f"ai_order_upgrade upgrade_map failed: {up}"
+
+            # 6) factory_health_check active_ore_reserves & depleting_ore_patches
+            fh = await s.call(
+                "factory_health_check",
+                area={"left_top": {"x": bx + 20, "y": by + 2}, "right_bottom": {"x": bx + 36, "y": by + 16}},
+            )
+            ores = fh.get("active_ore_reserves") or []
+            assert any(o.get("ore") == "iron-ore" and (o.get("remaining_amount") or 0) >= 8000 for o in ores), (
+                f"expected iron-ore in active_ore_reserves: {fh}"
+            )
+            depl = fh.get("depleting_ore_patches") or []
+            assert any(d.get("ore") == "iron-ore" for d in depl), (
+                f"expected small active iron-ore patch in depleting_ore_patches: {fh}"
+            )
+        finally:
+            if clear_area:
+                x0, y0, x1, y1 = clear_area
+                _raw_rcon_exec(
+                    f'/silent-command local s = game.surfaces[1] '
+                    f'for _, e in pairs(s.find_entities_filtered{{area={{{{{x0},{y0}}},{{{x1},{y1}}}}}}}) do '
+                    f'  if e.valid and e.type ~= "character" then e.destroy() end '
+                    f'end'
+                )
+            await s.call("ai_spawn", agent_id="test_v0910", dismiss=True)
 
 
 

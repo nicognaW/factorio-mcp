@@ -337,6 +337,46 @@ local function serialize_entity(e, spec)
     end
     if #sig > 0 then return sig end
   end)
+  try("control_behavior", function()
+    local cb = e.get_control_behavior()
+    if not cb then return nil end
+    local info = {}
+    pcall(function() info.circuit_enable_disable = cb.circuit_enable_disable end)
+    pcall(function()
+      local cc = cb.circuit_condition
+      if cc and cc.first_signal then info.circuit_condition = MCP.S(cc, 4) end
+    end)
+    pcall(function() info.read_contents = cb.read_contents end)
+    pcall(function() info.circuit_read_hand_contents = cb.circuit_read_hand_contents end)
+    if e.type == "roboport" then
+      pcall(function() info.read_robot_stats = cb.read_robot_stats end)
+      pcall(function() info.read_logistics = cb.read_logistics end)
+      pcall(function() info.read_items_mode = cb.read_items_mode end)
+      for _, sk in ipairs({
+        "available_logistic_output_signal",
+        "total_logistic_output_signal",
+        "available_construction_output_signal",
+        "total_construction_output_signal",
+        "roboport_count_output_signal",
+      }) do
+        pcall(function()
+          local sv = cb[sk]
+          if sv then info[sk] = MCP.S(sv, 3) end
+        end)
+      end
+    elseif e.type == "train-stop" then
+      for _, k in ipairs({ "send_to_train", "read_from_train", "read_stopped_train", "set_trains_limit", "read_trains_count", "set_priority" }) do
+        pcall(function() info[k] = cb[k] end)
+      end
+      for _, sk in ipairs({ "trains_limit_signal", "trains_count_signal", "stopped_train_signal", "priority_signal" }) do
+        pcall(function()
+          local sv = cb[sk]
+          if sv then info[sk] = MCP.S(sv, 3) end
+        end)
+      end
+    end
+    if next(info) then return info end
+  end)
   try("item_requests", function()
     local p = e.item_request_proxy
     if p then return MCP.S(p.item_requests) end

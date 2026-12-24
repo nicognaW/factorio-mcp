@@ -327,7 +327,7 @@ pub fn specs() -> Vec<ToolSpec> {
                           (2) crafting machine `recipe` (strictly unlocked force recipes; returns structured `recipe_ingredients` & live `missing_ingredients`; refunded items return to AI backpack or spill at feet with 100% conservation) or `clear_recipe: true`, \
                           (3) inserter `filters` / `clear_filters` / `filter_mode` ('whitelist'|'blacklist') / `override_stack_size` (auto-transfers any mismatched `held_stack` into backpack unless `clear_mismatched_held_stack=false`), \
                           (4) splitter `input_priority` / `output_priority` ('left'|'right'|'none') / `splitter_filter` (or `filter`), \
-                          (5) circuit control (`circuit_enable_disable`, `circuit_condition`, `read_contents`, `read_hand_contents`, `read_mode`), \
+                          (5) circuit control (`circuit_enable_disable`, `circuit_condition`, `read_contents`, `read_hand_contents`, `read_mode`) & `roboport` circuit behavior (`read_robot_stats`, `read_logistics`, `read_items_mode`, `available_logistic_output_signal`, `total_logistic_output_signal`, `available_construction_output_signal`, `total_construction_output_signal`, `roboport_count_output_signal`), \
                           (6) Factorio 2.0/2.1 `train-stop` (`station_name`/`backer_name`, `trains_limit`/`clear_trains_limit`, `priority` 0..255, `color`, and circuit toggles `send_to_train`/`read_from_train`/`read_stopped_train`/`set_trains_limit`/`read_trains_count`/`set_priority`), \
                           (7) Factorio 2.0/2.1 train/locomotive (`manual_mode`, `train_group`, `schedule`, `interrupts`/`clear_interrupts`, `couple`/`uncouple`) and `cargo-wagon` `slot_filters`/`wagon_filters`/`clear_slot_filters`. \
                           Supports single target or batch `targets: [...]` (up to 32).",
@@ -368,6 +368,14 @@ pub fn specs() -> Vec<ToolSpec> {
                     "read_contents": { "type": "boolean", "description": "Toggle reading chest/belt/inserter contents to circuit network." },
                     "read_hand_contents": { "type": "boolean", "description": "Toggle reading inserter hand contents to circuit network." },
                     "read_mode": { "type": "string", "enum": ["pulse", "hold", "entire_belt_hold"], "description": "Optional circuit content read mode." },
+                    "read_robot_stats": { "type": "boolean", "description": "Roboport circuit: output logistic/construction robot counts on configured virtual signals." },
+                    "read_logistics": { "type": "boolean", "description": "Roboport circuit: output logistic network item contents." },
+                    "read_items_mode": { "description": "Factorio 2.0/2.1 roboport read_items_mode ('none'|'logistics'|'missing_requests' or enum integer)." },
+                    "available_logistic_output_signal": { "description": "Roboport circuit signal for available logistic robots (e.g. {type:'virtual', name:'signal-X'}, 'signal-X', or false/'' to clear)." },
+                    "total_logistic_output_signal": { "description": "Roboport circuit signal for total logistic robots (e.g. 'signal-Y' or false/'' to clear)." },
+                    "available_construction_output_signal": { "description": "Roboport circuit signal for available construction robots (e.g. {type:'virtual', name:'signal-Z'} or 'signal-Z')." },
+                    "total_construction_output_signal": { "description": "Roboport circuit signal for total construction robots (e.g. 'signal-T' or false/'' to clear)." },
+                    "roboport_count_output_signal": { "description": "Roboport circuit signal for roboport count (e.g. 'signal-R' or false/'' to clear)." },
                     "station_name": { "type": "string", "description": "Train-stop station name (`backer_name`)." },
                     "backer_name": { "type": "string", "description": "Alias for `station_name` on train-stop." },
                     "trains_limit": { "description": "Train-stop trains limit (integer >= 0, or -1 / 'none' to uncap)." },
@@ -704,6 +712,7 @@ pub fn specs() -> Vec<ToolSpec> {
                     "from": { "type": "string", "description": "Source entity prototype name." },
                     "to": { "type": "string", "description": "Target fast-replaceable entity prototype name." },
                     "mapping": { "type": "object", "description": "Multi-rule upgrade map {source_name: target_name}." },
+                    "upgrade_map": { "type": "object", "description": "Alias for `mapping`: {source_name: target_name}." },
                     "area": { "description": "{left_top:{x,y}, right_bottom:{x,y}} (max 128x128)." },
                     "position": { "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" } } },
                     "radius": { "type": "number", "default": 32 },

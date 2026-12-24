@@ -898,6 +898,129 @@ if (issues_by_status["missing_science_packs"] or 0) > 0 then
   research_diag = MCP.diagnose_research_packs(s, f)
 end
 
+-- 9. Active ore-patch remaining reserves & depletion TTL (warns BEFORE home ore runs dry!)
+local active_ore_reserves = {}
+local depleting_ore_patches = {}
+pcall(function()
+  local drill_clusters = {}
+  for _, e in ipairs(ents) do
+    if e.valid and e.type == "mining-drill" and e.status ~= defines.entity_status.no_minable_resources then
+      local mt = nil
+      pcall(function() mt = e.mining_target end)
+      if mt and mt.valid and mt.type == "resource" then
+        local is_inf = false
+        pcall(function() is_inf = mt.prototype.infinite_resource == true end)
+        if not is_inf then
+          local oname = mt.name
+          local p = e.position
+          local placed = false
+          for ci = 1, #drill_clusters do
+            local cl = drill_clusters[ci]
+            if cl.ore == oname
+              and p.x >= cl.x0 - 24 and p.x <= cl.x1 + 24
+              and p.y >= cl.y0 - 24 and p.y <= cl.y1 + 24
+            then
+              cl.drills = cl.drills + 1
+              if p.x < cl.x0 then cl.x0 = p.x end
+              if p.y < cl.y0 then cl.y0 = p.y end
+              if p.x > cl.x1 then cl.x1 = p.x end
+              if p.y > cl.y1 then cl.y1 = p.y end
+              placed = true
+              break
+            end
+          end
+          if not placed and #drill_clusters < 12 then
+            drill_clusters[#drill_clusters + 1] = {
+              ore = oname,
+              drills = 1,
+              x0 = p.x, y0 = p.y, x1 = p.x, y1 = p.y,
+            }
+          end
+        end
+      end
+    end
+  end
+  if #drill_clusters > 0 then
+    local istats = nil
+    pcall(function() istats = f.get_item_production_statistics(s) end)
+    local prec1m = defines.flow_precision_index.one_minute
+    local by_ore = {}
+    local seen_res = {}
+    for ci = 1, #drill_clusters do
+      local cl = drill_clusters[ci]
+      local pad_area = { { cl.x0 - 10, cl.y0 - 10 }, { cl.x1 + 10, cl.y1 + 10 } }
+      local rlist = s.find_entities_filtered({ area = pad_area, type = "resource", name = cl.ore })
+      local rem, tiles = 0, 0
+      for ri = 1, #rlist do
+        local re = rlist[ri]
+        if re.valid then
+          local rp = re.position
+          local rkey = cl.ore .. ":" .. math.floor(rp.x) .. "," .. math.floor(rp.y)
+          if not seen_res[rkey] and MCP.is_charted(s, f, rp.x, rp.y) then
+            seen_res[rkey] = true
+            rem = rem + (re.amount or 0)
+            tiles = tiles + 1
+          end
+        end
+      end
+      local agg = by_ore[cl.ore]
+      if not agg then
+        agg = {
+          ore = cl.ore,
+          patches = 0,
+          active_drills = 0,
+          remaining_amount = 0,
+          tiles = 0,
+          sample_center = { x = MCP.round((cl.x0 + cl.x1) * 0.5, 1), y = MCP.round((cl.y0 + cl.y1) * 0.5, 1) },
+        }
+        by_ore[cl.ore] = agg
+      end
+      agg.patches = agg.patches + 1
+      agg.active_drills = agg.active_drills + cl.drills
+      agg.remaining_amount = agg.remaining_amount + rem
+      agg.tiles = agg.tiles + tiles
+    end
+    for oname, agg in pairs(by_ore) do
+      local p1m = 0
+      if istats then
+        pcall(function()
+          p1m = istats.get_flow_count({ name = oname, precision_index = prec1m, count = true, category = "input" }) or 0
+        end)
+      end
+      agg.prod_1m = MCP.round(p1m, 1)
+      local est_min = (p1m >= 5) and MCP.round(agg.remaining_amount / p1m, 1) or nil
+      agg.est_minutes_remaining = est_min
+      local low_amt = (agg.remaining_amount < 250000)
+      local low_ttl = (est_min ~= nil and p1m >= 30 and est_min < 60)
+      if low_amt or low_ttl then
+        agg.depleting_soon = true
+        depleting_ore_patches[#depleting_ore_patches + 1] = {
+          ore = oname,
+          patches = agg.patches,
+          active_drills = agg.active_drills,
+          remaining_amount = agg.remaining_amount,
+          prod_1m = agg.prod_1m,
+          est_minutes_remaining = est_min,
+          position = agg.sample_center,
+          hint = string.format(
+            "Active '%s' reserves low (~%d remaining%s) — scout distant expansion patches via find_resources(name='%s', radius=320) and plan a mining/rail outpost before home ore runs dry!",
+            oname, agg.remaining_amount,
+            est_min and string.format(", ~%.0f min at %.0f/m", est_min, p1m) or "",
+            oname
+          ),
+        }
+      end
+      active_ore_reserves[#active_ore_reserves + 1] = agg
+    end
+    table.sort(active_ore_reserves, function(a, b) return a.remaining_amount < b.remaining_amount end)
+    table.sort(depleting_ore_patches, function(a, b)
+      local ta, tb = a.est_minutes_remaining or 1e9, b.est_minutes_remaining or 1e9
+      if ta ~= tb then return ta < tb end
+      return a.remaining_amount < b.remaining_amount
+    end)
+  end
+end)
+
 -- Universal supply-delivery deadlock cross-check:
 -- If producers of ANY item X are output-backed-up (full_output / waiting_for_space_in_destination)
 -- while consumers of X (assemblers or labs) are simultaneously starved for X, logistics between them is broken/jammed!
@@ -1331,6 +1454,11 @@ if (issues_by_status["no_minable_resources"] or 0) > 0 then
     sample and sample.position or nil
   )
 end
+if #depleting_ore_patches > 0 then
+  local dop = depleting_ore_patches[1]
+  local dop_prio = ((dop.est_minutes_remaining and dop.est_minutes_remaining < 20) or (dop.remaining_amount < 80000)) and "P1" or "P2"
+  push_opt(dop_prio, "depleting_ore:" .. tostring(dop.ore), #depleting_ore_patches, dop.hint, dop.position)
+end
 if (issues_by_status["no_recipe"] or 0) > 0 then
   local sample = (samples_by_status["no_recipe"] and samples_by_status["no_recipe"][1]) or nil
   push_opt("P2", "no_recipe", issues_by_status["no_recipe"], "Assign recipe in-place via ai_configure", sample and sample.position or nil)
@@ -1425,5 +1553,7 @@ return {
     total = overlapping_total,
     samples = MCP.arr(overlapping_samples),
   } or nil,
+  active_ore_reserves = (#active_ore_reserves > 0) and MCP.arr(active_ore_reserves) or nil,
+  depleting_ore_patches = (#depleting_ore_patches > 0) and MCP.arr(depleting_ore_patches) or nil,
   research_diagnosis = research_diag,
 }

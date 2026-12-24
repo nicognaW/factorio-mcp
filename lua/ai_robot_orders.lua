@@ -200,8 +200,9 @@ if action == "upgrade" then
   local cancel = (args.cancel == true)
   local limit = math.max(1, math.min(500, math.floor(tonumber(args.limit) or 200)))
   local mapping = {}
-  if type(args.mapping) == "table" then
-    for k, v in pairs(args.mapping) do
+  local raw_map = (type(args.mapping) == "table") and args.mapping or ((type(args.upgrade_map) == "table") and args.upgrade_map or nil)
+  if raw_map then
+    for k, v in pairs(raw_map) do
       if type(k) == "string" and type(v) == "string" and k ~= "" and v ~= "" then
         mapping[k] = v
       end
@@ -211,7 +212,7 @@ if action == "upgrade" then
     mapping[args.from] = args.to
   end
   if not cancel and next(mapping) == nil then
-    MCP.err("provide `from` + `to` or `mapping: {old_name: new_name}` (or cancel=true)")
+    MCP.err("provide `from` + `to`, `mapping: {old: new}`, or `upgrade_map: {old: new}` (or cancel=true)")
   end
 
   -- Validate upgrade targets against live Factorio prototypes (strict fair play: real upgradeable prototypes only)

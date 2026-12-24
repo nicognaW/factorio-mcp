@@ -243,7 +243,7 @@ pub fn specs() -> Vec<ToolSpec> {
             name: "render_map",
             title: "Render ASCII map",
             category: ToolCategory::Map,
-            description: "Render an area as a character grid (one char per tile by default, or pass step=2..16 for a downsampled wide-area overview) with a legend: buildings as letters, belts/splitters/inserters as arrows, ores as lowercase, water '~', lava '!'. Best tool for spatial reasoning before building.",
+            description: "Render an area as a character grid (one char per tile by default, or pass step=2..16 for a downsampled wide-area overview) with a legend: buildings as letters, belts/splitters/inserters as arrows, ores as lowercase, water '~', lava '!'. Optional `overlay` renders spatial coverage/heat ('power' -> '+' powered ground, 'logistic' -> 'L' orange zone, 'construction' -> 'L'/'C' green zone, 'pollution' -> '1..9/#' charted chunk pollution heat). Best tool for spatial reasoning before building.",
             input_schema: obj_schema(
                 json!({
                     "surface": surface_prop(),
@@ -251,6 +251,7 @@ pub fn specs() -> Vec<ToolSpec> {
                     "radius": { "type": "number", "default": 16, "description": "half size in tiles (area cells at chosen step must be <= max_cells)" },
                     "area": area_prop(),
                     "step": { "type": "integer", "default": 1, "minimum": 1, "maximum": 16, "description": "tile downsample factor (1 = 1 char per tile; 2..16 = NxN tiles per char for large corridor/region overviews)" },
+                    "overlay": { "type": "string", "enum": ["power", "logistic", "construction", "pollution"], "description": "Optional spatial overlay on empty ground: 'power' ('+' powered), 'logistic' ('L' orange roboport zone), 'construction' ('L'/'C' green roboport zone), or 'pollution' ('1..9/#' charted chunk heat)." },
                     "trees": { "type": "boolean", "default": true, "description": "show trees/rocks/cliffs" },
                     "show_floor": { "type": "boolean", "default": false, "description": "mark concrete/stone path/platform floor tiles as '_'" },
                     "max_cells": { "type": "integer", "default": 10000, "description": "max rendered cell count (ceil(width/step)*ceil(height/step))" }
@@ -287,16 +288,21 @@ pub fn specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "power_networks",
-            title: "Power networks",
+            title: "Power networks & optional spatial pole layout",
             category: ToolCategory::Map,
-            description: "Electric networks (including space platforms' global network): quality-aware average watts per entity, accumulator storage (joules), real-time last-tick satisfaction & generator load %, plus stalled generator/boiler visibility.",
+            description: "Electric networks (including space platforms' global network): quality-aware average watts per entity, accumulator storage (joules), real-time last-tick satisfaction & generator load %, plus stalled generator/boiler visibility. Pass `include_layout=true` (or `area`/`position`+`radius`) to also return per-network spatial bounding boxes, pole counts/positions/supply radii/copper neighbours, nearest bridge candidates across disconnected island grids, and unpowered entities in the area.",
             input_schema: obj_schema(
                 json!({
                     "surface": surface_prop(),
                     "force": force_prop(),
                     "precision": { "type": "string", "enum": PRECISION_ENUM, "default": "one_minute" },
                     "limit": { "type": "integer", "default": 20 },
-                    "entity_limit": { "type": "integer", "default": 50 }
+                    "entity_limit": { "type": "integer", "default": 50 },
+                    "include_layout": { "type": "boolean", "default": false, "description": "Include spatial pole layout, bounding boxes, and disconnected-grid bridge candidates (auto-enabled when area/position+radius is given)." },
+                    "area": area_prop(),
+                    "position": pos_prop(),
+                    "radius": { "type": "number", "description": "Optional spatial scan radius around `position`." },
+                    "pole_limit": { "type": "integer", "default": 64, "description": "Max poles returned per network in spatial_layout (8..200)." }
                 }),
                 &[],
             ),
@@ -346,15 +352,20 @@ pub fn specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "logistic_networks",
-            title: "Logistic networks",
+            title: "Logistic networks & optional roboport spatial coverage",
             category: ToolCategory::Map,
-            description: "Logistic networks: robot counts, roboports and stored item contents.",
+            description: "Logistic networks: robot counts, roboports and stored item contents. Pass `include_coverage=true` (or `area`/`position`+`radius`) to also return every roboport cell's exact orange logistic rectangle, green construction rectangle, charging queue, connected neighbours, disconnected-network bridge coordinates, and uncovered entity ghosts with a suggested next roboport anchor.",
             input_schema: obj_schema(
                 json!({
                     "surface": surface_prop(),
                     "force": force_prop(),
                     "limit": { "type": "integer", "default": 50 },
-                    "network_limit": { "type": "integer", "default": 25 }
+                    "network_limit": { "type": "integer", "default": 25 },
+                    "include_coverage": { "type": "boolean", "default": false, "description": "Include per-roboport spatial coverage zones, disconnected network bridges, and uncovered ghosts (auto-enabled when area/position+radius is given)." },
+                    "area": area_prop(),
+                    "position": pos_prop(),
+                    "radius": { "type": "number", "description": "Optional spatial scan radius around `position`." },
+                    "roboport_limit": { "type": "integer", "default": 80, "description": "Max roboport cells returned in coverage (8..200)." }
                 }),
                 &[],
             ),
@@ -803,6 +814,33 @@ pub fn specs() -> Vec<ToolSpec> {
             example_args: r#"{}"#,
         },
         ToolSpec {
+            name: "audit_pollution",
+            title: "Pollution/spore cloud, evolution & charted spawner threat audit",
+            category: ToolCategory::Map,
+            description: "Read-only fair-play pollution/spore & biter-threat intelligence (strictly charted chunks & visible spawners — zero fog-of-war leaks). \
+                          Returns chunk-level pollution cloud bounds and top polluted chunks, emission vs tile/tree/spawner absorption rates (`pollution_statistics`), \
+                          enemy `evolution` factor breakdown (`total`, `by_time`, `by_pollution`, `by_spawner_kills`), and ranked `threatened_spawners` inside or within `threat_margin_chunks` of the active pollution cloud so defenses can be fortified before raids.",
+            input_schema: obj_schema(
+                json!({
+                    "area": area_prop(),
+                    "position": pos_prop(),
+                    "radius": { "type": "number", "description": "Optional scan radius around `position` (omit for all charted chunks on surface)." },
+                    "threat_margin_chunks": { "type": "integer", "default": 2, "minimum": 0, "maximum": 6, "description": "Flag charted spawners within this many 32-tile chunks of any polluted chunk." },
+                    "top_chunks": { "type": "integer", "default": 15, "minimum": 1, "maximum": 50 },
+                    "spawner_limit": { "type": "integer", "default": 24, "minimum": 1, "maximum": 64 },
+                    "precision": { "type": "string", "enum": PRECISION_ENUM, "default": "one_minute" },
+                    "fresh": { "type": "boolean", "default": false, "description": "Bypass the short server-side full-map scan cache." },
+                    "surface": surface_prop(),
+                    "force": force_prop()
+                }),
+                &[],
+            ),
+            write: false,
+            read_only_hint: true,
+            destructive_hint: false,
+            example_args: r#"{}"#,
+        },
+        ToolSpec {
             name: "trace_item_flow",
             title: "End-to-end physical item-flow graph & breakpoint tracer",
             category: ToolCategory::Map,
@@ -1114,6 +1152,7 @@ pub async fn dispatch(
         "diagnose_product" => svc.snip("diagnose_product", args, None).await?,
         "audit_belt_network" => svc.snip("audit_belts", args, None).await?,
         "audit_pipe_network" => svc.snip("audit_pipes", args, None).await?,
+        "audit_pollution" => svc.snip("audit_pollution", args, None).await?,
         "inspect_rail_network" => svc.snip("inspect_rails", args, None).await?,
         "trace_item_flow" => svc.snip("trace_item_flow", args, None).await?,
         _ => return Err(Error::Tool(format!("unknown map tool '{name}'"))),

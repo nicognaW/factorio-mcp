@@ -215,9 +215,9 @@ cp -r skills/factorio-autonomous-engineer ~/.claude/skills/
 
 ---
 
-## 工具清单（共 89 个公平模式工具）
+## 工具清单（共 90 个公平模式工具）
 
-标注 `✏️` 的工具执行公平模式写入（AI 工程师行动、背包直出建造或 Helmod 产线表），开启 `--read-only` 时不会注册（剩余 58 个工具）；开启 `--offline` 时硬保证 0 RCON / 0 `/sc`（保留 13 个纯离线工具，含内置已验证黑盒蓝图库）。
+标注 `✏️` 的工具执行公平模式写入（AI 工程师行动、背包直出建造或 Helmod 产线表），开启 `--read-only` 时不会注册（剩余 59 个工具）；开启 `--offline` 时硬保证 0 RCON / 0 `/sc`（保留 13 个纯离线工具，含内置已验证黑盒蓝图库）。
 
 <details open>
 <summary><b>独立 AI 工程师分身 · 全自主纯观战模式（32 个）</b></summary>
@@ -238,14 +238,14 @@ cp -r skills/factorio-autonomous-engineer ~/.claude/skills/
 | `✏️ ai_craft` | 消耗 AI 背包真实材料在真实手搓队列中制作已解锁配方 |
 | `✏️ ai_place` | 自动走到建造距离内（自挡时避带侧步避让），从 AI 背包扣件放置 1–64 个建筑，支持地下带/装载机 `type`（`input`/`output`）、同格蓝图虚影属性继承、分流器/地下带自动 `replace_belt` 收回旧带与公平 `replace_existing` |
 | `✏️ ai_rotate` | 公平模拟按 `R` / `Shift+R` 旋转触达范围内的己方建筑（支持顺/逆时针、目标朝向、地下带进出翻转，以及双车道在运物料检测与 `guard_loaded_lanes` 防误切护栏） |
-| `✏️ ai_configure` | 公平原地配置触达范围内的己方建筑与列车（箱子/车厢 `bar` 限格、已解锁配方切换并回传 `recipe_ingredients`/`missing_ingredients`、机械臂过滤/堆叠、分流器优先级/过滤、电路条件、Factorio 2.0 车站名称/列车上限/优先级/电路、机车时刻表/车组/自动中断/自动模式/挂钩与货车厢格过滤） |
+| `✏️ ai_configure` | 公平原地配置触达范围内的己方建筑与列车（箱子/车厢 `bar` 限格、已解锁配方切换并回传 `recipe_ingredients`/`missing_ingredients`、机械臂过滤/堆叠、分流器优先级/过滤、电路条件、机器人港 `read_robot_stats`/`read_logistics`/输出信号、Factorio 2.0 车站名称/列车上限/优先级/电路、机车时刻表/车组/自动中断/自动模式/挂钩与货车厢格过滤） |
 | `✏️ ai_wire` | 公平模拟 `Alt+R` / `Alt+G` / 铜线在触达范围内连接或断开己方电路线/电线（支撑高级炼油裂解控制与商城限产） |
 | `✏️ ai_repair` | 公平修复触达范围内的受损己方设施，按实耗扣除 AI 背包内 `repair-pack` 耐久度（支持单目标、批量与区域就近巡修） |
 | `✏️ ai_transfer` | 在触达距离内往己方熔炉/矿机/箱子塞入燃料或原料，或取出成品进 AI 背包 |
 | `✏️ ai_research` | 开始、排队、紧接当前科研插队（`op="insert_next"`）或清空科技研发，支持 `auto_prereqs=true` 自动补齐前置科技链与批量 `technologies` 入队（仍由实验室消耗真实科技包研发） |
 | `✏️ ai_place_ghosts` | 在已探索区域仅放置蓝图虚影（等价于 `Ctrl+V`，绝不瞬建，由机器人或真实背包建造） |
 | `✏️ ai_order_deconstruct` | 公平模拟 `Alt+D` 红图拆除标记（仅打标记交由真实工程机器人拆除，零瞬拆；支持一键筛矿尽电钻、悬空臂、树石与取消标记） |
-| `✏️ ai_order_upgrade` | 公平模拟 `Alt+U` 绿图升级标记（仅打标记交由真实工程机器人消耗物流库存升级，支持单规则与多规则 `mapping`） |
+| `✏️ ai_order_upgrade` | 公平模拟 `Alt+U` 绿图升级标记（仅打标记交由真实工程机器人消耗物流库存升级，支持单规则与多规则 `mapping`/`upgrade_map`） |
 | `✏️ ai_build_blueprint` | 整块蓝图混合公平建造器：工程机器人覆盖区自动下虚影，其余按 TSP 最短路径幂等续建、自动清树石并支持全局 `upgrade_map` 升阶映射 |
 | `✏️ ai_fetch_items` | 公平商城一键配货：按目标物品清单或蓝图 BOM 扣除背包存量后，扫描已探索箱子（默认 `skip_feeder_chests=true` 自动保护产线/防线专用喂料箱，并支持 `exclude_unit_numbers`/`exclude_positions`）沿最短 TSP 路径步行取齐真实物资 |
 | `✏️ ai_maintenance_sweep` | 一键 P0/P1 全厂公平急救巡检：按优先级步行补煤缺燃料锅炉、补弹空炮塔、修战损建筑、清卡料机械臂、原地吸除混带杂物 |
@@ -269,17 +269,18 @@ cp -r skills/factorio-autonomous-engineer ~/.claude/skills/
 </details>
 
 <details open>
-<summary><b>地图数据与工厂诊断（24 个）</b></summary>
+<summary><b>地图数据与工厂诊断（25 个）</b></summary>
 
 | 工具名 | 功能说明 |
 | :--- | :--- |
 | `factorio_status` | 读取游戏版本、Tick、已加载模组、玩家、表面、势力、当前科研与远程接口 |
-| `factory_health_check` | 一键全图体检：停机设备及原因统计、电网欠压、孤立地下带、待建虚影积压、受损建筑与堵车列车 |
+| `factory_health_check` | 一键全图体检：停机设备及原因统计、电网欠压、孤立地下带、在采矿脉储量与枯竭倒计时预警、待建虚影积压、受损建筑与堵车列车 |
 | `audit_belt_network` | 一帧全厂传送带拓扑与车道同质性体检（对头带、孤立地下带、单车道混带、断口、死胡同），并支持 `only_mixed_lanes=true` 轻量快扫直接返回精确 `(x, y, lane, items, flush_pos)` |
 | `audit_pipe_network` | 一帧管网流体拓扑与地下管安全压缩规划（流体管段汇总、零断支路直段 `pipe-to-ground` 替换对与释放通行格、紧凑 ASCII 图及孤立/错向地下管与超长管网诊断） |
+| `audit_pollution` | 公平模式污染/孢子云范围、产消速率统计、虫子进化度分项与已探索区域受污染威胁虫巢排序预警（严守战争迷雾） |
 | `inspect_rail_network` | 一帧铁路网与信号灯巡检（与 `trains` 互补）：Factorio 2.1 全类型铁轨统计、信号灯实时颜色（绿/红/黄/蓝/闪烁无法分段/未连轨）、孤立车站与列车 `no_path`/等灯死锁定位 |
 | `trace_item_flow` | 一帧单品端到端物理物流图追踪：产线 -> 出料臂 -> 多跳传送带/分流器/地下带与劫持/分流机械臂 -> 库存积压热点与指定目标第一断点精确坐标 |
-| `render_map` | 读取已探索区域地形与建筑网格（Rune GUI 中实时渲染为 2D 战术雷达小地图） |
+| `render_map` | 读取已探索区域地形与建筑网格，支持 `overlay` 空间覆盖叠加层（`power`/`logistic`/`construction`/`pollution`；Rune GUI 中实时渲染为 2D 战术雷达小地图） |
 | `list_surfaces` | 列出星球与太空平台，包含昼夜、种子、尺寸、污染与区块/实体统计 |
 | `list_players` | 查询玩家位置、所在表面、控制器状态、选中目标、手持物品与背包 |
 | `find_entities` | 在已探索区块内按单区域或批量 `areas`、名称、类型检索建筑与设备，支持 `fields` 字段裁剪降负载 |

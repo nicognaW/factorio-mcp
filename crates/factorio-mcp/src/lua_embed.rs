@@ -56,6 +56,7 @@ fn raw_snippet(name: &str) -> Option<&'static str> {
         "diagnose_product" => include_str!("../../../lua/diagnose_product.lua"),
         "audit_belts" => include_str!("../../../lua/audit_belts.lua"),
         "audit_pipes" => include_str!("../../../lua/audit_pipes.lua"),
+        "audit_pollution" => include_str!("../../../lua/audit_pollution.lua"),
         "inspect_rails" => include_str!("../../../lua/inspect_rails.lua"),
         "trace_item_flow" => include_str!("../../../lua/trace_item_flow.lua"),
         _ => return None,
@@ -187,6 +188,7 @@ mod tests {
             "diagnose_product",
             "audit_belts",
             "audit_pipes",
+            "audit_pollution",
             "inspect_rails",
             "trace_item_flow",
         ] {

@@ -488,6 +488,7 @@ fn narrate_start(tool: &str, args: &Map<String, Value>) -> (&'static str, String
         }
         "audit_belt_network" => ("带网体检", "正在全图扫描对头带、孤立地下带、单车道混带与撞石断口...".into()),
         "audit_pipe_network" => ("管网体检", "正在扫描流体管段拓扑、可安全压缩地下管直段与断口/错向地下管...".into()),
+        "audit_pollution" => ("污染预警", "正在扫描已探索污染云范围、产消速率、虫子进化度与受污染威胁的虫巢...".into()),
         "inspect_rail_network" => ("铁网巡检", "正在检查铁轨、信号灯颜色/闪烁故障、车站连通与列车无路/死锁...".into()),
         "trace_item_flow" => {
             let item = args.get("item").or_else(|| args.get("product")).and_then(Value::as_str).unwrap_or("物品");

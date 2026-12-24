@@ -226,6 +226,25 @@ pcall(function()
       if #pack_ready_techs > 0 then
         r.researchable_with_current_packs = MCP.arr(pack_ready_techs)
       end
+      -- Also flag every queued technology that requires science packs not yet produced or in labs
+      local q_missing = {}
+      for _, qt in pairs(force.research_queue or {}) do
+        local miss = {}
+        pcall(function()
+          for _, qi in pairs(qt.research_unit_ingredients or {}) do
+            if qi and qi.name and not avail_pack_info.present[qi.name] then
+              miss[#miss + 1] = qi.name
+            end
+          end
+        end)
+        if #miss > 0 then
+          table.sort(miss)
+          q_missing[#q_missing + 1] = { technology = qt.name, missing_packs = MCP.arr(miss) }
+        end
+      end
+      if #q_missing > 0 then
+        r.queue_missing_packs = MCP.arr(q_missing)
+      end
     end
   end
 end)
@@ -235,7 +254,7 @@ local function format_queue_example(list)
     pick[#pick + 1] = "'" .. tostring(list[i].name) .. "'"
   end
   if #pick == 0 then return nil end
-  return string.format("ai_research(op='start', technologies=[%s])", table.concat(pick, ", "))
+  return string.format("ai_research(op='start', technologies=[%s], require_available_packs=true)", table.concat(pick, ", "))
 end
 local ready_cmd = format_queue_example(pack_ready_techs)
 if cr == nil and #available > 0 then
