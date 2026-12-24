@@ -378,9 +378,44 @@ local function serialize_entity(e, spec)
       local cc = cb.circuit_condition
       if cc and cc.first_signal then info.circuit_condition = MCP.S(cc, 4) end
     end)
+    pcall(function() info.connect_to_logistic_network = cb.connect_to_logistic_network end)
+    pcall(function()
+      local lc = cb.logistic_condition
+      if lc and lc.first_signal then info.logistic_condition = MCP.S(lc, 4) end
+    end)
     pcall(function() info.read_contents = cb.read_contents end)
     pcall(function() info.circuit_read_hand_contents = cb.circuit_read_hand_contents end)
-    if e.type == "roboport" then
+    if e.type == "assembling-machine" then
+      for _, k in ipairs({ "circuit_set_recipe", "circuit_read_contents", "include_in_crafting", "circuit_read_ingredients", "circuit_read_recipe_finished", "circuit_read_working" }) do
+        pcall(function() info[k] = cb[k] end)
+      end
+      for _, sk in ipairs({ "circuit_recipe_finished_signal", "circuit_working_signal" }) do
+        pcall(function()
+          local sv = cb[sk]
+          if sv then info[sk] = MCP.S(sv, 3) end
+        end)
+      end
+    elseif e.type == "constant-combinator" then
+      pcall(function() info.enabled = cb.enabled end)
+      pcall(function()
+        local secs = {}
+        for i = 1, (cb.sections_count or 0) do
+          local sec = cb.get_section(i)
+          if sec then
+            local fl = {}
+            for _, f in ipairs(sec.filters or {}) do
+              if f and f.value then
+                fl[#fl + 1] = { value = MCP.S(f.value, 3), min = f.min }
+              end
+            end
+            secs[#secs + 1] = { index = i, group = sec.group, active = sec.active, filters = MCP.arr(fl) }
+          end
+        end
+        info.sections = MCP.arr(secs)
+      end)
+    elseif e.type == "arithmetic-combinator" or e.type == "decider-combinator" or e.type == "selector-combinator" then
+      pcall(function() info.parameters = MCP.S(cb.parameters, 5) end)
+    elseif e.type == "roboport" then
       pcall(function() info.read_robot_stats = cb.read_robot_stats end)
       pcall(function() info.read_logistics = cb.read_logistics end)
       pcall(function() info.read_items_mode = cb.read_items_mode end)
@@ -419,7 +454,7 @@ local function serialize_entity(e, spec)
   return r
 end
 
-local function inspect_one(spec, default_allow_missing, is_batch, draw_fx)
+local function inspect_one(spec, default_allow_missing, is_batch, draw_fx, unit_cache)
   local eff_args = {
     surface = spec.surface ~= nil and spec.surface or args.surface,
     force = spec.force ~= nil and spec.force or args.force,
@@ -431,9 +466,12 @@ local function inspect_one(spec, default_allow_missing, is_batch, draw_fx)
   if spec.unit_number then
     e = game.get_entity_by_unit_number(spec.unit_number)
     if not e then
-      -- most prototypes lack the get-by-unit-number flag: check default surface + force first
+      -- Some prototypes (e.g. transport-belt, chest) lack the get-by-unit-number index flag:
+      -- check bounded area first (supporting both `position` and flat `x`/`y`), then cached force index.
+      -- NEVER run an unbounded `force = nil` full-map scan (which enumerates 100k+ trees/ores/biters and spikes >1000ms!).
       local force = MCP.force(eff_args)
-      local area = spec.position and MCP.area({ position = spec.position, radius = spec.radius or 8, surface = eff_args.surface }, 8) or nil
+      local hint_pos = spec.position or (spec.x ~= nil and spec.y ~= nil and { x = spec.x, y = spec.y } or nil)
+      local area = hint_pos and MCP.area({ position = hint_pos, radius = spec.radius or 8, surface = eff_args.surface }, 8) or nil
       local def_surf = MCP.surface(eff_args)
       local surfaces = { def_surf }
       if not eff_args.surface then
@@ -442,8 +480,28 @@ local function inspect_one(spec, default_allow_missing, is_batch, draw_fx)
         end
       end
       local function scan(s, f_override)
+        -- Use shared per-(surface, force) unit_number hash map when scanning an unbounded force in batch mode
+        if unit_cache and not area and not spec.name and f_override ~= nil then
+          local ckey = tostring(s.index) .. ":" .. tostring(f_override.name or f_override)
+          local map = unit_cache[ckey]
+          if map == nil then
+            if s.count_entities_filtered({ force = f_override }) > 100000 then
+              unit_cache[ckey] = "too_large"
+              return "too_large"
+            end
+            map = {}
+            local ents = s.find_entities_filtered({ force = f_override })
+            for i = 1, #ents do
+              local un = ents[i].unit_number
+              if un then map[un] = ents[i] end
+            end
+            unit_cache[ckey] = map
+          end
+          if map == "too_large" then return "too_large" end
+          return map[spec.unit_number]
+        end
         local flt = { name = spec.name, area = area, force = f_override }
-        if not area and not spec.name and s.count_entities_filtered(flt) > 1000000 then
+        if not area and not spec.name and s.count_entities_filtered(flt) > 100000 then
           return "too_large"
         end
         local ents = s.find_entities_filtered(flt)
@@ -459,10 +517,27 @@ local function inspect_one(spec, default_allow_missing, is_batch, draw_fx)
         elseif r then e = r break end
       end
       if not e and not hit_cap then
-        for _, s in ipairs(surfaces) do
-          local r = scan(s, nil)
-          if r == "too_large" then hit_cap = true
-          elseif r then e = r break end
+        if area or spec.name then
+          for _, s in ipairs(surfaces) do
+            local r = scan(s, nil)
+            if r == "too_large" then hit_cap = true
+            elseif r then e = r break end
+          end
+        else
+          -- Bounded neutral-only check (e.g. crash-site chests / corpses); skips trees, resources, rocks & biters!
+          for _, s in ipairs(surfaces) do
+            local nflt = {
+              force = "neutral",
+              type = { "container", "character-corpse", "cargo-pod", "simple-entity-with-owner", "simple-entity-with-force" },
+            }
+            if s.count_entities_filtered(nflt) <= 5000 then
+              local ents = s.find_entities_filtered(nflt)
+              for i = 1, #ents do
+                if ents[i].unit_number == spec.unit_number then e = ents[i] break end
+              end
+              if e then break end
+            end
+          end
         end
       end
       if not e and hit_cap then
@@ -542,12 +617,13 @@ if type(args.targets) == "table" then
   if #targets == 0 then MCP.err("targets array cannot be empty") end
   if #targets > 32 then MCP.err("maximum 32 targets per inspect_entity call") end
   local default_allow_missing = (args.allow_missing ~= false)
+  local unit_cache = {}
   local results = {}
   local found_n, missing_n, fx_drawn = 0, 0, 0
   for i = 1, #targets do
     local t = targets[i]
     if type(t) ~= "table" then MCP.err("each target must be an object") end
-    local res, ok = inspect_one(t, default_allow_missing, true, args._stream_fx and fx_drawn < 4)
+    local res, ok = inspect_one(t, default_allow_missing, true, args._stream_fx and fx_drawn < 4, unit_cache)
     res.index = i - 1
     if ok then
       found_n = found_n + 1
@@ -565,5 +641,5 @@ if type(args.targets) == "table" then
   }
 end
 
-local single_res = inspect_one(args, args.allow_missing ~= false, false, args._stream_fx)
+local single_res = inspect_one(args, args.allow_missing ~= false, false, args._stream_fx, nil)
 return single_res

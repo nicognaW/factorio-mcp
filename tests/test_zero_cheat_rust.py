@@ -90,9 +90,10 @@ async def test_zero_cheat_tool_surface_and_guards(tmp_path):
         tool_list = (await client.list_tools()).tools
         assert tool_list[0].name == "code_mode", f"expected code_mode first, got {tool_list[0].name}"
         tools = {t.name for t in tool_list}
-        assert len(tools) == 101, f"expected 101 fair-play tools, got {len(tools)}: {sorted(tools)}"
+        assert len(tools) == 102, f"expected 102 fair-play tools, got {len(tools)}: {sorted(tools)}"
         assert "verify_entities" in tools
         assert "scan_belt_lines" in tools
+        assert "ai_personal_logistics" in tools
         assert {
             "factory_snapshot",
             "find_build_site",
@@ -618,6 +619,7 @@ async def test_read_only_mode_drops_helmod_writes(tmp_path):
         assert "ai_build_blueprint" not in tools
         assert "ai_wire" not in tools
         assert "ai_fetch_items" not in tools
+        assert "ai_personal_logistics" not in tools
         assert "ai_maintenance_sweep" not in tools
         assert "verify_entities" in tools
         assert "helmod_list_models" in tools
@@ -650,7 +652,7 @@ async def test_strict_code_mode_enforces_script_batching(tmp_path):
         tool_list = (await client.list_tools()).tools
         assert tool_list[0].name == "code_mode"
         tools = {t.name for t in tool_list}
-        assert len(tools) == 91, f"expected 91 tools in strict-code-mode, got {len(tools)}"
+        assert len(tools) == 92, f"expected 92 tools in strict-code-mode, got {len(tools)}"
         for hidden in ("ai_walk_to", "ai_mine", "ai_craft", "ai_place", "ai_rotate", "ai_configure", "ai_repair", "ai_transfer", "ai_pickup", "place_from_inventory"):
             assert hidden not in tools
         assert {"code_mode", "factory_snapshot", "find_build_site", "craft_plan", "ai_spawn", "ai_status", "ai_hud"} <= tools
@@ -7762,6 +7764,406 @@ async def test_v0103_belt_throughput_ratios_and_progress_watchdog(tmp_path):
                     f'for _, e in pairs(s.find_entities_filtered{{force="player", name="stone-wall"}}) do '
                     f'if e.valid and e.unit_number == {far_u} then e.destroy() end end'
                 )
+
+
+@pytest.mark.anyio
+async def test_v0104_logistic_combinators_assembler_circuit_and_smooth_walk(tmp_path):
+    """Live server verification of v0.10.4 features & fixes:
+    1) ai_configure connect_to_logistic_network + logistic_condition on inserter & inspect_entity readback
+    2) ai_configure constant/arithmetic/decider/selector combinator parameters + inspect_entity readback
+    3) ai_configure assembling-machine circuit_set_recipe + circuit_read_ingredients + circuit_read_contents
+    4) ai_walk_to(wait=False) returns explicit walking=True/status='walking'/target so OBS never logs false pauses
+    5) ai_hud sanitizes P0 (audit ...):, (M1,P2,WEST), and USER zero-walk rule: prefixes
+    """
+    from mcp import Client
+
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        s = Session(client)
+        rcon_units: list[int] = []
+        try:
+            setup = json.loads(
+                _raw_rcon_exec(
+                    '/silent-command local s=game.surfaces[1] local f=game.forces["player"] '
+                    'local base = s.find_non_colliding_position("rocket-silo", {80, 80}, 64, 1) '
+                    'local bx, by = math.floor(base.x) + 0.5, math.floor(base.y) + 0.5 '
+                    'local names = {"inserter", "assembling-machine-2", "constant-combinator", "arithmetic-combinator", "decider-combinator", "selector-combinator"} '
+                    'local ids = {} '
+                    'for i, n in ipairs(names) do '
+                    '  local e = s.create_entity{name=n, position={bx + (i - 1) * 4, by}, force=f, raise_built=false} '
+                    '  ids[n] = e and e.unit_number or nil '
+                    'end '
+                    'rcon.print(helpers.table_to_json({bx=bx, by=by, ids=ids}))'
+                )
+            )
+            bx, by = setup["bx"], setup["by"]
+            ids = setup["ids"]
+            rcon_units = [u for u in ids.values() if isinstance(u, int)]
+
+            sp = await s.call("ai_spawn", agent_id="test_v0104", position={"x": bx + 6.0, "y": by + 3.0})
+            assert sp.get("spawned") is True or sp.get("already_spawned") is True, f"ai_spawn failed: {sp}"
+
+            # 1) Inserter connect_to_logistic_network + logistic_condition
+            ins_u = ids["inserter"]
+            cfg_ins = await s.call(
+                "ai_configure",
+                agent_id="test_v0104",
+                unit_number=ins_u,
+                logistic_condition={"first_signal": "iron-gear-wheel", "comparator": "<", "constant": 150},
+                auto_walk=True,
+            )
+            assert cfg_ins.get("ok") is True, f"inserter logistic_condition failed: {cfg_ins}"
+            cb_ins = (cfg_ins.get("entity") or {}).get("circuit") or {}
+            assert cb_ins.get("connect_to_logistic_network") is True, f"expected logistic connect True: {cfg_ins}"
+            assert (cb_ins.get("logistic_condition") or {}).get("constant") == 150, f"expected constant 150: {cfg_ins}"
+
+            insp_ins = await s.call("inspect_entity", unit_number=ins_u)
+            insp_cb = insp_ins.get("control_behavior") or {}
+            assert insp_cb.get("connect_to_logistic_network") is True
+            assert (insp_cb.get("logistic_condition") or {}).get("constant") == 150
+
+            # 2) Assembling machine circuit_set_recipe + circuit_read_ingredients + circuit_read_contents
+            asm_u = ids["assembling-machine-2"]
+            cfg_asm = await s.call(
+                "ai_configure",
+                agent_id="test_v0104",
+                unit_number=asm_u,
+                circuit_set_recipe=True,
+                circuit_read_ingredients=True,
+                circuit_read_contents=True,
+                include_in_crafting=True,
+                circuit_read_working=True,
+                circuit_working_signal="signal-W",
+                auto_walk=True,
+            )
+            assert cfg_asm.get("ok") is True, f"assembler circuit config failed: {cfg_asm}"
+            cb_asm = (cfg_asm.get("entity") or {}).get("circuit") or {}
+            assert cb_asm.get("circuit_set_recipe") is True
+            assert cb_asm.get("circuit_read_ingredients") is True
+            assert cb_asm.get("circuit_read_contents") is True
+            assert cb_asm.get("circuit_read_working") is True
+
+            insp_asm = await s.call("inspect_entity", unit_number=asm_u)
+            assert (insp_asm.get("control_behavior") or {}).get("circuit_set_recipe") is True
+
+            # 3) Constant combinator map & array signals
+            cc_u = ids["constant-combinator"]
+            cfg_cc = await s.call(
+                "ai_configure",
+                agent_id="test_v0104",
+                unit_number=cc_u,
+                combinator_enabled=True,
+                constant_signals={"iron-plate": 50, "copper-plate": 80},
+                auto_walk=True,
+            )
+            assert cfg_cc.get("ok") is True, f"constant-combinator failed: {cfg_cc}"
+            secs = ((cfg_cc.get("entity") or {}).get("circuit") or {}).get("sections") or []
+            assert len(secs) >= 1 and len(secs[0].get("filters") or []) == 2, f"expected 2 signals: {cfg_cc}"
+
+            insp_cc = await s.call("inspect_entity", unit_number=cc_u)
+            assert (insp_cc.get("control_behavior") or {}).get("enabled") is True
+            assert len(((insp_cc.get("control_behavior") or {}).get("sections") or [{}])[0].get("filters") or []) == 2
+
+            # 4) Arithmetic combinator
+            ac_u = ids["arithmetic-combinator"]
+            cfg_ac = await s.call(
+                "ai_configure",
+                agent_id="test_v0104",
+                unit_number=ac_u,
+                combinator_parameters={
+                    "first_signal": "iron-plate",
+                    "operation": "*",
+                    "second_constant": -1,
+                    "output_signal": "iron-plate",
+                },
+                auto_walk=True,
+            )
+            assert cfg_ac.get("ok") is True, f"arithmetic-combinator failed: {cfg_ac}"
+            ac_p = ((cfg_ac.get("entity") or {}).get("circuit") or {}).get("parameters") or {}
+            assert ac_p.get("operation") == "*" and ac_p.get("second_constant") == -1, f"bad arith params: {cfg_ac}"
+
+            # 5) Decider combinator (Factorio 2.0 multi-condition + flat shorthand)
+            dc_u = ids["decider-combinator"]
+            cfg_dc = await s.call(
+                "ai_configure",
+                agent_id="test_v0104",
+                unit_number=dc_u,
+                combinator_parameters={
+                    "conditions": [{"first_signal": "signal-each", "comparator": ">", "constant": 0}],
+                    "outputs": [{"signal": "signal-each", "copy_count_from_input": True}],
+                },
+                auto_walk=True,
+            )
+            assert cfg_dc.get("ok") is True, f"decider-combinator failed: {cfg_dc}"
+            dc_p = ((cfg_dc.get("entity") or {}).get("circuit") or {}).get("parameters") or {}
+            assert len(dc_p.get("conditions") or []) == 1 and len(dc_p.get("outputs") or []) == 1, f"bad decider: {cfg_dc}"
+
+            # 6) Selector combinator
+            sc_u = ids["selector-combinator"]
+            cfg_sc = await s.call(
+                "ai_configure",
+                agent_id="test_v0104",
+                unit_number=sc_u,
+                combinator_parameters={"operation": "select", "select_max": True, "index_constant": 0},
+                auto_walk=True,
+            )
+            assert cfg_sc.get("ok") is True, f"selector-combinator failed: {cfg_sc}"
+            sc_p = ((cfg_sc.get("entity") or {}).get("circuit") or {}).get("parameters") or {}
+            assert sc_p.get("operation") == "select" and sc_p.get("select_max") is True, f"bad selector: {cfg_sc}"
+
+            # 7) ai_walk_to(wait=False) sets walking=True, status='walking', target={x,y}
+            wk = await s.call("ai_walk_to", agent_id="test_v0104", x=bx + 22.0, y=by + 3.0, wait=False)
+            assert wk.get("started") is True and wk.get("background") is True, f"bad bg walk: {wk}"
+            if not wk.get("arrived"):
+                assert wk.get("walking") is True and wk.get("status") == "walking", f"missing walking flags: {wk}"
+                assert (wk.get("target") or {}).get("x") == bx + 22.0
+            await s.call("ai_cancel", agent_id="test_v0104")
+
+            # 8) Overhead HUD strips P0 (audit ...):, (M1,P2,WEST), and USER zero-walk rule:
+            h1 = await s.call("ai_hud", agent_id="test_v0104", state="thinking", text="P0 (audit 09:13): NW turrets")
+            t1 = (h1.get("hud") or {}).get("text") or ""
+            assert "audit" not in t1.lower() and "巡检" in t1, f"leaked audit tag: {h1}"
+            h2 = await s.call("ai_hud", agent_id="test_v0104", state="thinking", text="(M1,P2,WEST) (-101,-40) 补强西线")
+            t2 = (h2.get("hud") or {}).get("text") or ""
+            assert "M1" not in t2 and "补强西线" in t2, f"leaked paren routing tag: {h2}"
+            h3 = await s.call("ai_hud", agent_id="test_v0104", state="thinking", text="{M1,P1} USER zero-walk rule: 虚影扩建")
+            t3 = (h3.get("hud") or {}).get("text") or ""
+            assert "USER" not in t3 and "zero-walk" not in t3 and "虚影扩建" in t3, f"leaked USER rule: {h3}"
+            h4 = await s.call("ai_hud", agent_id="test_v0104", state="thinking", text="Viewer suggestion: filter storage-chest PUO_18.5_-134.5")
+            t4 = (h4.get("hud") or {}).get("text") or ""
+            assert "Viewer suggestion" not in t4 and "PUO_" not in t4 and "storage-chest" not in t4, f"leaked viewer/stage/entity: {h4}"
+        finally:
+            if rcon_units:
+                id_set = ",".join(f"[{u}]=true" for u in rcon_units)
+                _raw_rcon_exec(
+                    f'/silent-command local s=game.surfaces[1] local kill={{{id_set}}} '
+                    'for _, e in pairs(s.find_entities_filtered{force="player"}) do '
+                    'if e.valid and e.unit_number and kill[e.unit_number] then e.destroy() end end'
+                )
+            await s.call("ai_spawn", agent_id="test_v0104", dismiss=True)
+
+
+@pytest.mark.anyio
+async def test_v0104_personal_logistics_clear_span_waypoints_and_fast_inspect(tmp_path):
+    """Live E2E verification for v0.10.4 RFCs & performance fixes:
+    1) ai_personal_logistics (Issue #1 8041321568): tech gate, set/get requests & min=0/max=0 auto-trash,
+       trash_items 100% real item conservation, remove/clear, and code_mode Rhai binding.
+    2) ai_place clear_span=true (Issue #1 8041256901): paired pipe-to-ground clears straight interior pipes
+       into AI backpack while preserving a perpendicular T-junction branch; paired underground-belt clears interior belts.
+    3) ai_walk_to waypoints=[[x, y], ...] array-pair syntax (Issue #1 8041091629).
+    4) inspect_entity fast missing unit_number (no unbounded force=nil full-map scan) & batch unit_cache.
+    """
+    from mcp import Client
+    import time
+
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        s = Session(client)
+        rcon_units: list[int] = []
+        orig_logi = json.loads(
+            _raw_rcon_exec(
+                '/silent-command local t=game.forces["player"].technologies["logistic-robotics"] '
+                'rcon.print(helpers.table_to_json({researched = t and t.researched or false}))'
+            )
+        )["researched"]
+        try:
+            setup = json.loads(
+                _raw_rcon_exec(
+                    '/silent-command local s=game.surfaces[1] local f=game.forces["player"] '
+                    'local base = s.find_non_colliding_position("rocket-silo", {110, -70}, 80, 1) '
+                    'local bx, by = math.floor(base.x) + 0.5, math.floor(base.y) + 0.5 '
+                    'for _, e in pairs(s.find_entities_filtered{area={{bx-3,by-3},{bx+12,by+12}}, type={"tree","simple-entity"}}) do if e.valid then e.destroy() end end '
+                    'local units = {} '
+                    '-- Straight 5-tile pipe run (bx..bx+4, by) with T-junction branch at (bx+2, by+1)\n'
+                    'for dx = 0, 4 do local p = s.create_entity{name="pipe", position={bx+dx, by}, force=f} if p then units[#units+1]=p.unit_number end end '
+                    'local pbr = s.create_entity{name="pipe", position={bx+2, by+1}, force=f} if pbr then units[#units+1]=pbr.unit_number end '
+                    '-- Straight 4-tile eastbound belt run (bx..bx+3, by+4)\n'
+                    'local belt_u = {} '
+                    'for dx = 0, 3 do local b = s.create_entity{name="transport-belt", position={bx+dx, by+4}, direction=defines.direction.east, force=f} if b then units[#units+1]=b.unit_number belt_u[#belt_u+1]=b.unit_number end end '
+                    'rcon.print(helpers.table_to_json({bx=bx, by=by, units=units, belt_u=belt_u}))'
+                )
+            )
+            bx, by = setup["bx"], setup["by"]
+            rcon_units.extend(setup["units"])
+            belt_u = setup["belt_u"]
+
+            sp = await s.call("ai_spawn", agent_id="test_v0104_b", position={"x": bx + 2.0, "y": by + 2.0})
+            assert sp.get("spawned") is True or sp.get("already_spawned") is True
+
+            # 1) ai_personal_logistics tech gate & full CRUD + real trash conservation
+            _raw_rcon_exec('/silent-command game.forces["player"].technologies["logistic-robotics"].researched = false')
+            g_locked = await s.call("ai_personal_logistics", agent_id="test_v0104_b", action="get")
+            assert g_locked.get("ok") is True and g_locked.get("unlocked") is False
+            s_locked = await s.call(
+                "ai_personal_logistics",
+                agent_id="test_v0104_b",
+                action="set",
+                requests=[{"name": "iron-plate", "min": 50, "max": 100}],
+            )
+            assert s_locked.get("ok") is False and s_locked.get("reason") == "logistic_robotics_not_researched", f"gate failed: {s_locked}"
+
+            _raw_rcon_exec(
+                '/silent-command game.forces["player"].technologies["logistic-robotics"].researched = true '
+                'local c = storage.__factorio_mcp_agents["test_v0104_b"].entity '
+                'local inv = c.get_main_inventory() '
+                'inv.insert{name="wood", count=25} '
+                'inv.insert{name="stone", count=20} '
+                'inv.insert{name="pipe-to-ground", count=4} '
+                'inv.insert{name="underground-belt", count=4}'
+            )
+            s_ok = await s.call(
+                "ai_personal_logistics",
+                agent_id="test_v0104_b",
+                action="set",
+                enabled=True,
+                requests=[
+                    {"name": "iron-plate", "min": 50, "max": 100},
+                    {"name": "wood", "min": 0, "max": 0},
+                ],
+            )
+            assert s_ok.get("ok") is True and s_ok.get("upserted_count") == 2, f"set failed: {s_ok}"
+            flts = (s_ok.get("sections") or [{}])[0].get("filters") or []
+            by_name = {f["name"]: f for f in flts}
+            assert by_name["iron-plate"]["min"] == 50 and by_name["iron-plate"]["max"] == 100
+            assert by_name["wood"]["min"] == 0 and by_name["wood"]["max"] == 0
+
+            # Verify Factorio 2.1 native auto-trash moved wood (min=0,max=0) AND explicit trash_items moves stone!
+            tr = await s.call(
+                "ai_personal_logistics",
+                agent_id="test_v0104_b",
+                action="trash_items",
+                items=[{"name": "stone", "count": 15}],
+            )
+            assert tr.get("ok") is True and tr.get("total_trashed") == 15, f"trash_items failed: {tr}"
+            assert (tr.get("trash_inventory") or {}).get("stone") == 15
+            assert (tr.get("trash_inventory") or {}).get("wood") == 25, f"expected native auto-trash wood=25: {tr}"
+
+            rm = await s.call("ai_personal_logistics", agent_id="test_v0104_b", action="remove", names=["iron-plate"])
+            assert rm.get("ok") is True and rm.get("removed_count") == 1
+            cl = await s.call("ai_personal_logistics", agent_id="test_v0104_b", action="clear")
+            assert cl.get("ok") is True and cl.get("cleared_count") >= 1
+
+            # Verify code_mode Rhai binding
+            cm_pl = await s.call("code_mode", script='let st = ai_personal_logistics(#{ action: "get", agent_id: "test_v0104_b" }); st.ok')
+            assert cm_pl["result"] is True, f"code_mode ai_personal_logistics failed: {cm_pl}"
+
+            # 2a) Paired pipe-to-ground clear_span=true clears straight interior pipes (bx+1, bx+3) & keeps T-junction (bx+2)
+            p_res = await s.call(
+                "ai_place",
+                agent_id="test_v0104_b",
+                replace_existing=True,
+                clear_span=True,
+                entities=[
+                    {"name": "pipe-to-ground", "x": bx, "y": by, "direction": "west"},
+                    {"name": "pipe-to-ground", "x": bx + 4, "y": by, "direction": "east"},
+                ],
+            )
+            assert p_res.get("ok") is True and p_res.get("placed_count") == 2, f"pipe-to-ground place failed: {p_res}"
+            second_ent = ((p_res.get("placed") or [{}, {}])[1]).get("entity") or {}
+            assert second_ent.get("cleared_span_count") == 2, f"expected 2 straight pipes cleared (preserving T-junction): {p_res}"
+            # Verify T-junction pipe at (bx+2, by) is STILL present while (bx+1, by) & (bx+3, by) are gone!
+            chk_mid = await s.call("inspect_entity", name="pipe", x=bx + 2, y=by, allow_missing=True)
+            assert chk_mid.get("found") is not False and chk_mid.get("name") == "pipe", f"T-junction pipe was wrongly cleared! {chk_mid}"
+            chk_clr = await s.call("inspect_entity", name="pipe", x=bx + 1, y=by, allow_missing=True)
+            assert chk_clr.get("found") is False, f"interior straight pipe not cleared: {chk_clr}"
+
+            # 2b) Paired underground-belt clear_span=true clears straight interior belts (bx+1, bx+2)
+            ub_res = await s.call(
+                "ai_place",
+                agent_id="test_v0104_b",
+                replace_belt=True,
+                clear_span=True,
+                entities=[
+                    {"name": "underground-belt", "x": bx, "y": by + 4, "direction": "east", "type": "input"},
+                    {"name": "underground-belt", "x": bx + 3, "y": by + 4, "direction": "east", "type": "output"},
+                ],
+            )
+            assert ub_res.get("ok") is True and ub_res.get("placed_count") == 2, f"underground-belt place failed: {ub_res}"
+            assert (((ub_res.get("placed") or [{}, {}])[1]).get("entity") or {}).get("cleared_span_count") == 2, f"expected 2 interior belts cleared: {ub_res}"
+
+            # 3) ai_walk_to accepts [[x, y], ...] array-pair waypoints (RFC 8041091629)
+            wk_arr = await s.call(
+                "ai_walk_to",
+                agent_id="test_v0104_b",
+                waypoints=[[bx + 4.0, by + 2.0], [bx + 6.0, by + 2.0]],
+                wait=False,
+            )
+            assert wk_arr.get("started") is True and wk_arr.get("background") is True, f"array waypoints failed: {wk_arr}"
+            await s.call("ai_cancel", agent_id="test_v0104_b")
+
+            # 4) inspect_entity fast missing unit_number & batch unit_cache
+            t0 = time.monotonic()
+            miss = await s.call("inspect_entity", unit_number=999999991, allow_missing=True)
+            elapsed_ms = (time.monotonic() - t0) * 1000.0
+            assert miss.get("found") is False, f"expected missing: {miss}"
+            assert elapsed_ms < 500.0, f"missing unit_number took {elapsed_ms:.1f}ms (unbounded scan regression!)"
+
+            batch_targets = [{"unit_number": u} for u in belt_u[:2]] + [{"unit_number": 999999992}]
+            b_res = await s.call("inspect_entity", targets=batch_targets, allow_missing=True)
+            assert b_res.get("count") == 3 and b_res.get("missing_count") >= 1, f"batch inspect failed: {b_res}"
+
+            # 5) scan_belt_lines `overloaded_belt_line` detection (MiaoQiuHyt screenshot fix!):
+            #    16 steel-furnaces drawing from ONE single-lane yellow belt (ore+coal, cap 450/m = max 12 steel furnaces!)
+            ov_setup = json.loads(
+                _raw_rcon_exec(
+                    f'/silent-command local s=game.surfaces[1] local f=game.forces["player"] '
+                    f'local ox, oy = {bx + 14}, {by - 8} '
+                    'for _, e in pairs(s.find_entities_filtered{area={{ox-6,oy-2},{ox+8,oy+26}}, type={"tree","simple-entity"}}) do if e.valid then e.destroy() end end '
+                    'local units = {} '
+                    'for dy = 0, 23 do '
+                    '  local b = s.create_entity{name="transport-belt", position={ox, oy+dy}, direction=defines.direction.south, force=f} '
+                    '  if b then '
+                    '    units[#units+1]=b.unit_number '
+                    '    if dy == 0 then b.get_transport_line(1).insert_at_back({name="iron-ore", count=1}) b.get_transport_line(2).insert_at_back({name="coal", count=1}) end '
+                    '  end '
+                    'end '
+                    'for row = 0, 7 do '
+                    '  local fy = oy + row * 3 + 0.5 '
+                    '  local fl = s.create_entity{name="steel-furnace", position={ox-2.5, fy}, force=f} '
+                    '  local il = s.create_entity{name="inserter", position={ox-1, fy-0.5}, direction=defines.direction.east, force=f} '
+                    '  local fr = s.create_entity{name="steel-furnace", position={ox+2.5, fy}, force=f} '
+                    '  local ir = s.create_entity{name="inserter", position={ox+1, fy-0.5}, direction=defines.direction.west, force=f} '
+                    '  for _, e in ipairs({fl, il, fr, ir}) do if e then units[#units+1]=e.unit_number end end '
+                    'end '
+                    'rcon.print(helpers.table_to_json({ox=ox, oy=oy, units=units}))'
+                )
+            )
+            rcon_units.extend(ov_setup["units"])
+            ov_scan = await s.call(
+                "scan_belt_lines",
+                position={"x": ov_setup["ox"], "y": ov_setup["oy"]},
+                radius=2,
+                anomalies_only=True,
+            )
+            assert ov_scan.get("ok") is True and (ov_scan.get("summary") or {}).get("overloaded_belt_lines", 0) >= 1, (
+                f"expected overloaded_belt_line anomaly on 16-furnace yellow half-lane: {ov_scan}"
+            )
+            ov_line = (ov_scan.get("lines") or [{}])[0]
+            assert "overloaded_belt_line" in (ov_line.get("anomaly_flags") or []), f"missing flag: {ov_line}"
+            ov_item = (ov_line.get("overloaded_belt_lines") or [{}])[0]
+            assert ov_item.get("item") == "iron-ore"
+            assert ov_item.get("lanes_used") == 1
+            assert ov_item.get("belt_capacity_per_min") == 450
+            assert ov_item.get("max_consumers_supported") == 12
+            assert ov_item.get("consumer_count") == 16
+            assert "fast-transport-belt" in (ov_item.get("recommendation") or "")
+
+            # Collect newly created undergrounds for cleanup
+            fe = await s.call("find_entities", area={"left_top": {"x": bx - 2.0, "y": by - 2.0}, "right_bottom": {"x": bx + 8.0, "y": by + 8.0}})
+            for e in fe.get("entities") or []:
+                if e.get("unit_number") and e.get("type") != "character":
+                    rcon_units.append(e["unit_number"])
+        finally:
+            _raw_rcon_exec(
+                f'/silent-command game.forces["player"].technologies["logistic-robotics"].researched = {"true" if orig_logi else "false"}'
+            )
+            if rcon_units:
+                id_set = ",".join(f"[{u}]=true" for u in rcon_units)
+                _raw_rcon_exec(
+                    f'/silent-command local s=game.surfaces[1] local kill={{{id_set}}} '
+                    'for _, e in pairs(s.find_entities_filtered{force="player"}) do '
+                    'if e.valid and e.unit_number and kill[e.unit_number] then e.destroy() end end'
+                )
+            await s.call("ai_spawn", agent_id="test_v0104_b", dismiss=True)
+
 
 
 

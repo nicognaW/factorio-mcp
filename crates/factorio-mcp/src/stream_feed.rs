@@ -394,7 +394,11 @@ fn narrate_start(tool: &str, args: &Map<String, Value>) -> (&'static str, String
         }
         "find_resources" => {
             let p = pos_label(args);
-            let ore = args.get("name").and_then(Value::as_str).unwrap_or("全部矿脉");
+            let ore = args
+                .get("name")
+                .and_then(Value::as_str)
+                .map(localize_entity_name)
+                .unwrap_or_else(|| "全部矿脉".into());
             ("矿脉勘探", format!("正在勘探 {p} 周围的 {ore}（仅限已探索区块）..."))
         }
         "find_entities" => {
@@ -406,11 +410,21 @@ fn narrate_start(tool: &str, args: &Map<String, Value>) -> (&'static str, String
             ("批量核验", format!("正在按区块一次核验 {cnt} 个预期建筑的落位、朝向与配方..."))
         }
         "inspect_entity" => {
-            let target = args
-                .get("unit_number")
-                .and_then(Value::as_i64)
-                .map(|n| format!("#{n}"))
-                .unwrap_or_else(|| pos_label(args));
+            let target = if let Some(arr) = args.get("targets").and_then(Value::as_array) {
+                format!("{} 个设备", arr.len())
+            } else if let Some(n) = args.get("unit_number").and_then(Value::as_i64) {
+                format!("#{n}")
+            } else if let Some(nm) = args.get("name").and_then(Value::as_str) {
+                let p = pos_label(args);
+                if p == "当前视口" {
+                    localize_entity_name(nm)
+                } else {
+                    format!("{} {p}", localize_entity_name(nm))
+                }
+            } else {
+                let p = pos_label(args);
+                if p == "当前视口" { "目标设备".into() } else { p }
+            };
             ("设备检查", format!("正在深度检查设备 {target} 的配方、库存、流体与电路信号..."))
         }
         "production_stats" => ("产量统计", "正在分析物品与流体的实时产能与消耗曲线...".into()),
@@ -501,6 +515,7 @@ fn narrate_start(tool: &str, args: &Map<String, Value>) -> (&'static str, String
         "ai_build_blueprint" => ("整图建造", "正在按蓝图施工（机器人覆盖区自动下虚影，其余背包实地建造）...".into()),
         "ai_wire" => ("电路连线", "AI 工程师正在连接/断开红绿电路线或铜线...".into()),
         "ai_fetch_items" => ("商城配货", "AI 工程师正在沿最短路径巡访商城箱子自动凑齐物料...".into()),
+        "ai_personal_logistics" => ("个人物流", "AI 工程师正在配置个人物流请求与自动回收槽...".into()),
         "ai_maintenance_sweep" => ("急救巡检", "AI 工程师正在执行全厂 P0/P1 一键急救巡检（锅炉/炮塔/维修/清卡/清混带）...".into()),
         "plan_belt_route" => ("带路规划", "正在已探索区域计算 A* 传送带与地下带跳跃路线...".into()),
         "plan_pipe_route" => ("管路规划", "正在已探索区域计算 A* 流体管道与地下管路线...".into()),
@@ -757,7 +772,15 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
             let alert = v
                 .get("action_nudge")
                 .and_then(Value::as_str)
-                .and_then(sanitize_obs_alert);
+                .and_then(sanitize_obs_alert)
+                .map(|a| {
+                    // Keep `能源告警` owned by `power_networks` so `production_stats` never double-prefixes/clashes with it.
+                    if a.starts_with("能源告警：") {
+                        "产耗预警：煤炭产耗倒挂，锅炉燃料吃紧".to_owned()
+                    } else {
+                        a
+                    }
+                });
             let mut deficits = Vec::new();
             for row in items.iter().chain(fluids.iter()) {
                 if row.net_per_min < -5.0 {
@@ -782,7 +805,7 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
             }
             metrics.push(("耗时".into(), format!("{duration_ms} ms")));
             let narration = if let Some(ref a) = alert {
-                format!("产量告警：{}", a.chars().take(84).collect::<String>())
+                a.chars().take(84).collect::<String>()
             } else if let Some(top) = items.first() {
                 format!(
                     "产能快照：{} +{:.0}/m（消耗 {:.0}/m），共追踪 {} 种物品",
@@ -843,7 +866,15 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
             let alert = v
                 .get("action_nudge")
                 .and_then(Value::as_str)
-                .and_then(sanitize_obs_alert);
+                .and_then(sanitize_obs_alert)
+                .map(|a| {
+                    // Keep `能源告警` owned by `power_networks` so `production_stats` never double-prefixes/clashes with it.
+                    if a.starts_with("能源告警：") {
+                        "产耗预警：煤炭产耗倒挂，锅炉燃料吃紧".to_owned()
+                    } else {
+                        a
+                    }
+                });
 
             let mut prod_w = 0.0_f64;
             let mut cons_w = 0.0_f64;
@@ -893,7 +924,7 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
             }
             metrics.push(("耗时".into(), format!("{duration_ms} ms")));
             let narration = if let Some(ref a) = alert {
-                format!("电网告警：{}", a.chars().take(84).collect::<String>())
+                a.chars().take(84).collect::<String>()
             } else {
                 format!(
                     "电网实时读数：发电 {} / 满足率 {:.1}%（{} 张活动电网）",
@@ -942,9 +973,10 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
         }
         "research_status" => {
             let current = v["current_research"].as_str().map(localize_tech_name);
-            let pct = v["progress_percent"]
+            let pct = v["hud_progress_percent"]
                 .as_f64()
-                .unwrap_or_else(|| v["research_progress"].as_f64().unwrap_or(0.0) * 100.0);
+                .or_else(|| v["progress_percent"].as_f64().map(f64::floor))
+                .unwrap_or_else(|| (v["research_progress"].as_f64().unwrap_or(0.0) * 100.0).floor());
             let rate = v["progress_delta_per_min"].as_f64().unwrap_or(0.0);
             let done_opt = v["researched_count"].as_i64();
             let done = done_opt.unwrap_or(0);
@@ -964,7 +996,15 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
             let alert = v
                 .get("action_nudge")
                 .and_then(Value::as_str)
-                .and_then(sanitize_obs_alert);
+                .and_then(sanitize_obs_alert)
+                .map(|a| {
+                    // Keep `能源告警` owned by `power_networks` so `production_stats` never double-prefixes/clashes with it.
+                    if a.starts_with("能源告警：") {
+                        "产耗预警：煤炭产耗倒挂，锅炉燃料吃紧".to_owned()
+                    } else {
+                        a
+                    }
+                });
             if let Some(ref cr) = current {
                 metrics.push(("当前科技".into(), cr.clone()));
                 metrics.push(("进度".into(), format!("{pct:.1}%")));
@@ -1328,11 +1368,23 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
         "ai_walk_to" => {
             let arrived = v["arrived"].as_bool().unwrap_or(false);
             let still_walking = !arrived
-                && (v["walking"].as_bool().unwrap_or(false)
+                && (v["started"].as_bool().unwrap_or(false)
+                    || v["background"].as_bool().unwrap_or(false)
+                    || v["walking"].as_bool().unwrap_or(false)
                     || v["status"].as_str() == Some("walking")
                     || v.pointer("/active_jobs/walking").and_then(Value::as_bool).unwrap_or(false));
-            let px = v.pointer("/position/x").and_then(Value::as_f64).unwrap_or(0.0);
-            let py = v.pointer("/position/y").and_then(Value::as_f64).unwrap_or(0.0);
+            let pos_x = v.pointer("/position/x").and_then(Value::as_f64);
+            let pos_y = v.pointer("/position/y").and_then(Value::as_f64);
+            let px = pos_x.unwrap_or(0.0);
+            let py = pos_y.unwrap_or(0.0);
+            let tx = v
+                .pointer("/target/x")
+                .and_then(Value::as_f64)
+                .or_else(|| args.get("x").and_then(Value::as_f64));
+            let ty = v
+                .pointer("/target/y")
+                .and_then(Value::as_f64)
+                .or_else(|| args.get("y").and_then(Value::as_f64));
             let dist = v["distance"]
                 .as_f64()
                 .or_else(|| v["distance_remaining"].as_f64())
@@ -1342,23 +1394,30 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
                 .unwrap_or(0.0);
             let has_reason = v.get("reason").and_then(Value::as_str).is_some_and(|r| !r.is_empty());
             let effectively_arrived = arrived || (!still_walking && !has_reason && dist <= 0.15);
-            metrics.push(("状态".into(), if effectively_arrived { "已到达".into() } else if still_walking { "后台行进".into() } else { "已暂停".into() }));
+            metrics.push(("状态".into(), if effectively_arrived { "已到达".into() } else if still_walking { "寻路中".into() } else { "已暂停".into() }));
             metrics.push(("当前位置".into(), format!("({px:.1}, {py:.1})")));
             metrics.push(("耗时".into(), format!("{duration_ms} ms")));
-            (
-                if effectively_arrived {
-                    format!("AI 工程师已步行抵达 ({px:.1}, {py:.1})（耗时 {duration_ms} ms）")
-                } else if still_walking {
+            let walk_narration = if effectively_arrived {
+                format!("AI 工程师已步行抵达 ({px:.1}, {py:.1})（耗时 {duration_ms} ms）")
+            } else if still_walking {
+                if let (Some(gx), Some(gy)) = (tx, ty) {
                     if dist > 0.15 {
-                        format!("AI 工程师正在奔向目标（当前 {px:.1}, {py:.1}，剩 {dist:.1} 格）")
+                        format!("AI 工程师正前往 ({gx:.0}, {gy:.0})（距目标 {dist:.1} 格）")
                     } else {
-                        format!("AI 工程师正在奔向目标（当前 {px:.1}, {py:.1}）")
+                        format!("AI 工程师正前往 ({gx:.0}, {gy:.0})")
                     }
                 } else if dist > 0.15 {
-                    format!("AI 工程师暂停在 ({px:.1}, {py:.1})，距目标还有 {dist:.1} 格")
+                    format!("AI 工程师正在奔向目标（当前 {px:.1}, {py:.1}，剩 {dist:.1} 格）")
                 } else {
-                    format!("AI 工程师停靠在 ({px:.1}, {py:.1})，等待下一步指令")
-                },
+                    format!("AI 工程师正在奔向目标（当前 {px:.1}, {py:.1}）")
+                }
+            } else if dist > 0.15 {
+                format!("AI 工程师暂停在 ({px:.1}, {py:.1})，距目标还有 {dist:.1} 格")
+            } else {
+                format!("AI 工程师停靠在 ({px:.1}, {py:.1})，等待下一步指令")
+            };
+            (
+                walk_narration,
                 Some("summary".into()),
                 None,
                 Some(VisualPayload::Summary {
@@ -1381,8 +1440,8 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
                 None,
                 metrics,
                 Some(LiveTelemetryPatch {
-                    agent_x: Some(px),
-                    agent_y: Some(py),
+                    agent_x: pos_x,
+                    agent_y: pos_y,
                     agent_state: Some(if effectively_arrived { "idle" } else { "walking" }.into()),
                     ..Default::default()
                 }),
@@ -1489,6 +1548,16 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
             } else {
                 None
             };
+            let queue: Vec<String> = v["queue"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .take(6)
+                        .map(localize_tech_name)
+                        .collect()
+                })
+                .unwrap_or_default();
             (
                 narration,
                 None,
@@ -1498,6 +1567,9 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
                 metrics,
                 Some(LiveTelemetryPatch {
                     research_name: raw_tech.map(localize_tech_name),
+                    research_pct: if op == "start" { Some(0.0) } else { None },
+                    research_queue: (!queue.is_empty()).then_some(queue),
+                    clear_alert: if op == "start" { Some(true) } else { None },
                     mission_update,
                     ..Default::default()
                 }),
@@ -1526,54 +1598,199 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
             )
         }
         "ai_clear_area" => {
-            let cleared = v["cleared_count"].as_u64().unwrap_or(0);
+            let cleared = v["cleared_count"]
+                .as_u64()
+                .or_else(|| {
+                    Some(
+                        v["mined_count"].as_u64().unwrap_or(0)
+                            + v["robot_marked_count"].as_u64().unwrap_or(0),
+                    )
+                })
+                .unwrap_or(0);
             metrics.push(("清障".into(), format!("{cleared} 处")));
             metrics.push(("耗时".into(), format!("{duration_ms} ms")));
-            (
-                format!("区域清障完成：清理 {cleared} 处树木/岩石障碍"),
-                None,
-                None,
-                None,
-                None,
-                metrics,
-                Some(LiveTelemetryPatch {
-                    mission_update: Some(MissionUpdate {
-                        title: Some("场地清障与整备".into()),
-                        category: Some("基建整备".into()),
-                        status: Some(MissionStatus::Done),
-                        detail: Some(format!("已清理 {cleared} 处自然障碍")),
-                        progress_pct: Some(100),
-                        tasks: None,
-                    }),
-                    ..Default::default()
+            let narration = if cleared > 0 {
+                format!("区域清障完成：清理 {cleared} 处树木/岩石障碍")
+            } else {
+                "区域障碍巡检：范围内无待清障碍".into()
+            };
+            let patch = (cleared > 0).then(|| LiveTelemetryPatch {
+                mission_update: Some(MissionUpdate {
+                    title: Some("场地清障与整备".into()),
+                    category: Some("基建整备".into()),
+                    status: Some(MissionStatus::Done),
+                    detail: Some(format!("已清理 {cleared} 处自然障碍")),
+                    progress_pct: Some(100),
+                    tasks: None,
                 }),
-            )
+                ..Default::default()
+            });
+            (narration, None, None, None, None, metrics, patch)
         }
         "ai_build_blueprint" => {
-            let lbl = v["label"].as_str().unwrap_or("蓝图产线");
+            let lbl = v["label"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty() && *s != "蓝图产线")
+                .unwrap_or("工程蓝图");
             let placed = v["placed_count"].as_u64().unwrap_or(0);
             let ghosts = v["ghosts_placed"].as_u64().unwrap_or(0);
             metrics.push(("实建".into(), format!("{placed}")));
             metrics.push(("虚影".into(), format!("{ghosts}")));
+            let has_work = placed > 0 || ghosts > 0;
+            let narration = if has_work {
+                format!("蓝图「{lbl}」施工完成（实建 {placed} / 虚影 {ghosts}）")
+            } else {
+                format!("蓝图「{lbl}」核验完成（均已就位或暂无需补建）")
+            };
+            let patch = has_work.then(|| LiveTelemetryPatch {
+                mission_update: Some(MissionUpdate {
+                    title: Some(format!("蓝图施工：{lbl}")),
+                    category: Some("蓝图工程".into()),
+                    status: Some(MissionStatus::Done),
+                    detail: Some(format!("实建 {placed} · 虚影 {ghosts}")),
+                    progress_pct: Some(100),
+                    tasks: None,
+                }),
+                ..Default::default()
+            });
+            (narration, None, None, None, None, metrics, patch)
+        }
+        "inspect_entity" => {
+            metrics.push(("耗时".into(), format!("{duration_ms} ms")));
+            let narration = if let Some(cnt) = v.get("count").and_then(Value::as_u64) {
+                let found = v.get("found_count").and_then(Value::as_u64).unwrap_or(cnt);
+                metrics.push(("设备数".into(), format!("{found}/{cnt}")));
+                format!("批量设备检查完成：命中 {found}/{cnt} 个设备（{duration_ms} ms）")
+            } else {
+                let ename = v
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(localize_entity_name)
+                    .unwrap_or_else(|| "设备".into());
+                let px = v.pointer("/position/x").and_then(Value::as_f64);
+                let py = v.pointer("/position/y").and_then(Value::as_f64);
+                let pos_str = match (px, py) {
+                    (Some(x), Some(y)) => format!(" ({x:.0}, {y:.0})"),
+                    _ => String::new(),
+                };
+                format!("设备深度检查完成：{ename}{pos_str}（{duration_ms} ms）")
+            };
+            (narration, None, None, None, None, metrics, None)
+        }
+        "logistic_networks" => {
+            let nets = v.get("networks").and_then(Value::as_array).map_or(0, Vec::len);
+            let cbots: i64 = v
+                .get("networks")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(|n| n.get("all_construction_robots").and_then(Value::as_i64)).sum())
+                .unwrap_or(0);
+            let lbots: i64 = v
+                .get("networks")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(|n| n.get("all_logistic_robots").and_then(Value::as_i64)).sum())
+                .unwrap_or(0);
+            metrics.push(("网络数".into(), format!("{nets}")));
+            metrics.push(("机器人".into(), format!("建 {cbots} / 物 {lbots}")));
+            metrics.push(("耗时".into(), format!("{duration_ms} ms")));
             (
-                format!("蓝图「{lbl}」施工完成（实建 {placed} / 虚影 {ghosts}）"),
+                format!("物流网络巡检完成：{nets} 张网络，建造机 {cbots} / 物流机 {lbots}（{duration_ms} ms）"),
                 None,
                 None,
                 None,
                 None,
                 metrics,
-                Some(LiveTelemetryPatch {
-                    mission_update: Some(MissionUpdate {
-                        title: Some(format!("蓝图施工：{lbl}")),
-                        category: Some("蓝图工程".into()),
-                        status: Some(MissionStatus::Done),
-                        detail: Some(format!("实建 {placed} · 虚影 {ghosts}")),
-                        progress_pct: Some(100),
-                        tasks: None,
-                    }),
-                    ..Default::default()
-                }),
+                None,
             )
+        }
+        "ai_order_upgrade" => {
+            let n = v.get("ordered_count").or_else(|| v.get("marked_count")).and_then(Value::as_u64).unwrap_or(0);
+            metrics.push(("标记数".into(), format!("{n}")));
+            metrics.push(("耗时".into(), format!("{duration_ms} ms")));
+            (
+                format!("绿图升级标记完成：已标记 {n} 个建筑等待机器人升级（{duration_ms} ms）"),
+                None,
+                None,
+                None,
+                None,
+                metrics,
+                None,
+            )
+        }
+        "ai_order_deconstruct" => {
+            let n = v.get("ordered_count").or_else(|| v.get("marked_count")).and_then(Value::as_u64).unwrap_or(0);
+            metrics.push(("标记数".into(), format!("{n}")));
+            metrics.push(("耗时".into(), format!("{duration_ms} ms")));
+            (
+                format!("红图拆除标记完成：已标记 {n} 个目标等待机器人拆除（{duration_ms} ms）"),
+                None,
+                None,
+                None,
+                None,
+                metrics,
+                None,
+            )
+        }
+        "ai_transfer" => {
+            let put_n: i64 = v.get("put").and_then(Value::as_object).map(|m| m.values().filter_map(Value::as_i64).sum()).unwrap_or(0);
+            let take_n: i64 = v.get("taken").and_then(Value::as_object).map(|m| m.values().filter_map(Value::as_i64).sum()).unwrap_or(0);
+            metrics.push(("装入/取出".into(), format!("+{put_n} / -{take_n}")));
+            metrics.push(("耗时".into(), format!("{duration_ms} ms")));
+            (
+                format!("物料装卸完成：装入 {put_n} 件，取出 {take_n} 件（{duration_ms} ms）"),
+                None,
+                None,
+                None,
+                None,
+                metrics,
+                None,
+            )
+        }
+        "audit_belt_network" => {
+            let issues = v.get("total_issues").or_else(|| v.get("mixed_lane_count")).and_then(Value::as_u64).unwrap_or(0);
+            metrics.push(("异常".into(), format!("{issues} 处")));
+            metrics.push(("耗时".into(), format!("{duration_ms} ms")));
+            (
+                format!("传送带体检完成：检出 {issues} 处异常（{duration_ms} ms）"),
+                None,
+                None,
+                None,
+                None,
+                metrics,
+                None,
+            )
+        }
+        "scan_area_obstacles" => {
+            let cnt = v.get("total").or_else(|| v.get("obstacles_count")).and_then(Value::as_u64).unwrap_or(0);
+            metrics.push(("障碍数".into(), format!("{cnt}")));
+            metrics.push(("耗时".into(), format!("{duration_ms} ms")));
+            (
+                format!("障碍勘察完成：发现 {cnt} 处树木/岩石障碍（{duration_ms} ms）"),
+                None,
+                None,
+                None,
+                None,
+                metrics,
+                None,
+            )
+        }
+        "ai_personal_logistics" => {
+            let act = v.get("action").and_then(Value::as_str).unwrap_or("get");
+            metrics.push(("耗时".into(), format!("{duration_ms} ms")));
+            let narration = match act {
+                "set" => {
+                    let n = v.get("upserted_count").and_then(Value::as_u64).unwrap_or(0);
+                    metrics.push(("请求项".into(), format!("{n} 项")));
+                    format!("个人物流配置已更新：写入 {n} 项自动补货/回收规则（{duration_ms} ms）")
+                }
+                "trash_items" => {
+                    let n = v.get("total_trashed").and_then(Value::as_u64).unwrap_or(0);
+                    metrics.push(("回收数".into(), format!("{n} 件")));
+                    format!("已将 {n} 件背包物品移入物流回收槽（{duration_ms} ms）")
+                }
+                "remove" | "clear" => format!("个人物流请求列表已清理（{duration_ms} ms）"),
+                _ => format!("个人物流状态读取完成（{duration_ms} ms）"),
+            };
+            (narration, None, None, None, None, metrics, None)
         }
         "ai_mine" => {
             let tgt = v["target"].as_str().unwrap_or("目标");
@@ -1646,7 +1863,11 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
             )
         }
         "ai_rotate" => {
-            let ename = v.pointer("/entity/name").and_then(Value::as_str).unwrap_or("建筑");
+            let ename = v
+                .pointer("/entity/name")
+                .and_then(Value::as_str)
+                .map(localize_entity_name)
+                .unwrap_or_else(|| "建筑".into());
             let after_dir = v.pointer("/entity/direction").and_then(Value::as_str).unwrap_or("-");
             let btype = v.pointer("/entity/belt_to_ground_type").and_then(Value::as_str);
             let cnt = v.get("rotated_count").and_then(Value::as_u64);
@@ -1666,7 +1887,7 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
                 )
             } else {
                 metrics.push(("朝向".into(), after_dir.into()));
-                let mut items = vec![("建筑".into(), ename.into()), ("当前朝向".into(), after_dir.into())];
+                let mut items = vec![("建筑".into(), ename.clone()), ("当前朝向".into(), after_dir.into())];
                 if let Some(bt) = btype {
                     items.push(("地下带类型".into(), bt.into()));
                 }
@@ -1682,7 +1903,11 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
             }
         }
         "ai_configure" => {
-            let ename = v.pointer("/entity/name").and_then(Value::as_str).unwrap_or("建筑");
+            let ename = v
+                .pointer("/entity/name")
+                .and_then(Value::as_str)
+                .map(localize_entity_name)
+                .unwrap_or_else(|| "建筑".into());
             let cnt = v.get("configured_count").and_then(Value::as_u64);
             metrics.push(("耗时".into(), format!("{duration_ms} ms")));
             if let Some(n) = cnt {
@@ -1699,15 +1924,20 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
                     None,
                 )
             } else {
-                let changes: Vec<&str> = v
+                let changes: Vec<String> = v
                     .get("changes")
                     .and_then(Value::as_array)
-                    .map(|a| a.iter().filter_map(Value::as_str).collect())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(localize_configure_change)
+                            .collect()
+                    })
                     .unwrap_or_default();
                 let desc = if changes.is_empty() {
                     "已更新".to_owned()
                 } else {
-                    changes.join(", ")
+                    changes.join("，")
                 };
                 metrics.push(("配置".into(), desc.clone()));
                 (
@@ -1715,7 +1945,7 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
                     Some("summary".into()),
                     None,
                     Some(VisualPayload::Summary {
-                        items: vec![("建筑".into(), ename.into()), ("更改".into(), desc)],
+                        items: vec![("建筑".into(), ename), ("更改".into(), desc)],
                     }),
                     None,
                     metrics,
@@ -2094,8 +2324,8 @@ pub fn localize_tech_name(slug: &str) -> String {
         "personal-roboport-mk2-equipment" => "便携式机器人港 MK2",
         "personal-laser-defense-equipment" => "便携激光防御",
         "exoskeleton-equipment" => "外骨骼模块",
-        "battery-equipment" => "便携电池",
-        "battery-mk2-equipment" => "便携电池 MK2",
+        "battery-equipment" => "电池组模块",
+        "battery-mk2-equipment" => "电池组模块 MK2",
         "fission-reactor-equipment" => "便携核裂变堆",
         "energy-shield-equipment" => "能量护盾",
         "energy-shield-mk2-equipment" => "能量护盾 MK2",
@@ -2127,6 +2357,137 @@ pub fn localize_tech_name(slug: &str) -> String {
     }
 }
 
+/// Map common Factorio 2.0 / Space Age resource, entity, and building slugs to clean
+/// Simplified Chinese names for viewer-facing OBS logs (`find_resources`, `ai_configure`, `ai_rotate`).
+pub fn localize_entity_name(slug: &str) -> String {
+    let trimmed = slug.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)) {
+        return trimmed.to_owned();
+    }
+    match trimmed {
+        "iron-ore" => "铁矿",
+        "copper-ore" => "铜矿",
+        "coal" => "煤炭",
+        "stone" => "石矿",
+        "uranium-ore" => "铀矿",
+        "crude-oil" => "原油",
+        "water" => "水",
+        "steam" => "蒸汽",
+        "wooden-chest" => "木箱",
+        "iron-chest" => "铁箱",
+        "steel-chest" => "钢箱",
+        "passive-provider-chest" => "被动供应箱",
+        "active-provider-chest" => "主动供应箱",
+        "storage-chest" => "储物箱",
+        "requester-chest" => "按需箱",
+        "buffer-chest" => "缓冲箱",
+        "inserter" => "电力机械臂",
+        "burner-inserter" => "热能机械臂",
+        "long-handed-inserter" => "加长机械臂",
+        "fast-inserter" => "高速机械臂",
+        "bulk-inserter" => "大容量机械臂",
+        "stack-inserter" => "堆叠机械臂",
+        "transport-belt" => "传送带",
+        "fast-transport-belt" => "快速传送带",
+        "express-transport-belt" => "极速传送带",
+        "underground-belt" => "地下传送带",
+        "fast-underground-belt" => "快速地下带",
+        "express-underground-belt" => "极速地下带",
+        "splitter" => "分流器",
+        "fast-splitter" => "快速分流器",
+        "express-splitter" => "极速分流器",
+        "assembling-machine-1" => "一级组装机",
+        "assembling-machine-2" => "二级组装机",
+        "assembling-machine-3" => "三级组装机",
+        "chemical-plant" => "化工厂",
+        "oil-refinery" => "炼油厂",
+        "stone-furnace" => "石炉",
+        "steel-furnace" => "钢炉",
+        "electric-furnace" => "电炉",
+        "electric-mining-drill" => "电力采矿机",
+        "burner-mining-drill" => "热能采矿机",
+        "pumpjack" => "抽油机",
+        "roboport" => "机器人指令平台",
+        "construction-robot" => "建造机器人",
+        "logistic-robot" => "物流机器人",
+        "dead-grey-trunk" | "dead-dry-hairy-tree" | "dead-tree-desert" | "dry-tree" | "dry-hairy-tree" => "枯木",
+        "big-rock" | "big-sand-rock" => "岩石",
+        "huge-rock" => "巨石",
+        "constant-combinator" => "常量运算器",
+        "arithmetic-combinator" => "算术运算器",
+        "decider-combinator" => "判断运算器",
+        "selector-combinator" => "选择运算器",
+        "train-stop" => "火车站",
+        "locomotive" => "机车",
+        "cargo-wagon" => "货运车厢",
+        "fluid-wagon" => "液罐车厢",
+        "gun-turret" => "机枪炮塔",
+        "laser-turret" => "激光炮塔",
+        "flamethrower-turret" => "火焰炮塔",
+        "boiler" => "锅炉",
+        "steam-engine" => "蒸汽机",
+        "pump" => "管道泵",
+        "offshore-pump" => "抽水泵",
+        "small-electric-pole" => "小型电线杆",
+        "medium-electric-pole" => "中型电线杆",
+        "big-electric-pole" => "大型电线杆",
+        "substation" => "变电站",
+        "rocket-silo" => "火箭发射井",
+        "lab" => "研究中心",
+        _ => return trimmed.to_owned(),
+    }
+    .to_owned()
+}
+
+fn localize_configure_change(raw: &str) -> String {
+    if let Some(n) = raw.strip_prefix("bar=") {
+        return format!("限格 {n}");
+    }
+    if raw == "clear_bar" {
+        return "解除限格".into();
+    }
+    if let Some(r) = raw.strip_prefix("recipe=") {
+        return format!("配方 {}", localize_entity_name(r));
+    }
+    if raw == "clear_recipe" {
+        return "清除配方".into();
+    }
+    if raw == "clear_splitter_filter" {
+        return "清除分流过滤".into();
+    }
+    if let Some(f) = raw.strip_prefix("filter=") {
+        return format!("过滤 {}", localize_entity_name(f));
+    }
+    if let Some(v) = raw.strip_prefix("logistic_connect=") {
+        return if v == "true" { "连接物流网".into() } else { "断开物流网".into() };
+    }
+    if let Some(inner) = raw.strip_prefix("logistic(").and_then(|s| s.strip_suffix(')')) {
+        return format!("物流条件 {inner}");
+    }
+    if let Some(inner) = raw.strip_prefix("circuit(").and_then(|s| s.strip_suffix(')')) {
+        return format!("电路条件 {inner}");
+    }
+    if let Some(v) = raw.strip_prefix("circuit_set_recipe=") {
+        return if v == "true" { "开启电路设配方".into() } else { "关闭电路设配方".into() };
+    }
+    if let Some(n) = raw.strip_prefix("signals=") {
+        return format!("设置 {n} 项常量信号");
+    }
+    if raw == "clear_signals" {
+        return "清空常量信号".into();
+    }
+    if let Some(inner) = raw.strip_prefix("arithmetic(").and_then(|s| s.strip_suffix(')')) {
+        return format!("算术运算 {inner}");
+    }
+    if raw.starts_with("decider(") {
+        return "配置判断运算器".into();
+    }
+    if let Some(inner) = raw.strip_prefix("selector(").and_then(|s| s.strip_suffix(')')) {
+        return format!("选择运算 {inner}");
+    }
+    raw.to_owned()
+}
+
 /// Clean viewer-facing HUD / mission captions by fixing common typos and stripping
 /// leaked internal orchestrator filenames or ticket prefixes (`Architect *.json`, `Critic #44`).
 pub fn sanitize_obs_hud_text(raw: &str) -> String {
@@ -2138,29 +2499,71 @@ pub fn sanitize_obs_hud_text(raw: &str) -> String {
     if s.is_empty() {
         return s;
     }
-    // Strip leading `{...}` orchestrator routing tag blocks such as `{M1,P1,SOUTH} Architect: ...`
-    if s.starts_with('{')
-        && let Some(end) = s.find('}')
-    {
-        s = s[end + 1..].trim().to_owned();
+    // Strip leading `{...}` / `(M1,P2,WEST)` / `(-101,-40)` orchestrator routing tag blocks
+    loop {
+        if s.starts_with('{')
+            && let Some(end) = s.find('}')
+        {
+            s = s[end + 1..].trim().to_owned();
+            continue;
+        }
+        if s.starts_with('(')
+            && let Some(end) = s.find(')')
+        {
+            let inner = s[1..end].trim();
+            let looks_tag = (inner.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
+                && inner.bytes().nth(1).is_some_and(|b| b.is_ascii_digit())
+                && inner.contains(','))
+                || (inner.contains(',')
+                    && inner.bytes().all(|b| b.is_ascii_digit() || b == b'-' || b == b',' || b == b' ' || b == b'.'));
+            if looks_tag {
+                s = s[end + 1..].trim().to_owned();
+                continue;
+            }
+        }
+        break;
     }
-    // Strip internal orchestrator wrapper prefixes such as `Claude: ...`, `USER TOP PRIORITY: ...`, `P0 (auditor ...): ...`
+    // Strip internal orchestrator wrapper prefixes such as `Claude: ...`, `USER TOP PRIORITY: ...`, `USER zero-walk rule: ...`, `factory_health_check:`
     for prefix in [
         "claude:",
         "user [visual] via supervisor:",
         "user visual via supervisor:",
         "supervisor:",
         "user top priority:",
+        "viewer suggestion:",
+        "factory_health_check:",
     ] {
         let low_now = s.to_ascii_lowercase();
         if low_now.starts_with(prefix) {
             s = s[prefix.len()..].trim().to_owned();
         }
     }
-    // Handle `P0 (auditor 09:0x): ...` / `P1 (auditor ...): ...`
+    if s.contains("单元测试") || s.contains("守护进程") {
+        return "工厂自动化巡检".into();
+    }
+    // Handle `USER <rule>: ...` orchestrator directives
     {
         let low_now = s.to_ascii_lowercase();
-        if (low_now.starts_with("p0 (auditor") || low_now.starts_with("p1 (auditor") || low_now.starts_with("auditor "))
+        if low_now.starts_with("user ")
+            && let Some((_, tail)) = s.split_once(':')
+        {
+            let tail = tail.trim();
+            let has_cjk_tail = tail.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
+            s = if has_cjk_tail {
+                format!("规则执行：{tail}")
+            } else {
+                "执行工厂自动规划".into()
+            };
+        }
+    }
+    // Handle `P0 (audit 09:13): ...` / `P0 (auditor 09:0x): ...` / `P1 (audit ...): ...`
+    {
+        let low_now = s.to_ascii_lowercase();
+        if (low_now.starts_with("p0 (audit")
+            || low_now.starts_with("p1 (audit")
+            || low_now.starts_with("p2 (audit")
+            || low_now.starts_with("auditor ")
+            || low_now.starts_with("audit "))
             && let Some((_, tail)) = s.split_once(':')
         {
             let tail = tail.trim();
@@ -2225,22 +2628,35 @@ pub fn sanitize_obs_hud_text(raw: &str) -> String {
             "巡检修复异常项".into()
         };
     }
-    // Strip bare internal stage-script tokens like `P30f_chain_feed`, `MIL2C5_inserters`, `layout_sd2`
-    let cleaned_tokens: Vec<&str> = s
+    // Strip bare internal stage-script tokens like `P30f_chain_feed`, `MIL2C5_inserters`, `layout_sd2`, `PUO_18.5_-134.5`
+    let cleaned_tokens: Vec<String> = s
         .split_whitespace()
-        .filter(|tok| {
+        .filter_map(|tok| {
             let trimmed = tok.trim_matches(|c: char| ",;:()[]".contains(c));
             let is_stage_id = trimmed.contains('_')
                 && trimmed.len() >= 5
                 && (trimmed.bytes().next().is_some_and(|b| b.is_ascii_uppercase())
                     || trimmed.starts_with("layout_"))
-                && trimmed.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-            !is_stage_id
+                && trimmed
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.');
+            if is_stage_id {
+                return None;
+            }
+            let loc = localize_entity_name(trimmed);
+            if loc != trimmed {
+                Some(tok.replace(trimmed, &loc))
+            } else {
+                Some(tok.to_owned())
+            }
         })
         .collect();
     if !cleaned_tokens.is_empty() {
         s = cleaned_tokens.join(" ");
-    } else if s.contains('_') && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+    } else if s.contains('_')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
+    {
         s = "阶段施工任务".into();
     }
     s
@@ -2432,5 +2848,69 @@ mod tests {
         let patch = ev_snap.telemetry.expect("snapshot should emit telemetry patch");
         assert_eq!(patch.top_production.as_ref().map(Vec::len), Some(2));
         assert_eq!(patch.deficits.as_deref(), Some(&["iron-plate -30/m".to_owned()][..]));
+
+        // Verify v0.10.4 fixes: background ai_walk_to is NOT narrated as paused, no double-prefix alerts,
+        // find_resources/ai_configure Chinese localization, and P0 (audit ...) / (M1,P1) HUD stripping.
+        let walk_args: Map<String, Value> = serde_json::from_value(serde_json::json!({"x": -22, "y": -9, "wait": false})).unwrap();
+        let walk_out = ToolOutput::Json(serde_json::json!({
+            "arrived": false,
+            "started": true,
+            "background": true,
+            "walking": true,
+            "status": "walking",
+            "position": {"x": 3.7, "y": 25.6},
+            "target": {"x": -22.0, "y": -9.0},
+            "distance": 26.7
+        }));
+        let ev_walk = build_finish_event("mcp", "ai_walk_to", &walk_args, 85, &Ok(walk_out));
+        assert!(!ev_walk.narration.contains("暂停"), "background walk must not say paused: {}", ev_walk.narration);
+        assert!(ev_walk.narration.contains("正前往"), "got: {}", ev_walk.narration);
+
+        let prod_alert_out = ToolOutput::Json(serde_json::json!({
+            "surface": "nauvis",
+            "window": "one_minute",
+            "items": [],
+            "fluids": [],
+            "action_nudge": "CRITICAL BOILER FUEL DEFICIT [P0]: coal (-9/m)"
+        }));
+        let ev_prod = build_finish_event("mcp", "production_stats", &Map::new(), 40, &Ok(prod_alert_out));
+        assert!(!ev_prod.narration.contains("产量告警：能源告警"), "double prefix leaked: {}", ev_prod.narration);
+        assert!(ev_prod.narration.starts_with("产耗预警："), "got: {}", ev_prod.narration);
+
+        let inspect_out = ToolOutput::Json(serde_json::json!({
+            "name": "assembling-machine-2",
+            "position": {"x": 45.0, "y": 66.0}
+        }));
+        let ev_insp = build_finish_event("mcp", "inspect_entity", &Map::new(), 43, &Ok(inspect_out));
+        assert!(ev_insp.narration.contains("二级组装机") && !ev_insp.narration.contains("inspect_entity"), "got: {}", ev_insp.narration);
+
+        let zero_bp = ToolOutput::Json(serde_json::json!({"label": "蓝图产线", "placed_count": 0, "ghosts_placed": 0}));
+        let ev_zbp = build_finish_event("mcp", "ai_build_blueprint", &Map::new(), 25, &Ok(zero_bp));
+        assert!(ev_zbp.telemetry.is_none(), "0/0 blueprint must not emit noisy mission update");
+        assert!(!ev_zbp.narration.contains("蓝图产线"), "got: {}", ev_zbp.narration);
+
+        assert_eq!(localize_tech_name("battery-mk2-equipment"), "电池组模块 MK2");
+        assert!(!sanitize_obs_hud_text("装卸 passive-provider-chest").contains("passive-provider-chest"));
+        assert_eq!(sanitize_obs_hud_text("PUO_18.5_-134.5"), "阶段施工任务");
+        assert!(!sanitize_obs_hud_text("Viewer suggestion: filter storage-chest").contains("Viewer suggestion"));
+
+        let res_args: Map<String, Value> = serde_json::from_value(serde_json::json!({"name": "crude-oil"})).unwrap();
+        let ev_res = build_start_event("mcp", "find_resources", &res_args);
+        assert!(ev_res.narration.contains("原油") && !ev_res.narration.contains("crude-oil"), "got: {}", ev_res.narration);
+
+        let cfg_out = ToolOutput::Json(serde_json::json!({
+            "ok": true,
+            "entity": {"name": "passive-provider-chest"},
+            "changes": ["bar=12", "logistic_connect=true"]
+        }));
+        let ev_cfg = build_finish_event("mcp", "ai_configure", &Map::new(), 30, &Ok(cfg_out));
+        assert!(ev_cfg.narration.contains("被动供应箱") && ev_cfg.narration.contains("限格 12"), "got: {}", ev_cfg.narration);
+
+        let audit_hud = sanitize_obs_hud_text("P0 (audit 09:13): NW turrets...");
+        assert!(!audit_hud.contains("audit") && audit_hud.contains("巡检"), "got: {audit_hud}");
+        let paren_hud = sanitize_obs_hud_text("(M1,P1,NORTH) Architect: the north line");
+        assert!(!paren_hud.contains("M1") && !paren_hud.contains("Architect"), "got: {paren_hud}");
+        let user_rule = sanitize_obs_hud_text("{M1,P1} USER zero-walk rule: grow roboport grid");
+        assert!(!user_rule.contains("USER") && !user_rule.contains("zero-walk"), "got: {user_rule}");
     }
 }

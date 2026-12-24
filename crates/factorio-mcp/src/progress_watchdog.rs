@@ -44,6 +44,7 @@ pub struct ProgressWatchdog {
     current_research: Option<String>,
     research_progress: f64,
     research_idle_since: Option<Instant>,
+    consecutive_research_idle_polls: u64,
     ready_pack_techs: Vec<String>,
     next_science_pack: Option<String>,
 
@@ -93,6 +94,7 @@ impl ProgressWatchdog {
             current_research: None,
             research_progress: 0.0,
             research_idle_since: None,
+            consecutive_research_idle_polls: 0,
             ready_pack_techs: Vec::new(),
             next_science_pack: None,
             silo_researched: false,
@@ -188,11 +190,16 @@ impl ProgressWatchdog {
                         self.current_research = cur;
                         self.research_progress = prog;
                         self.research_idle_since = None;
+                        self.consecutive_research_idle_polls = 0;
                     } else {
                         self.current_research = None;
                         self.research_progress = 0.0;
                         if self.research_idle_since.is_none() {
                             self.research_idle_since = Some(now);
+                        }
+                        if tool == "research_status" {
+                            self.consecutive_research_idle_polls =
+                                self.consecutive_research_idle_polls.saturating_add(1);
                         }
                     }
 
@@ -378,6 +385,7 @@ impl ProgressWatchdog {
                 {
                     self.current_research = Some(cr.to_owned());
                     self.research_idle_since = None;
+                    self.consecutive_research_idle_polls = 0;
                 }
             }
             _ => {}
@@ -546,22 +554,23 @@ impl ProgressWatchdog {
         // Channel B: Research idle stagnation
         if let Some(since) = self.research_idle_since {
             let secs = now.saturating_duration_since(since).as_secs();
+            let idle_polls = self.consecutive_research_idle_polls;
             let has_ready = !self.ready_pack_techs.is_empty();
             let lv = if has_ready {
-                if secs >= 360 {
+                if secs >= 360 || idle_polls >= 9 {
                     PressureLevel::Critical
-                } else if secs >= 180 {
+                } else if secs >= 180 || idle_polls >= 6 {
                     PressureLevel::Escalated
-                } else if secs >= 60 {
+                } else if secs >= 60 || idle_polls >= 3 {
                     PressureLevel::Warning
                 } else {
                     PressureLevel::None
                 }
             } else if secs >= 1200 {
                 PressureLevel::Critical
-            } else if secs >= 600 {
+            } else if secs >= 600 || idle_polls >= 8 {
                 PressureLevel::Escalated
-            } else if secs >= 300 {
+            } else if secs >= 300 || idle_polls >= 4 {
                 PressureLevel::Warning
             } else {
                 PressureLevel::None
@@ -713,12 +722,12 @@ impl ProgressWatchdog {
             };
             level = level.max(lv);
             blockers.push(format!(
-                "COMMUTE_PING_PONG_WASTE (last 6m: walked {:.0} tiles across {} trips, only {:.1} ops/trip): STOP walking across the base for 1-2 actions! Fetch the ENTIRE zone BOM in ONE ai_fetch_items(round_to_stacks=true) trip (restock building staples in full stacks!), batch ALL nearby builds/repairs/wiring in ONE code_mode script, and use ai_walk_to(wait=false) + ai_craft(wait=false) so you never stand idle while thinking.",
+                "COMMUTE_PING_PONG_WASTE (last 6m: walked {:.0} tiles across {} trips, only {:.1} ops/trip): STOP walking across the base for 1-2 actions! If logistic-robotics is unlocked, configure `ai_personal_logistics(action='set', ...)` so logistic robots auto-restock staples & auto-trash ore/wood; otherwise fetch the ENTIRE zone BOM in ONE ai_fetch_items(round_to_stacks=true) trip, batch ALL nearby builds/repairs/wiring in ONE code_mode script, and use ai_walk_to(wait=false) + ai_craft(wait=false).",
                 walk_tiles, walk_trips, ops_per_walk
             ));
             if required_action.is_none() {
                 required_action = Some(
-                    "Fetch full zone BOM + building staples in ONE ai_fetch_items(round_to_stacks=true) call and execute the whole zone in ONE batched code_mode script."
+                    "Set up ai_personal_logistics (once logistic-robotics is unlocked) or fetch full zone BOM + building staples in ONE ai_fetch_items(round_to_stacks=true) call and execute the whole zone in ONE batched code_mode script."
                         .into(),
                 );
             }

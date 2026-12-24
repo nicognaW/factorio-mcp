@@ -265,7 +265,7 @@ local function humanize_snake_words(raw)
 end
 
 local function humanize_stage_id(tok)
-  local body = tok:match("^[A-Z]%d*[a-z]?_(.+)$")
+  local body = tok:match("^[A-Z][A-Z0-9]*[a-z]?_(.+)$")
   if not body or body == "" then return tok end
   local joined = humanize_snake_words(body)
   if not joined then return "阶段施工" end
@@ -279,12 +279,17 @@ local function sanitize_hud_text(raw)
   -- Fix common Chinese mall typo ("商场" -> "商城")
   s = s:gsub("商场", "商城")
   -- Strip leading orchestrator tag blocks & wrapper prefixes:
-  -- `{M1,P1,SOUTH} Architect: ...`, `P0 (auditor 09:0x): ...`, `USER TOP PRIORITY: ...`, `RP cell: ...`
+  -- `{M1,P1,SOUTH} Architect: ...`, `(M1,P2,WEST) ...`, `P0 (audit 09:13): ...`, `USER zero-walk rule: ...`, `RP cell: ...`
   s = s:gsub("^%{[^%}]+%}%s*", "")
-  s = s:gsub("^[Pp]%d+%s*%([Aa]uditor[^%)]*%)%s*:?%s*", "巡检修复：")
-  s = s:gsub("^[Aa]uditor%s*[^:]*:%s*", "巡检修复：")
+  s = s:gsub("^%([A-Za-z]%d+[^%)]*%)%s*", "")
+  s = s:gsub("^%([%-]?%d+%s*,%s*[%-]?%d+%)%s*", "")
+  s = s:gsub("^[Pp]%d+%s*%([Aa]udit[^%)]*%)%s*:?%s*", "巡检修复：")
+  s = s:gsub("^[Aa]udit[or]*%s*[^:]*:%s*", "巡检修复：")
   s = s:gsub("^[Uu][Ss][Ee][Rr]%s+[Tt][Oo][Pp]%s+[Pp][Rr][Ii][Oo][Rr][Ii][Tt][Yy]%s*:%s*", "优先任务：")
+  s = s:gsub("^[Uu][Ss][Ee][Rr]%s+[^:]+:%s*", "规则执行：")
+  s = s:gsub("^[Vv]iewer%s+[Ss]uggestion%s*:%s*", "弹幕建议：")
   s = s:gsub("^[A-Z][A-Z0-9]?[A-Z0-9]?[A-Z0-9]?%s+[Cc]ell%s*:%s*", "工位施工：")
+  s = s:gsub("^factory_health_check%s*:?%s*", "全厂体检：")
   s = s:gsub("^[Cc]laude%s*:%s*", ""):gsub("^[Uu]ser%s+[Vv]isual%s+via%s+supervisor%s*:%s*", ""):gsub("^[Ss]upervisor%s*:%s*", "")
   -- Humanize leaked orchestrator prefixes such as `Architect fix_ac_tap.json: ...`,
   -- `Architect CIRCUIT_SUPPLY ...`, `Architect: ...`, and `Critic #44 item 3: repair (...)`
@@ -342,8 +347,11 @@ local function sanitize_hud_text(raw)
   end
   -- Strip any remaining bare internal `.json` plan filenames
   s = s:gsub("[%w_%-]+%.json", function(fn) return humanize_snake_words(fn) or "蓝图方案" end)
-  -- Humanize leaked daemon stage IDs such as `I6e_turrets`, `P30f_chain_feed`, `MIL2C5_inserters`, `M_feed_2_trunk`
-  s = s:gsub("%f[%w][A-Z][A-Z0-9]*[a-z]?_[%w_]+%f[%W]", humanize_stage_id)
+  -- Humanize leaked daemon stage IDs such as `I6e_turrets`, `P30f_chain_feed`, `MIL2C5_inserters`, `PUO_18.5_-134.5`
+  s = s:gsub("%f[%w][A-Z][A-Z0-9]*[a-z]?_[%w_%-%.]+%f[%W]", humanize_stage_id)
+  if s:find("单元测试") or s:find("守护进程") then
+    return "工厂自动化巡检"
+  end
   s = MCP.localize_cn(s)
   return utf8_truncate(s, 28)
 end
@@ -1532,8 +1540,20 @@ __factorio_mcp_tick_fn = function(ev)
               while wps and idx < #wps do
                 local wp = wps[idx]
                 local wdx, wdy = wp.x - p.x, wp.y - p.y
-                local wp_r2 = (job.tight_wps == true) and 0.64 or 1.44
-                if (wdx * wdx + wdy * wdy) <= wp_r2 then
+                local wp_r2 = (job.tight_wps == true) and 0.64 or 1.69
+                local passed_plane = false
+                if not job.tight_wps then
+                  local nxt = wps[idx + 1]
+                  local sx, sy = nxt.x - wp.x, nxt.y - wp.y
+                  local slen2 = sx * sx + sy * sy
+                  if slen2 > 0.04 and (wdx * wdx + wdy * wdy) <= 4.0 then
+                    -- If character already crossed past wp along the segment toward nxt, advance smoothly without backtracking
+                    if ((p.x - wp.x) * sx + (p.y - wp.y) * sy) >= 0 then
+                      passed_plane = true
+                    end
+                  end
+                end
+                if (wdx * wdx + wdy * wdy) <= wp_r2 or passed_plane then
                   idx = idx + 1
                 else
                   break
@@ -2414,6 +2434,27 @@ if action == "walk_start" then
 
   local wps = args.waypoints
   if type(wps) ~= "table" or #wps == 0 then wps = { { x = tx, y = ty } } end
+  -- Skip leading waypoints already behind the character (e.g. if character kept moving during async pathfind RTT)
+  local init_wp_idx = 1
+  if #wps > 1 and args.tight_wps ~= true then
+    while init_wp_idx < #wps do
+      local wp = wps[init_wp_idx]
+      local nxt = wps[init_wp_idx + 1]
+      local wx, wy = tonumber(wp.x), tonumber(wp.y)
+      local nx, ny = tonumber(nxt.x), tonumber(nxt.y)
+      if wx and wy and nx and ny then
+        local d2 = (wx - p.x)^2 + (wy - p.y)^2
+        local sx, sy = nx - wx, ny - wy
+        if d2 <= 1.69 or (d2 <= 9.0 and ((p.x - wx) * sx + (p.y - wy) * sy) >= 0) then
+          init_wp_idx = init_wp_idx + 1
+        else
+          break
+        end
+      else
+        break
+      end
+    end
+  end
   local start_hp = nil
   pcall(function() start_hp = c.health end)
   local planned_max_exc = 0.0
@@ -2470,7 +2511,7 @@ if action == "walk_start" then
     stuck_timeout_ticks = stuck_ticks,
     stop_dist = stop_dist,
     waypoints = wps,
-    wp_idx = 1,
+    wp_idx = init_wp_idx,
     steer_offset = tonumber(args.steer_offset) or 0,
     steer_offset_expire_tick = game.tick + 90,
     expire_tick = game.tick + max_ticks,
@@ -4299,11 +4340,133 @@ if action == "place" then
       local nb = created.underground_belt_neighbour
       if nb and nb.valid then
         ent_out.underground_neighbour = { unit_number = nb.unit_number, position = MCP.P(nb.position) }
+        local do_clear_span = (ent.clear_span ~= nil and ent.clear_span == true) or (ent.clear_span == nil and args.clear_span ~= false)
+        if do_clear_span then
+          local p1, p2 = created.position, nb.position
+          local dx, dy = p2.x - p1.x, p2.y - p1.y
+          local steps = math.floor(math.max(math.abs(dx), math.abs(dy)) + 0.5)
+          if (math.abs(dx) < 0.1 or math.abs(dy) < 0.1) and steps >= 2 and steps <= 16 then
+            local sx = dx > 0.1 and 1 or (dx < -0.1 and -1 or 0)
+            local sy = dy > 0.1 and 1 or (dy < -0.1 and -1 or 0)
+            local px_off, py_off = -sy, sx
+            local axis_dir = created.direction
+            local cleared_pos, ordered_pos = {}, {}
+            local reach = (c.reach_distance or 10) + 0.75
+            for k = 1, steps - 1 do
+              local tx, ty = p1.x + sx * k, p1.y + sy * k
+              local belts = surface.find_entities_filtered({ force = force, type = "transport-belt", position = { x = tx, y = ty }, radius = 0.45 })
+              local mid = belts[1]
+              if mid and mid.valid and mid.direction == axis_dir then
+                -- Skip if perpendicular side-loading belt/underground/splitter or inserter interacts with this tile
+                local has_branch = false
+                for _, sgn in ipairs({ -1, 1 }) do
+                  local nx, ny = tx + px_off * sgn, ty + py_off * sgn
+                  local side = surface.find_entities_filtered({ force = force, type = { "transport-belt", "underground-belt", "splitter" }, position = { x = nx, y = ny }, radius = 0.45 })
+                  for _, se in ipairs(side) do
+                    if se.valid then
+                      local dv = MCP.dir_vec(se.direction)
+                      if dv and math.abs((se.position.x + dv.x) - tx) < 0.6 and math.abs((se.position.y + dv.y) - ty) < 0.6 then
+                        has_branch = true
+                        break
+                      end
+                    end
+                  end
+                  if has_branch then break end
+                end
+                if not has_branch then
+                  local ins = surface.find_entities_filtered({ force = force, type = "inserter", position = { x = tx, y = ty }, radius = 2.5 })
+                  for _, ie in ipairs(ins) do
+                    if ie.valid then
+                      local dp, pp = ie.drop_position, ie.pickup_position
+                      if (dp and math.abs(dp.x - tx) < 0.6 and math.abs(dp.y - ty) < 0.6)
+                        or (pp and math.abs(pp.x - tx) < 0.6 and math.abs(pp.y - ty) < 0.6)
+                      then
+                        has_branch = true
+                        break
+                      end
+                    end
+                  end
+                end
+                if not has_branch then
+                  local d_ch = math.sqrt((tx - c.position.x) ^ 2 + (ty - c.position.y) ^ 2)
+                  if d_ch <= reach and c.mine_entity(mid, false) then
+                    cleared_pos[#cleared_pos + 1] = MCP.P({ x = tx, y = ty })
+                  elseif mid.valid and mid.order_deconstruction(force) then
+                    ordered_pos[#ordered_pos + 1] = MCP.P({ x = tx, y = ty })
+                  end
+                end
+              end
+            end
+            if #cleared_pos > 0 then
+              ent_out.cleared_span_count = #cleared_pos
+              ent_out.cleared_span_positions = MCP.arr(cleared_pos)
+            end
+            if #ordered_pos > 0 then
+              ent_out.deconstruct_span_count = #ordered_pos
+              ent_out.deconstruct_span_positions = MCP.arr(ordered_pos)
+            end
+          end
+        end
       end
     end)
   elseif created.type == "pipe-to-ground" then
     pcall(function()
-      ent_out.pipe_to_ground = MCP.inspect_underground_pipe(surface, force, created)
+      local pinfo = MCP.inspect_underground_pipe(surface, force, created)
+      ent_out.pipe_to_ground = pinfo
+      local do_clear_span = (ent.clear_span ~= nil and ent.clear_span == true) or (ent.clear_span == nil and args.clear_span ~= false)
+      local nb_pos = pinfo and pinfo.paired and ((pinfo.partner and pinfo.partner.position) or (pinfo.neighbour and pinfo.neighbour.position)) or nil
+      if do_clear_span and nb_pos then
+        local p1, p2 = created.position, nb_pos
+        local dx, dy = p2.x - p1.x, p2.y - p1.y
+        local steps = math.floor(math.max(math.abs(dx), math.abs(dy)) + 0.5)
+        if (math.abs(dx) < 0.1 or math.abs(dy) < 0.1) and steps >= 2 and steps <= 16 then
+          local sx = dx > 0.1 and 1 or (dx < -0.1 and -1 or 0)
+          local sy = dy > 0.1 and 1 or (dy < -0.1 and -1 or 0)
+          local px_off, py_off = -sy, sx
+          local cleared_pos, ordered_pos = {}, {}
+          local reach = (c.reach_distance or 10) + 0.75
+          for k = 1, steps - 1 do
+            local tx, ty = p1.x + sx * k, p1.y + sy * k
+            local pipes = surface.find_entities_filtered({ force = force, type = "pipe", position = { x = tx, y = ty }, radius = 0.45 })
+            local mid = pipes[1]
+            if mid and mid.valid then
+              -- Skip if either perpendicular neighbor is a fluid-bearing entity (T-junction / machine branch)
+              local has_branch = false
+              for _, sgn in ipairs({ -1, 1 }) do
+                local nx, ny = tx + px_off * sgn, ty + py_off * sgn
+                local side = surface.find_entities_filtered({ force = force, position = { x = nx, y = ny }, radius = 0.45 })
+                for _, se in ipairs(side) do
+                  if se.valid and se ~= mid then
+                    local fc = 0
+                    pcall(function() fc = se.fluids_count or 0 end)
+                    if fc > 0 then
+                      has_branch = true
+                      break
+                    end
+                  end
+                end
+                if has_branch then break end
+              end
+              if not has_branch then
+                local d_ch = math.sqrt((tx - c.position.x) ^ 2 + (ty - c.position.y) ^ 2)
+                if d_ch <= reach and c.mine_entity(mid, false) then
+                  cleared_pos[#cleared_pos + 1] = MCP.P({ x = tx, y = ty })
+                elseif mid.valid and mid.order_deconstruction(force) then
+                  ordered_pos[#ordered_pos + 1] = MCP.P({ x = tx, y = ty })
+                end
+              end
+            end
+          end
+          if #cleared_pos > 0 then
+            ent_out.cleared_span_count = #cleared_pos
+            ent_out.cleared_span_positions = MCP.arr(cleared_pos)
+          end
+          if #ordered_pos > 0 then
+            ent_out.deconstruct_span_count = #ordered_pos
+            ent_out.deconstruct_span_positions = MCP.arr(ordered_pos)
+          end
+        end
+      end
     end)
   elseif created.type == "loader" or created.type == "loader-1x1" then
     pcall(function() ent_out.loader_type = created.loader_type end)
@@ -5049,7 +5212,20 @@ if action == "configure" then
   local has_sp_filter = (args.splitter_filter ~= nil) or (args.filter ~= nil)
   local has_circuit_en = (args.circuit_enable_disable ~= nil)
   local has_circuit_cond = (type(args.circuit_condition) == "table")
+  local has_logi_en = (args.connect_to_logistic_network ~= nil)
+  local has_logi_cond = (type(args.logistic_condition) == "table")
   local has_read_contents = (args.read_contents ~= nil) or (args.read_hand_contents ~= nil) or (args.read_mode ~= nil)
+  local has_asm_cb = (args.circuit_set_recipe ~= nil) or (args.set_recipe ~= nil)
+    or (args.circuit_read_contents ~= nil) or (args.include_in_crafting ~= nil)
+    or (args.circuit_read_ingredients ~= nil) or (args.read_ingredients ~= nil)
+    or (args.circuit_read_recipe_finished ~= nil) or (args.read_recipe_finished ~= nil)
+    or (args.circuit_recipe_finished_signal ~= nil)
+    or (args.circuit_read_working ~= nil) or (args.read_working ~= nil)
+    or (args.circuit_working_signal ~= nil)
+  local has_const_cb = (args.constant_signals ~= nil) or (args.signals ~= nil)
+    or (args.clear_signals == true) or (args.combinator_enabled ~= nil) or (args.enabled ~= nil)
+  local has_comb_params = (type(args.combinator_parameters) == "table") or (type(args.parameters) == "table")
+    or (args.operation ~= nil) or (type(args.conditions) == "table") or (type(args.outputs) == "table")
   local has_stop_cb = (args.send_to_train ~= nil) or (args.read_from_train ~= nil) or (args.read_stopped_train ~= nil)
     or (args.set_trains_limit ~= nil) or (args.read_trains_count ~= nil) or (args.set_priority ~= nil)
     or (args.trains_limit_signal ~= nil) or (args.trains_count_signal ~= nil)
@@ -5058,7 +5234,8 @@ if action == "configure" then
     or (args.available_logistic_output_signal ~= nil) or (args.total_logistic_output_signal ~= nil)
     or (args.available_construction_output_signal ~= nil) or (args.total_construction_output_signal ~= nil)
     or (args.roboport_count_output_signal ~= nil)
-  local has_circuit = has_circuit_en or has_circuit_cond or has_read_contents or has_stop_cb or has_roboport_cb
+  local has_circuit = has_circuit_en or has_circuit_cond or has_logi_en or has_logi_cond
+    or has_read_contents or has_asm_cb or has_const_cb or has_comb_params or has_stop_cb or has_roboport_cb
   local has_station_name = (args.station_name ~= nil) or (args.backer_name ~= nil)
   local has_trains_limit = (args.trains_limit ~= nil) or (args.clear_trains_limit == true)
   local has_priority = (args.priority ~= nil) or (args.train_stop_priority ~= nil)
@@ -5073,8 +5250,15 @@ if action == "configure" then
   local has_wagon_filters = (type(args.slot_filters) == "table") or (type(args.wagon_filters) == "table") or (args.clear_slot_filters == true)
   local prefer_fn = nil
   if not args.name then
-    if has_recipe then
+    if has_recipe or has_asm_cb then
       prefer_fn = function(e) return e.type == "assembling-machine" end
+    elseif has_const_cb then
+      prefer_fn = function(e) return e.type == "constant-combinator" end
+    elseif has_comb_params then
+      prefer_fn = function(e)
+        local t = e.type
+        return t == "arithmetic-combinator" or t == "decider-combinator" or t == "selector-combinator"
+      end
     elseif has_train_stop then
       prefer_fn = function(e) return e.type == "train-stop" end
     elseif has_roboport_cb then
@@ -5136,7 +5320,7 @@ if action == "configure" then
     return {
       ok = false,
       reason = "no_config_fields_specified",
-      hint = "Provide at least one of: bar, clear_bar, recipe, clear_recipe, filters, clear_filters, filter_mode, override_stack_size, input_priority, output_priority, splitter_filter, circuit_enable_disable, circuit_condition, read_contents, read_robot_stats, read_logistics, available_construction_output_signal, station_name, trains_limit, priority, color, manual_mode, train_group, schedule, interrupts, slot_filters, couple, uncouple.",
+      hint = "Provide at least one of: bar, clear_bar, recipe, clear_recipe, filters, clear_filters, filter_mode, override_stack_size, input_priority, output_priority, splitter_filter, circuit_enable_disable, circuit_condition, connect_to_logistic_network, logistic_condition, read_contents, circuit_set_recipe, circuit_read_ingredients, constant_signals, combinator_parameters, read_robot_stats, read_logistics, available_construction_output_signal, station_name, trains_limit, priority, color, manual_mode, train_group, schedule, interrupts, slot_filters, couple, uncouple.",
     }
   end
 
@@ -5519,6 +5703,27 @@ if action == "configure" then
       end
       changes[#changes + 1] = string.format("circuit(%s %s %s)", cond.first_signal.name, cond.comparator, tostring(cond.constant or (cond.second_signal and cond.second_signal.name) or ""))
     end
+    if has_logi_en then
+      local ok_le, err_le = pcall(function() cb.connect_to_logistic_network = (args.connect_to_logistic_network == true) end)
+      if not ok_le then
+        return { ok = false, reason = "connect_to_logistic_network_failed", detail = tostring(err_le) }
+      end
+      changes[#changes + 1] = "logistic_connect=" .. tostring(args.connect_to_logistic_network == true)
+    end
+    if has_logi_cond then
+      local lcond = norm_circuit_cond(args.logistic_condition)
+      if not lcond then
+        return { ok = false, reason = "invalid_logistic_signal", hint = "logistic_condition requires first_signal (e.g. {type:'item', name:'iron-gear-wheel'} or 'iron-gear-wheel')" }
+      end
+      local ok_lc, err_lc = pcall(function()
+        if not has_logi_en then pcall(function() cb.connect_to_logistic_network = true end) end
+        cb.logistic_condition = lcond
+      end)
+      if not ok_lc then
+        return { ok = false, reason = "logistic_condition_failed", detail = tostring(err_lc) }
+      end
+      changes[#changes + 1] = string.format("logistic(%s %s %s)", lcond.first_signal.name, lcond.comparator, tostring(lcond.constant or (lcond.second_signal and lcond.second_signal.name) or ""))
+    end
     if has_read_contents then
       if args.read_hand_contents ~= nil then
         pcall(function() cb.circuit_read_hand_contents = (args.read_hand_contents == true) end)
@@ -5527,6 +5732,7 @@ if action == "configure" then
       if args.read_contents ~= nil then
         local rc = (args.read_contents == true)
         pcall(function() cb.read_contents = rc end)
+        pcall(function() cb.circuit_read_contents = rc end)
         pcall(function() cb.circuit_read_hand_contents = rc end)
         changes[#changes + 1] = "read_contents=" .. tostring(rc)
       end
@@ -5542,6 +5748,248 @@ if action == "configure" then
           end
         end)
         changes[#changes + 1] = "read_mode=" .. rm
+      end
+    end
+    if has_asm_cb then
+      if target.type ~= "assembling-machine" then
+        return { ok = false, reason = "not_an_assembling_machine", entity = { name = target.name, type = target.type, unit_number = target.unit_number } }
+      end
+      local bool_pairs = {
+        { "circuit_set_recipe", args.circuit_set_recipe ~= nil and args.circuit_set_recipe or args.set_recipe },
+        { "circuit_read_contents", args.circuit_read_contents },
+        { "include_in_crafting", args.include_in_crafting },
+        { "circuit_read_ingredients", args.circuit_read_ingredients ~= nil and args.circuit_read_ingredients or args.read_ingredients },
+        { "circuit_read_recipe_finished", args.circuit_read_recipe_finished ~= nil and args.circuit_read_recipe_finished or args.read_recipe_finished },
+        { "circuit_read_working", args.circuit_read_working ~= nil and args.circuit_read_working or args.read_working },
+      }
+      for _, pair in ipairs(bool_pairs) do
+        local field, val = pair[1], pair[2]
+        if val ~= nil then
+          local ok_a, err_a = pcall(function() cb[field] = (val == true) end)
+          if not ok_a then
+            return { ok = false, reason = "assembler_circuit_failed", field = field, detail = tostring(err_a) }
+          end
+          changes[#changes + 1] = field .. "=" .. tostring(val == true)
+        end
+      end
+      for _, sk in ipairs({ "circuit_recipe_finished_signal", "circuit_working_signal" }) do
+        if args[sk] ~= nil then
+          local raw_s = args[sk]
+          if raw_s == false or raw_s == "" then
+            local ok_s, err_s = pcall(function() cb[sk] = nil end)
+            if not ok_s then return { ok = false, reason = "assembler_signal_failed", field = sk, detail = tostring(err_s) } end
+            changes[#changes + 1] = sk .. "=nil"
+          else
+            local sig = norm_signal(raw_s)
+            if not sig then return { ok = false, reason = "invalid_signal", field = sk } end
+            local ok_s, err_s = pcall(function() cb[sk] = sig end)
+            if not ok_s then return { ok = false, reason = "assembler_signal_failed", field = sk, detail = tostring(err_s) } end
+            changes[#changes + 1] = sk .. "=" .. sig.name
+          end
+        end
+      end
+    end
+    if has_const_cb then
+      if target.type ~= "constant-combinator" then
+        return { ok = false, reason = "not_a_constant_combinator", entity = { name = target.name, type = target.type, unit_number = target.unit_number } }
+      end
+      local en_val = args.combinator_enabled
+      if en_val == nil then en_val = args.enabled end
+      if en_val ~= nil then
+        local ok_e, err_e = pcall(function() cb.enabled = (en_val == true) end)
+        if not ok_e then return { ok = false, reason = "constant_combinator_enabled_failed", detail = tostring(err_e) } end
+        changes[#changes + 1] = "enabled=" .. tostring(en_val == true)
+      end
+      local raw_sigs = args.constant_signals
+      if raw_sigs == nil then raw_sigs = args.signals end
+      if args.clear_signals == true or type(raw_sigs) == "table" then
+        local sec_idx = math.max(1, math.floor(tonumber(args.section_index) or 1))
+        local sec = nil
+        local ok_sec, err_sec = pcall(function()
+          while (cb.sections_count or 0) < sec_idx do
+            cb.add_section()
+          end
+          sec = cb.get_section(sec_idx)
+        end)
+        if not ok_sec or not sec then
+          return { ok = false, reason = "constant_combinator_section_failed", detail = tostring(err_sec) }
+        end
+        if args.section_group ~= nil then
+          pcall(function() sec.group = tostring(args.section_group) end)
+        end
+        -- Clear existing slots in this section unless append=true
+        if args.append_signals ~= true then
+          pcall(function()
+            local existing = sec.filters or {}
+            local lim = math.max(sec.filters_count or 0, #existing)
+            for i = 1, lim do pcall(function() sec.clear_slot(i) end) end
+          end)
+        end
+        if type(raw_sigs) == "table" then
+          local entries = {}
+          if #raw_sigs > 0 then
+            for i = 1, #raw_sigs do
+              local item = raw_sigs[i]
+              if type(item) == "table" then
+                local sig = norm_signal(item.signal or item.value or item.name)
+                local cnt = item.count
+                if cnt == nil then cnt = item.min end
+                local slot = tonumber(item.index or item.slot)
+                if not sig then
+                  return { ok = false, reason = "invalid_constant_signal", index = i }
+                end
+                entries[#entries + 1] = { sig = sig, count = math.floor(tonumber(cnt) or 0), slot = slot }
+              end
+            end
+          else
+            local keys = {}
+            for k, _ in pairs(raw_sigs) do keys[#keys + 1] = tostring(k) end
+            table.sort(keys)
+            for _, k in ipairs(keys) do
+              local sig = norm_signal(k)
+              if sig then
+                entries[#entries + 1] = { sig = sig, count = math.floor(tonumber(raw_sigs[k]) or 0), slot = nil }
+              end
+            end
+          end
+          local next_slot = 1
+          if args.append_signals == true then
+            pcall(function() next_slot = (sec.filters_count or 0) + 1 end)
+          end
+          for _, ent in ipairs(entries) do
+            local slot_i = ent.slot and math.max(1, math.floor(ent.slot)) or next_slot
+            next_slot = math.max(next_slot, slot_i) + 1
+            local ok_s, err_s = pcall(function()
+              sec.set_slot(slot_i, {
+                value = { type = ent.sig.type, name = ent.sig.name, quality = ent.sig.quality or "normal" },
+                min = ent.count,
+              })
+            end)
+            if not ok_s then
+              return { ok = false, reason = "constant_combinator_slot_failed", signal = ent.sig.name, detail = tostring(err_s) }
+            end
+          end
+          changes[#changes + 1] = "signals=" .. tostring(#entries)
+        elseif args.clear_signals == true then
+          changes[#changes + 1] = "clear_signals"
+        end
+      end
+    end
+    if has_comb_params then
+      local p_in = args.combinator_parameters or args.parameters or args
+      if target.type == "arithmetic-combinator" then
+        local ap = {
+          operation = tostring(p_in.operation or "+"),
+        }
+        if p_in.first_signal ~= nil then
+          ap.first_signal = norm_signal(p_in.first_signal)
+        elseif p_in.first_constant ~= nil then
+          ap.first_constant = math.floor(tonumber(p_in.first_constant) or 0)
+        end
+        if p_in.second_signal ~= nil then
+          ap.second_signal = norm_signal(p_in.second_signal)
+        elseif p_in.second_constant ~= nil then
+          ap.second_constant = math.floor(tonumber(p_in.second_constant) or 0)
+        end
+        if p_in.output_signal ~= nil then
+          ap.output_signal = norm_signal(p_in.output_signal)
+        end
+        if type(p_in.first_signal_networks) == "table" then ap.first_signal_networks = p_in.first_signal_networks end
+        if type(p_in.second_signal_networks) == "table" then ap.second_signal_networks = p_in.second_signal_networks end
+        local ok_ap, err_ap = pcall(function() cb.parameters = ap end)
+        if not ok_ap then
+          return { ok = false, reason = "arithmetic_combinator_failed", detail = tostring(err_ap) }
+        end
+        changes[#changes + 1] = "arithmetic(" .. ap.operation .. ")"
+      elseif target.type == "decider-combinator" then
+        local conds_out = {}
+        local raw_conds = p_in.conditions
+        if type(raw_conds) == "table" and #raw_conds > 0 then
+          for i = 1, #raw_conds do
+            local rc = raw_conds[i]
+            if type(rc) == "table" then
+              local c_row = {
+                comparator = tostring(rc.comparator or "<"),
+                compare_type = tostring(rc.compare_type or "and"),
+              }
+              if rc.first_signal ~= nil or rc.signal ~= nil then
+                c_row.first_signal = norm_signal(rc.first_signal or rc.signal)
+              end
+              if rc.second_signal ~= nil then
+                c_row.second_signal = norm_signal(rc.second_signal)
+              else
+                c_row.constant = math.floor(tonumber(rc.constant) or 0)
+              end
+              if type(rc.first_signal_networks) == "table" then c_row.first_signal_networks = rc.first_signal_networks end
+              if type(rc.second_signal_networks) == "table" then c_row.second_signal_networks = rc.second_signal_networks end
+              conds_out[#conds_out + 1] = c_row
+            end
+          end
+        elseif p_in.first_signal ~= nil or p_in.signal ~= nil then
+          local c_row = {
+            first_signal = norm_signal(p_in.first_signal or p_in.signal),
+            comparator = tostring(p_in.comparator or "<"),
+          }
+          if p_in.second_signal ~= nil then
+            c_row.second_signal = norm_signal(p_in.second_signal)
+          else
+            c_row.constant = math.floor(tonumber(p_in.constant) or 0)
+          end
+          conds_out[1] = c_row
+        end
+        local outs_out = {}
+        local raw_outs = p_in.outputs
+        if type(raw_outs) == "table" and #raw_outs > 0 then
+          for i = 1, #raw_outs do
+            local ro = raw_outs[i]
+            if type(ro) == "table" then
+              local o_row = {
+                signal = norm_signal(ro.signal or ro.output_signal),
+                copy_count_from_input = (ro.copy_count_from_input ~= false),
+              }
+              if ro.constant ~= nil then o_row.constant = math.floor(tonumber(ro.constant) or 1) end
+              if type(ro.networks) == "table" then o_row.networks = ro.networks end
+              outs_out[#outs_out + 1] = o_row
+            end
+          end
+        elseif p_in.output_signal ~= nil then
+          local o_row = {
+            signal = norm_signal(p_in.output_signal),
+            copy_count_from_input = (p_in.copy_count_from_input ~= false),
+          }
+          if p_in.output_constant ~= nil then o_row.constant = math.floor(tonumber(p_in.output_constant) or 1) end
+          outs_out[1] = o_row
+        end
+        local ok_dp, err_dp = pcall(function() cb.parameters = { conditions = conds_out, outputs = outs_out } end)
+        if not ok_dp then
+          return { ok = false, reason = "decider_combinator_failed", detail = tostring(err_dp) }
+        end
+        changes[#changes + 1] = string.format("decider(%d cond, %d out)", #conds_out, #outs_out)
+      elseif target.type == "selector-combinator" then
+        local sp = {
+          operation = tostring(p_in.operation or "select"),
+        }
+        if p_in.select_max ~= nil then sp.select_max = (p_in.select_max == true) end
+        if p_in.index_constant ~= nil then sp.index_constant = math.floor(tonumber(p_in.index_constant) or 0) end
+        if p_in.index_signal ~= nil then sp.index_signal = norm_signal(p_in.index_signal) end
+        if p_in.count_signal ~= nil then sp.count_signal = norm_signal(p_in.count_signal) end
+        if p_in.random_update_interval ~= nil then sp.random_update_interval = math.max(1, math.floor(tonumber(p_in.random_update_interval) or 1)) end
+        if p_in.quality_filter ~= nil then sp.quality_filter = p_in.quality_filter end
+        if p_in.select_quality_from_signal ~= nil then sp.select_quality_from_signal = (p_in.select_quality_from_signal == true) end
+        if p_in.quality_source_static ~= nil then sp.quality_source_static = p_in.quality_source_static end
+        if p_in.quality_source_signal ~= nil then sp.quality_source_signal = norm_signal(p_in.quality_source_signal) end
+        if p_in.quality_destination_signal ~= nil then sp.quality_destination_signal = norm_signal(p_in.quality_destination_signal) end
+        local ok_sp, err_sp = pcall(function() cb.parameters = sp end)
+        if not ok_sp then
+          return { ok = false, reason = "selector_combinator_failed", detail = tostring(err_sp) }
+        end
+        changes[#changes + 1] = "selector(" .. sp.operation .. ")"
+      else
+        return {
+          ok = false,
+          reason = "not_a_combinator",
+          entity = { name = target.name, type = target.type, unit_number = target.unit_number },
+        }
       end
     end
     if has_stop_cb then
@@ -6088,11 +6536,43 @@ if action == "configure" then
         pcall(function() cinfo.circuit_enable_disable = cb.circuit_enable_disable end)
         pcall(function()
           local cc = cb.circuit_condition
-          if cc then cinfo.circuit_condition = MCP.S(cc, 4) end
+          if cc and cc.first_signal then cinfo.circuit_condition = MCP.S(cc, 4) end
+        end)
+        pcall(function() cinfo.connect_to_logistic_network = cb.connect_to_logistic_network end)
+        pcall(function()
+          local lc = cb.logistic_condition
+          if lc and lc.first_signal then cinfo.logistic_condition = MCP.S(lc, 4) end
         end)
         pcall(function() cinfo.read_contents = cb.read_contents end)
         pcall(function() cinfo.circuit_read_hand_contents = cb.circuit_read_hand_contents end)
-        if target.type == "train-stop" then
+        if target.type == "assembling-machine" then
+          for _, k in ipairs({ "circuit_set_recipe", "circuit_read_contents", "include_in_crafting", "circuit_read_ingredients", "circuit_read_recipe_finished", "circuit_read_working" }) do
+            pcall(function() cinfo[k] = cb[k] end)
+          end
+          for _, sk in ipairs({ "circuit_recipe_finished_signal", "circuit_working_signal" }) do
+            pcall(function() local sv = cb[sk]; if sv then cinfo[sk] = MCP.S(sv, 3) end end)
+          end
+        elseif target.type == "constant-combinator" then
+          pcall(function() cinfo.enabled = cb.enabled end)
+          pcall(function()
+            local secs = {}
+            for i = 1, (cb.sections_count or 0) do
+              local s = cb.get_section(i)
+              if s then
+                local fl = {}
+                for _, f in ipairs(s.filters or {}) do
+                  if f and f.value then
+                    fl[#fl + 1] = { value = MCP.S(f.value, 3), min = f.min }
+                  end
+                end
+                secs[#secs + 1] = { index = i, group = s.group, active = s.active, filters = MCP.arr(fl) }
+              end
+            end
+            cinfo.sections = MCP.arr(secs)
+          end)
+        elseif target.type == "arithmetic-combinator" or target.type == "decider-combinator" or target.type == "selector-combinator" then
+          pcall(function() cinfo.parameters = MCP.S(cb.parameters, 5) end)
+        elseif target.type == "train-stop" then
           for _, k in ipairs({ "send_to_train", "read_from_train", "read_stopped_train", "set_trains_limit", "read_trains_count", "set_priority" }) do
             pcall(function() cinfo[k] = cb[k] end)
           end
@@ -7510,6 +7990,8 @@ if action == "place_ghosts" then
     end
   end
   local inv = game.create_inventory(1)
+  local decon_span_count = 0
+  local do_clear_span = (args.clear_span ~= false)
   local ok_imp, res_or_err = pcall(function()
     local st = inv[1]
     local rc = st.import_stack(bp_str)
@@ -7523,36 +8005,123 @@ if action == "place_ghosts" then
       direction = dir,
       build_mode = defines.build_mode.normal,
     })
+    -- Fair-play underground span cleanup in ghost mode: issue order_deconstruction on redundant straight interior
+    -- surface pipes/belts between newly placed paired underground hoods (skipping any perpendicular branch).
+    if do_clear_span and ghosts and #ghosts >= 2 then
+      pcall(function()
+        local p2g, ub = {}, {}
+        for _, g in ipairs(ghosts) do
+          if g and g.valid and g.type == "entity-ghost" then
+            if g.ghost_type == "pipe-to-ground" then p2g[#p2g + 1] = g
+            elseif g.ghost_type == "underground-belt" then ub[#ub + 1] = g end
+          end
+        end
+        local function clear_ghost_span(a, b, target_type, axis_dir)
+          local p1, p2 = a.position, b.position
+          local dx, dy = p2.x - p1.x, p2.y - p1.y
+          local steps = math.floor(math.max(math.abs(dx), math.abs(dy)) + 0.5)
+          if (math.abs(dx) >= 0.1 and math.abs(dy) >= 0.1) or steps < 2 or steps > 10 then return end
+          local sx = dx > 0.1 and 1 or (dx < -0.1 and -1 or 0)
+          local sy = dy > 0.1 and 1 or (dy < -0.1 and -1 or 0)
+          local px_off, py_off = -sy, sx
+          for k = 1, steps - 1 do
+            local tx, ty = p1.x + sx * k, p1.y + sy * k
+            local mids = surface.find_entities_filtered({ force = force, type = target_type, position = { x = tx, y = ty }, radius = 0.45 })
+            local mid = mids[1]
+            if mid and mid.valid and (axis_dir == nil or mid.direction == axis_dir) then
+              local has_branch = false
+              for _, sgn in ipairs({ -1, 1 }) do
+                local nx, ny = tx + px_off * sgn, ty + py_off * sgn
+                local side = surface.find_entities_filtered({ force = force, position = { x = nx, y = ny }, radius = 0.45 })
+                for _, se in ipairs(side) do
+                  if se.valid and se ~= mid then
+                    if target_type == "pipe" then
+                      local fc = 0
+                      pcall(function() fc = se.fluids_count or 0 end)
+                      if fc > 0 then has_branch = true break end
+                    else
+                      if se.type == "transport-belt" or se.type == "underground-belt" or se.type == "splitter" then
+                        local dv = MCP.dir_vec(se.direction)
+                        if dv and math.abs((se.position.x + dv.x) - tx) < 0.6 and math.abs((se.position.y + dv.y) - ty) < 0.6 then
+                          has_branch = true break
+                        end
+                      end
+                    end
+                  end
+                end
+                if has_branch then break end
+              end
+              if not has_branch and mid.order_deconstruction(force) then
+                decon_span_count = decon_span_count + 1
+              end
+            end
+          end
+        end
+        for i = 1, #p2g do
+          for j = i + 1, #p2g do
+            local a, b = p2g[i], p2g[j]
+            local da = MCP.dir_vec(a.direction)
+            local db = MCP.dir_vec(b.direction)
+            -- Above-ground ports face OPPOSITE each other; underground tunnel goes -da from a to b
+            if da and db and da.x == -db.x and da.y == -db.y then
+              local dx, dy = b.position.x - a.position.x, b.position.y - a.position.y
+              if (dx * (-da.x) + dy * (-da.y)) > 1.5 and (math.abs(dx) < 0.1 or math.abs(dy) < 0.1) then
+                clear_ghost_span(a, b, "pipe", nil)
+              end
+            end
+          end
+        end
+        for i = 1, #ub do
+          for j = i + 1, #ub do
+            local a, b = ub[i], ub[j]
+            if a.direction == b.direction and a.belt_to_ground_type ~= b.belt_to_ground_type then
+              local inp = (a.belt_to_ground_type == "input") and a or b
+              local outp = (inp == a) and b or a
+              local dv = MCP.dir_vec(inp.direction)
+              if dv then
+                local dx, dy = outp.position.x - inp.position.x, outp.position.y - inp.position.y
+                if (dx * dv.x + dy * dv.y) > 1.5 and (math.abs(dx) < 0.1 or math.abs(dy) < 0.1) then
+                  clear_ghost_span(inp, outp, "transport-belt", inp.direction)
+                end
+              end
+            end
+          end
+        end
+      end)
+    end
     return ghosts and #ghosts or 0
   end)
   inv.destroy()
   if not ok_imp then
     return { ok = false, reason = "ghost_placement_failed", detail = tostring(res_or_err) }
   end
-  local rec = get_record()
-  if rec then
-    ensure_tick_pilot()
-    set_hud(rec, {
-      state = "working",
-      text = args.hud,
-      auto_text = string.format("规划蓝图虚影 (%d)", res_or_err),
-      icon = "item/blueprint",
-      hold_secs = 2.5,
-    })
-  end
-  if args._stream_fx then
-    MCP.fx_area(
-      surface,
-      force,
-      { { pos.x - 4, pos.y - 4 }, { pos.x + 4, pos.y + 4 } },
-      string.format("[AI] 规划蓝图虚影 (%d)", res_or_err),
-      { r = 0.35, g = 0.85, b = 1.0, a = 0.95 },
-      600
-    )
+  if res_or_err > 0 then
+    local rec = get_record()
+    if rec then
+      ensure_tick_pilot()
+      set_hud(rec, {
+        state = "working",
+        text = args.hud,
+        auto_text = string.format("规划蓝图虚影 (%d)", res_or_err),
+        icon = "item/blueprint",
+        hold_secs = 2.5,
+      })
+    end
+    if args._stream_fx then
+      MCP.fx_area(
+        surface,
+        force,
+        { { pos.x - 4, pos.y - 4 }, { pos.x + 4, pos.y + 4 } },
+        string.format("[AI] 规划蓝图虚影 (%d)", res_or_err),
+        { r = 0.35, g = 0.85, b = 1.0, a = 0.95 },
+        600
+      )
+    end
   end
   return {
     ok = true,
     ghosts_placed = res_or_err,
+    deconstruct_span_count = decon_span_count > 0 and decon_span_count or nil,
     surface = surface.name,
     position = MCP.P(pos),
     note = "Ghosts only (zero free items). Construction bots or ai_place must supply real items to build them.",

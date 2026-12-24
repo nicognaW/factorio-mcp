@@ -412,6 +412,7 @@ pub fn classify_swimlane(tool: &str) -> u8 {
         || tool.starts_with("diagnose_")
         || tool == "trains"
         || tool == "logistic_networks"
+        || tool == "ai_personal_logistics"
     {
         3 // 物流电网
     } else if tool.starts_with("ai_place")
@@ -452,6 +453,7 @@ fn short_swimlane_label(ev: &StreamEvent) -> String {
         "ai_walk_to" => "寻路移动",
         "ai_transfer" => "物资搬运",
         "ai_fetch_items" => "商城采购",
+        "ai_personal_logistics" => "个人物流",
         "ai_flush_belt" => "传送带清渣",
         "ai_research" => "排队科研",
         "research_status" => "科研追踪",

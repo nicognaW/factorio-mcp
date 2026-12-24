@@ -12,7 +12,7 @@
 
 [English](README.md) · **简体中文**
 
-[核心特性](#核心特性) · [界面预览](#桌面工作台与直播演出看板) · [快速上手](#快速上手) · [工具清单 (101)](#工具清单共-101-个公平模式工具) · [技术架构](#技术架构) · [开发与测试](#开发与测试)
+[核心特性](#核心特性) · [界面预览](#桌面工作台与直播演出看板) · [快速上手](#快速上手) · [工具清单 (102)](#工具清单共-102-个公平模式工具) · [技术架构](#技术架构) · [开发与测试](#开发与测试)
 
 <br />
 
@@ -221,12 +221,12 @@ cp -r skills/factorio-autonomous-engineer ~/.claude/skills/
 
 ---
 
-## 工具清单（共 101 个公平模式工具）
+## 工具清单（共 102 个公平模式工具）
 
-标注 `✏️` 的工具执行公平模式写入（AI 工程师行动、背包直出建造或 Helmod 产线表），开启 `--read-only` 时不会注册（剩余 61 个工具）；开启 `--offline` 时硬保证 0 RCON / 0 `/sc`（保留 13 个纯离线工具，含内置已验证黑盒蓝图库）。
+标注 `✏️` 的工具执行公平模式写入（AI 工程师行动、背包直出建造或 Helmod 产线表），开启 `--read-only` 时不会注册（剩余 63 个工具）；开启 `--offline` 时硬保证 0 RCON / 0 `/sc`（保留 13 个纯离线工具，含内置已验证黑盒蓝图库）。
 
 <details open>
-<summary><b>独立 AI 工程师分身 · 全自主纯观战模式（38 个）</b></summary>
+<summary><b>独立 AI 工程师分身 · 全自主纯观战模式（39 个）</b></summary>
 
 | 工具名 | 功能说明 |
 | :--- | :--- |
@@ -254,6 +254,7 @@ cp -r skills/factorio-autonomous-engineer ~/.claude/skills/
 | `✏️ ai_order_upgrade` | 公平模拟 `Alt+U` 绿图升级标记（仅打标记交由真实工程机器人消耗物流库存升级，支持单规则与多规则 `mapping`/`upgrade_map`） |
 | `✏️ ai_build_blueprint` | 整块蓝图混合公平建造器：工程机器人覆盖区自动下虚影，其余按 TSP 最短路径幂等续建、自动清树石并支持全局 `upgrade_map` 升阶映射 |
 | `✏️ ai_fetch_items` | 公平商城一键配货：按目标物品清单或蓝图 BOM 扣除背包存量后，扫描已探索箱子（默认 `skip_feeder_chests=true` 自动保护产线/防线专用喂料箱，并支持 `exclude_unit_numbers`/`exclude_positions`）沿最短 TSP 路径步行取齐真实物资 |
+| `✏️ ai_personal_logistics` | 公平模式 Factorio 2.1 角色个人物流请求与自动回收槽配置（`get`/`set`/`remove`/`clear`/`trash_items`，需已解锁 `logistic-robotics`，由真实物流机器人自动补货与清运杂物） |
 | `✏️ ai_maintenance_sweep` | 一键 P0/P1 全厂公平急救巡检：按优先级步行补煤缺燃料锅炉、补弹空炮塔、修战损建筑、清卡料机械臂、原地吸除混带杂物 |
 | `✏️ ai_flush_belt` | 公平传送带段定向清渣：从起点沿连通带段遍历最多 200 格，按 `remove_items`/`keep_items` 与左右车道沿最短路径原地吸走异物进 AI 背包，全程不拆一根带 |
 | `✏️ ai_equip` | 公平角色装备管理：严格从 AI 背包穿卸护甲、武器、弹药（支持 `auto_equip=true` 一键穿戴）、切换武器槽及装卸护甲模块插件 |

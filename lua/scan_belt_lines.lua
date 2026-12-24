@@ -214,8 +214,17 @@ for cid = 1, cid_count do
   local obs_items = {}
   local tiles_list = {}
   local tile_cnt = 0
+  local min_belt_speed = nil
+  local min_belt_name = nil
   for _, bi in ipairs(mem) do
     local e = belts[bi]
+    pcall(function()
+      local bspd = e.prototype and e.prototype.belt_speed
+      if bspd and bspd > 0 and (not min_belt_speed or bspd < min_belt_speed) then
+        min_belt_speed = bspd
+        min_belt_name = e.name
+      end
+    end)
     local x0, y0, x1, y1 = belt_tiles(e)
     if x0 < min_x then min_x = x0 end
     if y0 < min_y then min_y = y0 end
@@ -284,6 +293,16 @@ for cid = 1, cid_count do
     accepts_ammo = false,
     has_generic_sink = false, -- chest / belt transfer sink
     miswired_consumers = {},
+    min_belt_speed = min_belt_speed or 0.03125,
+    min_belt_name = min_belt_name or "transport-belt",
+    item_demand_per_min = {},
+    item_consumer_count = {},
+    item_starved_count = {},
+    item_sample_machine = {},
+    furnace_recipe_seen = nil,
+    idle_furnace_speed_sum = 0,
+    idle_furnace_count = 0,
+    idle_furnace_sample_name = nil,
   }
 end
 
@@ -401,13 +420,36 @@ local function add_consumer(comp, dt, ins_pos)
       if not r and dty == "furnace" then r = dt.previous_recipe end
       if r then
         recipe_name = r.name
+        if dty == "furnace" and not comp.furnace_recipe_seen then
+          comp.furnace_recipe_seen = r
+        end
+        local cpm = (r.energy and r.energy > 0 and (dt.crafting_speed or 0) > 0)
+          and ((dt.crafting_speed / r.energy) * 60.0)
+          or 0
         for _, ing in pairs(r.ingredients or {}) do
-          if (ing.type or "item") == "item" and ing.name and not exp_set[ing.name] then
-            exp_set[ing.name] = true
-            expected[#expected + 1] = ing.name
-            comp.expected_items[ing.name] = (comp.expected_items[ing.name] or 0) + 1
+          if (ing.type or "item") == "item" and ing.name then
+            if not exp_set[ing.name] then
+              exp_set[ing.name] = true
+              expected[#expected + 1] = ing.name
+              comp.expected_items[ing.name] = (comp.expected_items[ing.name] or 0) + 1
+            end
+            if cpm > 0 then
+              comp.item_demand_per_min[ing.name] = (comp.item_demand_per_min[ing.name] or 0) + (tonumber(ing.amount) or 0) * cpm
+              comp.item_consumer_count[ing.name] = (comp.item_consumer_count[ing.name] or 0) + 1
+              if is_starved then
+                comp.item_starved_count[ing.name] = (comp.item_starved_count[ing.name] or 0) + 1
+              end
+              if not comp.item_sample_machine[ing.name] then
+                comp.item_sample_machine[ing.name] = dt.name
+              end
+            end
           end
         end
+      elseif dty == "furnace" and (dt.crafting_speed or 0) > 0 then
+        -- Brand-new / perpetually starved furnace with nil previous_recipe still draws from this belt line!
+        comp.idle_furnace_speed_sum = comp.idle_furnace_speed_sum + dt.crafting_speed
+        comp.idle_furnace_count = comp.idle_furnace_count + 1
+        if not comp.idle_furnace_sample_name then comp.idle_furnace_sample_name = dt.name end
       end
     end)
   end
@@ -631,6 +673,7 @@ local total_with_anomalies = 0
 local total_stray = 0
 local total_miswired = 0
 local total_dead = 0
+local total_overloaded = 0
 
 local function sorted_keys(tbl)
   local ks = {}
@@ -714,11 +757,91 @@ for cid = 1, cid_count do
     }
   end
 
-  local anomaly_score = (#miswired * 100) + (#stray_items * 20) + (dead_feeder and 5 or 0)
-  local has_anomaly = (#miswired > 0) or (#stray_items > 0) or (dead_feeder ~= nil)
+  -- Attribute never-fed idle furnaces on this belt line to the smelting recipe active on sibling furnaces (or observed smeltable ore)
+  if comp.idle_furnace_count > 0 and comp.idle_furnace_speed_sum > 0 then
+    pcall(function()
+      local fr = comp.furnace_recipe_seen
+      if not fr then
+        local smelt_map = { ["iron-ore"] = "iron-plate", ["copper-ore"] = "copper-plate", ["stone"] = "stone-brick", ["iron-plate"] = "steel-plate" }
+        for ore_n, rec_n in pairs(smelt_map) do
+          if comp.observed_items[ore_n] or (comp.produced_items_all[ore_n] or 0) > 0 then
+            fr = prototypes.recipe[rec_n]
+            if fr then break end
+          end
+        end
+      end
+      if fr and fr.energy and fr.energy > 0 then
+        local cpm_total = (comp.idle_furnace_speed_sum / fr.energy) * 60.0
+        for _, ing in pairs(fr.ingredients or {}) do
+          if (ing.type or "item") == "item" and ing.name then
+            comp.item_demand_per_min[ing.name] = (comp.item_demand_per_min[ing.name] or 0) + (tonumber(ing.amount) or 0) * cpm_total
+            comp.item_consumer_count[ing.name] = (comp.item_consumer_count[ing.name] or 0) + comp.idle_furnace_count
+            comp.item_starved_count[ing.name] = (comp.item_starved_count[ing.name] or 0) + comp.idle_furnace_count
+            if not comp.item_sample_machine[ing.name] then
+              comp.item_sample_machine[ing.name] = comp.idle_furnace_sample_name or "furnace"
+            end
+          end
+        end
+      end
+    end)
+  end
+
+  -- Anomaly D: overloaded_belt_line (consumers attached to this connected belt line demand > belt/lane capacity!)
+  -- Dynamically computes exact belt speed (yellow 900/450, red 1800/900, blue 2700/1350, turbo 3600/1800)
+  -- and single-lane (shared/mixed belt like ore+coal) vs dual-lane capacity to catch rows that can NEVER reach 100%!
+  local overloaded_items = {}
+  local full_belt_cap = (comp.min_belt_speed or 0.03125) * 480.0 * 60.0
+  local half_belt_cap = full_belt_cap * 0.5
+  local obs_distinct = 0
+  for _, _ in pairs(comp.observed_items) do obs_distinct = obs_distinct + 1 end
+  for iname, dem in pairs(comp.item_demand_per_min) do
+    local c_cnt = comp.item_consumer_count[iname] or 0
+    local s_cnt = comp.item_starved_count[iname] or 0
+    local obs = comp.observed_items[iname]
+    local single_lane = (obs_distinct >= 2)
+      or (comp.accepts_fuel and not item_is_fuel(iname))
+      or (obs ~= nil and (obs.lanes.left == 0 or obs.lanes.right == 0))
+    local lanes_used = single_lane and 1 or 2
+    local cap = single_lane and half_belt_cap or full_belt_cap
+    if c_cnt >= 2 and dem > cap * 1.05 and (s_cnt >= 2 or dem > cap * 1.35) then
+      local per_m = dem / math.max(1, c_cnt)
+      local max_sup = (per_m > 0) and math.floor(cap / per_m) or 0
+      local util_cap = MCP.round((cap / dem) * 100.0, 1)
+      local next_tier = (comp.min_belt_name == "transport-belt") and "fast-transport-belt"
+        or (comp.min_belt_name == "fast-transport-belt") and "express-transport-belt"
+        or (comp.min_belt_name == "express-transport-belt") and "turbo-transport-belt"
+        or nil
+      overloaded_items[#overloaded_items + 1] = {
+        item = iname,
+        bottleneck_belt_tier = comp.min_belt_name,
+        lanes_used = lanes_used,
+        belt_capacity_per_min = MCP.round(cap, 1),
+        consumer_demand_per_min = MCP.round(dem, 1),
+        consumer_count = c_cnt,
+        starved_consumers = s_cnt,
+        sample_consumer = comp.item_sample_machine[iname],
+        max_consumers_supported = max_sup,
+        utilization_cap_pct = util_cap,
+        recommendation = next_tier
+          and string.format(
+            "%d %s demand %.0f/m '%s' from ONE %d-lane %s (cap %.0f/m -> max %d machines, %.1f%% efficiency ceiling!). Upgrade this belt line to '%s' via ai_order_upgrade OR split consumers across 2 parallel input lanes!",
+            c_cnt, tostring(comp.item_sample_machine[iname] or "machines"), dem, iname, lanes_used, comp.min_belt_name, cap, max_sup, util_cap, next_tier
+          )
+          or string.format(
+            "%d %s demand %.0f/m '%s' from ONE %d-lane %s (cap %.0f/m -> max %d machines, %.1f%% efficiency ceiling!). Split consumers across 2 parallel input lanes!",
+            c_cnt, tostring(comp.item_sample_machine[iname] or "machines"), dem, iname, lanes_used, comp.min_belt_name, cap, max_sup, util_cap
+          ),
+      }
+    end
+  end
+  table.sort(overloaded_items, function(a, b) return a.consumer_demand_per_min > b.consumer_demand_per_min end)
+
+  local anomaly_score = (#miswired * 100) + (#overloaded_items * 80) + (#stray_items * 20) + (dead_feeder and 5 or 0)
+  local has_anomaly = (#miswired > 0) or (#overloaded_items > 0) or (#stray_items > 0) or (dead_feeder ~= nil)
   if has_anomaly then total_with_anomalies = total_with_anomalies + 1 end
   total_stray = total_stray + #stray_items
   total_miswired = total_miswired + #miswired
+  total_overloaded = total_overloaded + #overloaded_items
   if dead_feeder then total_dead = total_dead + 1 end
 
   if (not anomalies_only) or has_anomaly then
@@ -742,6 +865,7 @@ for cid = 1, cid_count do
     local flags = {}
     if #stray_items > 0 then flags[#flags + 1] = "stray_or_orphan_item" end
     if #miswired > 0 then flags[#flags + 1] = "miswired_consumer" end
+    if #overloaded_items > 0 then flags[#flags + 1] = "overloaded_belt_line" end
     if dead_feeder then flags[#flags + 1] = "dead_feeder_line" end
 
     lines_out[#lines_out + 1] = {
@@ -770,6 +894,7 @@ for cid = 1, cid_count do
       anomaly_flags = MCP.arr(flags),
       stray_or_orphan_items = (#stray_items > 0) and MCP.arr(stray_items) or nil,
       miswired_consumers = (#miswired > 0) and MCP.arr(miswired) or nil,
+      overloaded_belt_lines = (#overloaded_items > 0) and MCP.arr(overloaded_items) or nil,
       dead_feeder_line = dead_feeder,
     }
   end
@@ -791,6 +916,9 @@ end
 if total_stray > 0 then
   hints[#hints + 1] = string.format("%d stray/orphan item type(s) sitting on belt line(s) with 0 active upstream producers -> NOT a live supply trunk; flush with ai_flush_belt!", total_stray)
 end
+if total_overloaded > 0 then
+  hints[#hints + 1] = string.format("%d belt line(s) are THROUGHPUT-OVERLOADED (downstream furnaces/assemblers demand more items/min than the belt tier/lane can physically carry!) -> upgrade belt tier via ai_order_upgrade or split into parallel lanes!", total_overloaded)
+end
 if total_dead > 0 then
   hints[#hints + 1] = string.format("%d dead/unconnected feeder line(s) with 0 active producers or 0 consumers -> inspect `dead_feeder_line.deconstruct_area` to retire obsolete belts.", total_dead)
 end
@@ -808,6 +936,7 @@ return {
     lines_with_anomalies = total_with_anomalies,
     stray_or_orphan_items = total_stray,
     miswired_consumers = total_miswired,
+    overloaded_belt_lines = total_overloaded,
     dead_feeder_lines = total_dead,
   },
   lines = MCP.arr(lines_out),

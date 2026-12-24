@@ -135,7 +135,8 @@ pub fn specs() -> Vec<ToolSpec> {
             title: "Walk AI Engineer to coordinates",
             category: ToolCategory::Agent,
             description: "[Prefer `code_mode` when chaining 2+ steps!] Physically walk the AI Engineer to (x, y) — or smoothly chain a multi-leg route via `waypoints: [{x, y}, ...]` with ZERO stop-and-go pauses — using Factorio's native C++ pathfinder (`surface.request_path`) \
-                          plus real `walking_state` physics (zero teleporting; routes smoothly around lakes, cliffs, forests & buildings; retries automatically on busy pathfinder or tight target radius). \
+                          plus real `walking_state` physics (zero teleporting; routes smoothly around lakes, cliffs, forests & buildings; auto-sizes timeout for long walks when `timeout_secs` is omitted). \
+                          IMPORTANT: NEVER split long walks into repeated ~25-tile `ai_walk_to` calls (that causes visible stop-and-go pauses!) — pass the final `(x, y)` or all corridor `waypoints: [{x, y}, ...]` in ONE call. \
                           Displays the planned route continuously until arrival.",
             input_schema: json!({
                 "type": "object",
@@ -145,18 +146,28 @@ pub fn specs() -> Vec<ToolSpec> {
                     "waypoints": {
                         "type": "array",
                         "maxItems": 16,
-                        "description": "Optional ordered list of {x, y} corridor checkpoints (1..16) stitched via native C++ pathfinding into ONE continuous smooth walk with zero stop-and-go pauses. If x/y are also provided, they become the final destination.",
+                        "description": "Optional ordered list of `{x, y}` or `[x, y]` corridor checkpoints (1..16) stitched via native C++ pathfinding into ONE continuous smooth walk with zero stop-and-go pauses. If x/y are also provided, they become the final destination.",
                         "items": {
-                            "type": "object",
-                            "required": ["x", "y"],
-                            "properties": {
-                                "x": { "type": "number" },
-                                "y": { "type": "number" }
-                            }
+                            "oneOf": [
+                                {
+                                    "type": "object",
+                                    "required": ["x", "y"],
+                                    "properties": {
+                                        "x": { "type": "number" },
+                                        "y": { "type": "number" }
+                                    }
+                                },
+                                {
+                                    "type": "array",
+                                    "minItems": 2,
+                                    "maxItems": 2,
+                                    "items": { "type": "number" }
+                                }
+                            ]
                         }
                     },
                     "stop_distance": { "type": "number", "default": 1.5, "description": "Arrival threshold in tiles." },
-                    "timeout_secs": { "type": "number", "default": 20.0, "description": "Max walk time in seconds (1..60)." },
+                    "timeout_secs": { "type": "number", "description": "Max walk time in seconds (1..120; auto-sized from path length when omitted, min 20s)." },
                     "max_detour_ratio": { "type": "number", "default": 4.0, "description": "Safety cap rejecting runaway pathfinder detours exceeding max(120, straight_dist * ratio + 60) tiles and enabling off-course brake (0 disables)." },
                     "avoid_enemy_detour": { "type": "boolean", "default": true, "description": "Reject detours that route within 45 tiles of charted enemy spawners/worms when neither start nor goal is near them." },
                     "avoid_belts": { "type": "boolean", "default": false, "description": "Opt-in: try a belt-free native C++ path around transport belts, accepting it ONLY when the detour is small (<= +25% and <= +8 tiles vs direct path). Default false crosses belts directly like a real player while still counter-steering drift and stepping off belts on stop." },
@@ -263,6 +274,7 @@ pub fn specs() -> Vec<ToolSpec> {
                                 "default_quality": { "type": "string", "description": "Optional default quality applied to plain-string filters on this entity (e.g. 'normal')." },
                                 "default_comparator": { "type": "string", "description": "Optional default quality comparator when default_quality is set (default '='; supports '=', '!=', '>', '<', '>=', '<=')." },
                                 "replace_existing": { "type": "boolean", "default": false, "description": "Fair-play own-force replacement: pick up blocking own-force minable entity (e.g. belt -> splitter/underground-belt) into backpack before placing." },
+                                "clear_span": { "type": "boolean", "default": true, "description": "When placing a paired `pipe-to-ground` or `underground-belt`, automatically clear redundant straight interior surface `pipe`/`transport-belt` tiles strictly between the two hoods (skipping any perpendicular branch/inserter; mines fairly into backpack or marks robot deconstruction if out of reach)." },
                                 "clear_obstacles": { "type": "boolean", "default": false, "description": "Fair-play auto-clear: if placement is blocked ONLY by minable natural obstacles (trees/rocks), physically hand-mine them via real ai_mine before retrying placement." },
                                 "auto_load_ammo": { "description": "For ammo-turrets (e.g. gun-turret): automatically load up to N magazines from AI backpack on placement (default 10; pass false or 0 to skip)." },
                                 "ammo_item": { "type": "string", "description": "Optional preferred magazine item name when auto-loading ammo-turrets." }
@@ -290,6 +302,7 @@ pub fn specs() -> Vec<ToolSpec> {
                     "default_comparator": { "type": "string", "description": "Optional default quality comparator when default_quality is set (default '='; supports '=', '!=', '>', '<', '>=', '<=')." },
                     "replace_existing": { "type": "boolean", "default": false, "description": "Fair-play own-force replacement into backpack before placing. For in-place chest bar, recipe, filter, or splitter edits without mining, use `ai_configure`." },
                     "replace_belt": { "type": "boolean", "description": "Fair-play belt-only replacement: picks up ONLY own-force plain `transport-belt` tiles under the footprint into the AI backpack before placing (auto-enabled by default for `splitter` with atomic rollback if placement fails; pass `true` for `underground-belt` or `false` to opt out)." },
+                    "clear_span": { "type": "boolean", "default": true, "description": "When placing a paired `pipe-to-ground` or `underground-belt`, automatically clear redundant straight interior surface `pipe`/`transport-belt` tiles strictly between the two hoods (skipping any perpendicular branch/inserter)." },
                     "rotate_in_place": { "type": "boolean", "default": false, "description": "When placing the exact same `transport-belt` prototype onto an existing own-force tile with a different `direction`, rotate it in-place for 0 belt items consumed and 0 spilled items." },
                     "clear_obstacles": { "type": "boolean", "default": false, "description": "Fair-play auto-clear: if placement is blocked ONLY by minable natural obstacles (trees/rocks), physically hand-mine them via real ai_mine before retrying placement (real mining time & resource yield)." },
                     "auto_load_ammo": { "description": "For ammo-turrets: automatically load up to N real magazines from AI backpack on placement (default 10; pass false or 0 to skip)." },
@@ -345,15 +358,19 @@ pub fn specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "ai_configure",
-            title: "Configure own building/train in-place (bar/recipe/filters/splitter/circuit/train-stop/train)",
+            title: "Configure own building/combinator/train in-place (bar/recipe/filters/logistic/circuit/combinator/train)",
             category: ToolCategory::Agent,
-            description: "Fair-play in-place GUI configuration of an own-force building or rolling stock within the AI Engineer's real `reach_distance` \
+            description: "Fair-play in-place GUI configuration of an own-force building, combinator, or rolling stock within the AI Engineer's real `reach_distance` \
                           (zero cheats, NO mining/re-placing needed, auto-walks into reach when `auto_walk=true`). \
                           Supports: (1) container/chest/wagon inventory slot limit (`bar`: unlocked slot count, or `clear_bar: true` / `bar: -1` to uncap — never dumps chest contents!), \
                           (2) crafting machine `recipe` (strictly unlocked force recipes; returns structured `recipe_ingredients` & live `missing_ingredients`; refunded items return to AI backpack or spill at feet with 100% conservation) or `clear_recipe: true`, \
                           (3) inserter `filters` / `clear_filters` / `filter_mode` ('whitelist'|'blacklist') / `override_stack_size` (auto-transfers any mismatched `held_stack` into backpack unless `clear_mismatched_held_stack=false`), \
                           (4) splitter `input_priority` / `output_priority` ('left'|'right'|'none') / `splitter_filter` (or `filter`), \
-                          (5) circuit control (`circuit_enable_disable`, `circuit_condition`, `read_contents`, `read_hand_contents`, `read_mode`) & `roboport` circuit behavior (`read_robot_stats`, `read_logistics`, `read_items_mode`, `available_logistic_output_signal`, `total_logistic_output_signal`, `available_construction_output_signal`, `total_construction_output_signal`, `roboport_count_output_signal`), \
+                          (5) circuit & logistic network control (`circuit_enable_disable`, `circuit_condition`, `connect_to_logistic_network`, `logistic_condition`, `read_contents`, `read_hand_contents`, `read_mode`), \
+                          Factorio 2.0/2.1 `assembling-machine` circuit modes (`circuit_set_recipe`/`set_recipe`, `circuit_read_contents`, `include_in_crafting`, `circuit_read_ingredients`, `circuit_read_recipe_finished`, `circuit_recipe_finished_signal`, `circuit_read_working`, `circuit_working_signal`), \
+                          `constant-combinator` (`combinator_enabled`, `constant_signals`/`signals` as array or `{item: count}` map, `clear_signals`, `section_index`, `section_group`), \
+                          `arithmetic-combinator` / `decider-combinator` / `selector-combinator` (`combinator_parameters`/`parameters` or top-level `operation`/`conditions`/`outputs`), \
+                          & `roboport` circuit behavior (`read_robot_stats`, `read_logistics`, `read_items_mode`, `available_logistic_output_signal`, `total_logistic_output_signal`, `available_construction_output_signal`, `total_construction_output_signal`, `roboport_count_output_signal`), \
                           (6) Factorio 2.0/2.1 `train-stop` (`station_name`/`backer_name`, `trains_limit`/`clear_trains_limit`, `priority` 0..255, `color`, and circuit toggles `send_to_train`/`read_from_train`/`read_stopped_train`/`set_trains_limit`/`read_trains_count`/`set_priority`), \
                           (7) Factorio 2.0/2.1 train/locomotive (`manual_mode`, `train_group`, `schedule`, `interrupts`/`clear_interrupts`, `couple`/`uncouple`) and `cargo-wagon` `slot_filters`/`wagon_filters`/`clear_slot_filters`. \
                           Supports single target or batch `targets: [...]` (up to 32).",
@@ -393,9 +410,40 @@ pub fn specs() -> Vec<ToolSpec> {
                             "second_signal": {}
                         }
                     },
-                    "read_contents": { "type": "boolean", "description": "Toggle reading chest/belt/inserter contents to circuit network." },
+                    "connect_to_logistic_network": { "type": "boolean", "description": "Connect inserter/machine/pump/belt/lamp to the local logistic network condition (auto-enabled when `logistic_condition` is supplied)." },
+                    "logistic_condition": {
+                        "type": "object",
+                        "description": "Logistic network condition for mall stock throttling, e.g. {\"first_signal\": \"iron-gear-wheel\", \"comparator\": \"<\", \"constant\": 200}.",
+                        "properties": {
+                            "first_signal": {},
+                            "signal": {},
+                            "comparator": { "type": "string", "enum": ["<", ">", "=", "==", "≥", ">=", "≤", "<=", "≠", "!="] },
+                            "constant": { "type": "integer" },
+                            "second_signal": {}
+                        }
+                    },
+                    "read_contents": { "type": "boolean", "description": "Toggle reading chest/belt/inserter/assembler contents to circuit network." },
                     "read_hand_contents": { "type": "boolean", "description": "Toggle reading inserter hand contents to circuit network." },
                     "read_mode": { "type": "string", "enum": ["pulse", "hold", "entire_belt_hold"], "description": "Optional circuit content read mode." },
+                    "circuit_set_recipe": { "type": "boolean", "description": "Factorio 2.0 assembling-machine: dynamically set recipe from circuit network signals." },
+                    "set_recipe": { "type": "boolean", "description": "Alias for `circuit_set_recipe` on assembling-machine." },
+                    "circuit_read_contents": { "type": "boolean", "description": "Factorio 2.0 assembling-machine: output machine inventory contents to circuit network." },
+                    "include_in_crafting": { "type": "boolean", "description": "Factorio 2.0 assembling-machine: include items currently being crafted when reading contents." },
+                    "circuit_read_ingredients": { "type": "boolean", "description": "Factorio 2.0 assembling-machine: output current recipe ingredients to circuit network." },
+                    "read_ingredients": { "type": "boolean", "description": "Alias for `circuit_read_ingredients`." },
+                    "circuit_read_recipe_finished": { "type": "boolean", "description": "Factorio 2.0 assembling-machine: pulse a signal whenever a craft finishes." },
+                    "circuit_recipe_finished_signal": { "description": "Signal pulsed on recipe finished (e.g. 'signal-F' or false to clear)." },
+                    "circuit_read_working": { "type": "boolean", "description": "Factorio 2.0 assembling-machine: output a signal while actively crafting." },
+                    "circuit_working_signal": { "description": "Signal emitted while working (e.g. 'signal-W' or false to clear)." },
+                    "combinator_enabled": { "type": "boolean", "description": "Constant-combinator on/off toggle (alias: `enabled`)." },
+                    "constant_signals": { "description": "Constant-combinator signals for section `section_index` (default 1): array [{signal, count, slot?}] or map {\"iron-plate\": 50, \"signal-A\": 1}." },
+                    "signals": { "description": "Alias for `constant_signals` on constant-combinator." },
+                    "clear_signals": { "type": "boolean", "default": false, "description": "Clear all signals in the target constant-combinator section." },
+                    "append_signals": { "type": "boolean", "default": false, "description": "Append to existing constant-combinator signals instead of replacing section slots." },
+                    "section_index": { "type": "integer", "minimum": 1, "default": 1, "description": "1-based logistic section index on constant-combinator." },
+                    "section_group": { "type": "string", "description": "Optional Factorio 2.0 logistic group name for the constant-combinator section." },
+                    "combinator_parameters": { "type": "object", "description": "Parameters for arithmetic-combinator ({first_signal|first_constant, operation, second_signal|second_constant, output_signal}), decider-combinator ({conditions:[...], outputs:[...]} or flat {first_signal, comparator, constant, output_signal, copy_count_from_input}), or selector-combinator ({operation, select_max, index_constant, index_signal, count_signal, random_update_interval, ...}). Alias: `parameters`." },
+                    "parameters": { "type": "object", "description": "Alias for `combinator_parameters`." },
                     "read_robot_stats": { "type": "boolean", "description": "Roboport circuit: output logistic/construction robot counts on configured virtual signals." },
                     "read_logistics": { "type": "boolean", "description": "Roboport circuit: output logistic network item contents." },
                     "read_items_mode": { "description": "Factorio 2.0/2.1 roboport read_items_mode ('none'|'logistics'|'missing_requests' or enum integer)." },
@@ -685,6 +733,7 @@ pub fn specs() -> Vec<ToolSpec> {
                     "y": { "type": "number" },
                     "position": { "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" } } },
                     "direction": { "description": "Optional facing: 'north'/'east'/'south'/'west' or 0..15." },
+                    "clear_span": { "type": "boolean", "default": true, "description": "When blueprint ghosts form a paired `pipe-to-ground` or `underground-belt`, automatically issue fair-play robot `order_deconstruction` on redundant straight interior surface `pipe`/`transport-belt` tiles (skipping perpendicular branches)." },
                     "surface": { "description": "Optional surface name." },
                     "hud": { "type": "string", "description": "Optional short overhead HUD caption." }
                 }
@@ -1055,6 +1104,66 @@ pub fn specs() -> Vec<ToolSpec> {
             destructive_hint: false,
             example_args: r#"{"area": {"left_top": {"x": -40, "y": -20}, "right_bottom": {"x": 0, "y": 10}}, "padding": 6, "include": ["tree", "rock"]}"#,
         },
+        ToolSpec {
+            name: "ai_personal_logistics",
+            title: "Configure AI Engineer personal logistic requests & auto-trash",
+            category: ToolCategory::Agent,
+            description: "100% Fair-Play Factorio 2.1 native personal logistic requests and auto-trash (`character.get_requester_point()` / `LuaLogisticSection` / `character_trash`). \
+                          Zero cheats: real logistic robots fly all deliveries from passive-provider/storage chests and pick up trashed items; mutations require `logistic-robotics` researched. \
+                          Eliminates 95% of manual mall `ai_fetch_items` trips once logistic robots are online! \
+                          Actions: `get` (read requests, enabled, trash_not_requested & trash inventory), `set` (upsert `requests: [{name, min, max?, quality?, comparator?}]` — setting `min=0, max=0` enables native auto-trash for wood/ores/legacy items!), \
+                          `remove` (`names: [...]`), `clear` (clear section), `trash_items` (`items: [{name, count}]` or `{item: count}` moving real backpack items into logistic trash slots).",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["get", "set", "remove", "clear", "trash_items"],
+                        "default": "get",
+                        "description": "Personal logistics operation."
+                    },
+                    "enabled": { "type": "boolean", "description": "Enable/disable personal logistics on `set` (default true)." },
+                    "trash_not_requested": { "type": "boolean", "description": "Enable/disable auto-trashing unrequested items on `set`." },
+                    "section_index": { "type": "integer", "minimum": 1, "description": "Target logistic section index (1-based; default 1 on set, or all sections on remove/clear when omitted)." },
+                    "section_group": { "type": "string", "description": "Optional named logistic group for the section." },
+                    "active": { "type": "boolean", "description": "Optional section active flag on `set`." },
+                    "requests": {
+                        "description": "For `set`: array `[{name, min, max?, quality?, comparator?}]` or map `{item_name: min | {min, max}}`. Set `min=0, max=0` for native auto-trash!",
+                        "oneOf": [
+                            {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "required": ["name"],
+                                    "properties": {
+                                        "name": { "type": "string" },
+                                        "min": { "type": "integer", "minimum": 0 },
+                                        "max": { "type": "integer", "minimum": 0 },
+                                        "quality": { "type": "string", "default": "normal" },
+                                        "comparator": { "type": "string", "default": "=" }
+                                    }
+                                }
+                            },
+                            { "type": "object" }
+                        ]
+                    },
+                    "names": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "For `remove`: item prototype names to remove from personal logistic requests."
+                    },
+                    "name": { "type": "string", "description": "Single-item shorthand for `remove`." },
+                    "items": {
+                        "description": "For `trash_items`: array `[{name, count?, quality?}]` or map `{item_name: count}` (count <= 0 moves all of that item) to move from main backpack into logistic trash slots."
+                    },
+                    "agent_id": { "type": "string", "default": "ai" }
+                }
+            }),
+            write: true,
+            read_only_hint: false,
+            destructive_hint: false,
+            example_args: r#"{"action": "set", "requests": [{"name": "transport-belt", "min": 200, "max": 400}, {"name": "wood", "min": 0, "max": 0}]}"#,
+        },
     ]
 }
 
@@ -1078,7 +1187,7 @@ impl NativePath {
                 "path_length": self.path_length,
                 "enemy_warning": ew,
                 "farthest_waypoint": self.farthest_waypoint,
-                "hint": "Native pathfinder detoured near a charted enemy nest/worm; walk via shorter ~25-tile intermediate waypoints or pass avoid_enemy_detour=false to override.",
+                "hint": "Native pathfinder detoured near a charted enemy nest/worm; pass safe corridor `waypoints: [{x, y}, ...]` in ONE ai_walk_to call or pass avoid_enemy_detour=false to override.",
             }));
         }
         if max_detour_ratio > 0.0 {
@@ -1092,7 +1201,7 @@ impl NativePath {
                     "path_length": self.path_length,
                     "max_allowed_length": (max_allowed * 100.0).round() / 100.0,
                     "farthest_waypoint": self.farthest_waypoint,
-                    "hint": "Native pathfinder planned an excessively long detour; walk via shorter ~25-tile intermediate waypoints around obstacles or pass max_detour_ratio=0 to override.",
+                    "hint": "Native pathfinder planned an excessively long detour; pass corridor `waypoints: [{x, y}, ...]` in ONE ai_walk_to call or pass max_detour_ratio=0 to override.",
                 }));
             }
         }
@@ -1153,8 +1262,9 @@ async fn request_native_path_mode(
         }
 
         let mut try_again = false;
-        for _ in 0..24 {
-            tokio::time::sleep(Duration::from_millis(60)).await;
+        for poll_i in 0..24 {
+            let poll_sleep_ms = if poll_i < 3 { 25 } else if poll_i < 6 { 40 } else { 60 };
+            tokio::time::sleep(Duration::from_millis(poll_sleep_ms)).await;
             let mut poll_args = Map::new();
             poll_args.insert("action".into(), json!("path_poll"));
             poll_args.insert("agent_id".into(), json!(agent_id));
@@ -1530,8 +1640,7 @@ async fn walk_loop_legs(
     step_off_belt: bool,
 ) -> Result<Value> {
     let &(tx, ty) = legs.last().ok_or_else(|| Error::Tool("walk requires at least one destination".into()))?;
-    let clamped_timeout = timeout_secs.clamp(1.0, 60.0);
-    let deadline = Instant::now() + Duration::from_secs_f64(clamped_timeout);
+    let explicit_timeout = timeout_secs > 0.0;
 
     // 1. Ask Factorio's native C++ pathfinder (`surface.request_path`) for collision-free (and belt-free!) waypoints
     let plan = match plan_legs_native(
@@ -1552,6 +1661,12 @@ async fn walk_loop_legs(
     let planned_path_len = plan.path_length;
     let used_native = plan.used_native;
     let legs_planned = plan.legs_planned;
+    let clamped_timeout = if explicit_timeout {
+        timeout_secs.clamp(1.0, 120.0)
+    } else {
+        (planned_path_len / 7.5 + 10.0).clamp(20.0, 90.0)
+    };
+    let deadline = Instant::now() + Duration::from_secs_f64(clamped_timeout);
     let mut waypoints = plan.waypoints;
     let total_waypoints = waypoints.len();
     if waypoints.is_empty() {
@@ -1661,7 +1776,7 @@ async fn walk_loop_legs(
                 let hint = match ab_reason.as_str() {
                     "took_damage" => "AI Engineer took combat damage while walking; aborted immediately to avoid walking deeper into enemies.".to_owned(),
                     "enemy_proximity_brake" => "AI Engineer approached within danger range of a charted enemy nest/worm/unit while walking; aborted immediately. Walk to `retreat_position` or safer base waypoints, or pass avoid_enemy_detour=false for intentional combat.".to_owned(),
-                    "off_course_brake" => "AI Engineer drifted too far off the start-to-goal corridor; aborted by safety brake. Walk via shorter ~25-tile intermediate waypoints.".to_owned(),
+                    "off_course_brake" => "AI Engineer drifted too far off the start-to-goal corridor; aborted by safety brake. Pass corridor `waypoints: [{x, y}, ...]` in ONE ai_walk_to call to route smoothly around obstacles.".to_owned(),
                     "diverging_from_target" => "AI Engineer was moving away from the destination; aborted immediately by divergence safety brake. Re-plan via clear land `waypoints` around obstacles/lakes.".to_owned(),
                     "stuck_blocked" => blocker_hint(poll.get("blocking_entities")),
                     _ => format!("Walk aborted: {ab_reason}"),
@@ -1988,7 +2103,8 @@ pub async fn dispatch(
             }
             let &(tx, ty) = legs.last().unwrap();
             let stop_dist = f64_or(&args, "stop_distance", 1.5).max(0.4);
-            let timeout = f64_or(&args, "timeout_secs", 20.0).clamp(1.0, 60.0);
+            let explicit_timeout = args.get("timeout_secs").and_then(Value::as_f64);
+            let timeout_arg = explicit_timeout.map(|t| t.clamp(1.0, 120.0)).unwrap_or(0.0);
             let max_detour_ratio = f64_or(&args, "max_detour_ratio", 4.0);
             let avoid_enemy_detour = bool_or(&args, "avoid_enemy_detour", true);
             let avoid_belts = bool_or(&args, "avoid_belts", false);
@@ -2017,6 +2133,9 @@ pub async fn dispatch(
                 let planned_path_len = plan.path_length;
                 let used_native = plan.used_native;
                 let legs_planned = plan.legs_planned;
+                let bg_timeout = explicit_timeout
+                    .map(|t| t.clamp(1.0, 120.0))
+                    .unwrap_or_else(|| (planned_path_len / 7.5 + 10.0).clamp(20.0, 90.0));
                 let mut waypoints = plan.waypoints;
                 let total_waypoints = waypoints.len();
                 if waypoints.is_empty() {
@@ -2029,7 +2148,7 @@ pub async fn dispatch(
                 start_args.insert("x".into(), json!(tx));
                 start_args.insert("y".into(), json!(ty));
                 start_args.insert("stop_distance".into(), json!(stop_dist));
-                start_args.insert("timeout_secs".into(), json!(timeout));
+                start_args.insert("timeout_secs".into(), json!(bg_timeout));
                 start_args.insert("abort_on_damage".into(), json!(abort_on_damage));
                 start_args.insert("avoid_enemy_detour".into(), json!(avoid_enemy_detour));
                 start_args.insert("avoid_belts".into(), json!(avoid_belts));
@@ -2061,9 +2180,13 @@ pub async fn dispatch(
                 let est_secs = res.get("est_walk_secs").and_then(Value::as_f64).unwrap_or(0.0);
                 let walk_tiles = res.get("walk_distance_tiles").and_then(Value::as_f64).unwrap_or(0.0);
                 let run_tps = res.get("run_speed_tiles_per_sec").and_then(Value::as_f64).unwrap_or(9.0);
+                let already_arrived = res.get("arrived").and_then(Value::as_bool).unwrap_or(false);
                 if let Some(obj) = res.as_object_mut() {
                     obj.insert("started".into(), json!(true));
                     obj.insert("background".into(), json!(true));
+                    obj.insert("walking".into(), json!(!already_arrived));
+                    obj.insert("status".into(), json!(if already_arrived { "arrived" } else { "walking" }));
+                    obj.insert("target".into(), json!({ "x": tx, "y": ty }));
                     obj.insert("native_pathfinder".into(), json!(used_native));
                     obj.insert("belt_free_path".into(), json!(belt_free_path));
                     obj.insert("waypoints".into(), json!(total_waypoints));
@@ -2086,7 +2209,7 @@ pub async fn dispatch(
                     &agent_id,
                     &legs,
                     stop_dist,
-                    timeout,
+                    timeout_arg,
                     hud_note.as_deref(),
                     max_detour_ratio,
                     avoid_enemy_detour,
@@ -4791,6 +4914,10 @@ pub async fn dispatch(
                 );
             }
             out
+        }
+        "ai_personal_logistics" => {
+            args.insert("agent_id".into(), json!(agent_id));
+            svc.snip("ai_personal_logistics", args, None).await?
         }
         _ => return Err(Error::Tool(format!("unknown agent tool '{name}'"))),
     };

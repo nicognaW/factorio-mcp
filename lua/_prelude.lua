@@ -377,8 +377,18 @@ local _CN_NAMES = {
   ["burner-inserter"] = "热能机械臂", ["inserter"] = "电力机械臂", ["long-handed-inserter"] = "加长机械臂",
   ["fast-inserter"] = "高速机械臂", ["bulk-inserter"] = "集装机械臂",
   ["wooden-chest"] = "木箱", ["iron-chest"] = "铁箱", ["steel-chest"] = "钢箱",
+  ["passive-provider-chest"] = "被动供应箱", ["active-provider-chest"] = "主动供应箱",
+  ["storage-chest"] = "储物箱", ["requester-chest"] = "按需箱", ["buffer-chest"] = "缓冲箱",
+  ["roboport"] = "机器人指令平台", ["construction-robot"] = "建造机器人", ["logistic-robot"] = "物流机器人",
+  ["constant-combinator"] = "常量运算器", ["arithmetic-combinator"] = "算术运算器",
+  ["decider-combinator"] = "判断运算器", ["selector-combinator"] = "选择运算器",
   ["small-electric-pole"] = "小型电线杆", ["medium-electric-pole"] = "中型电线杆",
   ["big-electric-pole"] = "大型电线杆", ["substation"] = "广域配电站",
+  ["dead-grey-trunk"] = "枯木", ["dead-dry-hairy-tree"] = "枯树", ["dead-tree-desert"] = "枯树",
+  ["dry-tree"] = "枯树", ["dry-hairy-tree"] = "枯树",
+  ["battery-equipment"] = "电池组模块", ["battery-mk2-equipment"] = "电池组模块 MK2",
+  ["worker-robots-speed-1"] = "作业机器人速度 1", ["worker-robots-speed-2"] = "作业机器人速度 2",
+  ["worker-robots-speed-3"] = "作业机器人速度 3", ["worker-robots-speed-4"] = "作业机器人速度 4",
   -- Production & power
   ["stone-furnace"] = "石炉", ["steel-furnace"] = "钢炉", ["electric-furnace"] = "电炉",
   ["burner-mining-drill"] = "热能采矿机", ["electric-mining-drill"] = "电力采矿机",
@@ -410,13 +420,22 @@ local _CN_NAMES = {
   ["rocketry"] = "火箭技术", ["rocket-silo"] = "火箭发射井",
 }
 
+function MCP.dir_vec(d)
+  if d == defines.direction.north or d == 0 then return { x = 0, y = -1 }
+  elseif d == defines.direction.east or d == 4 then return { x = 1, y = 0 }
+  elseif d == defines.direction.south or d == 8 then return { x = 0, y = 1 }
+  elseif d == defines.direction.west or d == 12 then return { x = -1, y = 0 }
+  end
+  return nil
+end
+
 function MCP.cn_name(raw)
   if type(raw) ~= "string" or raw == "" then return tostring(raw or "") end
   local hit = _CN_NAMES[raw]
   if hit then return hit end
   local low = string.lower(raw)
   if _CN_NAMES[low] then return _CN_NAMES[low] end
-  if low:find("^tree%-") or low == "tree" then return "树木" end
+  if low:find("^tree%-") or low == "tree" or low:find("^dead%-") or low:find("^dry%-") then return "树木" end
   if low:find("rock") then return low:find("huge") and "巨石" or "岩石" end
   if low:find("^cliff") then return "悬崖" end
   return raw

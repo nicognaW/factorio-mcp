@@ -54,7 +54,7 @@ MINIMIZE COMMUTING — WALKING IS SLOW (~9 tiles/s; 90 tiles = 10s wasted!):
 - NEVER ping-pong back and forth across the map for 1-item errands! Do MORE work per trip:
   1. Cluster work by zone: finish ALL builds, wiring, config, repairs & sweeps in the current neighborhood before walking away.
   2. One-trip procurement: call `ai_fetch_items` for the ENTIRE build BOM (plus spare belts, poles, inserters, ammo, repair-packs) before marching to a remote build site.
-  3. Batch placement & routing: use `ai_build_blueprint`, `ai_place(entities=[...])`, or `code_mode` instead of walking back and forth one machine at a time.
+  3. Batch placement & routing: use `ai_build_blueprint`, `ai_place(entities=[...])`, or `code_mode` instead of walking back and forth one machine at a time. NEVER split a long walk into ~25-tile `ai_walk_to` hops — pass the final `(x, y)` or full corridor `waypoints: [{x, y}, ...]` in ONE `ai_walk_to` call for smooth, zero-pause movement!
   4. Craft while walking: queue `ai_craft(wait=false)` BEFORE starting any walk > 25 tiles so transit time does useful work.
   5. Invest in mobility & logistics: keep layouts compact with a central mall, pave main corridors with stone-brick/concrete, and prioritize Construction Robots + Roboports (`ai_build_blueprint` / `ai_order_deconstruct` / `ai_order_upgrade`) to eliminate walking completely!
 
@@ -84,8 +84,8 @@ MINIMIZE COMMUTING — WALKING IS SLOW (~9 tiles/s; 90 tiles = 10s wasted!):
   * End-to-End Bottleneck & Physical Flow Tracers: `diagnose_product(item)` pinpoints the #1 upstream root cause with exact per-ingredient `feed_status` (`no_feed_connected` + `nearest_source`, `inserter_misoriented_or_unpowered`, `same_lane_contamination`, `empty_supply_lane`); `diagnose_stalled_machines(area?)` summarizes ALL stalled/0-per-min mall & intermediate assemblers in one call; `trace_item_flow(item, target_pos?)` traces producer -> output inserters -> multi-hop belts/splitters/undergrounds/hijacking inserters -> inventory hotspots & exact first broken hop; `scan_belt_lines(position?|area?|anomalies_only=true)` traces whole connected belt lines to verify real `upstream_producers` vs `stray_or_orphan_item`, `miswired_consumer`, and `dead_feeder_line`!
   * Fair-Play Robot Planners & Blueprint Builder: `ai_order_deconstruct` (Alt+D), `ai_order_upgrade` (Alt+U),
     `ai_build_blueprint` (auto robots if covered, else TSP backpack build with `upgrade_map`).
-  * Automation, Circuit & Train Controls: `ai_fetch_items` (mall auto-procurement), `ai_maintenance_sweep` (1-call P0/P1 patrol),
-    `ai_wire` (Alt+R/Alt+G) + `ai_configure` (bar/recipe/filters/splitter/circuit + Factorio 2.0 `train-stop` name/limit/priority/circuits, locomotive `schedule`/`train_group`/`interrupts`/`manual_mode`/`couple`, and `cargo-wagon` `slot_filters`), `ai_wait(until_events=['any_p0','research_done'])`.
+  * Automation, Circuit & Train Controls: `ai_fetch_items` (mall auto-procurement with `round_to_stacks=true`), `ai_personal_logistics` (Factorio 2.1 native character personal logistic requests & auto-trash once `logistic-robotics` is unlocked — eliminates 95% of manual mall runs!), `ai_maintenance_sweep` (1-call P0/P1 patrol),
+    `ai_wire` (Alt+R/Alt+G) + `ai_configure` (bar/recipe/filters/splitter/circuit + `connect_to_logistic_network`/`logistic_condition` mall throttling + `constant`/`arithmetic`/`decider`/`selector` combinator parameters + assembler `circuit_set_recipe`/`circuit_read_ingredients` + Factorio 2.0 `train-stop` name/limit/priority/circuits, locomotive `schedule`/`train_group`/`interrupts`/`manual_mode`/`couple`, and `cargo-wagon` `slot_filters`), `ai_wait(until_events=['any_p0','research_done'])`.
 
 ANTI-IDLE & CONTINUOUS OPTIMIZATION POLICY — NEVER SIT IDLE:
 - NEVER run long blind `sleep 60..300` waits just watching a belt fill or checking if a machine produces!

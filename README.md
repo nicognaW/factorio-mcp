@@ -12,7 +12,7 @@
 
 **English** · [简体中文](README.zh-CN.md)
 
-[Features](#highlights) · [Screenshots](#desktop-gui--livestream-stage) · [Quick Start](#quick-start) · [Tools (101)](#tool-reference-101-tools) · [Architecture](#architecture) · [Development](#development)
+[Features](#highlights) · [Screenshots](#desktop-gui--livestream-stage) · [Quick Start](#quick-start) · [Tools (102)](#tool-reference-102-tools) · [Architecture](#architecture) · [Development](#development)
 
 <br />
 
@@ -216,12 +216,12 @@ cp -r skills/factorio-autonomous-engineer ~/.claude/skills/
 
 ---
 
-## Tool Reference (101 Tools)
+## Tool Reference (102 Tools)
 
-Tools marked `✏️` perform fair-play writes (AI Engineer actions, player backpack placement, or Helmod sheets) and are omitted in `--read-only` (61 tools). Use `--offline` for 13 guaranteed zero-RCON achievement-safe tools (blueprints, built-in black-box catalog, local library, `lookup_locale`, offline `code_mode`).
+Tools marked `✏️` perform fair-play writes (AI Engineer actions, player backpack placement, or Helmod sheets) and are omitted in `--read-only` (63 tools). Use `--offline` for 13 guaranteed zero-RCON achievement-safe tools (blueprints, built-in black-box catalog, local library, `lookup_locale`, offline `code_mode`).
 
 <details open>
-<summary><b>AI Engineer Companion — Autonomous Spectator Mode (38 tools)</b></summary>
+<summary><b>AI Engineer Companion — Autonomous Spectator Mode (39 tools)</b></summary>
 
 | Tool | Description |
 | :--- | :--- |
@@ -249,6 +249,7 @@ Tools marked `✏️` perform fair-play writes (AI Engineer actions, player back
 | `✏️ ai_order_upgrade` | Fair-play `Alt+U` upgrade planner marking own-force buildings for real construction robot upgrades (`from`/`to` or multi-rule `mapping`/`upgrade_map`) |
 | `✏️ ai_build_blueprint` | Hybrid whole-blueprint builder: stamps ghosts when covered by construction robots, or executes idempotent TSP hand-building with optional `upgrade_map` and obstacle clearing |
 | `✏️ ai_fetch_items` | Fair-play mall auto-procurement: scans charted chests (automatically protecting dedicated production/defense feeder chests via `skip_feeder_chests=true` + optional `exclude_unit_numbers`/`exclude_positions`) for an item list or blueprint BOM and walks a shortest TSP route to pull real items into the AI backpack |
+| `✏️ ai_personal_logistics` | Fair-play Factorio 2.1 character personal logistic requests & auto-trash (`get`/`set`/`remove`/`clear`/`trash_items`, gated on `logistic-robotics` researched; real logistic robots fly deliveries and auto-trash pickups) |
 | `✏️ ai_maintenance_sweep` | Single-call fair-play P0/P1 patrol: refuels starving boilers, restocks empty ammo turrets, repairs damaged buildings, unjams inserters, and flushes contaminated belts |
 | `✏️ ai_flush_belt` | Fair-play connected belt-segment cleaner: traverses up to 200 connected belt tiles and picks up only unwanted items (`remove_items` or outside `keep_items`, per lane) into the AI backpack without dismantling any belt |
 | `✏️ ai_equip` | Fair-play character equipment manager: equips/unequips armor, weapons, ammo (`auto_equip=true`), selects weapon slots, and inserts/removes armor equipment-grid modules strictly from the AI backpack |
