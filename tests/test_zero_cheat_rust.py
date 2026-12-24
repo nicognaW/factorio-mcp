@@ -2812,6 +2812,149 @@ async def test_v0711_ai_mine_obstacles_pipe_pairing_and_stalled_generators(tmp_p
             await s.call("ai_spawn", agent_id="test_v0711", dismiss=True)
 
 
+@pytest.mark.anyio
+async def test_v0712_configure_verification_craft_consumed_place_no_recipe_and_mine_dangling(tmp_path):
+    """Live server verification of v0.7.12 fixes:
+    1) ai_place reports no_recipe_set + no_recipe_count / recipe_hint when placing crafting machines without recipe
+    2) ai_configure operation-aware & bbox-aware target lookup (beats adjacent pipe/pole) + strict set_recipe post-verification
+    3) ai_craft returns consumed ingredients, crafting_queue, and produced items on completion
+    4) ai_mine reports newly dangling adjacent inserters after demolishing a building
+    """
+    from mcp import Client
+
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        s = Session(client)
+        placed_units: list[int] = []
+        try:
+            setup = json.loads(
+                _raw_rcon_exec(
+                    '/silent-command local s = game.surfaces[1] '
+                    'local base = s.find_non_colliding_position("rocket-silo", {-135, 95}, 60, 1) '
+                    'local bx, by = math.floor(base.x) + 0.5, math.floor(base.y) + 0.5 '
+                    'rcon.print(helpers.table_to_json({bx=bx, by=by}))'
+                )
+            )
+            bx, by = float(setup["bx"]), float(setup["by"])
+            await s.call("ai_spawn", agent_id="test_v0712", name="测试v0712", position={"x": bx, "y": by - 4.0})
+            _raw_rcon_exec(
+                '/silent-command local c = storage.__factorio_mcp_agents["test_v0712"].entity '
+                'local inv = c.get_main_inventory() inv.clear() '
+                'inv.insert{name="assembling-machine-1", count=1} '
+                'inv.insert{name="pipe", count=1} '
+                'inv.insert{name="inserter", count=1} '
+                'inv.insert{name="wooden-chest", count=1} '
+                'inv.insert{name="transport-belt", count=1} '
+                'inv.insert{name="splitter", count=1} '
+                'inv.insert{name="iron-plate", count=10}'
+            )
+
+            # 1) ai_place assembling-machine-1 without recipe -> ok=True + no_recipe_set warning + batch summary hint
+            pl_asm = await s.call(
+                "ai_place",
+                agent_id="test_v0712",
+                entities=[
+                    {"name": "assembling-machine-1", "x": bx, "y": by},
+                    {"name": "pipe", "x": bx + 2.0, "y": by},
+                    {"name": "inserter", "x": bx - 2.0, "y": by, "direction": "west"},
+                    {"name": "wooden-chest", "x": bx - 3.0, "y": by},
+                    {"name": "transport-belt", "x": bx, "y": by + 3.0, "direction": "north"},
+                ],
+                auto_walk=True,
+            )
+            assert pl_asm.get("ok") is True and pl_asm.get("placed_count") == 5, f"place failed: {pl_asm}"
+            asm_u = pl_asm["placed"][0]["entity"]["unit_number"]
+            pipe_u = pl_asm["placed"][1]["entity"]["unit_number"]
+            ins_u = pl_asm["placed"][2]["entity"]["unit_number"]
+            chest_u = pl_asm["placed"][3]["entity"]["unit_number"]
+            belt_u = pl_asm["placed"][4]["entity"]["unit_number"]
+            placed_units.extend([asm_u, pipe_u, ins_u, chest_u, belt_u])
+            assert pl_asm["placed"][0].get("recipe_warning") == "no_recipe_set", f"missing recipe_warning: {pl_asm['placed'][0]}"
+            assert pl_asm["placed"][0]["entity"].get("recipe_warning") == "no_recipe_set"
+            assert pl_asm.get("no_recipe_count") == 1, f"missing no_recipe_count: {pl_asm}"
+            assert "no recipe set" in (pl_asm.get("recipe_hint") or ""), f"missing recipe_hint: {pl_asm}"
+
+            # 1b) ai_place splitter with replace_existing=True + output_priority/splitter_filter directly over live belt
+            pl_sp = await s.call(
+                "ai_place",
+                agent_id="test_v0712",
+                name="splitter",
+                x=bx + 0.5,
+                y=by + 3.0,
+                direction="north",
+                output_priority="right",
+                splitter_filter="iron-plate",
+                replace_existing=True,
+                auto_walk=True,
+            )
+            assert pl_sp.get("ok") is True and pl_sp.get("placed_count") == 1, f"splitter replace+config failed: {pl_sp}"
+            sp_ent = pl_sp["placed"][0]["entity"]
+            placed_units.append(sp_ent["unit_number"])
+            assert sp_ent.get("output_priority") == "right" and sp_ent.get("splitter_filter") == "iron-plate", (
+                f"splitter config not applied on place: {sp_ent}"
+            )
+            assert any(r.get("name") == "transport-belt" for r in (pl_sp["placed"][0].get("replaced") or [])), (
+                f"expected replaced transport-belt: {pl_sp}"
+            )
+
+            # 2a) ai_configure by (x, y) near the pipe side of the 3x3 assembler WITHOUT name/unit_number
+            #     must pick the assembling-machine-1 (operation-aware + inside_bbox) rather than the closer pipe!
+            cfg_ok = await s.call(
+                "ai_configure",
+                agent_id="test_v0712",
+                x=bx + 1.2,
+                y=by,
+                recipe="iron-gear-wheel",
+                auto_walk=True,
+            )
+            assert cfg_ok.get("ok") is True, f"ai_configure failed: {cfg_ok}"
+            assert cfg_ok["entity"]["unit_number"] == asm_u, f"picked wrong entity: {cfg_ok}"
+            assert cfg_ok["entity"].get("recipe") == "iron-gear-wheel", f"recipe not verified: {cfg_ok}"
+
+            # 2b) ai_configure with an incompatible smelting recipe MUST fail cleanly (never silent ok=True!)
+            cfg_bad = await s.call(
+                "ai_configure",
+                agent_id="test_v0712",
+                unit_number=asm_u,
+                recipe="iron-plate",
+                auto_walk=True,
+            )
+            assert cfg_bad.get("ok") is False, f"expected ok=False for incompatible smelting recipe: {cfg_bad}"
+            assert cfg_bad.get("reason") in ("recipe_not_applied", "set_recipe_failed"), f"unexpected reason: {cfg_bad}"
+
+            # 3a) ai_craft(wait=False) reports consumed ingredients + crafting_queue
+            cr_async = await s.call("ai_craft", agent_id="test_v0712", recipe="iron-gear-wheel", count=2, wait=False)
+            assert cr_async.get("ok") is True, f"ai_craft async failed: {cr_async}"
+            assert (cr_async.get("consumed") or {}).get("iron-plate") == 4, f"missing consumed: {cr_async}"
+            assert any(q.get("recipe") == "iron-gear-wheel" for q in (cr_async.get("crafting_queue") or [])), (
+                f"missing crafting_queue: {cr_async}"
+            )
+            await s.call("ai_wait", agent_id="test_v0712", until=["craft"], timeout_secs=10)
+
+            # 3b) ai_craft(wait=True) reports both consumed ingredients AND produced items
+            cr_sync = await s.call("ai_craft", agent_id="test_v0712", recipe="iron-gear-wheel", count=1, wait=True, timeout_secs=10)
+            assert cr_sync.get("ok") is True and cr_sync.get("completed") is True, f"ai_craft sync failed: {cr_sync}"
+            assert (cr_sync.get("consumed") or {}).get("iron-plate") == 2, f"missing sync consumed: {cr_sync}"
+            assert (cr_sync.get("produced") or {}).get("iron-gear-wheel", 0) >= 1, f"missing produced: {cr_sync}"
+
+            # 4) Demolishing the assembling-machine-1 with ai_mine reports the newly dangling adjacent inserter
+            mn_asm = await s.call("ai_mine", agent_id="test_v0712", unit_number=asm_u, wait=True, timeout_secs=15)
+            assert mn_asm.get("ok") is True and mn_asm.get("target_removed") is True, f"ai_mine asm failed: {mn_asm}"
+            dang = mn_asm.get("dangling_inserters") or []
+            assert any(d.get("unit_number") == ins_u for d in dang), f"expected dangling inserter {ins_u}: {mn_asm}"
+            assert "dangling" in (mn_asm.get("dangling_inserters_hint") or ""), f"missing dangling hint: {mn_asm}"
+        finally:
+            if placed_units:
+                id_set = ",".join(f"[{u}]=true" for u in placed_units)
+                _raw_rcon_exec(
+                    f'/silent-command local s = game.surfaces[1] '
+                    f'local kill = {{{id_set}}} '
+                    'for _, e in pairs(s.find_entities_filtered{force="player"}) '
+                    'do if e.valid and e.unit_number and kill[e.unit_number] then e.destroy() end end'
+                )
+            await s.call("ai_spawn", agent_id="test_v0712", dismiss=True)
+
+
+
 
 
 

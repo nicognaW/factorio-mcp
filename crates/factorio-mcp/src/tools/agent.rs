@@ -219,6 +219,10 @@ pub fn specs() -> Vec<ToolSpec> {
                                 "quality": { "type": "string" },
                                 "bar": { "type": "integer" },
                                 "filters": { "type": "array", "items": { "type": "string" } },
+                                "input_priority": { "type": "string", "enum": ["left", "right", "none"], "description": "Optional splitter input priority." },
+                                "output_priority": { "type": "string", "enum": ["left", "right", "none"], "description": "Optional splitter output priority." },
+                                "splitter_filter": { "type": "string", "description": "Optional splitter output filter item name." },
+                                "filter": { "type": "string", "description": "Alias for `splitter_filter` on splitters." },
                                 "replace_existing": { "type": "boolean", "default": false, "description": "Fair-play own-force replacement: pick up blocking own-force minable entity (e.g. belt -> splitter/underground-belt) into backpack before placing." }
                             }
                         }
@@ -234,6 +238,10 @@ pub fn specs() -> Vec<ToolSpec> {
                     "quality": { "type": "string" },
                     "bar": { "type": "integer", "description": "Optional chest/container inventory slot limit (number of unlocked slots)." },
                     "filters": { "type": "array", "items": { "type": "string" }, "description": "Optional inserter item filter list." },
+                    "input_priority": { "type": "string", "enum": ["left", "right", "none"], "description": "Optional splitter input priority." },
+                    "output_priority": { "type": "string", "enum": ["left", "right", "none"], "description": "Optional splitter output priority." },
+                    "splitter_filter": { "type": "string", "description": "Optional splitter output filter item name." },
+                    "filter": { "type": "string", "description": "Alias for `splitter_filter` on splitters." },
                     "replace_existing": { "type": "boolean", "default": false, "description": "Fair-play own-force replacement (belt -> splitter / upgrade) into backpack before placing. For in-place chest bar, recipe, filter, or splitter edits without mining, use `ai_configure`." },
                     "auto_walk": { "type": "boolean", "default": true },
                     "stop_on_error": { "type": "boolean", "default": false },
@@ -649,6 +657,19 @@ async fn walk_loop(
     hud_note: Option<&str>,
 ) -> Result<Value> {
     walk_loop_opts(svc, agent_id, tx, ty, stop_dist, timeout_secs, hud_note, 4.0, true, true).await
+}
+
+fn auto_walk_timeout_for(res: &Value) -> f64 {
+    let dist = res.get("distance").and_then(Value::as_f64).unwrap_or(30.0);
+    (dist / 5.0 + 12.0).clamp(18.0, 45.0)
+}
+
+fn attach_walk_failure(res: &mut Value, walk_res: &Value) {
+    let ok = res.get("ok").and_then(Value::as_bool).unwrap_or(false);
+    let arrived = walk_res.get("arrived").and_then(Value::as_bool).unwrap_or(false);
+    if !ok && !arrived && let Some(obj) = res.as_object_mut() {
+        obj.insert("walk_failure".into(), walk_res.clone());
+    }
 }
 
 fn blocker_hint(blockers: Option<&Value>) -> String {
@@ -1274,6 +1295,19 @@ pub async fn dispatch(
                         json!("Target entity was removed (yielded 0 items, e.g. crash-site wreck or remnant)."),
                     );
                 }
+                if mined_ok
+                    && let Some(dang) = stopped.get("dangling_inserters").filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+                    && let Some(obj) = out.as_object_mut()
+                {
+                    let n = dang.as_array().map(|a| a.len()).unwrap_or(0);
+                    obj.insert("dangling_inserters".into(), dang.clone());
+                    obj.insert(
+                        "dangling_inserters_hint".into(),
+                        json!(format!(
+                            "{n} adjacent inserter(s) are now dangling after removing this entity; pick them up with ai_mine(unit_number=...) if no longer needed."
+                        )),
+                    );
+                }
                 out
             }
         }
@@ -1335,6 +1369,7 @@ pub async fn dispatch(
             args.insert("agent_id".into(), json!(agent_id.clone()));
             let mut res = svc.snip("ai_agent", args, None).await?;
             if res.get("ok").and_then(Value::as_bool) == Some(true) && wait {
+                let post_queue_inv = res.get("inventory").cloned().unwrap_or(json!({}));
                 let deadline = Instant::now() + Duration::from_secs_f64(timeout);
                 loop {
                     tokio::time::sleep(Duration::from_millis(250)).await;
@@ -1349,7 +1384,24 @@ pub async fn dispatch(
                         if let Some(obj) = res.as_object_mut() {
                             obj.insert("completed".into(), json!(qsz == 0));
                             obj.insert("crafting_queue_size".into(), json!(qsz));
+                            if let Some(cq) = st.get("crafting_queue") {
+                                obj.insert("crafting_queue".into(), cq.clone());
+                            }
                             if let Some(inv) = st.get("inventory") {
+                                let mut produced: BTreeMap<String, i64> = BTreeMap::new();
+                                if let Some(after_m) = inv.as_object() {
+                                    let before_m = post_queue_inv.as_object();
+                                    for (k, v) in after_m {
+                                        let a = v.as_i64().unwrap_or(0);
+                                        let b = before_m.and_then(|m| m.get(k)).and_then(Value::as_i64).unwrap_or(0);
+                                        if a > b {
+                                            produced.insert(k.clone(), a - b);
+                                        }
+                                    }
+                                }
+                                if !produced.is_empty() {
+                                    obj.insert("produced".into(), json!(produced));
+                                }
                                 obj.insert("inventory".into(), inv.clone());
                             }
                         }
@@ -1412,6 +1464,10 @@ pub async fn dispatch(
                     "quality",
                     "bar",
                     "filters",
+                    "input_priority",
+                    "output_priority",
+                    "splitter_filter",
+                    "filter",
                     "replace_existing",
                 ] {
                     if let Some(v) = args.get(k) {
@@ -1441,6 +1497,8 @@ pub async fn dispatch(
             let mut unpowered_island_nets: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
             let mut bridge_hints: Vec<String> = Vec::new();
             let mut dangling_inserter_count: usize = 0;
+            let mut no_recipe_count: usize = 0;
+            let mut recipe_mismatch_count: usize = 0;
             let mut unpaired_ug_pipes: BTreeMap<u64, Option<String>> = BTreeMap::new();
 
             let hud_note = str_opt(&args, "hud").map(ToOwned::to_owned);
@@ -1459,8 +1517,9 @@ pub async fn dispatch(
 
                 if res.get("reason").and_then(Value::as_str) == Some("out_of_reach") && auto_walk {
                     if let Some((tx, ty)) = extract_xy(ent) {
-                        let _ = walk_loop(svc, &agent_id, tx, ty, 5.5, 18.0, hud_note.as_deref()).await?;
+                        let wk = walk_loop(svc, &agent_id, tx, ty, 5.5, auto_walk_timeout_for(&res), hud_note.as_deref()).await?;
                         res = svc.snip("ai_agent", call_args.clone(), None).await?;
+                        attach_walk_failure(&mut res, &wk);
                     }
                 }
 
@@ -1499,6 +1558,13 @@ pub async fn dispatch(
                     }
                     if res.pointer("/entity/inserter_warning").and_then(Value::as_str).is_some() {
                         dangling_inserter_count += 1;
+                    }
+                    if let Some(rw) = res.get("recipe_warning").and_then(Value::as_str) {
+                        if rw == "no_recipe_set" {
+                            no_recipe_count += 1;
+                        } else {
+                            recipe_mismatch_count += 1;
+                        }
                     }
                     if let Some(ptg) = res.pointer("/entity/pipe_to_ground") {
                         let paired = ptg.get("paired").and_then(Value::as_bool).unwrap_or(false);
@@ -1607,6 +1673,24 @@ pub async fn dispatch(
                     )),
                 );
             }
+            if (no_recipe_count > 0 || recipe_mismatch_count > 0)
+                && let Some(obj) = summary.as_object_mut()
+            {
+                if no_recipe_count > 0 {
+                    obj.insert("no_recipe_count".into(), json!(no_recipe_count));
+                }
+                if recipe_mismatch_count > 0 {
+                    obj.insert("recipe_mismatch_count".into(), json!(recipe_mismatch_count));
+                }
+                let mut msg = Vec::new();
+                if no_recipe_count > 0 {
+                    msg.push(format!("{no_recipe_count} placed crafting machine(s) have no recipe set; pass `recipe` in ai_place or set in-place with ai_configure."));
+                }
+                if recipe_mismatch_count > 0 {
+                    msg.push(format!("{recipe_mismatch_count} placed machine(s) rejected the requested recipe; check crafting category or connected fluid pipes."));
+                }
+                obj.insert("recipe_hint".into(), json!(msg.join(" ")));
+            }
             if !unpaired_ug_pipes.is_empty()
                 && let Some(obj) = summary.as_object_mut()
             {
@@ -1658,8 +1742,9 @@ pub async fn dispatch(
                             res.pointer("/target_position/x").and_then(Value::as_f64),
                             res.pointer("/target_position/y").and_then(Value::as_f64),
                         ) {
-                            let _ = walk_loop(svc, &agent_id, tx, ty, 7.0, 18.0, hud_note.as_deref()).await?;
+                            let wk = walk_loop(svc, &agent_id, tx, ty, 6.0, auto_walk_timeout_for(&res), hud_note.as_deref()).await?;
                             res = svc.snip("ai_agent", call_args, None).await?;
+                            attach_walk_failure(&mut res, &wk);
                         }
                     }
                     if res.get("ok").and_then(Value::as_bool) == Some(true) {
@@ -1689,8 +1774,9 @@ pub async fn dispatch(
                         res.pointer("/target_position/x").and_then(Value::as_f64),
                         res.pointer("/target_position/y").and_then(Value::as_f64),
                     ) {
-                        let _ = walk_loop(svc, &agent_id, tx, ty, 7.0, 18.0, hud_note.as_deref()).await?;
+                        let wk = walk_loop(svc, &agent_id, tx, ty, 6.0, auto_walk_timeout_for(&res), hud_note.as_deref()).await?;
                         res = svc.snip("ai_agent", args, None).await?;
+                        attach_walk_failure(&mut res, &wk);
                     }
                 }
                 res
@@ -1726,8 +1812,9 @@ pub async fn dispatch(
                             res.pointer("/target_position/x").and_then(Value::as_f64),
                             res.pointer("/target_position/y").and_then(Value::as_f64),
                         ) {
-                            let _ = walk_loop(svc, &agent_id, tx, ty, 7.0, 18.0, hud_note.as_deref()).await?;
+                            let wk = walk_loop(svc, &agent_id, tx, ty, 6.0, auto_walk_timeout_for(&res), hud_note.as_deref()).await?;
                             res = svc.snip("ai_agent", call_args, None).await?;
+                            attach_walk_failure(&mut res, &wk);
                         }
                     }
                     if res.get("ok").and_then(Value::as_bool) == Some(true) {
@@ -1757,8 +1844,9 @@ pub async fn dispatch(
                         res.pointer("/target_position/x").and_then(Value::as_f64),
                         res.pointer("/target_position/y").and_then(Value::as_f64),
                     ) {
-                        let _ = walk_loop(svc, &agent_id, tx, ty, 7.0, 18.0, hud_note.as_deref()).await?;
+                        let wk = walk_loop(svc, &agent_id, tx, ty, 6.0, auto_walk_timeout_for(&res), hud_note.as_deref()).await?;
                         res = svc.snip("ai_agent", args, None).await?;
+                        attach_walk_failure(&mut res, &wk);
                     }
                 }
                 res
@@ -2241,8 +2329,9 @@ pub async fn dispatch(
                         res.pointer("/target_position/x").and_then(Value::as_f64),
                         res.pointer("/target_position/y").and_then(Value::as_f64),
                     ) {
-                        let _ = walk_loop(svc, &agent_id, tx, ty, 7.0, 18.0, hud_note.as_deref()).await?;
+                        let wk = walk_loop(svc, &agent_id, tx, ty, 6.0, auto_walk_timeout_for(&res), hud_note.as_deref()).await?;
                         res = svc.snip("ai_agent", args, None).await?;
+                        attach_walk_failure(&mut res, &wk);
                     }
                 }
                 res

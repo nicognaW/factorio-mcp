@@ -2358,9 +2358,37 @@ if action == "mine_stop" then
     record_fair_play_trigger(c, "mine", args.target_name, tonumber(args.gained), args._stream_fx == true)
   end
   local target_removed = nil
+  local dangling_inserters = nil
   if args.single_entity == true or args.unit_number ~= nil or (args.x ~= nil and args.y ~= nil) then
     local still = find_exact_entity(c.surface, c, tonumber(args.unit_number), tonumber(args.x), tonumber(args.y), args.target_name)
     target_removed = (still == nil)
+    if target_removed and args.single_entity == true and args.x ~= nil and args.y ~= nil then
+      pcall(function()
+        local tx, ty = tonumber(args.x), tonumber(args.y)
+        local near_ins = c.surface.find_entities_filtered({
+          force = c.force,
+          type = "inserter",
+          position = { tx, ty },
+          radius = 3.0,
+        })
+        local dang = {}
+        for _, ins in ipairs(near_ins) do
+          if ins.valid then
+            local info = MCP.inspect_inserter_targets(c.surface, c.force, ins)
+            if info and info.issue then
+              dang[#dang + 1] = {
+                unit_number = ins.unit_number,
+                name = ins.name,
+                position = MCP.P(ins.position),
+                direction = MCP.dir(ins.direction),
+                issue = info.issue,
+              }
+            end
+          end
+        end
+        if #dang > 0 then dangling_inserters = MCP.arr(dang) end
+      end)
+    end
   end
   local free_slots = nil
   pcall(function()
@@ -2371,6 +2399,7 @@ if action == "mine_stop" then
   return {
     ok = true,
     target_removed = target_removed,
+    dangling_inserters = dangling_inserters,
     free_slots = free_slots,
     position = MCP.P(c.position),
     inventory = inv_snapshot(c),
@@ -2402,6 +2431,7 @@ if action == "craft" then
       hint = hint,
     }
   end
+  local inv_before = inv_snapshot(c)
   local crafted = 0
   local ok_c, err_c = pcall(function()
     crafted = c.begin_crafting({ count = count, recipe = recipe })
@@ -2429,6 +2459,14 @@ if action == "craft" then
       missing = next(missing) and missing or nil,
       inventory = inv_snapshot(c),
     }
+  end
+  local inv_after = inv_snapshot(c)
+  local consumed = {}
+  for item_name, before_cnt in pairs(inv_before) do
+    local diff = (tonumber(before_cnt) or 0) - (tonumber(inv_after[item_name]) or 0)
+    if diff > 0 then
+      consumed[item_name] = diff
+    end
   end
   -- Track real queued craft products so on_tick records production stats & research_trigger fairly on completion
   pcall(function()
@@ -2462,9 +2500,11 @@ if action == "craft" then
     recipe = recipe,
     queued = crafted,
     requested = count,
+    consumed = next(consumed) and consumed or nil,
     crafting_queue_size = c.crafting_queue_size or 0,
+    crafting_queue = crafting_snapshot(c),
     active_jobs = active_jobs_snapshot(agent_id, c),
-    inventory = inv_snapshot(c),
+    inventory = inv_after,
   }
 end
 
@@ -2648,6 +2688,8 @@ if action == "place" then
       resource = true, corpse = true, ["character-corpse"] = true, ["item-entity"] = true,
       ["particle-source"] = true, ["smoke-with-trigger"] = true, ["highlight-box"] = true,
       ["flying-text"] = true, ["speech-bubble"] = true, ["deconstructible-tile-proxy"] = true,
+      ["item-request-proxy"] = true, ["tile-ghost"] = true, ["optimized-particle"] = true,
+      ["construction-robot"] = true, ["logistic-robot"] = true, ["combat-robot"] = true,
       fire = true, sticker = true, projectile = true, stream = true, beam = true,
       explosion = true, arrow = true,
     }
@@ -2953,6 +2995,15 @@ if action == "place" then
     if applied_recipe ~= recipe then
       recipe_warning = "requested recipe '" .. tostring(recipe) .. "' could not be applied to " .. tostring(created.name)
     end
+  elseif created.type == "assembling-machine" then
+    pcall(function()
+      local actual_r = created.get_recipe()
+      if actual_r then
+        applied_recipe = actual_r.name
+      elseif not created.prototype.fixed_recipe then
+        recipe_warning = "no_recipe_set"
+      end
+    end)
   end
   if ent.bar ~= nil then
     pcall(function()
@@ -2965,6 +3016,23 @@ if action == "place" then
       created.use_filters = true
       for idx, fname in ipairs(ent.filters) do
         if type(fname) == "string" then created.set_filter(idx, { name = fname }) end
+      end
+    end)
+  end
+  if created.type == "splitter" or created.type == "lane-splitter" then
+    pcall(function()
+      if type(ent.input_priority) == "string" then
+        local p = string.lower(ent.input_priority)
+        if p == "left" or p == "right" or p == "none" then created.splitter_input_priority = p end
+      end
+      if type(ent.output_priority) == "string" then
+        local p = string.lower(ent.output_priority)
+        if p == "left" or p == "right" or p == "none" then created.splitter_output_priority = p end
+      end
+      local raw_sf = ent.splitter_filter
+      if raw_sf == nil then raw_sf = ent.filter end
+      if type(raw_sf) == "string" and raw_sf ~= "" and string.lower(raw_sf) ~= "none" and prototypes.item[raw_sf] then
+        created.splitter_filter = { name = raw_sf }
       end
     end)
   end
@@ -2987,6 +3055,7 @@ if action == "place" then
     position = MCP.P(created.position),
     direction = MCP.dir(created.direction),
     recipe = applied_recipe,
+    recipe_warning = recipe_warning,
   }
   if created.type == "underground-belt" then
     pcall(function()
@@ -3002,6 +3071,13 @@ if action == "place" then
     end)
   elseif created.type == "loader" or created.type == "loader-1x1" then
     pcall(function() ent_out.loader_type = created.loader_type end)
+  elseif created.type == "splitter" or created.type == "lane-splitter" then
+    pcall(function()
+      ent_out.input_priority = created.splitter_input_priority
+      ent_out.output_priority = created.splitter_output_priority
+      local sf = created.splitter_filter
+      if sf and sf.name then ent_out.splitter_filter = sf.name end
+    end)
   elseif created.type == "inserter" then
     pcall(function()
       local ins_info = MCP.inspect_inserter_targets(surface, force, created)
@@ -3242,7 +3318,7 @@ local function safe_output_invs(target)
   return out
 end
 
-local function find_friendly_entity(s, force, pos, unit_number, x, y, want_name)
+local function find_friendly_entity(s, force, pos, unit_number, x, y, want_name, prefer_fn)
   if unit_number then
     local un = tonumber(unit_number)
     -- Fast path within 64 tiles, then full-surface fallback so auto_walk reaches distant machines
@@ -3257,12 +3333,37 @@ local function find_friendly_entity(s, force, pos, unit_number, x, y, want_name)
   elseif x ~= nil and y ~= nil then
     local tx, ty = tonumber(x), tonumber(y)
     local hits = s.find_entities_filtered({ force = force, position = { tx, ty }, radius = 1.5 })
-    local best, best_d2 = nil, math.huge
+    local best = nil
+    local best_pref, best_inside, best_d2 = false, false, math.huge
     for _, e in pairs(hits) do
       if e.valid and e.type ~= "character" then
         if not want_name or e.name == want_name then
+          local pref = false
+          if type(prefer_fn) == "function" then
+            pcall(function() pref = prefer_fn(e) == true end)
+          end
+          local inside = false
+          pcall(function()
+            local bb = e.bounding_box
+            if bb then
+              inside = (tx >= bb.left_top.x - 0.05 and tx <= bb.right_bottom.x + 0.05
+                and ty >= bb.left_top.y - 0.05 and ty <= bb.right_bottom.y + 0.05)
+            end
+          end)
           local d2 = (e.position.x - tx)^2 + (e.position.y - ty)^2
-          if d2 < best_d2 then best, best_d2 = e, d2 end
+          local better = false
+          if not best then
+            better = true
+          elseif pref ~= best_pref then
+            better = pref
+          elseif inside ~= best_inside then
+            better = inside
+          elseif d2 < best_d2 then
+            better = true
+          end
+          if better then
+            best, best_pref, best_inside, best_d2 = e, pref, inside, d2
+          end
         end
       end
     end
@@ -3490,7 +3591,30 @@ if action == "configure" then
     tx = tonumber(args.position.x or args.position[1])
     ty = tonumber(args.position.y or args.position[2])
   end
-  local target = find_friendly_entity(s, force, c.position, args.unit_number, tx, ty, args.name)
+  local has_bar = (args.bar ~= nil) or (args.clear_bar == true)
+  local has_recipe = (args.recipe ~= nil) or (args.clear_recipe == true)
+  local has_filters = (args.filters ~= nil) or (args.clear_filters == true)
+  local has_filter_mode = (args.filter_mode ~= nil)
+  local has_stack = (args.override_stack_size ~= nil)
+  local has_sp_in = (args.input_priority ~= nil)
+  local has_sp_out = (args.output_priority ~= nil)
+  local has_sp_filter = (args.splitter_filter ~= nil) or (args.filter ~= nil)
+  local prefer_fn = nil
+  if not args.name then
+    if has_recipe then
+      prefer_fn = function(e) return e.type == "assembling-machine" end
+    elseif has_bar then
+      prefer_fn = function(e)
+        local t = e.type
+        return t == "container" or t == "logistic-container" or t == "cargo-wagon" or t == "car" or t == "spider-vehicle"
+      end
+    elseif has_filters or has_filter_mode or has_stack then
+      prefer_fn = function(e) return e.type == "inserter" end
+    elseif has_sp_in or has_sp_out or has_sp_filter then
+      prefer_fn = function(e) return e.type == "splitter" or e.type == "lane-splitter" end
+    end
+  end
+  local target = find_friendly_entity(s, force, c.position, args.unit_number, tx, ty, args.name, prefer_fn)
   if not target or not target.valid then
     return { ok = false, reason = "target_entity_not_found" }
   end
@@ -3525,14 +3649,6 @@ if action == "configure" then
     }
   end
 
-  local has_bar = (args.bar ~= nil) or (args.clear_bar == true)
-  local has_recipe = (args.recipe ~= nil) or (args.clear_recipe == true)
-  local has_filters = (args.filters ~= nil) or (args.clear_filters == true)
-  local has_filter_mode = (args.filter_mode ~= nil)
-  local has_stack = (args.override_stack_size ~= nil)
-  local has_sp_in = (args.input_priority ~= nil)
-  local has_sp_out = (args.output_priority ~= nil)
-  local has_sp_filter = (args.splitter_filter ~= nil) or (args.filter ~= nil)
   if not (has_bar or has_recipe or has_filters or has_filter_mode or has_stack or has_sp_in or has_sp_out or has_sp_filter) then
     return {
       ok = false,
@@ -3595,7 +3711,18 @@ if action == "configure" then
         return { ok = false, reason = "unknown_recipe", recipe = want_rec }
       end
       if not fr.enabled then
-        return { ok = false, reason = "recipe_locked", recipe = want_rec }
+        local ul = find_unlock_tech(force, want_rec)
+        return {
+          ok = false,
+          reason = "recipe_locked",
+          recipe = want_rec,
+          required_tech = ul and ul.tech or nil,
+          prerequisites_met = ul and ul.prerequisites_met or nil,
+          missing_prerequisites = ul and ul.missing_prerequisites or nil,
+          hint = (ul and ul.tech)
+            and string.format("Recipe '%s' is locked; research technology '%s' first.", want_rec, ul.tech)
+            or string.format("Recipe '%s' is not yet unlocked on your force.", want_rec),
+        }
       end
     end
     local ok_sr, ret_items = pcall(function()
@@ -3612,7 +3739,7 @@ if action == "configure" then
         ok = false,
         reason = "set_recipe_failed",
         detail = tostring(ret_items),
-        entity = { name = target.name, type = target.type, unit_number = target.unit_number },
+        entity = { name = target.name, type = target.type, unit_number = target.unit_number, position = MCP.P(target.position) },
       }
     end
     -- Conserve every refunded ingredient/product item (zero deletion, zero duplication)
@@ -3649,6 +3776,37 @@ if action == "configure" then
           end
         end
       end
+    end
+    local actual_rec = nil
+    pcall(function()
+      local ar = target.get_recipe()
+      if ar then actual_rec = ar.name end
+    end)
+    if not clear_rec and actual_rec ~= want_rec then
+      return {
+        ok = false,
+        reason = "recipe_not_applied",
+        requested_recipe = want_rec,
+        current_recipe = actual_rec,
+        entity = { name = target.name, type = target.type, unit_number = target.unit_number, position = MCP.P(target.position) },
+        refunded_items = next(refunded) and refunded or nil,
+        spilled_overflow = next(spilled_overflow) and spilled_overflow or nil,
+        agent_position = MCP.P(c.position),
+        hint = string.format(
+          "Recipe '%s' could not be applied to '%s' (current recipe: %s). Check machine crafting category, fluid-box mixing conflicts on connected pipes, or ingredient count limits.",
+          want_rec,
+          tostring(target.name),
+          tostring(actual_rec or "none")
+        ),
+      }
+    elseif clear_rec and actual_rec ~= nil then
+      return {
+        ok = false,
+        reason = "recipe_not_cleared",
+        current_recipe = actual_rec,
+        entity = { name = target.name, type = target.type, unit_number = target.unit_number, position = MCP.P(target.position) },
+        agent_position = MCP.P(c.position),
+      }
     end
     changes[#changes + 1] = clear_rec and "clear_recipe" or ("recipe=" .. want_rec)
   end

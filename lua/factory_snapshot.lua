@@ -525,6 +525,12 @@ if (issues_by_status["no_input_fluid"] or 0) > 0 then
     )
   end
 end
+if (issues_by_status["fluid_ingredient_shortage"] or 0) > 0 then
+  hints[#hints + 1] = string.format(
+    "%d machine(s) stalled with fluid_ingredient_shortage -> inspect actionable_stalled[*].fluid_diagnosis and scale up upstream fluid production (e.g. oil-refinery / pumpjack / offshore-pump)",
+    issues_by_status["fluid_ingredient_shortage"]
+  )
+end
 if #unpowered_island_list > 0 then
   hints[#hints + 1] = string.format(
     "%d unpowered island grid(s) with stalled machines (active grid satisfaction %.0f%%) -> link island poles to main power grid (see economy.power.unpowered_island_networks)",
