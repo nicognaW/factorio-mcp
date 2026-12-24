@@ -54,15 +54,24 @@ local unpaired_ug = {}
 local contaminated = {}
 local obstacle_gaps = {}
 local dead_ends = {}
+local consumer_mismatches = {}
 
 local head_on_total = 0
 local unpaired_total = 0
 local contaminated_total = 0
 local gaps_total = 0
 local dead_end_total = 0
+local consumer_mismatch_total = 0
 
--- Pre-index own-force inserters by pickup tile so dead-end detection is O(1)!
+-- Pre-index own-force inserters by pickup tile so dead-end & universal consumer-belt mismatch checks are O(1)!
 local pickup_tiles = {}
+local tile_consumers = {}
+local STARVED_ST = {
+  [defines.entity_status.item_ingredient_shortage] = true,
+  [defines.entity_status.no_ingredients] = true,
+  [defines.entity_status.missing_science_packs] = true,
+  [defines.entity_status.no_fuel] = true,
+}
 pcall(function()
   local iflt = { force = force, type = "inserter" }
   if area then iflt.area = { { area[1][1] - 3, area[1][2] - 3 }, { area[2][1] + 3, area[2][2] + 3 } } end
@@ -72,7 +81,45 @@ pcall(function()
     if ins.valid then
       local pp = ins.pickup_position
       if pp then
-        pickup_tiles[tkey(math.floor(pp.x), math.floor(pp.y))] = true
+        local pk = tkey(math.floor(pp.x), math.floor(pp.y))
+        pickup_tiles[pk] = true
+        local dt = ins.drop_target
+        if dt and dt.valid and dt.force == force then
+          local dty = dt.type
+          if dty == "lab" or dty == "assembling-machine" or dty == "rocket-silo" or dty == "furnace" or dty == "boiler" or dty == "reactor" then
+            local rec_info = tile_consumers[pk]
+            if not rec_info then
+              rec_info = { accepted = {}, accepts_fuel = false, any_starved = false, all_labs = true, sample = nil }
+              tile_consumers[pk] = rec_info
+            end
+            if dty ~= "lab" then rec_info.all_labs = false end
+            local is_st = (dt.status ~= nil and STARVED_ST[dt.status] == true)
+            if is_st then
+              rec_info.any_starved = true
+              if not rec_info.sample then
+                rec_info.sample = { name = dt.name, type = dty, unit_number = dt.unit_number, status = MCP.status_name(dt) }
+              end
+            elseif not rec_info.sample then
+              rec_info.sample = { name = dt.name, type = dty, unit_number = dt.unit_number, status = MCP.status_name(dt) }
+            end
+            if dt.burner then rec_info.accepts_fuel = true end
+            if dty == "lab" then
+              pcall(function()
+                for _, nm in pairs(dt.prototype.lab_inputs or {}) do rec_info.accepted[nm] = true end
+              end)
+            elseif dty == "assembling-machine" or dty == "rocket-silo" or dty == "furnace" then
+              pcall(function()
+                local r = dt.get_recipe()
+                if not r and dty == "furnace" then r = dt.previous_recipe end
+                if r and r.ingredients then
+                  for _, ing in pairs(r.ingredients) do
+                    if (ing.type or "item") == "item" and ing.name then rec_info.accepted[ing.name] = true end
+                  end
+                end
+              end)
+            end
+          end
+        end
       end
     end
   end
@@ -154,6 +201,43 @@ for i = 1, #belts do
               end
             end
           end)
+        end
+      end
+    end
+  end
+
+  -- 1b) Universal consumer-belt mismatch: starved consumer picking from a belt carrying foreign items
+  --     (zero false positives on shared 2-lane belts: triggers ONLY when consumer is starved AND either
+  --     zero items on the belt are accepted by any consumer on this tile, or a starved lab's feeder belt carries non-lab items!)
+  if total_items > 0 then
+    local tc = tile_consumers[tkey(tx, ty)]
+    if tc and tc.any_starved and (next(tc.accepted) ~= nil or tc.accepts_fuel) then
+      local foreign = {}
+      local accepted_present = false
+      for iname, cnt in pairs(all_items) do
+        local ok_item = tc.accepted[iname] == true
+        if not ok_item and tc.accepts_fuel then
+          local ip = prototypes.item[iname]
+          if ip and (ip.fuel_value or 0) > 0 then ok_item = true end
+        end
+        if ok_item then
+          accepted_present = true
+        else
+          foreign[iname] = cnt
+        end
+      end
+      if next(foreign) and ((not accepted_present) or tc.all_labs) then
+        consumer_mismatch_total = consumer_mismatch_total + 1
+        if #consumer_mismatches < sample_limit then
+          consumer_mismatches[#consumer_mismatches + 1] = {
+            unit_number = e.unit_number,
+            name = e.name,
+            position = MCP.P(e.position),
+            direction = MCP.dir(e.direction),
+            foreign_items = foreign,
+            all_items = all_items,
+            consumer = tc.sample,
+          }
         end
       end
     end
@@ -294,8 +378,11 @@ end
 if dead_end_total > 0 then
   hints[#hints + 1] = string.format("%d loaded dead-end belt(s) with no downstream receiver -> connect belt or add inserter.", dead_end_total)
 end
+if consumer_mismatch_total > 0 then
+  hints[#hints + 1] = string.format("%d feeder belt tile(s) carry foreign items rejected by starved consumer(s) -> remove upstream source and flush in-place with ai_flush_belt!", consumer_mismatch_total)
+end
 
-local total_defects = head_on_total + unpaired_total + contaminated_total + gaps_total
+local total_defects = head_on_total + unpaired_total + contaminated_total + gaps_total + consumer_mismatch_total
 return {
   ok = true,
   surface = surface.name,
@@ -308,11 +395,13 @@ return {
     contaminated_lanes = contaminated_total,
     obstacle_or_1tile_gaps = gaps_total,
     dead_end_loaded_belts = dead_end_total,
+    consumer_belt_mismatches = consumer_mismatch_total,
   },
   head_on_belts = MCP.arr(head_on),
   unpaired_underground_belts = MCP.arr(unpaired_ug),
   contaminated_lanes = MCP.arr(contaminated),
   obstacle_gaps = MCP.arr(obstacle_gaps),
   dead_end_loaded_belts = MCP.arr(dead_ends),
+  consumer_belt_mismatches = MCP.arr(consumer_mismatches),
   hints = MCP.arr(hints),
 }

@@ -1333,14 +1333,13 @@ async def test_v076_active_power_satisfaction_dangling_inserters_and_shore_diag(
                     '/silent-command local s = game.surfaces[1] '
                     'local prev_freeze = s.freeze_daytime local prev_dt = s.daytime '
                     's.daytime = 0.0 s.freeze_daytime = true '
-                    'local p1 = s.find_non_colliding_position("small-electric-pole", {120, 120}, 40, 1) '
+                    'local p1 = s.find_non_colliding_position("rocket-silo", {120, 120}, 60, 1) '
+                    'p1 = {x = math.floor(p1.x) + 0.5, y = math.floor(p1.y) + 0.5} '
+                    'for _, e in pairs(s.find_entities_filtered{area={{p1.x-8,p1.y-8},{p1.x+8,p1.y+8}}, type={"tree","simple-entity","cliff","unit"}}) do if e.valid then e.destroy() end end '
                     'local pole1 = s.create_entity{name="small-electric-pole", position=p1, force="player"} '
-                    'local sp_pos = s.find_non_colliding_position("solar-panel", {p1.x + 2.5, p1.y}, 6, 0.5) '
-                    'local sol1 = s.create_entity{name="solar-panel", position=sp_pos, force="player"} '
-                    'local sp2_pos = s.find_non_colliding_position("solar-panel", {p1.x - 2.5, p1.y}, 6, 0.5) '
-                    'local sol2 = s.create_entity{name="solar-panel", position=sp2_pos, force="player"} '
-                    'local a1_pos = s.find_non_colliding_position("assembling-machine-1", {p1.x, p1.y + 3}, 6, 0.5) '
-                    'local asm1 = s.create_entity{name="assembling-machine-1", position=a1_pos, force="player", recipe="iron-gear-wheel"} '
+                    'local sol1 = s.create_entity{name="solar-panel", position={p1.x + 2.0, p1.y}, force="player"} '
+                    'local sol2 = s.create_entity{name="solar-panel", position={p1.x - 2.0, p1.y}, force="player"} '
+                    'local asm1 = s.create_entity{name="assembling-machine-1", position={p1.x, p1.y + 2.0}, force="player", recipe="iron-gear-wheel"} '
                     'local p2 = s.find_non_colliding_position("small-electric-pole", {p1.x + 40, p1.y}, 20, 1) '
                     'local pole2 = s.create_entity{name="small-electric-pole", position=p2, force="player"} '
                     'local a2_pos = s.find_non_colliding_position("assembling-machine-1", {p2.x + 2.5, p2.y}, 6, 0.5) '
@@ -4789,6 +4788,141 @@ async def test_v092_water_target_guard_and_steer_latch_fix(tmp_path):
             assert res_snap.get("arrived") is True, f"intermediate water waypoint snap failed: {res_snap}"
         finally:
             await s.call("ai_spawn", agent_id="test_v092", dismiss=True)
+
+
+@pytest.mark.anyio
+async def test_v093_universal_delivery_deadlock_and_consumer_belt_mismatch(tmp_path):
+    """Real-server verification of universal (zero-hardcode) MCP logistics diagnostics:
+    1) Universal delivery_deadlocks: ANY producer in full_output while ANY downstream consumer
+       is starved for the same item -> P0 delivery_deadlock with downstream output_blockage trace.
+    2) Universal lab feeder belt foreign-item detection in factory_health_check, diagnose_product,
+       and audit_belt_network (consumer_belt_mismatches), even when the foreign item occupies a pure lane.
+    3) Zero false positives on normal shared 2-lane belts carrying an accepted item on lane 1 and
+       a neighbor's item on lane 2.
+    """
+    from mcp import Client
+
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        s = Session(client)
+        clear_area = None
+        saved_research = None
+        try:
+            sp = await s.call("ai_spawn", agent_id="test_v093", name="测试v093", handover_from_player=False)
+            assert sp.get("spawned") or sp.get("already_existed"), f"ai_spawn failed: {sp}"
+
+            setup = json.loads(
+                _raw_rcon_exec(
+                    '/silent-command local s = game.surfaces[1] local f = game.forces["player"] '
+                    's.daytime = 0.0 s.freeze_daytime = true '
+                    'local prev_res = f.current_research and f.current_research.name or nil '
+                    'if not f.current_research then '
+                    '  for tn, t in pairs(f.technologies) do '
+                    '    if not t.researched and t.enabled and not t.prototype.research_trigger then '
+                    '      local ok = true for _, p in pairs(t.prerequisites or {}) do if not p.researched then ok = false break end end '
+                    '      if ok then f.add_research(tn) break end '
+                    '    end '
+                    '  end '
+                    'end '
+                    'local c = storage.__factorio_mcp_agents["test_v093"].entity '
+                    'local base = s.find_non_colliding_position("rocket-silo", {c.position.x - 36, c.position.y - 28}, 110, 1) '
+                    'local bx, by = math.floor(base.x), math.floor(base.y) '
+                    'f.chart(s, {{bx - 24, by - 24}, {bx + 32, by + 24}}) '
+                    'for _, e in pairs(s.find_entities_filtered{area={{bx - 16, by - 16}, {bx + 28, by + 20}}, type={"tree","simple-entity","cliff","unit"}}) do '
+                    '  if e.valid then e.destroy() end '
+                    'end '
+                    '-- Power everything cleanly with solar + substations\n'
+                    's.create_entity{name="substation", position={bx + 6, by + 4}, force=f} '
+                    's.create_entity{name="substation", position={bx + 15, by + 4}, force=f} '
+                    'for ix = 0, 3 do s.create_entity{name="solar-panel", position={bx - 6 + ix * 3, by - 6}, force=f} end '
+                    '-- 1) Generic assembler delivery deadlock: iron-gear-wheel producer full_output + backed-up belt while transport-belt assembler starves for iron-gear-wheel\n'
+                    'local gear_asm = s.create_entity{name="assembling-machine-1", position={bx + 1.5, by + 1.5}, force=f, recipe="iron-gear-wheel"} '
+                    'gear_asm.get_output_inventory().insert{name="iron-gear-wheel", count=100} '
+                    'gear_asm.get_inventory(defines.inventory.crafter_input or defines.inventory.assembling_machine_input).insert{name="iron-plate", count=20} '
+                    'gear_asm.crafting_progress = 0.99 '
+                    'local ob1 = s.create_entity{name="transport-belt", position={bx + 4.5, by + 1.5}, direction=defines.direction.east, force=f} '
+                    'local ob2 = s.create_entity{name="transport-belt", position={bx + 5.5, by + 1.5}, direction=defines.direction.east, force=f} '
+                    'for _, b in ipairs({ob1, ob2}) do for l = 1, 2 do local tl = b.get_transport_line(l) for k = 0, 10 do tl.insert_at(k * 0.1, {name="iron-gear-wheel", count=1}) end end end '
+                    'local out_ins = s.create_entity{name="inserter", position={bx + 3.5, by + 1.5}, direction=defines.direction.west, force=f} '
+                    'out_ins.held_stack.set_stack{name="iron-gear-wheel", count=1} '
+                    'local belt_asm = s.create_entity{name="assembling-machine-1", position={bx + 1.5, by + 6.5}, force=f, recipe="transport-belt"} '
+                    'belt_asm.get_inventory(defines.inventory.crafter_input or defines.inventory.assembling_machine_input).insert{name="iron-plate", count=20} '
+                    '-- 2) Starved lab fed by belt with foreign non-science item (stone on pure lane 2, automation-science-pack on lane 1)\n'
+                    'local lab = s.create_entity{name="lab", position={bx + 10.5, by + 6.5}, force=f} '
+                    'local lins = s.create_entity{name="inserter", position={bx + 10.5, by + 4.5}, direction=defines.direction.north, force=f} '
+                    'local lbelt = s.create_entity{name="transport-belt", position={bx + 10.5, by + 3.5}, direction=defines.direction.east, force=f} '
+                    'lbelt.get_transport_line(1).insert_at(0.2, {name="automation-science-pack", count=1}) '
+                    'lbelt.get_transport_line(2).insert_at(0.2, {name="stone", count=1}) '
+                    'lbelt.get_transport_line(2).insert_at(0.6, {name="stone", count=1}) '
+                    '-- 3) Shared 2-lane belt feeding starved electronic-circuit assembler: lane 1 iron-plate (accepted!) + lane 2 wood (neighbor item) -> MUST NOT false-positive!\n'
+                    'local ec_asm = s.create_entity{name="assembling-machine-1", position={bx + 15.5, by + 6.5}, force=f, recipe="electronic-circuit"} '
+                    'ec_asm.get_inventory(defines.inventory.crafter_input or defines.inventory.assembling_machine_input).insert{name="iron-plate", count=10} '
+                    'local eins = s.create_entity{name="inserter", position={bx + 15.5, by + 4.5}, direction=defines.direction.north, force=f} '
+                    'local ebelt = s.create_entity{name="transport-belt", position={bx + 15.5, by + 3.5}, direction=defines.direction.east, force=f} '
+                    'for p = 0.1, 0.9, 0.25 do ebelt.get_transport_line(1).insert_at(p, {name="iron-plate", count=1}) end '
+                    'ebelt.get_transport_line(2).insert_at(0.2, {name="wood", count=1}) '
+                    'rcon.print(helpers.table_to_json({ '
+                    '  bx=bx, by=by, prev_res=prev_res, '
+                    '  ob2_u=ob2.unit_number, lbelt_u=lbelt.unit_number, ebelt_u=ebelt.unit_number '
+                    '}))'
+                )
+            )
+            bx, by = float(setup["bx"]), float(setup["by"])
+            saved_research = setup.get("prev_res")
+            clear_area = (bx - 16, by - 16, bx + 28, by + 20)
+
+            await asyncio.sleep(2.4)
+
+            # 1) factory_health_check detects BOTH delivery_deadlocks (iron-gear-wheel) AND lab foreign belt item (stone)!
+            fh = await s.call("factory_health_check", area={"left_top": [bx - 4, by - 4], "right_bottom": [bx + 20, by + 12]})
+            dls = fh.get("delivery_deadlocks") or []
+            assert any(
+                d.get("item") == "iron-gear-wheel"
+                and d.get("backed_up_producers", 0) >= 1
+                and d.get("starved_consumers", 0) >= 1
+                and any(t.get("unit_number") == setup["ob2_u"] for t in ((d.get("output_blockage") or {}).get("downstream_trace") or {}).get("terminal_belts") or [])
+                for d in dls
+            ), f"expected universal delivery_deadlock for iron-gear-wheel: {fh}"
+            assert any((o.get("category") or "").startswith("delivery_deadlock:") for o in (fh.get("optimization_queue") or [])), (
+                f"expected P0 delivery_deadlock in optimization_queue: {fh.get('optimization_queue')}"
+            )
+            cb = (fh.get("contaminated_belts") or {}).get("samples") or []
+            assert any(
+                c.get("belt_unit_number") == setup["lbelt_u"] and "stone" in (c.get("unexpected_items") or {})
+                for c in cb
+            ), f"expected starved lab foreign item (stone) in contaminated_belts: {cb}"
+
+            # 2) audit_belt_network flags starved lab belt mismatch (lbelt) AND has ZERO false positive on shared 2-lane belt (ebelt)!
+            aud = await s.call("audit_belt_network", area={"left_top": [bx - 2, by - 2], "right_bottom": [bx + 20, by + 12]})
+            cmm = aud.get("consumer_belt_mismatches") or []
+            assert any(
+                m.get("unit_number") == setup["lbelt_u"] and "stone" in (m.get("foreign_items") or {})
+                for m in cmm
+            ), f"audit_belt_network missed lab foreign belt mismatch: {aud}"
+            assert not any(m.get("unit_number") == setup["ebelt_u"] for m in cmm), (
+                f"audit_belt_network false-positived on shared 2-lane belt carrying accepted iron-plate: {cmm}"
+            )
+
+            # 3) diagnose_product on backed-up iron-gear-wheel traces downstream output_blockage to terminal ob2!
+            dp = await s.call("diagnose_product", item="iron-gear-wheel")
+            rc = dp.get("root_cause") or {}
+            chain0 = (dp.get("causal_chain") or [{}])[0]
+            blk = rc.get("output_blockage") or chain0.get("output_blockage") or {}
+            assert blk.get("output_belt") is not None, f"diagnose_product missing downstream output_blockage: {dp}"
+            assert any(
+                t.get("unit_number") == setup["ob2_u"]
+                for t in ((blk.get("downstream_trace") or {}).get("terminal_belts") or [])
+            ), f"diagnose_product did not trace downstream terminal ob2: {dp}"
+        finally:
+            if clear_area:
+                x0, y0, x1, y1 = clear_area
+                restore_res = "" if saved_research else 'game.forces["player"].research_queue = {} '
+                _raw_rcon_exec(
+                    f'/silent-command local s = game.surfaces[1] s.freeze_daytime = false {restore_res}'
+                    f'for _, e in pairs(s.find_entities_filtered{{area={{{{{x0},{y0}}},{{{x1},{y1}}}}}, force="player"}}) do '
+                    f'  if e.valid and e.type ~= "character" then e.destroy() end '
+                    f'end'
+                )
+            await s.call("ai_spawn", agent_id="test_v093", dismiss=True)
 
 
 

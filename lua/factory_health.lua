@@ -35,6 +35,7 @@ local seen_contam_belt = {}
 local starved_scanned = 0
 local starved_ing_counts = {}
 local starved_ing_recipes = {}
+local backed_up_by_product = {}
 local fx_stalled = {}
 local fx_x1, fx_y1, fx_x2, fx_y2 = nil, nil, nil, nil
 
@@ -178,12 +179,27 @@ for _, e in pairs(ents) do
       local p = e.position
       fx_stalled[#fx_stalled + 1] = { e = e, status = fx_status, cn = cn, x = p.x, y = p.y }
     end
-    local is_starved_status = (sname == "item_ingredient_shortage" or sname == "no_ingredients")
+    local is_starved_status = (sname == "item_ingredient_shortage" or sname == "no_ingredients" or sname == "missing_science_packs")
+    local is_backed_up_status = (sname == "full_output" or sname == "not_enough_space_in_output" or sname == "waiting_for_space_in_destination")
     local starved_diag = nil
     local rec = nil
-    if need_sample or (is_starved_status and starved_scanned < 48) then
+    if need_sample or (is_starved_status and starved_scanned < 48) or is_backed_up_status then
       local rok, r = pcall(function() return e.get_recipe() end)
-      if rok and r then rec = r.name end
+      if rok and r then
+        rec = r.name
+        if is_backed_up_status and r.products then
+          for _, pr in pairs(r.products) do
+            if (pr.type or "item") == "item" and pr.name then
+              local b = backed_up_by_product[pr.name]
+              if not b then
+                backed_up_by_product[pr.name] = { count = 1, sample = e }
+              else
+                b.count = b.count + 1
+              end
+            end
+          end
+        end
+      end
     end
     if is_starved_status and starved_scanned < 48 then
       starved_scanned = starved_scanned + 1
@@ -741,6 +757,48 @@ if (issues_by_status["missing_science_packs"] or 0) > 0 then
   research_diag = MCP.diagnose_research_packs(s, f)
 end
 
+-- Universal supply-delivery deadlock cross-check:
+-- If producers of ANY item X are output-backed-up (full_output / waiting_for_space_in_destination)
+-- while consumers of X (assemblers or labs) are simultaneously starved for X, logistics between them is broken/jammed!
+local delivery_deadlocks = {}
+pcall(function()
+  local missing_in_labs_set = {}
+  if research_diag and type(research_diag.missing_in_labs) == "table" then
+    for _, pname in ipairs(research_diag.missing_in_labs) do
+      missing_in_labs_set[pname] = true
+    end
+  end
+  for prod_item, binfo in pairs(backed_up_by_product) do
+    local starved_n = starved_ing_counts[prod_item] or 0
+    local lab_missing = missing_in_labs_set[prod_item] == true
+    if starved_n > 0 or lab_missing then
+      local blk = MCP.inspect_output_blockage(s, f, binfo.sample, prod_item, 64)
+      delivery_deadlocks[#delivery_deadlocks + 1] = {
+        item = prod_item,
+        backed_up_producers = binfo.count,
+        starved_consumers = starved_n,
+        missing_in_labs = lab_missing or nil,
+        producer_position = MCP.P(binfo.sample.position),
+        producer_unit_number = binfo.sample.unit_number,
+        output_blockage = blk,
+        hint = string.format(
+          "Delivery deadlock for '%s': %d producer(s) are full_output/backed-up while %s starved -> trace output_blockage to clear belt jam, wrong items, or broken link!",
+          prod_item,
+          binfo.count,
+          lab_missing and "labs are missing it" or (tostring(starved_n) .. " downstream machine(s) are")
+        ),
+      }
+      if #delivery_deadlocks >= 6 then break end
+    end
+  end
+  table.sort(delivery_deadlocks, function(a, b)
+    if (a.missing_in_labs and 1 or 0) ~= (b.missing_in_labs and 1 or 0) then
+      return a.missing_in_labs == true
+    end
+    return (a.backed_up_producers + a.starved_consumers) > (b.backed_up_producers + b.starved_consumers)
+  end)
+end)
+
 local status_summary = {}
 for k, count in pairs(issues_by_status) do
   status_summary[#status_summary + 1] = {
@@ -887,6 +945,9 @@ if args._stream_fx then
   if unpaired_ug_total > 0 then
     extra_tail = extra_tail .. string.format(" / 孤立地下带 %d", unpaired_ug_total)
   end
+  if #delivery_deadlocks > 0 then
+    extra_tail = extra_tail .. string.format(" / 输送堵死 %d", #delivery_deadlocks)
+  end
   if empty_turrets_total > 0 then
     extra_tail = extra_tail .. string.format(" / 缺弹炮塔 %d", empty_turrets_total)
   end
@@ -1023,6 +1084,10 @@ if damaged_total > 0 then
   local sample = damaged[1]
   push_opt("P0", "damaged_buildings", damaged_total, "Repair damaged buildings via ai_repair(radius=32)", sample and sample.position or nil)
 end
+if #delivery_deadlocks > 0 then
+  local dd = delivery_deadlocks[1]
+  push_opt("P0", "delivery_deadlock:" .. tostring(dd.item), dd.backed_up_producers, dd.hint, dd.producer_position)
+end
 if #contaminated_belts > 0 then
   local cb = contaminated_belts[1]
   local bad_items = {}
@@ -1142,6 +1207,7 @@ return {
     total = #contaminated_belts,
     samples = MCP.arr(contaminated_belts),
   },
+  delivery_deadlocks = (#delivery_deadlocks > 0) and MCP.arr(delivery_deadlocks) or nil,
   unpaired_underground_belts = (unpaired_ug_total > 0) and {
     total = unpaired_ug_total,
     unpaired_inputs = unpaired_ug_inputs,

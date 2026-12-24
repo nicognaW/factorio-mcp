@@ -1717,56 +1717,78 @@ function MCP.inspect_inserter_jam(ins)
   return out
 end
 
--- Diagnose a starved assembling-machine / rocket-silo / furnace: list missing item ingredients
+-- Diagnose a starved assembling-machine / rocket-silo / furnace / lab: list missing inputs
 -- and inspect belts feeding its input inserters to catch:
 --   1) Dedicated belt carrying only unexpected items (zero needed items),
 --   2) Single-lane contamination (a lane mixing >= 2 distinct item types incl. an unexpected item),
---   3) Fuel-flooded furnace belts (both lanes filled only with fuel, crowding out ore/plates).
+--   3) Fuel-flooded furnace belts (both lanes filled only with fuel, crowding out ore/plates),
+--   4) Foreign non-lab items on a belt feeding a starved lab.
 function MCP.diagnose_starved_machine(surface, force, e, trace_upstream)
   if not surface or not force or not e or not e.valid then return nil end
-  if e.type ~= "assembling-machine" and e.type ~= "rocket-silo" and e.type ~= "furnace" then return nil end
+  if e.type ~= "assembling-machine" and e.type ~= "rocket-silo" and e.type ~= "furnace" and e.type ~= "lab" then return nil end
   local out = nil
   pcall(function()
     local rec = nil
-    pcall(function() rec = e.get_recipe() end)
-    if not rec and e.type == "furnace" then
-      pcall(function()
-        local pr = e.previous_recipe
-        if pr then
-          if type(pr) == "table" and pr.name then
-            rec = (type(pr.name) == "table") and pr.name or prototypes.recipe[pr.name]
-          else
-            rec = pr
-          end
-        end
-      end)
-    end
     local accepted = {}
     local missing = {}
     local in_inv = nil
-    pcall(function()
-      if e.type == "furnace" and defines.inventory.furnace_source then
-        in_inv = e.get_inventory(defines.inventory.furnace_source)
-      elseif defines.inventory.crafter_input then
-        in_inv = e.get_inventory(defines.inventory.crafter_input)
-      elseif defines.inventory.assembling_machine_input then
-        in_inv = e.get_inventory(defines.inventory.assembling_machine_input)
-      end
-    end)
-    if rec and rec.ingredients then
-      for _, ing in pairs(rec.ingredients) do
-        if (ing.type or "item") == "item" and ing.name then
-          accepted[ing.name] = true
-          local cur = 0
-          if in_inv and in_inv.valid then cur = in_inv.get_item_count(ing.name) end
-          if cur < (ing.amount or 1) then
-            missing[#missing + 1] = ing.name
+
+    if e.type == "lab" then
+      pcall(function() in_inv = e.get_inventory(defines.inventory.lab_input) end)
+      pcall(function()
+        for _, nm in pairs(e.prototype.lab_inputs or {}) do
+          accepted[nm] = true
+        end
+      end)
+      local cr = force.current_research
+      if cr and cr.research_unit_ingredients then
+        for _, ing in pairs(cr.research_unit_ingredients) do
+          if ing and ing.name then
+            accepted[ing.name] = true
+            local cur = (in_inv and in_inv.valid) and in_inv.get_item_count(ing.name) or 0
+            if cur <= 0 then missing[#missing + 1] = ing.name end
           end
         end
       end
-      if #missing == 0 and e.type ~= "furnace" then return end
-    elseif e.type ~= "furnace" then
-      return
+      if not next(accepted) then return end
+    else
+      pcall(function() rec = e.get_recipe() end)
+      if not rec and e.type == "furnace" then
+        pcall(function()
+          local pr = e.previous_recipe
+          if pr then
+            if type(pr) == "table" and pr.name then
+              rec = (type(pr.name) == "table") and pr.name or prototypes.recipe[pr.name]
+            else
+              rec = pr
+            end
+          end
+        end)
+      end
+      pcall(function()
+        if e.type == "furnace" and defines.inventory.furnace_source then
+          in_inv = e.get_inventory(defines.inventory.furnace_source)
+        elseif defines.inventory.crafter_input then
+          in_inv = e.get_inventory(defines.inventory.crafter_input)
+        elseif defines.inventory.assembling_machine_input then
+          in_inv = e.get_inventory(defines.inventory.assembling_machine_input)
+        end
+      end)
+      if rec and rec.ingredients then
+        for _, ing in pairs(rec.ingredients) do
+          if (ing.type or "item") == "item" and ing.name then
+            accepted[ing.name] = true
+            local cur = 0
+            if in_inv and in_inv.valid then cur = in_inv.get_item_count(ing.name) end
+            if cur < (ing.amount or 1) then
+              missing[#missing + 1] = ing.name
+            end
+          end
+        end
+        if #missing == 0 and e.type ~= "furnace" then return end
+      elseif e.type ~= "furnace" then
+        return
+      end
     end
 
     local function is_fuel_item(iname)
@@ -1856,9 +1878,13 @@ function MCP.diagnose_starved_machine(surface, force, e, trace_upstream)
                 end
               end
 
+              -- Case 4: starved lab whose input belt carries ANY non-lab item (foreign item occupying a science lane)
+              local lab_foreign = (e.type == "lab" and next(unexpected) ~= nil)
+
               local is_contam = (has_recipe_known and (not has_needed) and next(unexpected) ~= nil)
                 or (#mixed_bad_lanes > 0)
                 or fuel_flooded
+                or lab_foreign
               if is_contam then
                 local c_entry = {
                   belt_name = pt.name,
@@ -1884,10 +1910,76 @@ function MCP.diagnose_starved_machine(surface, force, e, trace_upstream)
 
     if #missing == 0 and not next(belt_items) and #contam == 0 then return end
     out = {
-      recipe = rec and rec.name or nil,
+      recipe = rec and rec.name or (e.type == "lab" and force.current_research and force.current_research.name or nil),
       missing_ingredients = (#missing > 0) and MCP.arr(missing) or nil,
       input_belt_items = next(belt_items) and belt_items or nil,
       contaminated_belts = (#contam > 0) and MCP.arr(contam) or nil,
+    }
+  end)
+  return out
+end
+
+-- Universal downstream output-blockage inspector for ANY backed-up producer (full_output / waiting_for_space).
+-- Finds outgoing inserters, checks hand jams, and traces downstream belts (including paired undergrounds)
+-- to pinpoint exact terminals, unpaired underground inputs, or lane contamination blocking delivery.
+function MCP.inspect_output_blockage(surface, force, producer, product_name, max_steps)
+  if not surface or not force or not producer or not producer.valid then return nil end
+  local out = nil
+  pcall(function()
+    local bb = producer.bounding_box
+    if not bb then return end
+    local ins_list = surface.find_entities_filtered({
+      force = force,
+      type = "inserter",
+      area = {
+        { bb.left_top.x - 2.5, bb.left_top.y - 2.5 },
+        { bb.right_bottom.x + 2.5, bb.right_bottom.y + 2.5 },
+      },
+    })
+    local out_belt = nil
+    local jammed = nil
+    local has_output_inserter = false
+    for _, ins in ipairs(ins_list) do
+      if ins.valid and ins.pickup_target == producer then
+        has_output_inserter = true
+        if not jammed then
+          local j = MCP.inspect_inserter_jam(ins)
+          if j then
+            jammed = {
+              unit_number = ins.unit_number,
+              name = ins.name,
+              position = P(ins.position),
+              reason = j.reason,
+              held_item = j.held_item,
+              blocking_belt_items = j.blocking_belt_items,
+              hint = j.hint,
+            }
+          end
+        end
+        local dt = ins.drop_target
+        if not out_belt and dt and dt.valid and _INSERTER_BELT_TYPES[dt.type] then
+          out_belt = dt
+        end
+      end
+    end
+    local ds = nil
+    if out_belt then
+      ds = MCP.trace_belt_downstream(surface, force, out_belt, nil, max_steps or 64)
+    end
+    out = {
+      producer_unit_number = producer.unit_number,
+      producer_name = producer.name,
+      producer_position = P(producer.position),
+      product = product_name,
+      has_output_inserter = has_output_inserter,
+      output_belt = out_belt and {
+        unit_number = out_belt.unit_number,
+        name = out_belt.name,
+        position = P(out_belt.position),
+        direction = MCP.dir(out_belt.direction),
+      } or nil,
+      jammed_output_inserter = jammed,
+      downstream_trace = ds,
     }
   end)
   return out

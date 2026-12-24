@@ -166,6 +166,16 @@ local function analyze(item_name, depth)
     return a.item < b.item
   end)
 
+  local backed_sample = nil
+  for _, e in ipairs(list) do
+    local st = e.status
+    if st == defines.entity_status.full_output or st == defines.entity_status.not_enough_space_in_output or st == defines.entity_status.waiting_for_space_in_destination then
+      backed_sample = e
+      break
+    end
+  end
+  local node_output_blockage = (depth == 1 and backed_sample) and MCP.inspect_output_blockage(surface, force, backed_sample, item_name, 96) or nil
+
   local node = {
     depth = depth,
     item = item_name,
@@ -177,6 +187,7 @@ local function analyze(item_name, depth)
     stalled_by_status = next(by_status) and by_status or nil,
     missing_ingredients = (#sorted_missing > 0) and MCP.arr(sorted_missing) or nil,
     contaminated_belts = (#contam_samples > 0) and MCP.arr(contam_samples) or nil,
+    output_blockage = node_output_blockage,
     fluid_issues = (#fluid_samples > 0) and MCP.arr(fluid_samples) or nil,
     power_issues = (#power_samples > 0) and MCP.arr(power_samples) or nil,
     fuel_issues = (#fuel_samples > 0) and MCP.arr(fuel_samples) or nil,
@@ -246,12 +257,39 @@ local function analyze(item_name, depth)
     for i = 1, math.min(#sorted_missing, 2) do
       analyze(sorted_missing[i].item, depth + 1)
     end
-  elseif stalled > 0 and (by_status["full_output"] or 0) + (by_status["waiting_for_space_in_destination"] or 0) == stalled then
+  elseif stalled > 0 and (by_status["full_output"] or 0) + (by_status["not_enough_space_in_output"] or 0) + (by_status["waiting_for_space_in_destination"] or 0) == stalled then
     if not root_cause then
+      -- Trace the backed-up producer's output belt downstream & check consumer input belts (universal!)
+      local blk = node_output_blockage or (backed_sample and MCP.inspect_output_blockage(surface, force, backed_sample, item_name, 96) or nil)
+      local consumer_contam = nil
+      pcall(function()
+        local ip = prototypes.item[item_name]
+        if ip and ip.type == "tool" then
+          local labs = surface.find_entities_filtered({ force = force, type = "lab" })
+          local found_c = {}
+          for _, lb in ipairs(labs) do
+            if lb.valid and lb.status == defines.entity_status.missing_science_packs then
+              local sd = MCP.diagnose_starved_machine(surface, force, lb, #found_c < 2)
+              if sd and sd.contaminated_belts then
+                for _, cb in ipairs(sd.contaminated_belts) do
+                  found_c[#found_c + 1] = cb
+                  if #found_c >= 4 then break end
+                end
+              end
+              if #found_c >= 4 then break end
+            end
+          end
+          if #found_c > 0 then consumer_contam = MCP.arr(found_c) end
+        end
+      end)
       root_cause = {
-        kind = "output_backed_up",
+        kind = (consumer_contam or (blk and blk.jammed_output_inserter)) and "delivery_deadlock" or "output_backed_up",
         item = item_name,
-        summary = string.format("All %d stalled '%s' producers are output-backed-up (full_output / waiting_for_space) — check downstream belt/inserter/consumption.", stalled, item_name),
+        output_blockage = blk,
+        consumer_contaminated_belts = consumer_contam,
+        summary = consumer_contam
+          and string.format("Delivery deadlock: all %d stalled '%s' producers are output-backed-up while downstream consumer belts are contaminated by foreign items — flush foreign items with ai_flush_belt and remove upstream source!", stalled, item_name)
+          or string.format("All %d stalled '%s' producers are output-backed-up (full_output / waiting_for_space) — inspect output_blockage (downstream terminals/jams/unpaired undergrounds).", stalled, item_name),
       }
     end
   elseif working > 0 and cons > prod * 1.05 and not root_cause then
