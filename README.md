@@ -12,7 +12,7 @@
 
 **English** · [简体中文](README.zh-CN.md)
 
-[Features](#highlights) · [Screenshots](#desktop-gui--livestream-stage) · [Quick Start](#quick-start) · [Tools (87)](#tool-reference-87-tools) · [Architecture](#architecture) · [Development](#development)
+[Features](#highlights) · [Screenshots](#desktop-gui--livestream-stage) · [Quick Start](#quick-start) · [Tools (89)](#tool-reference-89-tools) · [Architecture](#architecture) · [Development](#development)
 
 <br />
 
@@ -213,9 +213,9 @@ cp -r skills/factorio-autonomous-engineer ~/.claude/skills/
 
 ---
 
-## Tool Reference (87 Tools)
+## Tool Reference (89 Tools)
 
-Tools marked `✏️` perform fair-play writes (AI Engineer actions, player backpack placement, or Helmod sheets) and are omitted in `--read-only` (56 tools). Use `--offline` for 13 guaranteed zero-RCON achievement-safe tools (blueprints, built-in black-box catalog, local library, `lookup_locale`, offline `code_mode`).
+Tools marked `✏️` perform fair-play writes (AI Engineer actions, player backpack placement, or Helmod sheets) and are omitted in `--read-only` (58 tools). Use `--offline` for 13 guaranteed zero-RCON achievement-safe tools (blueprints, built-in black-box catalog, local library, `lookup_locale`, offline `code_mode`).
 
 <details open>
 <summary><b>AI Engineer Companion — Autonomous Spectator Mode (32 tools)</b></summary>
@@ -245,7 +245,7 @@ Tools marked `✏️` perform fair-play writes (AI Engineer actions, player back
 | `✏️ ai_order_deconstruct` | Fair-play `Alt+D` deconstruction planner marking own-force buildings or charted trees/rocks/cliffs for real construction robots (supports `only_depleted_drills`, `only_dangling_inserters`, `cancel`) |
 | `✏️ ai_order_upgrade` | Fair-play `Alt+U` upgrade planner marking own-force buildings for real construction robot upgrades (`from`/`to` or multi-rule `mapping`) |
 | `✏️ ai_build_blueprint` | Hybrid whole-blueprint builder: stamps ghosts when covered by construction robots, or executes idempotent TSP hand-building with optional `upgrade_map` and obstacle clearing |
-| `✏️ ai_fetch_items` | Fair-play mall auto-procurement: scans charted chests for an item list or blueprint BOM and walks a shortest TSP route to pull real items into the AI backpack |
+| `✏️ ai_fetch_items` | Fair-play mall auto-procurement: scans charted chests (automatically protecting dedicated production/defense feeder chests via `skip_feeder_chests=true` + optional `exclude_unit_numbers`/`exclude_positions`) for an item list or blueprint BOM and walks a shortest TSP route to pull real items into the AI backpack |
 | `✏️ ai_maintenance_sweep` | Single-call fair-play P0/P1 patrol: refuels starving boilers, restocks empty ammo turrets, repairs damaged buildings, unjams inserters, and flushes contaminated belts |
 | `✏️ ai_flush_belt` | Fair-play connected belt-segment cleaner: traverses up to 200 connected belt tiles and picks up only unwanted items (`remove_items` or outside `keep_items`, per lane) into the AI backpack without dismantling any belt |
 | `plan_belt_route` | Read-only A* belt route compiler on charted tiles with automatic `underground-belt` obstacle jumps & optional `walkway_gap_every` pedestrian tunnels, returning ready-to-build `entities` & `bom` |
@@ -267,13 +267,15 @@ Tools marked `✏️` perform fair-play writes (AI Engineer actions, player back
 </details>
 
 <details open>
-<summary><b>Map & Factory Intelligence (22 tools)</b></summary>
+<summary><b>Map & Factory Intelligence (24 tools)</b></summary>
 
 | Tool | Description |
 | :--- | :--- |
 | `factorio_status` | Version, tick, active mods, players, surfaces, forces, research & remote interfaces |
 | `factory_health_check` | One-shot bottleneck scan: stalled machines by reason, brownouts, unpaired underground belts, ghost backlog, damaged entities & stuck trains |
 | `audit_belt_network` | 1-tick graph-level belt topology & lane-homogeneity audit (head-on collisions, unpaired undergrounds, single-lane contamination, gaps, dead-ends), plus lightweight `only_mixed_lanes=true` fast path returning exact `(x, y, lane, items, flush_pos)` |
+| `audit_pipe_network` | 1-tick fluid-segment pipe topology, safe straight-run `pipe-to-ground` compression planner (`compressible_runs` + walkable tiles freed without severing branches), compact ASCII overlay & unpaired/misoriented-hood/overextended diagnostics |
+| `inspect_rail_network` | 1-tick rail-network & signal inspector complementing `trains`: Factorio 2.1 track counts, live signal colors (`green`/`red`/`yellow`/`blue`/`flashing`/`disconnected`), disconnected stops, and `no_path`/`wait_signal` deadlock diagnosis |
 | `trace_item_flow` | 1-tick physical logistics graph tracer for one item: producers -> output inserters -> multi-hop belts/splitters/undergrounds & hijacking inserters -> inventory hotspots & exact `target_pos` breakpoints |
 | `render_map` | Explored-area tile map & legend (rendered as a 2D Tactical Radar Minimap in the Rune GUI) |
 | `list_surfaces` | Planets and space platforms: daytime, seed, size, pollution & chunk/entity counts |

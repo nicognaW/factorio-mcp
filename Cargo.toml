@@ -6,7 +6,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.9.8"
+version = "0.9.9"
 edition = "2024"
 license = "MIT"
 description = "Factorio 2.x MCP server and Rune desktop GUI (RCON + Lua, blueprints, Helmod & mods)"

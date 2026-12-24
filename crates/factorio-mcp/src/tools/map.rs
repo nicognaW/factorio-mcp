@@ -752,6 +752,57 @@ pub fn specs() -> Vec<ToolSpec> {
             example_args: r#"{"only_mixed_lanes": true, "max_results": 20}"#,
         },
         ToolSpec {
+            name: "audit_pipe_network",
+            title: "Fluid-segment pipe topology, safe underground-compression & port audit",
+            category: ToolCategory::Map,
+            description: "Read-only 1-tick pipe-network topology audit & safe `pipe-to-ground` refactor planner across a bounded area/radius or the charted surface. \
+                          Returns: (1) fluid segments (`fluid_name`, `fluid_amount`/`fluid_capacity`, connected machines/tanks/pumps, T-junctions, optional compact `ascii_map` overlay), \
+                          (2) `compressible_runs`: straight surface `pipe` runs (`len >= min_run_length`, default 3) with ZERO perpendicular branches/ports that can be safely replaced with exact `(from, to, direction)` `pipe-to-ground` pairs + `walkable_tiles_freed` without breaking any branch or mixing fluids, and \
+                          (3) fluid-port diagnostics: `unpaired_undergrounds`, `misoriented_underground_hoods` blocking adjacent machine fluid ports, `disconnected_machines`, `isolated_pipes`, and Factorio 2.x `overextended_pipelines`.",
+            input_schema: obj_schema(
+                json!({
+                    "area": area_prop(),
+                    "position": pos_prop(),
+                    "radius": { "type": "number", "description": "Optional scan radius around `position` (recommended for refinery/chemical zones)." },
+                    "min_run_length": { "type": "integer", "default": 3, "description": "Minimum straight surface pipe run length (3..11) to suggest pipe-to-ground compression." },
+                    "include_ascii": { "type": "boolean", "description": "Include compact ASCII pipe overlay (auto-enabled for bounded areas <= 64x64)." },
+                    "sample_limit": { "type": "integer", "default": 24 },
+                    "fresh": { "type": "boolean", "default": false, "description": "Bypass the short server-side full-map scan cache." },
+                    "surface": surface_prop(),
+                    "force": force_prop()
+                }),
+                &[],
+            ),
+            write: false,
+            read_only_hint: true,
+            destructive_hint: false,
+            example_args: r#"{"position": {"x": 20, "y": -30}, "radius": 24, "include_ascii": true}"#,
+        },
+        ToolSpec {
+            name: "inspect_rail_network",
+            title: "Rail network, signal states/flashing & deadlock inspector",
+            category: ToolCategory::Map,
+            description: "Read-only 1-tick rail-network inspector complementing `trains`. Reports rail track counts (including Factorio 2.1 half-diagonal/curved/elevated rails), \
+                          live rail & chain signal states/colors (`green`/`red`/`yellow`/`blue`/`red_circuit`/`flashing`/`disconnected`), `flashing_signals` (cannot divide blocks), \
+                          `disconnected_stops` (stops missing an attached rail), and train path/deadlock diagnostics (`no_path_trains`, `destination_full_trains`, `waiting_at_signal_trains` with blocking signal coordinates).",
+            input_schema: obj_schema(
+                json!({
+                    "area": area_prop(),
+                    "position": pos_prop(),
+                    "radius": { "type": "number", "description": "Optional scan radius around `position` (omit for full charted surface)." },
+                    "sample_limit": { "type": "integer", "default": 32 },
+                    "fresh": { "type": "boolean", "default": false, "description": "Bypass the short server-side full-map scan cache." },
+                    "surface": surface_prop(),
+                    "force": force_prop()
+                }),
+                &[],
+            ),
+            write: false,
+            read_only_hint: true,
+            destructive_hint: false,
+            example_args: r#"{}"#,
+        },
+        ToolSpec {
             name: "trace_item_flow",
             title: "End-to-end physical item-flow graph & breakpoint tracer",
             category: ToolCategory::Map,
@@ -1062,6 +1113,8 @@ pub async fn dispatch(
         }
         "diagnose_product" => svc.snip("diagnose_product", args, None).await?,
         "audit_belt_network" => svc.snip("audit_belts", args, None).await?,
+        "audit_pipe_network" => svc.snip("audit_pipes", args, None).await?,
+        "inspect_rail_network" => svc.snip("inspect_rails", args, None).await?,
         "trace_item_flow" => svc.snip("trace_item_flow", args, None).await?,
         _ => return Err(Error::Tool(format!("unknown map tool '{name}'"))),
     };

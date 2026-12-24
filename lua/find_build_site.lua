@@ -56,6 +56,34 @@ if mode == "check" then
   local own_building_conflicts = 0
   local pole_checks = {}
   local ug_pipe_checks = {}
+  local RAIL_TRACK_TYPES = {
+    ["straight-rail"] = true, ["half-diagonal-rail"] = true,
+    ["curved-rail-a"] = true, ["curved-rail-b"] = true,
+    ["legacy-straight-rail"] = true, ["legacy-curved-rail"] = true,
+    ["elevated-straight-rail"] = true, ["elevated-half-diagonal-rail"] = true,
+    ["elevated-curved-rail-a"] = true, ["elevated-curved-rail-b"] = true,
+    ["rail-ramp"] = true, ["rail-support"] = true,
+  }
+  local RAIL_ATTACHED_TYPES = {
+    ["train-stop"] = true, ["rail-signal"] = true, ["rail-chain-signal"] = true,
+    ["locomotive"] = true, ["cargo-wagon"] = true, ["fluid-wagon"] = true, ["artillery-wagon"] = true,
+  }
+  local planned_rails = {}
+  for _, ent in ipairs(ents) do
+    local p = ent.name and prototypes.entity[ent.name]
+    local px, py = tonumber(ent.x), tonumber(ent.y)
+    if p and px and py and RAIL_TRACK_TYPES[p.type] then
+      planned_rails[#planned_rails + 1] = { x = px, y = py, name = ent.name }
+    end
+  end
+  local function has_planned_rail_near(x, y, max_d)
+    local d2 = max_d * max_d
+    for _, pr in ipairs(planned_rails) do
+      local dx, dy = pr.x - x, pr.y - y
+      if (dx * dx + dy * dy) <= d2 then return true end
+    end
+    return false
+  end
   local function classify_blocker(e)
     local et = e.type
     if et == "tree" or et == "simple-entity" or et == "cliff" then
@@ -86,6 +114,12 @@ if mode == "check" then
       if can_m and can_s then
         ok_count = ok_count + 1
         local entry = { index = idx - 1, ok = true, name = name, position = { x = x, y = y }, direction = MCP.dir(dir) }
+        local bgs = nil
+        pcall(function() bgs = proto.build_grid_size end)
+        if bgs == 2 and (RAIL_TRACK_TYPES[proto.type] or proto.type == "train-stop") then
+          entry.build_grid_size = 2
+          entry.rail_grid_aligned = (math.abs(x - math.floor(x + 0.5)) < 0.05) and (math.abs(y - math.floor(y + 0.5)) < 0.05)
+        end
         -- For mining drills, also verify actual charted ore coverage under the drill's mining radius!
         if proto.type == "mining-drill" then
           local mrad = 0.99
@@ -179,17 +213,40 @@ if mode == "check" then
         if not nf and tile_diag and tile_diag.valid_shore_candidates and type(tile_diag.valid_shore_candidates) == "table" and tile_diag.valid_shore_candidates[1] then
           nf = tile_diag.valid_shore_candidates[1].position
         end
+        local is_rail_attached = RAIL_ATTACHED_TYPES[proto.type] == true
+        local is_rolling = (proto.type == "locomotive" or proto.type == "cargo-wagon" or proto.type == "fluid-wagon" or proto.type == "artillery-wagon")
+        local tile_ok = (tile_diag == nil or (tile_diag.failure_detail ~= "water_tile_not_buildable" and tile_diag.failure_detail ~= "void_tile_not_buildable"))
+        local has_solid_blocker = false
+        for _, blk in ipairs(blocked_by) do
+          if blk.type ~= "character" then has_solid_blocker = true; break end
+        end
+        local req_rail = false
+        local planned_rail_near = false
+        if is_rail_attached and (not has_solid_blocker) and tile_ok and (can_s == true or is_rolling) then
+          req_rail = true
+          planned_rail_near = has_planned_rail_near(x, y, is_rolling and 4.0 or 3.0)
+        end
+        local fail_detail = (tile_diag and tile_diag.failure_detail) or (req_rail and "requires_rail_first") or nil
+        local fail_hint = (tile_diag and tile_diag.hint) or nil
+        if req_rail then
+          fail_hint = planned_rail_near
+            and string.format("Tile is clear; %s requires the planned rail to be placed first (place rails before stops/signals/rolling stock in ai_place).", name)
+            or string.format("Tile is clear; %s requires an adjacent/underlying rail first (rails snap to the 2-tile grid; stops & signals attach on the RIGHT-hand side of travel).", name)
+        end
         results[#results + 1] = {
           index = idx - 1,
           ok = false,
           reason = "placement_blocked",
-          failure_detail = tile_diag and tile_diag.failure_detail or nil,
+          failure_detail = fail_detail,
+          requires_rail_first = req_rail or nil,
+          planned_rail_in_batch = req_rail and planned_rail_near or nil,
+          can_place_once_rail_exists = req_rail and true or nil,
           tile = tile_diag and tile_diag.tile or nil,
           name = name,
           position = { x = x, y = y },
           blocked_by = (#blocked_by > 0) and MCP.arr(blocked_by) or nil,
           valid_shore_candidates = tile_diag and tile_diag.valid_shore_candidates or nil,
-          hint = tile_diag and tile_diag.hint or nil,
+          hint = fail_hint,
           nearest_free_position = nf,
         }
       end

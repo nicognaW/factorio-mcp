@@ -787,8 +787,10 @@ pub fn specs() -> Vec<ToolSpec> {
             category: ToolCategory::Agent,
             description: "Fair-play mall & storage auto-procurement: given `items: {name: count}` OR a `blueprint_string`/`library_path` \
                           (with optional `upgrade_map`), subtracts what's already in the AI Engineer's backpack, scans charted \
-                          own-force chests within `radius`, walks a shortest nearest-neighbor TSP route, and transfers real items \
-                          into the AI Engineer's backpack. Returns `fetched`, `already_had`, and exact `still_missing`.",
+                          own-force chests within `radius` (automatically skipping dedicated production/defense feeder chests \
+                          whose outgoing inserters feed machines, boilers, turrets, labs, or belts unless `skip_feeder_chests=false`), \
+                          walks a shortest nearest-neighbor TSP route, and transfers real items into the AI Engineer's backpack. \
+                          Returns `fetched`, `already_had`, `still_missing`, and any `skipped_feeder_chests` / `skipped_unsafe_chests`.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -797,6 +799,10 @@ pub fn specs() -> Vec<ToolSpec> {
                     "library_path": { "type": "string" },
                     "upgrade_map": { "type": "object", "description": "Optional entity upgrade map applied to blueprint BOM." },
                     "radius": { "type": "number", "default": 256 },
+                    "skip_feeder_chests": { "type": "boolean", "default": true, "description": "Protect dedicated production/turret/boiler/belt feeder chests (with outgoing inserters into consumers) from being drained (default true)." },
+                    "allow_assembler_output_fallback": { "type": "boolean", "default": false, "description": "When mall chests cannot satisfy the full request, optionally fall back to charted own-force assembling-machine/furnace output inventories (strictly output slots only, preferring backed-up full_output machines first; default false)." },
+                    "exclude_unit_numbers": { "type": "array", "items": { "type": "integer" }, "description": "Optional chest unit_numbers to never pull from." },
+                    "exclude_positions": { "type": "array", "items": { "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" }, "radius": { "type": "number", "default": 1.5 } } }, "description": "Optional protected chest coordinates {x, y, radius?} to never pull from." },
                     "hud": { "type": "string" },
                     "agent_id": { "type": "string", "default": "ai" }
                 }
@@ -3894,6 +3900,11 @@ pub async fn dispatch(
             if let Some(r) = args.get("radius") {
                 plan_args.insert("radius".into(), r.clone());
             }
+            for k in ["skip_feeder_chests", "allow_assembler_output_fallback", "exclude_unit_numbers", "exclude_positions"] {
+                if let Some(v) = args.get(k) {
+                    plan_args.insert(k.into(), v.clone());
+                }
+            }
             let plan = svc.snip("ai_sweeps", plan_args, None).await?;
             let stops = plan.get("stops").and_then(Value::as_array).cloned().unwrap_or_default();
             let mut fetched: BTreeMap<String, i64> = BTreeMap::new();
@@ -3965,8 +3976,10 @@ pub async fn dispatch(
                 "inventory": last_inv,
             });
             if let Some(obj) = out.as_object_mut() {
-                if let Some(skip) = plan.get("skipped_unsafe_chests").filter(|v| !v.is_null()) {
-                    obj.insert("skipped_unsafe_chests".into(), skip.clone());
+                for k in ["machine_output_stops", "skipped_unsafe_chests", "skipped_feeder_chests", "skipped_excluded_chests"] {
+                    if let Some(skip) = plan.get(k).filter(|v| !v.is_null()) {
+                        obj.insert(k.into(), skip.clone());
+                    }
                 }
                 if let Some(wf) = aborted_walk {
                     if let Some(r) = wf.get("reason") {

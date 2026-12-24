@@ -12,7 +12,7 @@
 
 [English](README.md) · **简体中文**
 
-[核心特性](#核心特性) · [界面预览](#桌面工作台与直播演出看板) · [快速上手](#快速上手) · [工具清单 (87)](#工具清单共-87-个公平模式工具) · [技术架构](#技术架构) · [开发与测试](#开发与测试)
+[核心特性](#核心特性) · [界面预览](#桌面工作台与直播演出看板) · [快速上手](#快速上手) · [工具清单 (89)](#工具清单共-89-个公平模式工具) · [技术架构](#技术架构) · [开发与测试](#开发与测试)
 
 <br />
 
@@ -215,9 +215,9 @@ cp -r skills/factorio-autonomous-engineer ~/.claude/skills/
 
 ---
 
-## 工具清单（共 87 个公平模式工具）
+## 工具清单（共 89 个公平模式工具）
 
-标注 `✏️` 的工具执行公平模式写入（AI 工程师行动、背包直出建造或 Helmod 产线表），开启 `--read-only` 时不会注册（剩余 56 个工具）；开启 `--offline` 时硬保证 0 RCON / 0 `/sc`（保留 13 个纯离线工具，含内置已验证黑盒蓝图库）。
+标注 `✏️` 的工具执行公平模式写入（AI 工程师行动、背包直出建造或 Helmod 产线表），开启 `--read-only` 时不会注册（剩余 58 个工具）；开启 `--offline` 时硬保证 0 RCON / 0 `/sc`（保留 13 个纯离线工具，含内置已验证黑盒蓝图库）。
 
 <details open>
 <summary><b>独立 AI 工程师分身 · 全自主纯观战模式（32 个）</b></summary>
@@ -247,7 +247,7 @@ cp -r skills/factorio-autonomous-engineer ~/.claude/skills/
 | `✏️ ai_order_deconstruct` | 公平模拟 `Alt+D` 红图拆除标记（仅打标记交由真实工程机器人拆除，零瞬拆；支持一键筛矿尽电钻、悬空臂、树石与取消标记） |
 | `✏️ ai_order_upgrade` | 公平模拟 `Alt+U` 绿图升级标记（仅打标记交由真实工程机器人消耗物流库存升级，支持单规则与多规则 `mapping`） |
 | `✏️ ai_build_blueprint` | 整块蓝图混合公平建造器：工程机器人覆盖区自动下虚影，其余按 TSP 最短路径幂等续建、自动清树石并支持全局 `upgrade_map` 升阶映射 |
-| `✏️ ai_fetch_items` | 公平商城一键配货：按目标物品清单或蓝图 BOM 扣除背包存量后，扫描已探索箱子并沿最短 TSP 路径步行取齐真实物资 |
+| `✏️ ai_fetch_items` | 公平商城一键配货：按目标物品清单或蓝图 BOM 扣除背包存量后，扫描已探索箱子（默认 `skip_feeder_chests=true` 自动保护产线/防线专用喂料箱，并支持 `exclude_unit_numbers`/`exclude_positions`）沿最短 TSP 路径步行取齐真实物资 |
 | `✏️ ai_maintenance_sweep` | 一键 P0/P1 全厂公平急救巡检：按优先级步行补煤缺燃料锅炉、补弹空炮塔、修战损建筑、清卡料机械臂、原地吸除混带杂物 |
 | `✏️ ai_flush_belt` | 公平传送带段定向清渣：从起点沿连通带段遍历最多 200 格，按 `remove_items`/`keep_items` 与左右车道沿最短路径原地吸走异物进 AI 背包，全程不拆一根带 |
 | `plan_belt_route` | 只读 A* 传送带布线编译器：自动避障并插入合法跨距的地下传送带跳跃，支持 `walkway_gap_every` 长直带定期留人行地道，直接输出可建造的 `entities` 与 `bom` |
@@ -269,13 +269,15 @@ cp -r skills/factorio-autonomous-engineer ~/.claude/skills/
 </details>
 
 <details open>
-<summary><b>地图数据与工厂诊断（22 个）</b></summary>
+<summary><b>地图数据与工厂诊断（24 个）</b></summary>
 
 | 工具名 | 功能说明 |
 | :--- | :--- |
 | `factorio_status` | 读取游戏版本、Tick、已加载模组、玩家、表面、势力、当前科研与远程接口 |
 | `factory_health_check` | 一键全图体检：停机设备及原因统计、电网欠压、孤立地下带、待建虚影积压、受损建筑与堵车列车 |
 | `audit_belt_network` | 一帧全厂传送带拓扑与车道同质性体检（对头带、孤立地下带、单车道混带、断口、死胡同），并支持 `only_mixed_lanes=true` 轻量快扫直接返回精确 `(x, y, lane, items, flush_pos)` |
+| `audit_pipe_network` | 一帧管网流体拓扑与地下管安全压缩规划（流体管段汇总、零断支路直段 `pipe-to-ground` 替换对与释放通行格、紧凑 ASCII 图及孤立/错向地下管与超长管网诊断） |
+| `inspect_rail_network` | 一帧铁路网与信号灯巡检（与 `trains` 互补）：Factorio 2.1 全类型铁轨统计、信号灯实时颜色（绿/红/黄/蓝/闪烁无法分段/未连轨）、孤立车站与列车 `no_path`/等灯死锁定位 |
 | `trace_item_flow` | 一帧单品端到端物理物流图追踪：产线 -> 出料臂 -> 多跳传送带/分流器/地下带与劫持/分流机械臂 -> 库存积压热点与指定目标第一断点精确坐标 |
 | `render_map` | 读取已探索区域地形与建筑网格（Rune GUI 中实时渲染为 2D 战术雷达小地图） |
 | `list_surfaces` | 列出星球与太空平台，包含昼夜、种子、尺寸、污染与区块/实体统计 |

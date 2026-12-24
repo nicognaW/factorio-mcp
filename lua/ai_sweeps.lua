@@ -51,14 +51,99 @@ if action == "fetch_plan" then
   end
 
   -- Scan charted own-force storage/mall containers (NEVER steals from machines/boilers!)
+  local scan_area = { { c.position.x - radius, c.position.y - radius }, { c.position.x + radius, c.position.y + radius } }
   local containers = surface.find_entities_filtered({
     force = force,
     type = { "container", "logistic-container" },
-    area = { { c.position.x - radius, c.position.y - radius }, { c.position.x + radius, c.position.y + radius } },
+    area = scan_area,
   })
+
+  -- Explicit caller exclusion lists (unit_numbers and/or {x, y, radius?} positions)
+  local excl_units = {}
+  if type(args.exclude_unit_numbers) == "table" then
+    for _, u in ipairs(args.exclude_unit_numbers) do
+      local un = tonumber(u)
+      if un then excl_units[math.floor(un)] = true end
+    end
+  end
+  local excl_pos = {}
+  if type(args.exclude_positions) == "table" then
+    for _, ep in ipairs(args.exclude_positions) do
+      if type(ep) == "table" then
+        local ex = tonumber(ep.x or ep[1])
+        local ey = tonumber(ep.y or ep[2])
+        local er = math.max(0.5, tonumber(ep.radius) or 1.5)
+        if ex and ey then excl_pos[#excl_pos + 1] = { x = ex, y = ey, r2 = er * er } end
+      end
+    end
+  end
+
+  -- Protect dedicated production/defense feeder chests by default (`skip_feeder_chests=true`):
+  -- a chest with an outgoing inserter feeding a machine, boiler, turret, lab, or belt is a process
+  -- seed/feed chest (NOT a mall storage chest) and must not be drained!
+  local skip_feeders = (args.skip_feeder_chests ~= false)
+  local feeder_chests = {}
+  if skip_feeders and #containers > 0 then
+    pcall(function()
+      local FEED_TARGETS = {
+        ["assembling-machine"] = true, ["furnace"] = true, ["boiler"] = true,
+        ["lab"] = true, ["reactor"] = true, ["rocket-silo"] = true,
+        ["ammo-turret"] = true, ["artillery-turret"] = true,
+        ["transport-belt"] = true, ["underground-belt"] = true, ["splitter"] = true,
+        ["loader"] = true, ["loader-1x1"] = true,
+        ["generator"] = true, ["burner-generator"] = true, ["agricultural-tower"] = true,
+      }
+      local container_by_tile = {}
+      local function ctkey(tx, ty) return tx * 100000 + ty end
+      for _, ch in ipairs(containers) do
+        if ch.valid and ch.unit_number then
+          container_by_tile[ctkey(math.floor(ch.position.x), math.floor(ch.position.y))] = ch
+        end
+      end
+      local ins_list = surface.find_entities_filtered({
+        force = force,
+        type = "inserter",
+        area = { { scan_area[1][1] - 3, scan_area[1][2] - 3 }, { scan_area[2][1] + 3, scan_area[2][2] + 3 } },
+      })
+      for _, ins in ipairs(ins_list) do
+        if ins.valid then
+          local src = ins.pickup_target
+          if (not src or not src.valid) and ins.pickup_position then
+            src = container_by_tile[ctkey(math.floor(ins.pickup_position.x), math.floor(ins.pickup_position.y))]
+          end
+          if src and src.valid and src.unit_number and (src.type == "container" or src.type == "logistic-container") then
+            local dst = ins.drop_target
+            if (not dst or not dst.valid) and ins.drop_position then
+              local dp = ins.drop_position
+              local dlist = surface.find_entities_filtered({
+                force = force,
+                area = { { dp.x - 0.35, dp.y - 0.35 }, { dp.x + 0.35, dp.y + 0.35 } },
+              })
+              for _, de in ipairs(dlist) do
+                if de.valid and de.unit_number ~= src.unit_number and FEED_TARGETS[de.type] then
+                  dst = de
+                  break
+                end
+              end
+            end
+            if dst and dst.valid and FEED_TARGETS[dst.type] then
+              local flist = feeder_chests[src.unit_number]
+              if not flist then
+                flist = {}
+                feeder_chests[src.unit_number] = flist
+              end
+              if #flist < 4 then flist[#flist + 1] = dst.name end
+            end
+          end
+        end
+      end
+    end)
+  end
 
   local chest_pool = {}
   local skipped_unsafe = {}
+  local skipped_feeders = {}
+  local skipped_excluded = {}
   for _, ch in ipairs(containers) do
     if ch.valid and ch.unit_number and (not fair or MCP.can_see(surface, force, ch)) then
       local inv = ch.get_inventory(defines.inventory.chest)
@@ -75,6 +160,32 @@ if action == "fetch_plan" then
           end
         end
         if useful then
+          local is_excl = excl_units[ch.unit_number] == true
+          if not is_excl and #excl_pos > 0 then
+            for _, ep in ipairs(excl_pos) do
+              local dx = ch.position.x - ep.x
+              local dy = ch.position.y - ep.y
+              if (dx * dx + dy * dy) <= ep.r2 then is_excl = true; break end
+            end
+          end
+          if is_excl then
+            skipped_excluded[#skipped_excluded + 1] = {
+              unit_number = ch.unit_number,
+              name = ch.name,
+              x = MCP.round(ch.position.x, 2),
+              y = MCP.round(ch.position.y, 2),
+              avail = avail,
+            }
+          elseif feeder_chests[ch.unit_number] then
+            skipped_feeders[#skipped_feeders + 1] = {
+              unit_number = ch.unit_number,
+              name = ch.name,
+              x = MCP.round(ch.position.x, 2),
+              y = MCP.round(ch.position.y, 2),
+              feeds = MCP.arr(feeder_chests[ch.unit_number]),
+              avail = avail,
+            }
+          else
           -- Fair-play safety filter: skip distant chests (requiring walking) with visible/charted enemies within 24 tiles
           local danger_enemy = nil
           local d_self = math.sqrt((ch.position.x - c.position.x)^2 + (ch.position.y - c.position.y)^2)
@@ -112,6 +223,7 @@ if action == "fetch_plan" then
               y = MCP.round(ch.position.y, 2),
               avail = avail,
             }
+          end
           end
         end
       end
@@ -161,8 +273,134 @@ if action == "fetch_plan" then
   end
 
   local still_missing = {}
+  local any_missing = false
   for k, r in pairs(rem_need) do
-    if r > 0 then still_missing[k] = r end
+    if r > 0 then
+      still_missing[k] = r
+      any_missing = true
+    end
+  end
+
+  -- Optional opt-in fallback (`allow_assembler_output_fallback=true`): for cold-start / empty mall chests,
+  -- pull remaining deficit ONLY from charted own-force assembling-machine/furnace `get_output_inventory()`
+  -- (never touches input or fuel slots; prefers full_output machines first and respects exclusions & enemy guard).
+  local machine_output_stops = 0
+  if any_missing and args.allow_assembler_output_fallback == true and #stops < 32 then
+    local mach_pool = {}
+    local machines = surface.find_entities_filtered({
+      force = force,
+      type = { "assembling-machine", "furnace" },
+      area = scan_area,
+    })
+    local reach_now = 10
+    pcall(function() reach_now = c.reach_distance or 10 end)
+    for _, m in ipairs(machines) do
+      if m.valid and m.unit_number and (not fair or MCP.can_see(surface, force, m)) then
+        local oinv = nil
+        pcall(function() oinv = m.get_output_inventory() end)
+        if oinv and oinv.valid then
+          local avail = {}
+          local useful = false
+          for iname, rem in pairs(rem_need) do
+            if rem > 0 then
+              local cnt = oinv.get_item_count(iname)
+              if cnt > 0 then
+                avail[iname] = cnt
+                useful = true
+              end
+            end
+          end
+          if useful then
+            local is_excl = excl_units[m.unit_number] == true
+            if not is_excl and #excl_pos > 0 then
+              for _, ep in ipairs(excl_pos) do
+                local dx = m.position.x - ep.x
+                local dy = m.position.y - ep.y
+                if (dx * dx + dy * dy) <= ep.r2 then is_excl = true; break end
+              end
+            end
+            if not is_excl then
+              local danger_enemy = nil
+              local d_self = math.sqrt((m.position.x - c.position.x)^2 + (m.position.y - c.position.y)^2)
+              if d_self > (reach_now - 0.5) then
+                pcall(function()
+                  local ens = surface.find_entities_filtered({
+                    position = m.position,
+                    radius = 24,
+                    force = "enemy",
+                    type = { "unit-spawner", "turret", "unit" },
+                  })
+                  for _, en in ipairs(ens) do
+                    if en.valid and MCP.can_see(surface, force, en) then
+                      danger_enemy = en.name
+                      break
+                    end
+                  end
+                end)
+              end
+              if not danger_enemy then
+                local is_full = false
+                pcall(function() is_full = (m.status == defines.entity_status.full_output) end)
+                mach_pool[#mach_pool + 1] = {
+                  unit_number = m.unit_number,
+                  name = m.name,
+                  x = MCP.round(m.position.x, 2),
+                  y = MCP.round(m.position.y, 2),
+                  avail = avail,
+                  full_output = is_full,
+                }
+              end
+            end
+          end
+        end
+      end
+    end
+
+    local mused = {}
+    local max_extra = math.min(#mach_pool, 32 - #stops)
+    for _ = 1, max_extra do
+      local best_i, best_rank = nil, math.huge
+      for i = 1, #mach_pool do
+        if not mused[i] then
+          local has_any = false
+          for k, r in pairs(rem_need) do
+            if r > 0 and (mach_pool[i].avail[k] or 0) > 0 then has_any = true; break end
+          end
+          if has_any then
+            local d2 = (mach_pool[i].x - cur_x)^2 + (mach_pool[i].y - cur_y)^2
+            -- Prefer backed-up full_output machines first (strong discount), then nearest-neighbor
+            local rank = mach_pool[i].full_output and (d2 * 0.25) or (d2 + 10000)
+            if rank < best_rank then best_rank = rank; best_i = i end
+          end
+        end
+      end
+      if not best_i then break end
+      mused[best_i] = true
+      local m = mach_pool[best_i]
+      local take_map = {}
+      for k, r in pairs(rem_need) do
+        if r > 0 and (m.avail[k] or 0) > 0 then
+          local take_n = math.min(r, m.avail[k])
+          take_map[k] = take_n
+          rem_need[k] = r - take_n
+        end
+      end
+      stops[#stops + 1] = {
+        unit_number = m.unit_number,
+        name = m.name,
+        x = m.x,
+        y = m.y,
+        take = take_map,
+        source = "machine_output",
+      }
+      machine_output_stops = machine_output_stops + 1
+      cur_x, cur_y = m.x, m.y
+    end
+
+    still_missing = {}
+    for k, r in pairs(rem_need) do
+      if r > 0 then still_missing[k] = r end
+    end
   end
 
   local est_tiles = 0
@@ -179,7 +417,10 @@ if action == "fetch_plan" then
     already_had = already_had,
     stops = MCP.arr(stops),
     still_missing = still_missing,
+    machine_output_stops = (machine_output_stops > 0) and machine_output_stops or nil,
     skipped_unsafe_chests = (#skipped_unsafe > 0) and MCP.arr(skipped_unsafe) or nil,
+    skipped_feeder_chests = (#skipped_feeders > 0) and MCP.arr(skipped_feeders) or nil,
+    skipped_excluded_chests = (#skipped_excluded > 0) and MCP.arr(skipped_excluded) or nil,
     est_walk_tiles = MCP.round(est_tiles, 1),
     est_walk_secs = MCP.est_walk_secs(est_tiles, run_tps),
   }

@@ -90,7 +90,7 @@ async def test_zero_cheat_tool_surface_and_guards(tmp_path):
         tool_list = (await client.list_tools()).tools
         assert tool_list[0].name == "code_mode", f"expected code_mode first, got {tool_list[0].name}"
         tools = {t.name for t in tool_list}
-        assert len(tools) == 87, f"expected 87 fair-play tools, got {len(tools)}: {sorted(tools)}"
+        assert len(tools) == 89, f"expected 89 fair-play tools, got {len(tools)}: {sorted(tools)}"
         assert "verify_entities" in tools
         assert {
             "factory_snapshot",
@@ -596,7 +596,7 @@ async def test_read_only_mode_drops_helmod_writes(tmp_path):
 
     async with Client(_params(tmp_path, read_only=True)) as client:
         tools = {t.name for t in (await client.list_tools()).tools}
-        assert len(tools) == 56
+        assert len(tools) == 58
         assert "trace_item_flow" in tools
         assert "plan_belt_route" in tools
         assert "plan_pipe_route" in tools
@@ -640,7 +640,7 @@ async def test_strict_code_mode_enforces_script_batching(tmp_path):
         tool_list = (await client.list_tools()).tools
         assert tool_list[0].name == "code_mode"
         tools = {t.name for t in tool_list}
-        assert len(tools) == 77, f"expected 77 tools in strict-code-mode, got {len(tools)}"
+        assert len(tools) == 79, f"expected 79 tools in strict-code-mode, got {len(tools)}"
         for hidden in ("ai_walk_to", "ai_mine", "ai_craft", "ai_place", "ai_rotate", "ai_configure", "ai_repair", "ai_transfer", "ai_pickup", "place_from_inventory"):
             assert hidden not in tools
         assert {"code_mode", "factory_snapshot", "find_build_site", "craft_plan", "ai_spawn", "ai_status", "ai_hud"} <= tools
@@ -5946,6 +5946,252 @@ async def test_v098_turret_autoload_maint_budget_production_deficit_and_fast_sna
                     f's.set_tiles(tiles)'
                 )
             await s.call("ai_spawn", agent_id="test_v098", dismiss=True)
+
+
+@pytest.mark.anyio
+async def test_v099_audit_pipe_network_inspect_rail_network_feeder_guard_and_rail_check(tmp_path):
+    """End-to-end verification of v0.9.9 features on live Factorio 2.1:
+    1) audit_pipe_network: fluid segments, safe pipe-to-ground compression preserving T-junctions,
+       verified refactor connectivity, compact ASCII map, unpaired & misoriented-hood diagnostics.
+    2) inspect_rail_network: rail counts, signal colors, disconnected stops/signals, and Rhai SDK bindings.
+    3) ai_fetch_items: protects dedicated feeder chests by default (`skip_feeder_chests=true`) and
+       supports `exclude_positions` / `exclude_unit_numbers` + explicit `skip_feeder_chests=false`.
+    4) Rail-aware find_build_site(mode='check'): build_grid_size=2 and `requires_rail_first` / `planned_rail_in_batch`.
+    """
+    from mcp import Client
+
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        s = Session(client)
+        clear_area = None
+        try:
+            bx, by = 1101, 1101
+            clear_area = (bx - 6, by - 6, bx + 28, by + 24)
+            _raw_rcon_exec(
+                f'/silent-command local s, f = game.surfaces[1], game.forces["player"] '
+                f'f.chart(s, {{{{{bx - 8},{by - 8}}},{{{bx + 30},{by + 26}}}}}) '
+                f'local tiles = {{}} '
+                f'for y = {by - 6}, {by + 24} do for x = {bx - 6}, {bx + 28} do tiles[#tiles+1] = {{name="grass-1", position={{x, y}}}} end end '
+                f's.set_tiles(tiles) '
+                f'for _, e in pairs(s.find_entities_filtered{{area={{{{{bx - 6},{by - 6}}},{{{bx + 28},{by + 24}}}}}}}) do '
+                f'  if e.valid and e.type ~= "character" and e.type ~= "resource" then e.destroy() end '
+                f'end'
+            )
+            await s.call("ai_spawn", agent_id="test_v099", name="V099Bot", x=bx + 1, y=by + 12, force_respawn=True)
+
+            _raw_rcon_exec(
+                f'/silent-command local s = game.surfaces[1] local f = game.forces.player '
+                f'local c = storage.__factorio_mcp_agents["test_v099"].entity '
+                f'local inv = c.get_main_inventory() inv.clear() '
+                # 1) Pipe network fixture:
+                #    - Horizontal 7-pipe run at y=by, x=bx..bx+6 with T-branch at (bx+3, by+1)
+                f'for x = {bx}, {bx + 6} do s.create_entity{{name="pipe", position={{x + 0.5, {by} + 0.5}}, force=f}} end '
+                f's.create_entity{{name="pipe", position={{{bx + 3} + 0.5, {by + 1} + 0.5}}, force=f}} '
+                #    - Clean vertical 6-pipe run at x=bx+9, y=by..by+5
+                f'for y = {by}, {by + 5} do s.create_entity{{name="pipe", position={{{bx + 9} + 0.5, y + 0.5}}, force=f}} end '
+                #    - Unpaired pipe-to-ground at (bx+12.5, by+0.5)
+                f's.create_entity{{name="pipe-to-ground", position={{{bx + 12} + 0.5, {by} + 0.5}}, direction=defines.direction.north, force=f}} '
+                #    - Boiler with misoriented pipe-to-ground on its west water port
+                f'local b = s.create_entity{{name="boiler", position={{{bx + 17}, {by + 2}}}, direction=defines.direction.north, force=f}} '
+                f'b.insert{{name="coal", count=5}} '
+                f's.create_entity{{name="pipe-to-ground", position={{{bx + 15}, {by + 2.5}}}, direction=defines.direction.south, force=f}}'
+            )
+
+            ap = await s.call(
+                "audit_pipe_network",
+                area={"left_top": {"x": bx - 2, "y": by - 2}, "right_bottom": {"x": bx + 22, "y": by + 9}},
+                include_ascii=True,
+            )
+            summ = ap.get("summary") or {}
+            assert ap.get("healthy") is False, f"expected unhealthy pipe network: {ap}"
+            assert summ.get("surface_pipes", 0) >= 14, f"expected >=14 surface pipes: {ap}"
+            assert summ.get("junctions", 0) >= 1, f"expected T-junction detected: {ap}"
+            assert summ.get("unpaired_undergrounds", 0) >= 1, f"expected unpaired underground: {ap}"
+            assert summ.get("misoriented_underground_hoods", 0) >= 1, f"expected misoriented hood on boiler: {ap}"
+            assert summ.get("disconnected_machines", 0) >= 1, f"expected dry boiler flagged: {ap}"
+            assert ap.get("ascii_map") and len((ap["ascii_map"].get("rows") or [])) > 0, f"expected ASCII pipe map: {ap}"
+
+            runs = ap.get("compressible_runs") or []
+            # Verify vertical 6-pipe run at x=bx+9.5 is proposed cleanly (4 walkable tiles freed!)
+            v_runs = [r for r in runs if r.get("axis") == "vertical" and r.get("run_length") == 6]
+            assert len(v_runs) == 1 and v_runs[0]["walkable_tiles_freed"] == 4, f"expected 6-pipe vertical run: {runs}"
+            vpair = v_runs[0]["pairs"][0]
+            assert vpair["from"]["direction"] == "north" and vpair["to"]["direction"] == "south", f"wrong ug dirs: {vpair}"
+            # Verify horizontal T-junction tile (bx+3.5, by+0.5) is NEVER included in any compressible run!
+            for r in runs:
+                for pr in r.get("pairs") or []:
+                    for pt in [pr["from"], pr["to"], *(pr.get("remove_pipes") or [])]:
+                        assert not (abs(pt["x"] - (bx + 3.5)) < 0.1 and abs(pt["y"] - (by + 0.5)) < 0.1), (
+                            f"T-junction pipe must NEVER be touched by compression: {r}"
+                        )
+
+            # 2) Rail-aware find_build_site(mode='check') BEFORE rails exist
+            chk_rail = await s.call(
+                "find_build_site",
+                mode="check",
+                entities=[
+                    {"name": "straight-rail", "x": bx + 1, "y": by + 15, "direction": "east"},
+                    {"name": "straight-rail", "x": bx + 3, "y": by + 15, "direction": "east"},
+                    {"name": "locomotive", "x": bx + 2, "y": by + 15, "direction": "east"},
+                ],
+            )
+            cres = chk_rail.get("results") or []
+            assert cres[0].get("ok") is True and cres[0].get("build_grid_size") == 2, f"straight-rail check failed: {cres}"
+            assert cres[2].get("ok") is False and cres[2].get("requires_rail_first") is True and cres[2].get("planned_rail_in_batch") is True, (
+                f"locomotive check should report requires_rail_first + planned_rail_in_batch: {cres[2]}"
+            )
+
+            # 3) inspect_rail_network on live rails + connected & disconnected stop/signal + Rhai SDK test
+            _raw_rcon_exec(
+                f'/silent-command local s = game.surfaces[1] local f = game.forces.player '
+                f'for x = {bx + 1}, {bx + 9}, 2 do '
+                f'  s.create_entity{{name="straight-rail", position={{x, {by + 15}}}, direction=defines.direction.east, force=f}} '
+                f'end '
+                f's.create_entity{{name="train-stop", position={{{bx + 7}, {by + 17}}}, direction=defines.direction.east, force=f}} '
+                f's.create_entity{{name="rail-signal", position={{{bx + 3.5}, {by + 16.5}}}, direction=defines.direction.east, force=f}} '
+                # Disconnected stop & signal far from track
+                f's.create_entity{{name="train-stop", position={{{bx + 17}, {by + 17}}}, direction=defines.direction.east, force=f}} '
+                f's.create_entity{{name="rail-signal", position={{{bx + 17.5}, {by + 13.5}}}, direction=defines.direction.east, force=f}}'
+            )
+            ir = await s.call(
+                "inspect_rail_network",
+                area={"left_top": {"x": bx - 1, "y": by + 11}, "right_bottom": {"x": bx + 21, "y": by + 19}},
+            )
+            rsumm = ir.get("summary") or {}
+            assert ir.get("healthy") is False, f"expected unhealthy rail network due to disconnected stop/signal: {ir}"
+            assert rsumm.get("total_rails", 0) >= 5, f"expected >=5 rails: {ir}"
+            assert rsumm.get("total_stops", 0) >= 2 and rsumm.get("disconnected_stops", 0) >= 1, f"expected disconnected stop: {ir}"
+            assert rsumm.get("total_signals", 0) >= 2 and (rsumm.get("signals_by_color") or {}).get("disconnected", 0) >= 1, (
+                f"expected disconnected signal: {ir}"
+            )
+            # Verify Rhai code_mode bindings for both new tools
+            cm = await s.call(
+                "code_mode",
+                script=(
+                    f'let p = audit_pipe_network(#{{ area: #{{ left_top: #{{ x: {bx - 2}, y: {by - 2} }}, right_bottom: #{{ x: {bx + 22}, y: {by + 9} }} }} }}); '
+                    f'let r = inspect_rail_network(#{{ area: #{{ left_top: #{{ x: {bx - 1}, y: {by + 11} }}, right_bottom: #{{ x: {bx + 21}, y: {by + 19} }} }} }}); '
+                    f'#{{ pipes: p.summary.surface_pipes, rails: r.summary.total_rails }}'
+                ),
+            )
+            assert cm.get("ok") is True and cm["result"]["pipes"] >= 14 and cm["result"]["rails"] >= 5, f"code_mode SDK bindings failed: {cm}"
+
+            # 4) ai_fetch_items dedicated feeder chest protection + exclude_positions
+            _raw_rcon_exec(
+                f'/silent-command local s = game.surfaces[1] local f = game.forces.player '
+                f'local c = storage.__factorio_mcp_agents["test_v099"].entity '
+                f'c.teleport{{{bx + 1}, {by + 11}}} '
+                f'local inv = c.get_main_inventory() inv.clear() '
+                # Chest A (dedicated feeder -> inserter -> assembling-machine-2): MUST be protected by default!
+                f'local ch_feed = s.create_entity{{name="iron-chest", position={{{bx + 3.5}, {by + 10.5}}}, force=f}} '
+                f'ch_feed.insert{{name="steel-plate", count=100}} '
+                f's.create_entity{{name="inserter", position={{{bx + 4.5}, {by + 10.5}}}, direction=defines.direction.west, force=f}} '
+                f's.create_entity{{name="assembling-machine-2", position={{{bx + 6.5}, {by + 10.5}}}, force=f}} '
+                # Chest B (excluded by exclude_positions): MUST be skipped!
+                f'local ch_excl = s.create_entity{{name="iron-chest", position={{{bx + 2.5}, {by + 12.5}}}, force=f}} '
+                f'ch_excl.insert{{name="steel-plate", count=100}} '
+                # Chest C (normal mall storage chest): MUST be fetched!
+                f'local ch_mall = s.create_entity{{name="iron-chest", position={{{bx + 0.5}, {by + 9.5}}}, force=f}} '
+                f'ch_mall.insert{{name="steel-plate", count=40}}'
+            )
+            ft = await s.call(
+                "ai_fetch_items",
+                agent_id="test_v099",
+                items={"steel-plate": 60},
+                radius=12,
+                exclude_positions=[{"x": bx + 2.5, "y": by + 12.5, "radius": 1.2}],
+            )
+            assert ft.get("ok") is True, f"ai_fetch_items failed: {ft}"
+            assert (ft.get("fetched") or {}).get("steel-plate") == 40, f"should fetch ONLY 40 from mall chest: {ft}"
+            assert (ft.get("still_missing") or {}).get("steel-plate") == 20, f"expected 20 still missing: {ft}"
+            assert len(ft.get("skipped_feeder_chests") or []) >= 1, f"expected feeder chest reported in skipped_feeder_chests: {ft}"
+            assert len(ft.get("skipped_excluded_chests") or []) >= 1, f"expected excluded chest reported in skipped_excluded_chests: {ft}"
+
+            # Explicitly setting skip_feeder_chests=False allows pulling the remaining 20 from the feeder chest
+            ft_allow = await s.call(
+                "ai_fetch_items",
+                agent_id="test_v099",
+                items={"steel-plate": 60},
+                radius=12,
+                skip_feeder_chests=False,
+                exclude_positions=[{"x": bx + 2.5, "y": by + 12.5, "radius": 1.2}],
+            )
+            assert ft_allow.get("ok") is True and (ft_allow.get("fetched") or {}).get("steel-plate") == 20, (
+                f"expected opt-out skip_feeder_chests=False to fetch remaining 20: {ft_allow}"
+            )
+
+            # 5) ai_fetch_items(allow_assembler_output_fallback=True) pulls cold-start deficit from assembler output only when opted in
+            _raw_rcon_exec(
+                f'/silent-command local s = game.surfaces[1] local f = game.forces.player '
+                f'local gear_asm = s.create_entity{{name="assembling-machine-2", position={{{bx - 2.5}, {by + 11.5}}}, force=f, recipe="iron-gear-wheel"}} '
+                f'gear_asm.get_output_inventory().insert{{name="iron-gear-wheel", count=15}}'
+            )
+            ft_no_fb = await s.call("ai_fetch_items", agent_id="test_v099", items={"iron-gear-wheel": 10}, radius=12)
+            assert (ft_no_fb.get("fetched") or {}).get("iron-gear-wheel", 0) == 0, f"default should NOT pull from assembler output: {ft_no_fb}"
+            ft_fb = await s.call(
+                "ai_fetch_items",
+                agent_id="test_v099",
+                items={"iron-gear-wheel": 10},
+                radius=12,
+                allow_assembler_output_fallback=True,
+            )
+            assert ft_fb.get("ok") is True and (ft_fb.get("fetched") or {}).get("iron-gear-wheel") == 10, (
+                f"allow_assembler_output_fallback=True failed to fetch from assembler output: {ft_fb}"
+            )
+            assert (ft_fb.get("machine_output_stops") or 0) >= 1, f"expected machine_output_stops>=1: {ft_fb}"
+
+            # 6) audit_belt_network: starved shared 2-lane belt (empty iron lane 1 + legitimate steel lane 2 feeding
+            #    an engine-unit assembler on the same belt) must NOT false-positive, while an unaccepted item
+            #    (stone on lane 2 with empty lane 1) MUST still be flagged!
+            belt_fix = json.loads(
+                _raw_rcon_exec(
+                    f'/silent-command local s = game.surfaces[1] local f = game.forces.player '
+                    f's.create_entity{{name="substation", position={{{bx + 15}, {by + 20}}}, force=f}} '
+                    f's.create_entity{{name="solar-panel", position={{{bx + 18}, {by + 20}}}, force=f}} '
+                    # Shared 2-lane belt at y=by+22: x=bx+10..bx+15 going east
+                    f'local b_shared = nil '
+                    f'for x = {bx + 10}, {bx + 15} do '
+                    f'  local b = s.create_entity{{name="transport-belt", position={{x + 0.5, {by + 22} + 0.5}}, direction=defines.direction.east, force=f}} '
+                    f'  b.get_transport_line(2).insert_at(0.5, {{name="steel-plate", count=1}}) '
+                    f'  if x == {bx + 11} then b_shared = b end '
+                    f'end '
+                    # Starved iron-gear-wheel assembler picking from (bx+11.5, by+22.5) (iron lane 1 is empty!)
+                    f's.create_entity{{name="inserter", position={{{bx + 11.5}, {by + 21.5}}}, direction=defines.direction.south, force=f}} '
+                    f's.create_entity{{name="assembling-machine-1", position={{{bx + 11.5}, {by + 19.5}}}, force=f, recipe="iron-gear-wheel"}} '
+                    # Legitimate engine-unit consumer downstream on the SAME belt at (bx+14.5, by+22.5) accepting steel-plate
+                    f's.create_entity{{name="inserter", position={{{bx + 14.5}, {by + 21.5}}}, direction=defines.direction.south, force=f}} '
+                    f's.create_entity{{name="assembling-machine-2", position={{{bx + 14.5}, {by + 19.5}}}, force=f, recipe="engine-unit"}} '
+                    # True mismatch belt at y=by+22, x=bx+21..bx+22: stone on lane 2 (NO stone consumer on belt!) + empty lane 1
+                    f'local b_bad = s.create_entity{{name="transport-belt", position={{{bx + 21.5}, {by + 22.5}}}, direction=defines.direction.east, force=f}} '
+                    f'b_bad.get_transport_line(2).insert_at(0.5, {{name="stone", count=1}}) '
+                    f's.create_entity{{name="inserter", position={{{bx + 21.5}, {by + 21.5}}}, direction=defines.direction.south, force=f}} '
+                    f's.create_entity{{name="assembling-machine-1", position={{{bx + 21.5}, {by + 19.5}}}, force=f, recipe="iron-gear-wheel"}} '
+                    f'rcon.print(helpers.table_to_json({{shared_u=b_shared.unit_number, bad_u=b_bad.unit_number}}))'
+                )
+            )
+            await asyncio.sleep(0.5)
+            ab = await s.call(
+                "audit_belt_network",
+                area={"left_top": {"x": bx + 8, "y": by + 17}, "right_bottom": {"x": bx + 25, "y": by + 24}},
+            )
+            cmm = ab.get("consumer_belt_mismatches") or []
+            assert not any(m.get("unit_number") == belt_fix["shared_u"] for m in cmm), (
+                f"starved shared 2-lane belt should NOT false-positive in consumer_belt_mismatches: {ab}"
+            )
+            assert any(m.get("unit_number") == belt_fix["bad_u"] and "stone" in (m.get("foreign_items") or {}) for m in cmm), (
+                f"true single-lane mismatch (stone) MUST still be flagged in consumer_belt_mismatches: {ab}"
+            )
+            assert ((ab.get("summary") or {}).get("starved_shared_lanes_filtered") or 0) >= 1, (
+                f"expected starved_shared_lanes_filtered >= 1: {ab}"
+            )
+        finally:
+            if clear_area:
+                x0, y0, x1, y1 = clear_area
+                _raw_rcon_exec(
+                    f'/silent-command local s = game.surfaces[1] '
+                    f'for _, e in pairs(s.find_entities_filtered{{area={{{{{x0},{y0}}},{{{x1},{y1}}}}}}}) do '
+                    f'  if e.valid and e.type ~= "character" and e.type ~= "resource" then e.destroy() end '
+                    f'end'
+                )
+            await s.call("ai_spawn", agent_id="test_v099", dismiss=True)
 
 
 

@@ -487,6 +487,8 @@ fn narrate_start(tool: &str, args: &Map<String, Value>) -> (&'static str, String
             ("断链溯源", format!("正在端到端逆向追溯 {item} 的供应链第一根因断点..."))
         }
         "audit_belt_network" => ("带网体检", "正在全图扫描对头带、孤立地下带、单车道混带与撞石断口...".into()),
+        "audit_pipe_network" => ("管网体检", "正在扫描流体管段拓扑、可安全压缩地下管直段与断口/错向地下管...".into()),
+        "inspect_rail_network" => ("铁网巡检", "正在检查铁轨、信号灯颜色/闪烁故障、车站连通与列车无路/死锁...".into()),
         "trace_item_flow" => {
             let item = args.get("item").or_else(|| args.get("product")).and_then(Value::as_str).unwrap_or("物品");
             ("物流图追踪", format!("正在构建 {item} 从产线到终端的完整物理物流图与劫持/断点定位..."))

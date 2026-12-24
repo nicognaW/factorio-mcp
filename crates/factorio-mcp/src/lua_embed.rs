@@ -55,6 +55,8 @@ fn raw_snippet(name: &str) -> Option<&'static str> {
         "plan_outpost" => include_str!("../../../lua/plan_outpost.lua"),
         "diagnose_product" => include_str!("../../../lua/diagnose_product.lua"),
         "audit_belts" => include_str!("../../../lua/audit_belts.lua"),
+        "audit_pipes" => include_str!("../../../lua/audit_pipes.lua"),
+        "inspect_rails" => include_str!("../../../lua/inspect_rails.lua"),
         "trace_item_flow" => include_str!("../../../lua/trace_item_flow.lua"),
         _ => return None,
     })
@@ -184,6 +186,8 @@ mod tests {
             "plan_outpost",
             "diagnose_product",
             "audit_belts",
+            "audit_pipes",
+            "inspect_rails",
             "trace_item_flow",
         ] {
             let s = load_snippet(name).unwrap_or_else(|e| panic!("{name}: {e}"));
