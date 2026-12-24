@@ -198,22 +198,25 @@ if action == "maint_plan" then
   local fuel_item = args.fuel_item or "coal"
   local ammo_item = args.ammo_item
   if not ammo_item then
-    if ainv and ainv.get_item_count("piercing-rounds-magazine") > 0 then
+    if ainv and ainv.get_item_count("uranium-rounds-magazine") > 0 then
+      ammo_item = "uranium-rounds-magazine"
+    elseif ainv and ainv.get_item_count("piercing-rounds-magazine") > 0 then
       ammo_item = "piercing-rounds-magazine"
     else
       ammo_item = "firearm-magazine"
     end
   end
-  local have_fuel = ainv and ainv.get_item_count(fuel_item) or 0
-  local have_ammo = ainv and ainv.get_item_count(ammo_item) or 0
+  local rem_fuel = ainv and ainv.get_item_count(fuel_item) or 0
+  local rem_ammo = ainv and ainv.get_item_count(ammo_item) or 0
   local have_repair = ainv and ainv.get_item_count("repair-pack") or 0
 
   local tasks = {}
   local skipped = {}
 
-  -- 1. P0 Boilers out of fuel / low fuel
+  -- 1. P0 Boilers out of fuel / low fuel (budget remaining backpack fuel so we never walk to boilers empty-handed)
   if args.refuel_boilers ~= false then
     local boilers = surface.find_entities_filtered({ force = force, type = "boiler", area = area })
+    local need_boilers = {}
     for _, b in ipairs(boilers) do
       if b.valid and b.unit_number and (not fair or MCP.can_see(surface, force, b)) then
         local cur_f = 0
@@ -224,24 +227,35 @@ if action == "maint_plan" then
           end
         end)
         if cur_f < 5 then
-          if have_fuel >= 5 then
-            tasks[#tasks + 1] = {
-              kind = "refuel_boiler", priority = 1, unit_number = b.unit_number, name = b.name,
-              x = MCP.round(b.position.x, 2), y = MCP.round(b.position.y, 2),
-              put = { [fuel_item] = math.min(10, have_fuel) },
-            }
-          else
-            skipped[#skipped + 1] = { kind = "refuel_boiler", reason = "missing_" .. fuel_item, unit_number = b.unit_number, position = MCP.P(b.position) }
-          end
+          need_boilers[#need_boilers + 1] = { e = b, cur = cur_f }
         end
+      end
+    end
+    table.sort(need_boilers, function(a, b) return a.cur < b.cur end)
+    for idx, row in ipairs(need_boilers) do
+      local b = row.e
+      if rem_fuel >= 1 then
+        local left_b = #need_boilers - idx + 1
+        local share = math.max(1, math.min(10, math.floor(rem_fuel / left_b)))
+        local put_n = math.min(rem_fuel, (rem_fuel >= left_b * 10) and 10 or share)
+        rem_fuel = rem_fuel - put_n
+        tasks[#tasks + 1] = {
+          kind = "refuel_boiler", priority = 1, unit_number = b.unit_number, name = b.name,
+          x = MCP.round(b.position.x, 2), y = MCP.round(b.position.y, 2),
+          put = { [fuel_item] = put_n },
+        }
+      else
+        skipped[#skipped + 1] = { kind = "refuel_boiler", reason = "missing_" .. fuel_item, unit_number = b.unit_number, position = MCP.P(b.position) }
       end
     end
   end
 
-  -- 2. P0 Empty / low-ammo turrets (default min_turret_ammo = 5 so near-empty turrets are topped up before running dry)
-  local min_turret_ammo = math.max(1, math.min(200, math.floor(tonumber(args.min_turret_ammo) or 5)))
+  -- 2. P0 Empty / low-ammo turrets (default min_turret_ammo = 10, aligned with factory_health_check low_ammo_turrets;
+  --    prioritizes empty turrets first and budgets remaining magazines fairly across all needy turrets)
+  local min_turret_ammo = math.max(1, math.min(200, math.floor(tonumber(args.min_turret_ammo) or 10)))
   if args.restock_turrets ~= false then
     local turrets = surface.find_entities_filtered({ force = force, type = "ammo-turret", area = area })
+    local need_turrets = {}
     for _, t in ipairs(turrets) do
       if t.valid and t.unit_number and (not fair or MCP.can_see(surface, force, t)) then
         local cur_a = 0
@@ -252,18 +266,29 @@ if action == "maint_plan" then
           end
         end)
         if cur_a < min_turret_ammo then
-          local target_ammo = math.max(15, min_turret_ammo + 10)
-          local need_a = math.max(1, target_ammo - cur_a)
-          if have_ammo >= 5 or (cur_a > 0 and have_ammo >= 1) then
-            tasks[#tasks + 1] = {
-              kind = "restock_turret", priority = 1, unit_number = t.unit_number, name = t.name,
-              x = MCP.round(t.position.x, 2), y = MCP.round(t.position.y, 2),
-              put = { [ammo_item] = math.min(need_a, have_ammo) },
-            }
-          else
-            skipped[#skipped + 1] = { kind = "restock_turret", reason = "missing_" .. ammo_item, unit_number = t.unit_number, position = MCP.P(t.position) }
-          end
+          need_turrets[#need_turrets + 1] = { e = t, cur = cur_a }
         end
+      end
+    end
+    table.sort(need_turrets, function(a, b) return a.cur < b.cur end)
+    local target_ammo = math.max(15, min_turret_ammo + 10)
+    for idx, row in ipairs(need_turrets) do
+      local t = row.e
+      local cur_a = row.cur
+      local need_a = math.max(1, target_ammo - cur_a)
+      if rem_ammo >= 1 then
+        local left_t = #need_turrets - idx + 1
+        local fair_cap = math.max(1, math.floor(rem_ammo / left_t))
+        local put_n = math.min(rem_ammo, math.min(need_a, math.max(fair_cap, math.min(5, rem_ammo))))
+        if rem_ammo >= left_t * need_a then put_n = need_a end
+        rem_ammo = rem_ammo - put_n
+        tasks[#tasks + 1] = {
+          kind = "restock_turret", priority = 1, unit_number = t.unit_number, name = t.name,
+          x = MCP.round(t.position.x, 2), y = MCP.round(t.position.y, 2),
+          put = { [ammo_item] = put_n },
+        }
+      else
+        skipped[#skipped + 1] = { kind = "restock_turret", reason = "missing_" .. ammo_item, unit_number = t.unit_number, position = MCP.P(t.position) }
       end
     end
   end

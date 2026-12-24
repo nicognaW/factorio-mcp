@@ -273,7 +273,7 @@ pub fn specs() -> Vec<ToolSpec> {
                     "force": force_prop(),
                     "precision": { "type": "string", "enum": PRECISION_ENUM, "default": "one_minute" },
                     "names": { "type": "array", "items": { "type": "string" }, "description": "only these items/fluids (supports 'name@quality')" },
-                    "sort": { "type": "string", "enum": ["produced_per_min", "consumed_per_min", "produced_total", "consumed_total"], "default": "produced_per_min" },
+                    "sort": { "type": "string", "enum": ["produced_per_min", "consumed_per_min", "net_per_min", "deficit", "produced_total", "consumed_total"], "default": "produced_per_min" },
                     "limit": { "type": "integer", "default": 40 },
                     "include_kills": { "type": "boolean", "default": false },
                     "include_pollution": { "type": "boolean", "default": false }

@@ -34,6 +34,7 @@ local function collect_items(stats)
           name = n,
           produced_per_min = MCP.round(prod, 2),
           consumed_per_min = MCP.round(cons, 2),
+          net_per_min = MCP.round(prod - cons, 2),
           produced_total = (iq[q] and iq[q][n]) or 0,
           consumed_total = (oq[q] and oq[q][n]) or 0,
         }
@@ -43,7 +44,11 @@ local function collect_items(stats)
     end
   end
   local sort_key = args.sort or "produced_per_min"
-  table.sort(rows, function(a, b) return (a[sort_key] or 0) > (b[sort_key] or 0) end)
+  if sort_key == "deficit" then
+    table.sort(rows, function(a, b) return (a.net_per_min or 0) < (b.net_per_min or 0) end)
+  else
+    table.sort(rows, function(a, b) return (a[sort_key] or 0) > (b[sort_key] or 0) end)
+  end
   local limit = args.limit or 40
   local out = {}
   for i = 1, math.min(limit, #rows) do out[i] = rows[i] end
@@ -63,13 +68,18 @@ local function collect_fluids(stats)
         name = n,
         produced_per_min = MCP.round(prod, 2),
         consumed_per_min = MCP.round(cons, 2),
+        net_per_min = MCP.round(prod - cons, 2),
         produced_total = stats.input_counts[n] or 0,
         consumed_total = stats.output_counts[n] or 0,
       }
     end
   end
   local sort_key = args.sort or "produced_per_min"
-  table.sort(rows, function(a, b) return (a[sort_key] or 0) > (b[sort_key] or 0) end)
+  if sort_key == "deficit" then
+    table.sort(rows, function(a, b) return (a.net_per_min or 0) < (b.net_per_min or 0) end)
+  else
+    table.sort(rows, function(a, b) return (a[sort_key] or 0) > (b[sort_key] or 0) end)
+  end
   local limit = args.limit or 40
   local out = {}
   for i = 1, math.min(limit, #rows) do out[i] = rows[i] end
@@ -96,43 +106,91 @@ local fluids, nf = collect_fluids(force.get_fluid_production_statistics(surface)
 r.items, r.item_count = items, ni
 r.fluids, r.fluid_count = fluids, nf
 
--- Lightweight continuous-optimization signals: flag active supply deficits and unused/backed-up lines
+-- Lightweight continuous-optimization signals: flag active supply deficits (with P0 boiler-fuel prioritization) and unused/backed-up lines
 local deficits = {}
+local boiler_fuel_deficits = {}
 local unused_outputs = {}
 pcall(function()
+  local boiler_fuels = {}
+  local boiler_cnt = 0
+  pcall(function()
+    local boilers = surface.find_entities_filtered({ force = force, type = "boiler" })
+    boiler_cnt = #boilers
+    for _, b in ipairs(boilers) do
+      if b.valid and b.burner then
+        local cb = b.burner.currently_burning
+        if cb and cb.name and cb.name.name then boiler_fuels[cb.name.name] = true end
+        local finv = b.get_fuel_inventory()
+        if finv and finv.valid then
+          for _, it in pairs(finv.get_contents()) do
+            if it and it.name then boiler_fuels[it.name] = true end
+          end
+        end
+      end
+    end
+    if boiler_cnt > 0 and next(boiler_fuels) == nil then boiler_fuels["coal"] = true end
+  end)
+
   local function scan_rows(rows)
+    if type(rows) ~= "table" then return end
     for i = 1, #rows do
       local row = rows[i]
-      local p = tonumber(row.produced_per_min) or 0
-      local c = tonumber(row.consumed_per_min) or 0
-      if (c >= 5 and c > p * 1.05) or (c >= 2 and c > p * 1.15) then
-        deficits[#deficits + 1] = {
-          name = row.name,
-          produced_per_min = p,
-          consumed_per_min = c,
-          deficit_per_min = MCP.round(c - p, 2),
-        }
-      elseif p >= 5 and c == 0 and row.name ~= "science" then
-        unused_outputs[#unused_outputs + 1] = {
-          name = row.name,
-          produced_per_min = p,
-        }
+      if type(row) == "table" then
+        local p = tonumber(row.produced_per_min) or 0
+        local c = tonumber(row.consumed_per_min) or 0
+        local is_bf = (boiler_fuels[row.name] == true)
+        if is_bf and c >= 10 and p < c * 0.98 then
+          local entry = {
+            name = row.name,
+            produced_per_min = p,
+            consumed_per_min = c,
+            deficit_per_min = MCP.round(c - p, 2),
+            is_boiler_fuel = true,
+            priority = "P0",
+          }
+          boiler_fuel_deficits[#boiler_fuel_deficits + 1] = entry
+          deficits[#deficits + 1] = entry
+        elseif (c >= 5 and c > p * 1.05) or (c >= 2 and c > p * 1.15) then
+          deficits[#deficits + 1] = {
+            name = row.name,
+            produced_per_min = p,
+            consumed_per_min = c,
+            deficit_per_min = MCP.round(c - p, 2),
+          }
+        elseif p >= 5 and c == 0 and row.name ~= "science" then
+          unused_outputs[#unused_outputs + 1] = {
+            name = row.name,
+            produced_per_min = p,
+          }
+        end
       end
     end
   end
   scan_rows(items)
   scan_rows(fluids)
-  table.sort(deficits, function(a, b) return a.deficit_per_min > b.deficit_per_min end)
+  table.sort(deficits, function(a, b)
+    if (a.is_boiler_fuel == true) ~= (b.is_boiler_fuel == true) then
+      return a.is_boiler_fuel == true
+    end
+    return a.deficit_per_min > b.deficit_per_min
+  end)
   table.sort(unused_outputs, function(a, b) return a.produced_per_min > b.produced_per_min end)
   local top_def, top_un = {}, {}
   for i = 1, math.min(#deficits, 5) do top_def[i] = deficits[i] end
   for i = 1, math.min(#unused_outputs, 5) do top_un[i] = unused_outputs[i] end
   if #top_def > 0 or #top_un > 0 then
     r.optimization_signals = {
+      boiler_fuel_deficits = (#boiler_fuel_deficits > 0) and MCP.arr(boiler_fuel_deficits) or nil,
       deficits = (#top_def > 0) and MCP.arr(top_def) or nil,
       zero_consumption_products = (#top_un > 0) and MCP.arr(top_un) or nil,
     }
-    if #top_def > 0 then
+    if #boiler_fuel_deficits > 0 then
+      local bf = boiler_fuel_deficits[1]
+      r.action_nudge = string.format(
+        "CRITICAL BOILER FUEL DEFICIT [P0]: %s (-%.1f/m, prod %.1f/m < cons %.1f/m across %d boiler(s)) -> expand %s mining immediately before blackout!",
+        bf.name, bf.deficit_per_min, bf.produced_per_min, bf.consumed_per_min, boiler_cnt, bf.name
+      )
+    elseif #top_def > 0 then
       local parts = {}
       for i = 1, math.min(#top_def, 3) do
         parts[#parts + 1] = string.format("%s (-%.1f/m)", top_def[i].name, top_def[i].deficit_per_min)

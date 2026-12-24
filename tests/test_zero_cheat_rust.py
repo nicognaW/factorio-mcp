@@ -5726,6 +5726,229 @@ async def test_v097_misoriented_pipe_research_pack_guard_power_headroom_and_pole
             await s.call("ai_spawn", agent_id="test_v097", dismiss=True)
 
 
+@pytest.mark.anyio
+async def test_v098_turret_autoload_maint_budget_production_deficit_and_fast_snapshot(tmp_path):
+    """v0.9.8 live regressions & enhancements:
+    1) ai_place on ammo-turret auto-loads real magazines from AI backpack (preferring higher tier,
+       100% item conservation) and warns explicitly when placed unloaded (auto_load_ammo=False or 0 mags).
+    2) ai_maintenance_sweep aligns default min_turret_ammo=10 with factory_health_check and budgets
+       scarce backpack ammo across multiple empty/low turrets instead of starving later turrets.
+    3) production_stats returns net_per_min, supports sort='deficit', and prioritizes boiler fuel
+       deficits as P0 ahead of larger non-fuel deficits.
+    4) factory_snapshot fast water ring/grid search accurately finds charted water with low latency.
+    """
+    from mcp import Client
+
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        s = Session(client)
+        clear_area = None
+        try:
+            bx, by = 1040, 1040
+            clear_area = (bx - 22, by - 22, bx + 26, by + 22)
+            _raw_rcon_exec(
+                f'/silent-command local s, f = game.surfaces[1], game.forces["player"] '
+                f'f.chart(s, {{{{{bx - 24},{by - 24}}},{{{bx + 28},{by + 24}}}}}) '
+                f'local tiles = {{}} '
+                f'for y = {by - 20}, {by + 20} do for x = {bx - 20}, {bx + 24} do tiles[#tiles+1] = {{name="grass-1", position={{x, y}}}} end end '
+                f's.set_tiles(tiles) '
+                f'for _, e in pairs(s.find_entities_filtered{{area={{{{{bx - 20},{by - 20}}},{{{bx + 24},{by + 20}}}}}}}) do '
+                f'  if e.valid and e.type ~= "character" and e.type ~= "resource" then e.destroy() end '
+                f'end '
+                f'-- Add a small charted water pond 14 tiles away so fast water ring search hits deterministically\n'
+                f's.set_tiles({{{{name="water", position={{{bx + 14}, {by}}}}}, {{name="water", position={{{bx + 15}, {by}}}}}}})'
+            )
+
+            await s.call("ai_spawn", agent_id="test_v098", name="v098测试员", x=bx, y=by, force_respawn=True)
+
+            # Give test agent turrets + both firearm & piercing magazines to verify tier preference & conservation
+            _raw_rcon_exec(
+                '/silent-command local c = storage.__factorio_mcp_agents["test_v098"].entity '
+                'local inv = c.get_main_inventory() inv.clear() '
+                'inv.insert{name="gun-turret", count=3} '
+                'inv.insert{name="piercing-rounds-magazine", count=15} '
+                'inv.insert{name="firearm-magazine", count=20}'
+            )
+
+            # 1a) Default ai_place auto-loads 10 piercing-rounds-magazine (prefers higher tier, 100% conserved)
+            p1 = await s.call("ai_place", agent_id="test_v098", name="gun-turret", x=bx + 3, y=by, auto_walk=False)
+            assert p1.get("ok") is True and p1.get("placed_count") == 1, f"ai_place turret failed: {p1}"
+            e1 = (p1.get("placed") or [{}])[0].get("entity") or {}
+            assert (e1.get("auto_loaded_ammo") or {}).get("item") == "piercing-rounds-magazine", f"expected piercing ammo auto-load: {p1}"
+            assert (e1.get("auto_loaded_ammo") or {}).get("count") == 10, f"expected 10 mags auto-loaded: {p1}"
+            assert e1.get("ammo_count") == 10, f"expected turret ammo_count=10: {e1}"
+            assert (p1.get("consumed") or {}).get("piercing-rounds-magazine") == 10, f"expected ammo in consumed: {p1}"
+            st1 = await s.call("ai_status", agent_id="test_v098")
+            assert (st1.get("inventory") or {}).get("piercing-rounds-magazine") == 5, (
+                f"expected 15-10=5 piercing mags conserved in backpack: {st1.get('inventory')}"
+            )
+
+            # 1b) Explicit auto_load_ammo=False skips loading and emits explicit turret_ammo_warning
+            p2 = await s.call(
+                "ai_place",
+                agent_id="test_v098",
+                name="gun-turret",
+                x=bx + 6,
+                y=by,
+                auto_load_ammo=False,
+                auto_walk=False,
+            )
+            assert p2.get("ok") is True and p2.get("unloaded_turrets_count") == 1, f"expected unloaded warning: {p2}"
+            e2 = (p2.get("placed") or [{}])[0].get("entity") or {}
+            assert e2.get("ammo_count") == 0 and e2.get("turret_ammo_warning") == "empty_turret_no_ammo_in_backpack", (
+                f"expected empty turret warning: {e2}"
+            )
+
+            # 2) ai_maintenance_sweep default min_turret_ammo=10 catches a 7-mag turret AND splits scarce 12 mags across 2 turrets!
+            raw_setup = _raw_rcon_exec(
+                f'/silent-command local s, f = game.surfaces[1], game.forces["player"] '
+                f'local t_mid = s.create_entity{{name="gun-turret", position={{{bx - 4}, {by}}}, force=f}} '
+                f't_mid.get_inventory(defines.inventory.turret_ammo).insert{{name="firearm-magazine", count=7}} '
+                f'local c = storage.__factorio_mcp_agents["test_v098"].entity '
+                f'local inv = c.get_main_inventory() inv.clear() '
+                f'inv.insert{{name="firearm-magazine", count=12}} '
+                f'rcon.print(helpers.table_to_json({{t_mid=t_mid.unit_number, t_empty={e2["unit_number"]}}}))'
+            )
+            t_info = json.loads(raw_setup)
+            sw = await s.call(
+                "ai_maintenance_sweep",
+                agent_id="test_v098",
+                radius=12,
+                refuel_boilers=False,
+                repair_damaged=False,
+                clear_jammed_inserters=False,
+                flush_contaminated_belts=False,
+            )
+            assert sw.get("ok") is True and sw.get("turrets_restocked") == 2, (
+                f"expected maintenance_sweep default min_turret_ammo=10 to restock BOTH empty (0) and 7-mag turrets: {sw}"
+            )
+            fe_t = await s.call(
+                "find_entities",
+                name="gun-turret",
+                area={"left_top": [bx - 8, by - 4], "right_bottom": [bx + 9, by + 4]},
+                details=True,
+            )
+            by_u = {e["unit_number"]: e for e in (fe_t.get("entities") or [])}
+            assert by_u[t_info["t_empty"]].get("ammo_count", 0) >= 5, f"empty turret starved: {by_u[t_info['t_empty']]}"
+            assert by_u[t_info["t_mid"]].get("ammo_count", 0) >= 10, f"7-mag turret not topped up >=10: {by_u[t_info['t_mid']]}"
+
+            # 3) production_stats returns net_per_min, supports sort='deficit', and flags P0 boiler fuel deficit first
+            _raw_rcon_exec(
+                f'/silent-command local s, f = game.surfaces[1], game.forces["player"] '
+                f's.create_entity{{name="boiler", position={{{bx - 8}, {by - 4}}}, force=f}} '
+                f'local st = f.get_item_production_statistics(s) '
+                f'st.on_flow("coal", 10) st.on_flow("coal", -40) '
+                f'st.on_flow("iron-plate", 10) st.on_flow("iron-plate", -120)'
+            )
+            # Factorio 2.1 flushes on_flow buckets into one_minute stats at the next 5s bucket boundary
+            ps = {}
+            sig = {}
+            for _ in range(14):
+                ps = await s.call("production_stats", sort="deficit", limit=40, fresh=True)
+                sig = ps.get("optimization_signals") or {}
+                if sig.get("boiler_fuel_deficits"):
+                    break
+                await asyncio.sleep(0.5)
+            items = ps.get("items") or []
+            assert len(items) >= 2 and all("net_per_min" in row for row in items), f"missing net_per_min: {items[:3]}"
+            assert items[0]["net_per_min"] <= items[-1]["net_per_min"], f"sort='deficit' not ascending net_per_min: {items[:4]}"
+            defs = sig.get("deficits") or []
+            assert len(defs) >= 1 and defs[0].get("name") == "coal" and defs[0].get("is_boiler_fuel") is True, (
+                f"expected coal boiler fuel deficit prioritized first (P0) ahead of iron-plate: {sig}"
+            )
+            assert "CRITICAL BOILER FUEL DEFICIT" in (ps.get("action_nudge") or ""), f"expected P0 fuel nudge: {ps}"
+
+            # 4) factory_snapshot fast water search locates our charted water pond cleanly and quickly
+            import time
+            t0 = time.monotonic()
+            snap = await s.call("factory_snapshot", agent_id="test_v098", fresh=True)
+            dt_ms = (time.monotonic() - t0) * 1000.0
+            w_info = (snap.get("nearest_resources") or {}).get("water") or {}
+            assert w_info.get("tile_resource") is True and w_info.get("distance", 999) <= 20.0, (
+                f"fast water search missed nearby pond: {snap.get('nearest_resources')}"
+            )
+            assert dt_ms < 2500.0, f"factory_snapshot too slow: {dt_ms:.0f}ms"
+
+            # 5) inspect_entity exposes container inventory_size/usable_slots/bar_limited/bar;
+            #    ai_configure returns previous_bar; ai_transfer returns ok=False + put_shortfalls on zero-insert!
+            _raw_rcon_exec(
+                '/silent-command local c = storage.__factorio_mcp_agents["test_v098"].entity '
+                'local inv = c.get_main_inventory() inv.clear() '
+                'inv.insert{name="iron-chest", count=1} '
+                'inv.insert{name="inserter", count=1} '
+                'inv.insert{name="transport-belt", count=1} '
+                'inv.insert{name="steel-plate", count=150}'
+            )
+            pc = await s.call("ai_place", agent_id="test_v098", name="iron-chest", x=bx + 2, y=by + 3, bar=1, auto_walk=False)
+            assert pc.get("ok") is True and pc.get("placed_count") == 1, f"chest place failed: {pc}"
+            ch_ent = (pc.get("placed") or [{}])[0].get("entity") or {}
+            ch_u = ch_ent["unit_number"]
+            assert ch_ent.get("bar") == 1 and ch_ent.get("inventory_size") == 32 and ch_ent.get("usable_slots") == 1, (
+                f"ai_place missing bar readback: {ch_ent}"
+            )
+            det_c1 = await s.call("inspect_entity", unit_number=ch_u)
+            assert det_c1.get("bar") == 1 and det_c1.get("bar_limited") is True and det_c1.get("usable_slots") == 1 and det_c1.get("inventory_size") == 32, (
+                f"inspect_entity missing bar fields: {det_c1}"
+            )
+            # Fill the 1 allowed slot (100 steel-plate), then try putting 45 more -> MUST fail with ok=False & target_full_or_bar_limited!
+            tr_fill = await s.call("ai_transfer", agent_id="test_v098", unit_number=ch_u, put={"steel-plate": 100}, auto_walk=False)
+            assert tr_fill.get("ok") is True and (tr_fill.get("put") or {}).get("steel-plate") == 100, f"fill failed: {tr_fill}"
+            tr_blocked = await s.call("ai_transfer", agent_id="test_v098", unit_number=ch_u, put={"steel-plate": 45}, auto_walk=False)
+            assert tr_blocked.get("ok") is False and tr_blocked.get("reason") == "target_full_or_bar_limited", (
+                f"expected explicit bar-limited put failure instead of silent ok=True: {tr_blocked}"
+            )
+            sfs = tr_blocked.get("put_shortfalls") or []
+            assert len(sfs) == 1 and sfs[0]["requested"] == 45 and sfs[0]["inserted"] == 0 and sfs[0]["remaining_requested"] == 45, (
+                f"unexpected put_shortfalls: {tr_blocked}"
+            )
+            # Missing item in backpack -> ok=False, reason=not_in_backpack
+            tr_miss = await s.call("ai_transfer", agent_id="test_v098", unit_number=ch_u, put={"copper-plate": 10}, auto_walk=False)
+            assert tr_miss.get("ok") is False and tr_miss.get("reason") == "not_in_backpack", f"expected not_in_backpack: {tr_miss}"
+            # Re-configure bar 1 -> 2 and verify previous_bar=1 & inspect_entity readback
+            cfg_c = await s.call("ai_configure", agent_id="test_v098", unit_number=ch_u, bar=2, auto_walk=False)
+            assert cfg_c.get("ok") is True and (cfg_c.get("entity") or {}).get("previous_bar") == 1 and (cfg_c.get("entity") or {}).get("bar") == 2, (
+                f"ai_configure missing previous_bar: {cfg_c}"
+            )
+            det_c2 = await s.call("inspect_entity", unit_number=ch_u)
+            assert det_c2.get("bar") == 2 and det_c2.get("usable_slots") == 2, f"inspect_entity bar not updated: {det_c2}"
+
+            # 6) ai_place and ai_rotate on inserter expose semantic flow_summary ('pickup -> drop')
+            await s.call("ai_place", agent_id="test_v098", name="transport-belt", x=bx + 2, y=by + 5, direction="east", auto_walk=False)
+            pi = await s.call("ai_place", agent_id="test_v098", name="inserter", x=bx + 2, y=by + 4, direction="north", auto_walk=False)
+            assert pi.get("ok") is True and pi.get("placed_count") == 1, f"inserter place failed: {pi}"
+            ins_e = (pi.get("placed") or [{}])[0].get("entity") or {}
+            assert "->" in (ins_e.get("flow_summary") or "") and "iron-chest" in ins_e["flow_summary"] and "transport-belt" in ins_e["flow_summary"], (
+                f"expected inserter flow_summary on ai_place: {ins_e}"
+            )
+            rot = await s.call("ai_rotate", agent_id="test_v098", unit_number=ins_e["unit_number"], direction="south", auto_walk=False)
+            assert rot.get("ok") is True and "->" in ((rot.get("entity") or {}).get("flow_summary") or ""), (
+                f"expected inserter flow_summary on ai_rotate: {rot}"
+            )
+            assert rot["entity"]["flow_summary"] != ins_e["flow_summary"], (
+                f"expected flipped flow_summary after rotating 180 deg: before={ins_e['flow_summary']} after={rot['entity']['flow_summary']}"
+            )
+
+            # 7) Factorio 2.0 technology suggestion: 'rail-signals' -> 'railway'
+            rs_batch = await s.call("research_status", technologies=["rail-signals"])
+            unk = rs_batch.get("unknown") or []
+            assert len(unk) == 1 and "railway" in (unk[0].get("suggestions") or []), (
+                f"expected 'railway' suggestion for Factorio 1.1 'rail-signals': {rs_batch}"
+            )
+        finally:
+            if clear_area:
+                x0, y0, x1, y1 = clear_area
+                _raw_rcon_exec(
+                    f'/silent-command local s = game.surfaces[1] '
+                    f'for _, e in pairs(s.find_entities_filtered{{area={{{{{x0},{y0}}},{{{x1},{y1}}}}}}}) do '
+                    f'  if e.valid and e.type ~= "character" and e.type ~= "resource" then e.destroy() end '
+                    f'end '
+                    f'local tiles = {{}} '
+                    f'for x = {bx + 13}, {bx + 16} do tiles[#tiles+1] = {{name="grass-1", position={{x, {by}}}}} end '
+                    f's.set_tiles(tiles)'
+                )
+            await s.call("ai_spawn", agent_id="test_v098", dismiss=True)
+
+
+
 
 
 

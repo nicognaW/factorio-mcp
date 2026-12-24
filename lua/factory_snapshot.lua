@@ -421,10 +421,16 @@ pcall(function()
         est_walk_secs = MCP.est_walk_secs(d, agent_run_tps),
       }
     end
-    local info = MCP.inspect_inserter_targets(surface, force, ins)
-    if info and info.issue then
-      dangling_inserters_count = dangling_inserters_count + 1
-      if info.missing_pickup then dangling_missing_pickup = dangling_missing_pickup + 1 end
+    local has_both_targets = false
+    pcall(function()
+      has_both_targets = (ins.pickup_target ~= nil and ins.pickup_target.valid and ins.drop_target ~= nil and ins.drop_target.valid)
+    end)
+    if not has_both_targets then
+      local info = MCP.inspect_inserter_targets(surface, force, ins)
+      if info and info.issue then
+        dangling_inserters_count = dangling_inserters_count + 1
+        if info.missing_pickup then dangling_missing_pickup = dangling_missing_pickup + 1 end
+      end
     end
     if MCP.inspect_inserter_jam(ins) then
       jammed_inserters_count = jammed_inserters_count + 1
@@ -566,21 +572,68 @@ for rname, info in pairs(best_tile) do
     visible_amount = info.amount,
   }
 end
--- Also locate nearest charted water tile for steam power
+-- Also locate nearest charted water tile for steam power (bounded ring + coarse grid search: avoids allocating 30k+ LuaTile objects in one tick)
 pcall(function()
   local wnames = {}
+  local wset = {}
   for _, tn in ipairs({ "water", "deepwater", "water-shallow", "water-mud" }) do
-    if prototypes.tile[tn] then wnames[#wnames + 1] = tn end
+    if prototypes.tile[tn] then
+      wnames[#wnames + 1] = tn
+      wset[tn] = true
+    end
   end
   if #wnames > 0 then
-    local wtiles = surface.find_tiles_filtered({ area = r_area, name = wnames })
-    local step = (#wtiles > 4000) and math.ceil(#wtiles / 4000) or 1
     local best_w = nil
-    for i = 1, #wtiles, step do
-      local p = wtiles[i].position
-      if not fair or MCP.is_charted(surface, force, p.x, p.y) then
-        local d2 = (p.x - ref_x)^2 + (p.y - ref_y)^2
-        if not best_w or d2 < best_w.d2 then best_w = { d2 = d2, x = p.x, y = p.y } end
+    local function consider_tile(tx, ty)
+      if not fair or MCP.is_charted(surface, force, tx, ty) then
+        local d2 = (tx - ref_x)^2 + (ty - ref_y)^2
+        if not best_w or d2 < best_w.d2 then best_w = { d2 = d2, x = tx, y = ty } end
+      end
+    end
+    -- Fast path: check small expanding boxes first (24, 56 tiles) with count_tiles_filtered(limit=1)
+    for _, ring in ipairs({ 24, 56 }) do
+      local r = math.min(ring, res_radius)
+      local box = { { ref_x - r, ref_y - r }, { ref_x + r, ref_y + r } }
+      if surface.count_tiles_filtered({ area = box, name = wnames, limit = 1 }) > 0 then
+        local wtiles = surface.find_tiles_filtered({ area = box, name = wnames })
+        local step = (#wtiles > 1500) and math.ceil(#wtiles / 1500) or 1
+        for i = 1, #wtiles, step do
+          local p = wtiles[i].position
+          consider_tile(p.x, p.y)
+        end
+        if best_w then break end
+      end
+      if r >= res_radius then break end
+    end
+    -- Outer fallback (r > 56): coarse 4-tile grid via get_tile (zero bulk LuaTile array allocation) + local 1-tile refinement
+    if not best_w and res_radius > 56 then
+      if surface.count_tiles_filtered({ area = r_area, name = wnames, limit = 1 }) > 0 then
+        local cx0, cy0 = math.floor(ref_x), math.floor(ref_y)
+        local rmax = math.floor(res_radius)
+        for dy = -rmax, rmax, 4 do
+          for dx = -rmax, rmax, 4 do
+            if math.abs(dx) > 52 or math.abs(dy) > 52 then
+              local tx, ty = cx0 + dx, cy0 + dy
+              if (not best_w or (dx * dx + dy * dy) < best_w.d2) and (not fair or MCP.is_charted(surface, force, tx, ty)) then
+                local t = surface.get_tile(tx, ty)
+                if t and t.valid and wset[t.name] then
+                  best_w = { d2 = (tx - ref_x)^2 + (ty - ref_y)^2, x = tx, y = ty }
+                end
+              end
+            end
+          end
+        end
+        if best_w then
+          local bx0, by0 = math.floor(best_w.x), math.floor(best_w.y)
+          for ry = by0 - 3, by0 + 3 do
+            for rx = bx0 - 3, bx0 + 3 do
+              local t = surface.get_tile(rx, ry)
+              if t and t.valid and wset[t.name] then
+                consider_tile(rx, ry)
+              end
+            end
+          end
+        end
       end
     end
     if best_w then

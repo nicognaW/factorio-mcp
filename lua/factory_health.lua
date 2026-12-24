@@ -673,7 +673,11 @@ pcall(function()
         fx_stalled[#fx_stalled + 1] = { e = ins, status = "no_power", cn = "断电机械臂", x = p.x, y = p.y }
       end
     end
-    local info = MCP.inspect_inserter_targets(s, f, ins)
+    local has_both_targets = false
+    pcall(function()
+      has_both_targets = (ins.pickup_target ~= nil and ins.pickup_target.valid and ins.drop_target ~= nil and ins.drop_target.valid)
+    end)
+    local info = (not has_both_targets) and MCP.inspect_inserter_targets(s, f, ins) or nil
     if info and info.issue then
       dangling_total = dangling_total + 1
       if info.missing_pickup then dangling_missing_pickup = dangling_missing_pickup + 1 end
@@ -1307,8 +1311,25 @@ if dangling_total > 0 then
   push_opt("P2", "dangling_inserters", dangling_total, "Fix 1-tile alignment or remove unused dangling inserters", ds and ds.position or nil)
 end
 if (issues_by_status["no_minable_resources"] or 0) > 0 then
+  local dep_n = issues_by_status["no_minable_resources"]
   local sample = (samples_by_status["no_minable_resources"] and samples_by_status["no_minable_resources"][1]) or nil
-  push_opt("P2", "depleted_drills", issues_by_status["no_minable_resources"], "Relocate depleted mining drills to fresh ore tiles via ai_mine + find_build_site", sample and sample.position or nil)
+  local has_fuel_def = false
+  for _, pw in ipairs(power_warnings) do
+    if pw.reason == "fuel_supply_deficit" then has_fuel_def = true break end
+  end
+  local no_ing_n = (issues_by_status["no_ingredients"] or 0)
+  local dep_prio = (has_fuel_def or no_ing_n >= 3 or dep_n >= 5) and "P1" or "P2"
+  push_opt(
+    dep_prio,
+    "depleted_drills",
+    dep_n,
+    string.format(
+      "%d mining drill(s) depleted%s -> recycle via ai_order_deconstruct(only_depleted_drills=true) or ai_mine and place fresh drills via find_build_site(mode='mining_drill') / plan_mining_outpost",
+      dep_n,
+      no_ing_n > 0 and string.format(" (while %d machine(s) have no_ingredients)", no_ing_n) or ""
+    ),
+    sample and sample.position or nil
+  )
 end
 if (issues_by_status["no_recipe"] or 0) > 0 then
   local sample = (samples_by_status["no_recipe"] and samples_by_status["no_recipe"][1]) or nil

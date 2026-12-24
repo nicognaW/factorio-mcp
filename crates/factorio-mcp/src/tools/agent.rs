@@ -240,7 +240,9 @@ pub fn specs() -> Vec<ToolSpec> {
                                 "splitter_filter": { "type": "string", "description": "Optional splitter output filter item name." },
                                 "filter": { "type": "string", "description": "Alias for `splitter_filter` on splitters." },
                                 "replace_existing": { "type": "boolean", "default": false, "description": "Fair-play own-force replacement: pick up blocking own-force minable entity (e.g. belt -> splitter/underground-belt) into backpack before placing." },
-                                "clear_obstacles": { "type": "boolean", "default": false, "description": "Fair-play auto-clear: if placement is blocked ONLY by minable natural obstacles (trees/rocks), physically hand-mine them via real ai_mine before retrying placement." }
+                                "clear_obstacles": { "type": "boolean", "default": false, "description": "Fair-play auto-clear: if placement is blocked ONLY by minable natural obstacles (trees/rocks), physically hand-mine them via real ai_mine before retrying placement." },
+                                "auto_load_ammo": { "description": "For ammo-turrets (e.g. gun-turret): automatically load up to N magazines from AI backpack on placement (default 10; pass false or 0 to skip)." },
+                                "ammo_item": { "type": "string", "description": "Optional preferred magazine item name when auto-loading ammo-turrets." }
                             }
                         }
                     },
@@ -264,6 +266,8 @@ pub fn specs() -> Vec<ToolSpec> {
                     "replace_existing": { "type": "boolean", "default": false, "description": "Fair-play own-force replacement into backpack before placing. For in-place chest bar, recipe, filter, or splitter edits without mining, use `ai_configure`." },
                     "replace_belt": { "type": "boolean", "default": false, "description": "Fair-play belt-only replacement: picks up ONLY own-force plain `transport-belt` tiles under the footprint into the AI backpack before placing (e.g. inserting a 2x1 splitter or underground-belt over live belts without touching adjacent machines)." },
                     "clear_obstacles": { "type": "boolean", "default": false, "description": "Fair-play auto-clear: if placement is blocked ONLY by minable natural obstacles (trees/rocks), physically hand-mine them via real ai_mine before retrying placement (real mining time & resource yield)." },
+                    "auto_load_ammo": { "description": "For ammo-turrets: automatically load up to N real magazines from AI backpack on placement (default 10; pass false or 0 to skip)." },
+                    "ammo_item": { "type": "string", "description": "Optional preferred magazine item name when auto-loading ammo-turrets." },
                     "auto_walk": { "type": "boolean", "default": true },
                     "stop_on_error": { "type": "boolean", "default": false },
                     "hud": { "type": "string", "description": "Optional short overhead HUD caption." },
@@ -817,7 +821,7 @@ pub fn specs() -> Vec<ToolSpec> {
                     "max_actions": { "type": "integer", "default": 24 },
                     "refuel_boilers": { "type": "boolean", "default": true },
                     "restock_turrets": { "type": "boolean", "default": true },
-                    "min_turret_ammo": { "type": "integer", "default": 5, "description": "Restock ammo turrets holding fewer than this many magazines (default 5)." },
+                    "min_turret_ammo": { "type": "integer", "default": 10, "description": "Restock ammo turrets holding fewer than this many magazines (default 10, aligned with factory_health_check low_ammo_turrets)." },
                     "repair_damaged": { "type": "boolean", "default": true },
                     "repair_health_ratio": { "type": "number", "default": 0.99, "description": "Repair buildings whose health/max_health is below this threshold (0.1..0.9999, default 0.99)." },
                     "clear_jammed_inserters": { "type": "boolean", "default": true },
@@ -2439,6 +2443,8 @@ pub async fn dispatch(
                     "replace_existing",
                     "replace_belt",
                     "clear_obstacles",
+                    "auto_load_ammo",
+                    "ammo_item",
                 ] {
                     if let Some(v) = args.get(k) {
                         single.insert(k.into(), v.clone());
@@ -2454,6 +2460,8 @@ pub async fn dispatch(
             let top_replace = bool_or(&args, "replace_existing", false);
             let top_replace_belt = bool_or(&args, "replace_belt", false);
             let top_clear_obstacles = bool_or(&args, "clear_obstacles", false);
+            let top_auto_load_ammo = args.get("auto_load_ammo").cloned();
+            let top_ammo_item = args.get("ammo_item").cloned();
             let step_delay_ms = if svc.stream_pacing_ms == 0 {
                 0
             } else {
@@ -2470,6 +2478,7 @@ pub async fn dispatch(
             let mut bridge_hints: Vec<String> = Vec::new();
             let mut dangling_inserter_count: usize = 0;
             let mut mixed_belt_warning_count: usize = 0;
+            let mut unloaded_turrets_count: usize = 0;
             let mut obstacles_cleared_count: usize = 0;
             let mut no_recipe_count: usize = 0;
             let mut recipe_mismatch_count: usize = 0;
@@ -2490,6 +2499,12 @@ pub async fn dispatch(
                 }
                 if top_replace_belt {
                     call_args.insert("replace_belt".into(), json!(true));
+                }
+                if let Some(ref al) = top_auto_load_ammo {
+                    call_args.insert("auto_load_ammo".into(), al.clone());
+                }
+                if let Some(ref ai_item) = top_ammo_item {
+                    call_args.insert("ammo_item".into(), ai_item.clone());
                 }
                 if let Some(ref h) = hud_note {
                     call_args.insert("hud".into(), json!(h));
@@ -2563,6 +2578,15 @@ pub async fn dispatch(
                     if let Some(item) = res.pointer("/consumed/item").and_then(Value::as_str) {
                         let cnt = res.pointer("/consumed/count").and_then(Value::as_u64).unwrap_or(1);
                         *consumed.entry(item.to_owned()).or_insert(0) += cnt;
+                    }
+                    if let Some(aitem) = res.pointer("/auto_loaded_ammo/item").and_then(Value::as_str) {
+                        let acnt = res.pointer("/auto_loaded_ammo/count").and_then(Value::as_u64).unwrap_or(0);
+                        if acnt > 0 {
+                            *consumed.entry(aitem.to_owned()).or_insert(0) += acnt;
+                        }
+                    }
+                    if res.pointer("/entity/turret_ammo_warning").is_some() {
+                        unloaded_turrets_count += 1;
                     }
                     if res.pointer("/entity/powered").and_then(Value::as_bool) == Some(false) {
                         unpowered_count += 1;
@@ -2726,6 +2750,17 @@ pub async fn dispatch(
                 && let Some(obj) = summary.as_object_mut()
             {
                 obj.insert("obstacles_cleared".into(), json!(obstacles_cleared_count));
+            }
+            if unloaded_turrets_count > 0
+                && let Some(obj) = summary.as_object_mut()
+            {
+                obj.insert("unloaded_turrets_count".into(), json!(unloaded_turrets_count));
+                obj.insert(
+                    "turret_ammo_hint".into(),
+                    json!(format!(
+                        "{unloaded_turrets_count} placed ammo-turret(s) have 0 ammo (no compatible magazines in backpack) — restock immediately via ai_transfer or ai_maintenance_sweep!"
+                    )),
+                );
             }
             if (no_recipe_count > 0 || recipe_mismatch_count > 0)
                 && let Some(obj) = summary.as_object_mut()

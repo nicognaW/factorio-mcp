@@ -3984,7 +3984,20 @@ if action == "place" then
     recipe = applied_recipe,
     recipe_warning = recipe_warning,
   }
-  if created.type == "underground-belt" then
+  if created.type == "container" or created.type == "logistic-container" then
+    pcall(function()
+      local cinv = created.get_inventory(defines.inventory.chest)
+      if cinv and cinv.valid then
+        ent_out.inventory_size = #cinv
+        if cinv.supports_bar() then
+          local b = cinv.get_bar()
+          ent_out.bar_limited = (b <= #cinv)
+          ent_out.usable_slots = (b <= #cinv) and (b - 1) or #cinv
+          if b <= #cinv then ent_out.bar = b - 1 end
+        end
+      end
+    end)
+  elseif created.type == "underground-belt" then
     pcall(function()
       ent_out.belt_to_ground_type = created.belt_to_ground_type
       local nb = created.underground_belt_neighbour
@@ -4030,6 +4043,19 @@ if action == "place" then
         ent_out.drop_position = ins_info.drop_position
         ent_out.pickup_target = ins_info.pickup_target
         ent_out.drop_target = ins_info.drop_target
+        local p_name = (type(ins_info.pickup_target) == "string" and ins_info.pickup_target)
+          or (type(ins_info.pickup_target) == "table" and ins_info.pickup_target.name)
+          or nil
+        local d_name = (type(ins_info.drop_target) == "string" and ins_info.drop_target)
+          or (type(ins_info.drop_target) == "table" and ins_info.drop_target.name)
+          or nil
+        local p_lbl = p_name
+          or (ins_info.pickup_position and string.format("empty(%.1f,%.1f)", ins_info.pickup_position.x, ins_info.pickup_position.y))
+          or "empty"
+        local d_lbl = d_name
+          or (ins_info.drop_position and string.format("empty(%.1f,%.1f)", ins_info.drop_position.x, ins_info.drop_position.y))
+          or "empty"
+        ent_out.flow_summary = p_lbl .. " -> " .. d_lbl
         if ins_info.issue then
           ent_out.inserter_warning = ins_info.issue
           if ins_info.nearby_unreached_pickup then
@@ -4253,11 +4279,67 @@ if action == "place" then
       end
     end
   end)
+
+  -- Fair-play automatic turret ammo loading: when placing an ammo-turret (e.g. gun-turret),
+  -- load up to `auto_load_ammo` (default 10; pass false/0 to skip) real compatible magazines
+  -- directly from the AI Engineer's own backpack (100% item conservation), or emit an explicit
+  -- warning if the newly placed turret is left unloaded at 0 ammo.
+  local auto_loaded_ammo = nil
+  pcall(function()
+    if created.valid and created.type == "ammo-turret" then
+      local raw_auto = ent.auto_load_ammo
+      if raw_auto == nil then raw_auto = args.auto_load_ammo end
+      local want_ammo = 10
+      if raw_auto == false or raw_auto == 0 then
+        want_ammo = 0
+      elseif type(raw_auto) == "number" then
+        want_ammo = math.max(0, math.min(200, math.floor(raw_auto)))
+      end
+      local tinv = created.get_inventory(defines.inventory.turret_ammo)
+      if want_ammo > 0 and tinv and tinv.valid and ainv and ainv.valid then
+        local candidates = {}
+        local req_ammo = ent.ammo_item or args.ammo_item
+        if type(req_ammo) == "string" and req_ammo ~= "" then
+          candidates[#candidates + 1] = req_ammo
+        else
+          candidates = { "uranium-rounds-magazine", "piercing-rounds-magazine", "firearm-magazine" }
+        end
+        for _, aname in ipairs(candidates) do
+          local have = ainv.get_item_count(aname)
+          if have > 0 and tinv.can_insert({ name = aname, count = 1 }) then
+            local to_load = math.min(want_ammo, have)
+            local removed = ainv.remove({ name = aname, count = to_load })
+            if removed > 0 then
+              local inserted = tinv.insert({ name = aname, count = removed })
+              if inserted < removed then
+                ainv.insert({ name = aname, count = removed - inserted })
+              end
+              if inserted > 0 then
+                auto_loaded_ammo = { item = aname, count = inserted }
+                ent_out.auto_loaded_ammo = auto_loaded_ammo
+                break
+              end
+            end
+          end
+        end
+      end
+      if tinv and tinv.valid then
+        local cur_ammo = 0
+        for _, it in pairs(tinv.get_contents()) do cur_ammo = cur_ammo + (it.count or 0) end
+        ent_out.ammo_count = cur_ammo
+        if cur_ammo == 0 then
+          ent_out.turret_ammo_warning = "empty_turret_no_ammo_in_backpack"
+        end
+      end
+    end
+  end)
+
   return {
     ok = true,
     entity = ent_out,
     applied_recipe = applied_recipe,
     recipe_warning = recipe_warning,
+    auto_loaded_ammo = auto_loaded_ammo,
     consumed = { item = chosen_item, count = chosen_count, quality = quality },
     fast_replaced = use_fast_replace or nil,
     inherited_from_ghost = inherited_from_ghost or nil,
@@ -4592,24 +4674,50 @@ if action == "rotate" then
     end
   end
 
+  local rot_ent_out = {
+    name = target.name,
+    type = target.type,
+    unit_number = target.unit_number,
+    position = MCP.P(target.position),
+    before_direction = MCP.dir(before_dir),
+    direction = MCP.dir(after_dir),
+    before_belt_to_ground_type = before_btype,
+    belt_to_ground_type = after_btype,
+    underground_neighbour = nb_info,
+    pipe_to_ground = ug_pipe_info,
+  }
+  if target.type == "inserter" then
+    pcall(function()
+      local ins_info = MCP.inspect_inserter_targets(s, force, target)
+      if ins_info then
+        rot_ent_out.pickup_position = ins_info.pickup_position
+        rot_ent_out.drop_position = ins_info.drop_position
+        rot_ent_out.pickup_target = ins_info.pickup_target
+        rot_ent_out.drop_target = ins_info.drop_target
+        local p_name = (type(ins_info.pickup_target) == "string" and ins_info.pickup_target)
+          or (type(ins_info.pickup_target) == "table" and ins_info.pickup_target.name)
+          or nil
+        local d_name = (type(ins_info.drop_target) == "string" and ins_info.drop_target)
+          or (type(ins_info.drop_target) == "table" and ins_info.drop_target.name)
+          or nil
+        local p_lbl = p_name
+          or (ins_info.pickup_position and string.format("empty(%.1f,%.1f)", ins_info.pickup_position.x, ins_info.pickup_position.y))
+          or "empty"
+        local d_lbl = d_name
+          or (ins_info.drop_position and string.format("empty(%.1f,%.1f)", ins_info.drop_position.x, ins_info.drop_position.y))
+          or "empty"
+        rot_ent_out.flow_summary = p_lbl .. " -> " .. d_lbl
+      end
+    end)
+  end
+
   return {
     ok = true,
     rotated = rotations > 0,
     rotations = rotations,
     carried_by_lane = carried_by_lane,
     warning = shared_lane_warning,
-    entity = {
-      name = target.name,
-      type = target.type,
-      unit_number = target.unit_number,
-      position = MCP.P(target.position),
-      before_direction = MCP.dir(before_dir),
-      direction = MCP.dir(after_dir),
-      before_belt_to_ground_type = before_btype,
-      belt_to_ground_type = after_btype,
-      underground_neighbour = nb_info,
-      pipe_to_ground = ug_pipe_info,
-    },
+    entity = rot_ent_out,
     agent_position = MCP.P(c.position),
   }
 end
@@ -4724,6 +4832,8 @@ if action == "configure" then
   local spilled_overflow = {}
   local cleared_held_stack = nil
   local mismatched_held_stack = nil
+  local previous_bar = nil
+  local bar_changed = false
 
   -- 1. Container inventory bar limit (strictly container/wagon/vehicle inventories — NEVER furnace fuel!)
   if has_bar then
@@ -4743,6 +4853,10 @@ if action == "configure" then
         entity = { name = target.name, type = target.type, unit_number = target.unit_number },
       }
     end
+    local prev_sz = #inv
+    local prev_b = inv.get_bar()
+    previous_bar = (prev_b <= prev_sz) and (prev_b - 1) or nil
+    bar_changed = true
     local clear_bar = (args.clear_bar == true)
       or (type(args.bar) == "string" and (string.lower(args.bar) == "none" or string.lower(args.bar) == "clear" or args.bar == ""))
       or (type(args.bar) == "number" and args.bar < 0)
@@ -5447,7 +5561,12 @@ if action == "configure" then
       local sz = #inv
       local b = inv.get_bar()
       ent_out.inventory_size = sz
+      ent_out.bar_limited = (b <= sz)
+      ent_out.usable_slots = (b <= sz) and (b - 1) or sz
       ent_out.bar = (b <= sz) and (b - 1) or nil
+      if bar_changed then
+        ent_out.previous_bar = previous_bar
+      end
     end
   end)
   pcall(function()
@@ -5763,20 +5882,66 @@ end
 
 local function do_single_transfer(c, ainv, target, spec)
   local put_done, take_done = {}, {}
+  local put_shortfalls = {}
+  local put_requested_total, put_inserted_total = 0, 0
   local backpack_full = false
 
   if type(spec.put) == "table" then
     for iname, req_cnt in pairs(spec.put) do
       local n = math.floor(tonumber(req_cnt) or 0)
       if n > 0 then
+        put_requested_total = put_requested_total + n
         local have = ainv.get_item_count(iname)
         local try_n = math.min(have, n)
+        local ins = 0
         if try_n > 0 then
-          local ins = target.insert({ name = iname, count = try_n })
+          ins = target.insert({ name = iname, count = try_n })
           if ins > 0 then
             ainv.remove({ name = iname, count = ins })
             put_done[iname] = (put_done[iname] or 0) + ins
+            put_inserted_total = put_inserted_total + ins
           end
+        end
+        if ins < n then
+          local reason = "target_rejected_or_full"
+          if have <= 0 then
+            reason = "not_in_backpack"
+          elseif ins < try_n then
+            local bar_limited = false
+            pcall(function()
+              local t = target.type
+              local tinv = nil
+              if t == "container" or t == "logistic-container" then
+                tinv = target.get_inventory(defines.inventory.chest)
+              elseif t == "cargo-wagon" then
+                tinv = target.get_inventory(defines.inventory.cargo_wagon)
+              elseif t == "car" or t == "spider-vehicle" then
+                tinv = target.get_inventory(defines.inventory.car_trunk)
+              end
+              if tinv and tinv.valid and tinv.supports_bar() and tinv.get_bar() <= #tinv then
+                bar_limited = true
+              end
+            end)
+            if bar_limited then
+              reason = "target_full_or_bar_limited"
+            elseif target.type == "container" or target.type == "logistic-container" or target.type == "cargo-wagon" then
+              reason = "target_inventory_full"
+            elseif target.type == "assembling-machine" or target.type == "furnace" then
+              local has_rec = false
+              pcall(function() has_rec = target.get_recipe() ~= nil end)
+              reason = has_rec and "target_input_full_or_not_ingredient" or "target_no_recipe_or_full"
+            end
+          elseif have < n then
+            reason = "insufficient_in_backpack"
+          end
+          put_shortfalls[#put_shortfalls + 1] = {
+            item = iname,
+            requested = n,
+            have_in_backpack = have,
+            inserted = ins,
+            remaining_requested = n - ins,
+            reason = reason,
+          }
         end
       end
     end
@@ -6008,7 +6173,7 @@ local function do_single_transfer(c, ainv, target, spec)
       end
     end)
   end
-  return put_done, take_done, remaining, backpack_full
+  return put_done, take_done, remaining, backpack_full, put_shortfalls, put_requested_total, put_inserted_total
 end
 
 -- ==================== TRANSFER (SINGLE / BATCH SWEEP / AUTO-REFUEL) ====================
@@ -6191,7 +6356,7 @@ if action == "transfer_batch" then
           spec = spec,
         }
       else
-        local p_d, t_d, rem, full = do_single_transfer(c, ainv, target, spec)
+        local p_d, t_d, rem, full, p_sf = do_single_transfer(c, ainv, target, spec)
         if full then any_full = true end
         for k, v in pairs(p_d) do total_put[k] = (total_put[k] or 0) + v end
         for k, v in pairs(t_d) do total_taken[k] = (total_taken[k] or 0) + v end
@@ -6201,6 +6366,7 @@ if action == "transfer_batch" then
           put = p_d,
           taken = t_d,
           remaining_in_target = rem,
+          put_shortfalls = (type(p_sf) == "table" and #p_sf > 0) and MCP.arr(p_sf) or nil,
         }
         if args._stream_fx and (next(p_d) or next(t_d)) then
           fx_targets[#fx_targets + 1] = target
@@ -6327,9 +6493,21 @@ if action == "transfer" then
   end
 
   local ainv = c.get_main_inventory()
-  local put_done, take_done, remaining, backpack_full = do_single_transfer(c, ainv, target, args)
+  local put_done, take_done, remaining, backpack_full, put_shortfalls, put_req_total, put_ins_total = do_single_transfer(c, ainv, target, args)
   local free_slots = nil
   pcall(function() free_slots = ainv.count_empty_stacks() end)
+  local has_other_op = (args.take_all == true)
+    or (type(args.items) == "table" and #args.items > 0)
+    or (type(args.take) == "table")
+    or (type(args.refuel) == "table")
+    or (type(args.restock) == "table")
+  local put_zero_failed = (put_req_total or 0) > 0 and (put_ins_total or 0) == 0 and not has_other_op
+  local sf_out = (type(put_shortfalls) == "table" and #put_shortfalls > 0) and MCP.arr(put_shortfalls) or nil
+  local primary_reason = (put_zero_failed and type(put_shortfalls) == "table" and put_shortfalls[1] and put_shortfalls[1].reason) or nil
+  local warning = nil
+  if not put_zero_failed and sf_out then
+    warning = ((put_ins_total or 0) > 0) and "partial_put_transfer" or "put_had_shortfalls"
+  end
 
   ensure_tick_pilot()
   set_hud(rec, {
@@ -6339,14 +6517,17 @@ if action == "transfer" then
     icon = "item/iron-gear-wheel",
     hold_secs = 2.0,
   })
-  if args._stream_fx then
+  if args._stream_fx and not put_zero_failed then
     MCP.fx_entity(s, c.force, target, "[AI] 装卸物料", { r = 0.35, g = 0.9, b = 1.0, a = 0.95 }, 120)
   end
   return {
-    ok = true,
+    ok = not put_zero_failed,
+    reason = primary_reason,
+    warning = warning,
     target = { name = target.name, unit_number = target.unit_number, position = MCP.P(target.position) },
     put = put_done,
     taken = take_done,
+    put_shortfalls = sf_out,
     remaining_in_target = remaining,
     backpack_full = backpack_full,
     player_free_slots = free_slots,

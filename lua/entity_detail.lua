@@ -162,6 +162,30 @@ local function serialize_entity(e, spec)
     end
     if next(inv) then return inv end
   end)
+  pcall(function()
+    local inv = nil
+    local t = e.type
+    if t == "container" or t == "logistic-container" then
+      inv = e.get_inventory(defines.inventory.chest)
+    elseif t == "cargo-wagon" then
+      inv = e.get_inventory(defines.inventory.cargo_wagon)
+    elseif t == "car" or t == "spider-vehicle" then
+      inv = e.get_inventory(defines.inventory.car_trunk)
+    end
+    if inv and inv.valid then
+      local sz = #inv
+      r.inventory_size = sz
+      if inv.supports_bar() then
+        local b = inv.get_bar()
+        local limited = (b <= sz)
+        r.bar_limited = limited
+        r.usable_slots = limited and (b - 1) or sz
+        if limited then
+          r.bar = b - 1
+        end
+      end
+    end
+  end)
   try("fluids", function()
     -- Factorio 2.1 replaced LuaEntity.fluidbox with fluids_count / get_fluid(i) / get_fluid_capacity(i)
     local n = e.fluids_count

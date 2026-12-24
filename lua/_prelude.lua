@@ -2704,6 +2704,13 @@ function MCP.suggest_technology(force, req)
       ["stone-walls"] = { "stone-wall" },
       ["gates"] = { "gate" },
       ["flamethrower-damage"] = { "refined-flammables-1" },
+      ["rail-signals"] = { "railway" },
+      ["rail-chain-signals"] = { "railway" },
+      ["automated-rail-transportation"] = { "railway" },
+      ["logistics-1"] = { "logistics" },
+      ["logistics-system"] = { "logistic-system" },
+      ["solar-panel"] = { "solar-energy" },
+      ["oil-refinery"] = { "oil-processing" },
     }
     local numbered_aliases = {
       ["gun-turret-damage"] = "physical-projectile-damage",
@@ -2739,10 +2746,19 @@ function MCP.suggest_technology(force, req)
     elseif numbered_aliases[req] then
       add_sug(numbered_aliases[req] .. "-1")
     end
+    local singular = req:match("^(.-)s$")
+    local unlocker_seen = {}
     for tname, tech in pairs(force.technologies) do
       for _, eff in pairs(tech.prototype.effects or {}) do
-        if eff.type == "unlock-recipe" and eff.recipe == req then
-          unlockers[#unlockers + 1] = tname
+        if eff.type == "unlock-recipe" then
+          if eff.recipe == req then
+            if not unlocker_seen[tname] then
+              unlocker_seen[tname] = true
+              unlockers[#unlockers + 1] = tname
+            end
+          elseif singular and #singular >= 4 and eff.recipe == singular then
+            add_sug(tname)
+          end
         end
       end
     end
@@ -2751,6 +2767,16 @@ function MCP.suggest_technology(force, req)
     for tname, _ in pairs(force.technologies) do
       if #suggestions < 6 and (tname:find(stem, 1, true) or stem:find(tname, 1, true)) then
         add_sug(tname)
+      end
+    end
+    if #suggestions == 0 and #unlockers == 0 then
+      local first_tok = stem:match("^([a-z]+)")
+      if first_tok and #first_tok >= 4 then
+        for tname, _ in pairs(force.technologies) do
+          if #suggestions < 6 and tname:find(first_tok, 1, true) then
+            add_sug(tname)
+          end
+        end
       end
     end
   end)
