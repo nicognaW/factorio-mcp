@@ -685,23 +685,29 @@ pub fn specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "plan_mining_outpost",
-            title: "Compact mining outpost layout compiler",
+            title: "Compact mining & fluid-well outpost layout compiler",
             category: ToolCategory::Map,
-            description: "Read-only fair-play mining outpost compiler: scans a charted ore patch and outputs a high-density \
-                          double-row electric-mining-drill layout feeding shared central belts with underground-belt pole gaps \
-                          for full electric coverage, plus exact `bom`, `estimated_ore_per_min`, and `output_belt_ends`.",
+            description: "Read-only fair-play mining & fluid-well outpost compiler: scans a charted solid ore patch OR fluid-well cluster \
+                          (`crude-oil`, `sulfuric-acid-geyser`, `lithium-brine`, `fluorine-vent`). For solid ores, generates a high-density \
+                          double-row drill array + underground-belt pole gaps with `exclude_mixed_ore_tiles` (default true) to prevent mixed-ore \
+                          belt contamination, incremental remaining-patch packing around existing drills/belts, and exact `patch_coverage_pct`. \
+                          For fluid wells, auto-places `pumpjack`s + routes a `pipe`/`pipe-to-ground` collector manifold + electric poles to `output_pipe_end`.",
             input_schema: obj_schema(
                 json!({
-                    "resource": { "type": "string", "default": "iron-ore", "description": "Ore prototype name (iron-ore / copper-ore / coal / stone / uranium-ore)." },
+                    "resource": { "type": "string", "default": "iron-ore", "description": "Resource prototype name (solid: iron-ore/copper-ore/coal/stone/uranium-ore; fluid: crude-oil/sulfuric-acid-geyser/lithium-brine/fluorine-vent)." },
                     "position": pos_prop(),
                     "x": { "type": "number" },
                     "y": { "type": "number" },
                     "radius": { "type": "number", "default": 120 },
-                    "drill_name": { "type": "string", "default": "electric-mining-drill" },
+                    "drill_name": { "type": "string", "description": "Extractor prototype (defaults to 'electric-mining-drill' for solid ores, 'pumpjack' for fluid wells)." },
                     "belt_name": { "type": "string", "default": "transport-belt" },
                     "pole_name": { "type": "string", "default": "small-electric-pole" },
+                    "pipe_name": { "type": "string", "default": "pipe", "description": "Pipe prototype for fluid-well collector manifolds." },
+                    "pipe_ug_name": { "type": "string", "default": "pipe-to-ground", "description": "Underground pipe prototype for fluid-well collector manifolds." },
                     "output_direction": { "type": "string", "enum": ["north", "east", "south", "west"], "default": "south" },
                     "max_drills": { "type": "integer", "default": 24 },
+                    "exclude_mixed_ore_tiles": { "type": "boolean", "default": true, "description": "Skip drill placements whose mining area straddles a different resource type (prevents mixed-ore belt contamination)." },
+                    "incremental": { "type": "boolean", "description": "Pack new drills onto uncovered remainder around existing drills/belts (auto-enabled when existing drills sit on the patch)." },
                     "surface": surface_prop(),
                     "force": force_prop(),
                     "agent_id": { "type": "string" }
@@ -711,7 +717,7 @@ pub fn specs() -> Vec<ToolSpec> {
             write: false,
             read_only_hint: true,
             destructive_hint: false,
-            example_args: r#"{"resource": "iron-ore", "output_direction": "south", "max_drills": 16}"#,
+            example_args: r#"{"resource": "iron-ore", "output_direction": "south", "max_drills": 16, "exclude_mixed_ore_tiles": true}"#,
         },
         ToolSpec {
             name: "diagnose_product",

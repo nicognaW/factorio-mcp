@@ -1629,6 +1629,44 @@ __factorio_mcp_tick_fn = function(ev)
       end
     end
 
+    -- 60Hz fair-play combat safety guard for active `ai_shoot` jobs (instant low-HP stop & moving target tracking)
+    local shoots = storage and storage.__factorio_mcp_shoots
+    if shoots and next(shoots) then
+      for aid, sj in pairs(shoots) do
+        if sj and sj.active then
+          pcall(function()
+            local rec = agents and agents[aid]
+            local c = rec and rec.entity
+            if not c or not c.valid then
+              shoots[aid] = nil
+            elseif c.health <= (sj.retreat_hp or 0) then
+              sj.active = false
+              sj.stopped_reason = "low_hp_retreat"
+              c.shooting_state = { state = defines.shooting.not_shooting }
+            elseif ev.tick >= (sj.end_tick or 0) then
+              sj.active = false
+              sj.stopped_reason = "duration_complete"
+              c.shooting_state = { state = defines.shooting.not_shooting }
+            else
+              local te = sj.target_ent
+              if te ~= nil then
+                if te.valid then
+                  sj.tx, sj.ty = te.position.x, te.position.y
+                  c.selected = te
+                elseif sj.until_dead and not sj.auto_retarget then
+                  sj.active = false
+                  sj.stopped_reason = "target_destroyed"
+                  c.shooting_state = { state = defines.shooting.not_shooting }
+                  return
+                end
+              end
+              c.shooting_state = { state = sj.shoot_mode, position = { x = sj.tx, y = sj.ty } }
+            end
+          end)
+        end
+      end
+    end
+
     -- Refresh compact overhead HUD + overnight broadcast camera tracking at 4 Hz
     if agents then
       for aid, rec in pairs(agents) do
@@ -2083,6 +2121,9 @@ if action == "path_request" then
         start = MCP.P(req_start),
         goal = { x = tx, y = ty },
       }
+    else
+      -- Snap C++ pathfinder goal to the nearest walkable shore tile inside `rad` so shoreline builds (e.g. offshore-pump) route cleanly!
+      req_goal = { in_rad.x, in_rad.y }
     end
   end
 
@@ -2712,9 +2753,14 @@ if action == "cancel" then
   if type(args.jobs) == "table" and #args.jobs > 0 then
     for _, j in ipairs(args.jobs) do wanted[tostring(j)] = true end
   else
-    wanted.walk = true; wanted.mine = true; wanted.craft = true
+    wanted.walk = true; wanted.mine = true; wanted.craft = true; wanted.shoot = true
   end
   local cancelled = {}
+  if wanted.shoot then
+    if storage.__factorio_mcp_shoots then storage.__factorio_mcp_shoots[agent_id] = nil end
+    pcall(function() c.shooting_state = { state = defines.shooting.not_shooting } end)
+    cancelled[#cancelled + 1] = "shoot"
+  end
   if wanted.walk then
     if storage.__factorio_mcp_walks then storage.__factorio_mcp_walks[agent_id] = nil end
     rec.belt_escape = nil
@@ -2748,6 +2794,84 @@ if action == "cancel" then
     position = MCP.P(c.position),
     active_jobs = active_jobs_snapshot(agent_id, c),
     inventory = inv_snapshot(c),
+  }
+end
+
+if action == "prepare_mp_rejoin" then
+  -- Cleanly stop tick-driven AI jobs and detach dynamic `/sc` event hooks (`on_tick` and
+  -- `on_script_path_request_finished`) so a multiplayer rendering/spectator client can rejoin
+  -- a running headless server without hitting `multiplayer.script-event-mismatch`.
+  -- The next AI action call automatically re-registers both hooks in lockstep across all peers.
+  local stopped_agents = {}
+  local cancel_crafting = args.cancel_crafting == true
+  if storage and type(storage.__factorio_mcp_agents) == "table" then
+    for aid, rec in pairs(storage.__factorio_mcp_agents) do
+      if rec and rec.entity and rec.entity.valid then
+        local c = rec.entity
+        pcall(function()
+          rec.belt_escape = nil
+          c.walking_state = { walking = false }
+          c.mining_state = { mining = false }
+          c.shooting_state = { state = defines.shooting.not_shooting }
+          clear_path_fx(rec)
+          if cancel_crafting then
+            local qsz = c.crafting_queue_size or 0
+            for _ = 1, qsz do
+              local q = c.crafting_queue
+              if not q or #q == 0 then break end
+              pcall(function() c.cancel_crafting({ index = 1, count = q[1].count }) end)
+            end
+          end
+        end)
+        stopped_agents[#stopped_agents + 1] = tostring(aid)
+      end
+    end
+  end
+  if storage then
+    storage.__factorio_mcp_walks = {}
+    storage.__factorio_mcp_mines = {}
+    storage.__factorio_mcp_shoots = {}
+    storage.__factorio_mcp_paths = {}
+    if cancel_crafting then
+      storage.__factorio_mcp_crafts = {}
+    end
+  end
+
+  local had_tick = false
+  local had_path = false
+  pcall(function() had_tick = script.get_event_handler(defines.events.on_tick) ~= nil end)
+  pcall(function() had_path = script.get_event_handler(defines.events.on_script_path_request_finished) ~= nil end)
+
+  local restore_tick = (args.force_clear_handlers == true) and nil or __factorio_mcp_prev_tick
+  local restore_path = (args.force_clear_handlers == true) and nil or __factorio_mcp_prev_path
+  pcall(function() script.on_event(defines.events.on_tick, restore_tick) end)
+  pcall(function() script.on_event(defines.events.on_script_path_request_finished, restore_path) end)
+
+  __factorio_mcp_tick_ver = nil
+  __factorio_mcp_tick_hooked = nil
+  __factorio_mcp_tick_fn = nil
+  __factorio_mcp_prev_tick = nil
+  __factorio_mcp_path_ver = nil
+  __factorio_mcp_path_hooked = nil
+  __factorio_mcp_path_fn = nil
+  __factorio_mcp_prev_path = nil
+
+  local tick_after = false
+  local path_after = false
+  pcall(function() tick_after = script.get_event_handler(defines.events.on_tick) ~= nil end)
+  pcall(function() path_after = script.get_event_handler(defines.events.on_script_path_request_finished) ~= nil end)
+
+  return {
+    ok = true,
+    ready_for_mp_rejoin = (not tick_after and not path_after),
+    had_on_tick = had_tick,
+    had_on_path = had_path,
+    on_tick_registered = tick_after,
+    on_path_registered = path_after,
+    stopped_agents = MCP.arr(stopped_agents),
+    hint = (not tick_after and not path_after)
+      and "Detached runtime /sc event hooks (on_tick, on_script_path_request_finished). A multiplayer rendering/spectator client can now join without multiplayer.script-event-mismatch; hooks will re-register automatically in lockstep on the next AI action."
+      or "Restored pre-MCP scenario event handlers; if a non-MCP scenario handler remains registered, pass force_clear_handlers=true only if you are sure on_load does not register it.",
   }
 end
 

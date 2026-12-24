@@ -78,7 +78,8 @@ MINIMIZE COMMUTING — WALKING IS SLOW (~9 tiles/s; 90 tiles = 10s wasted!):
     - Factorio 2.1 defense rule (FFF #121/#316/#317): use `defense/flamethrower_dragon_teeth` (open >=2-tile staggered teeth inside
       flamethrower range, NEVER sealed mazes or pinched lake-shoreline gaps — sealed teeth trigger wall-chewing path-cache lock-in!).
   * Routing & Layout Compilers (read-only): `plan_belt_route` (A* + auto underground jumps + optional `walkway_gap_every`), `plan_pipe_route` (A* + auto pipe-to-ground),
-    `plan_pole_route` (minimal pole cover + grid bridge for unpowered machines), `plan_mining_outpost` (compact double-row drill array).
+    `plan_pole_route` (minimal pole cover + grid bridge for unpowered machines), `plan_mining_outpost` (compact double-row drill array with `exclude_mixed_ore_tiles`, incremental patch packing + `patch_coverage_pct`, and fluid-well `pumpjack` manifolds).
+  * Fair-Play Character Combat & Equipment: `ai_equip` (equip armor/weapons/ammo/grid modules from backpack, or `auto_equip=true`), `ai_use_item` (eat `raw-fish` / throw `grenade`/`poison-capsule`/`defender-capsule` within real range & cooldown), `ai_shoot` (native `shooting_state` with `retreat_hp` guard & auto-reload).
   * End-to-End Bottleneck & Physical Flow Tracers: `diagnose_product(item)` pinpoints the #1 upstream root cause with exact per-ingredient `feed_status` (`no_feed_connected` + `nearest_source`, `inserter_misoriented_or_unpowered`, `same_lane_contamination`, `empty_supply_lane`); `diagnose_stalled_machines(area?)` summarizes ALL stalled/0-per-min mall & intermediate assemblers in one call; `trace_item_flow(item, target_pos?)` traces producer -> output inserters -> multi-hop belts/splitters/undergrounds/hijacking inserters -> inventory hotspots & exact first broken hop!
   * Fair-Play Robot Planners & Blueprint Builder: `ai_order_deconstruct` (Alt+D), `ai_order_upgrade` (Alt+U),
     `ai_build_blueprint` (auto robots if covered, else TSP backpack build with `upgrade_map`).
@@ -284,7 +285,7 @@ impl FactorioService {
         let script_output = script_output.unwrap_or_else(crate::config::default_script_output);
         let (events, _) = broadcast::channel(256);
         let (stream_events, _) = broadcast::channel(256);
-        let mut specs = Vec::with_capacity(84);
+        let mut specs = Vec::with_capacity(96);
         // Place `code_mode` FIRST so LLM clients naturally prioritize batched scripting over micro-stepping!
         specs.extend(code_mode::specs());
         specs.extend(map::specs());
@@ -747,6 +748,7 @@ impl FactorioService {
                     | "ai_camera"
                     | "ai_wait"
                     | "ai_cancel"
+                    | "prepare_mp_rejoin"
                     | "lookup_locale"
             ) {
                 self.stream_pacing_ms.min(120)
@@ -781,7 +783,10 @@ impl FactorioService {
         // Update cached_mods, cached_game_version, and static_cache on success
         if let Ok(ToolOutput::Json(ref val)) = res {
             if spec.write
-                && !matches!(name, "ai_hud" | "ai_camera" | "ai_wait" | "ai_cancel")
+                && !matches!(
+                    name,
+                    "ai_hud" | "ai_camera" | "ai_wait" | "ai_cancel" | "prepare_mp_rejoin"
+                )
                 && let Ok(mut guard) = self.last_physical_action.lock()
             {
                 *guard = Instant::now();

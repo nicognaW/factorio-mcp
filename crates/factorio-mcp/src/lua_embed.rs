@@ -51,6 +51,7 @@ fn raw_snippet(name: &str) -> Option<&'static str> {
         "ai_hud_ping" => include_str!("../../../lua/ai_hud_ping.lua"),
         "ai_robot_orders" => include_str!("../../../lua/ai_robot_orders.lua"),
         "ai_sweeps" => include_str!("../../../lua/ai_sweeps.lua"),
+        "ai_combat" => include_str!("../../../lua/ai_combat.lua"),
         "plan_routes" => include_str!("../../../lua/plan_routes.lua"),
         "plan_outpost" => include_str!("../../../lua/plan_outpost.lua"),
         "diagnose_product" => include_str!("../../../lua/diagnose_product.lua"),

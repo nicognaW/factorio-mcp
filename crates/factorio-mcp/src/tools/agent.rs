@@ -624,13 +624,13 @@ pub fn specs() -> Vec<ToolSpec> {
             name: "ai_cancel",
             title: "Cancel AI Engineer background jobs",
             category: ToolCategory::Agent,
-            description: "Cleanly cancel active background `walk`, `mine`, and/or `craft` jobs (clearing path visuals and fairly refunding unused crafting ingredients to the AI Engineer's backpack).",
+            description: "Cleanly cancel active background `walk`, `mine`, `craft`, and/or `shoot` jobs (clearing path visuals and fairly refunding unused crafting ingredients to the AI Engineer's backpack).",
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "jobs": {
                         "type": "array",
-                        "items": { "type": "string", "enum": ["walk", "mine", "craft"] },
+                        "items": { "type": "string", "enum": ["walk", "mine", "craft", "shoot"] },
                         "description": "Job types to cancel (omit to cancel all active background jobs)."
                     },
                     "agent_id": { "type": "string" }
@@ -879,6 +879,100 @@ pub fn specs() -> Vec<ToolSpec> {
             read_only_hint: false,
             destructive_hint: false,
             example_args: r#"{"x": 10.5, "y": 3.5, "remove_items": ["coal"], "max_belts": 64}"#,
+        },
+        ToolSpec {
+            name: "ai_equip",
+            title: "Equip armor, weapons, ammo, and armor grid modules",
+            category: ToolCategory::Agent,
+            description: "Strictly fair-play character equipment manager: moves ONLY real items already in the AI Engineer's \
+                          backpack into `character_armor`, `character_guns`, `character_ammo`, selects `selected_gun_index`, \
+                          and inserts/removes armor equipment-grid modules (`personal-roboport-equipment`, `battery-equipment`, \
+                          `solar-panel-equipment`, `exoskeleton-equipment`, `energy-shield-equipment`, `personal-laser-defense-equipment`). \
+                          Set `auto_equip=true` to equip the best armor, weapon, and compatible ammo currently in the backpack in one call. \
+                          Pass `false` or `\"\"` to unequip back to backpack with 100% item conservation.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "auto_equip": { "type": "boolean", "default": false, "description": "Automatically equip best armor, best weapon with available ammo, and load matching ammo from backpack." },
+                    "armor": { "description": "Armor item name from backpack (e.g. 'heavy-armor', 'modular-armor', 'power-armor'), or false/'' to unequip." },
+                    "weapon": { "description": "Weapon item name from backpack (e.g. 'submachine-gun', 'combat-shotgun', 'rocket-launcher', 'flamethrower'), or false/'' to unequip." },
+                    "gun": { "description": "Alias for `weapon`." },
+                    "weapon_slot": { "type": "integer", "minimum": 1, "maximum": 3, "description": "Gun slot index (1..3, default selected or first empty slot)." },
+                    "select_weapon_slot": { "type": "integer", "minimum": 1, "maximum": 3, "description": "Switch active `selected_gun_index` (1..3)." },
+                    "ammo": { "description": "Ammo item name from backpack (e.g. 'piercing-rounds-magazine', 'firearm-magazine'), or false/'' to unequip." },
+                    "ammo_slot": { "type": "integer", "minimum": 1, "maximum": 3, "description": "Ammo slot index (1..3, default matches weapon_slot / selected slot)." },
+                    "ammo_count": { "type": "integer", "minimum": 1, "description": "Optional max ammo items to load (default fills up to 1 stack from backpack)." },
+                    "grid_add": {
+                        "type": "array",
+                        "description": "Equipment items in backpack to insert into equipped armor's grid: strings or `{name, position?: {x, y}, count?: N}`.",
+                        "items": {}
+                    },
+                    "grid_remove": {
+                        "description": "Equipment modules to remove from armor grid back to backpack: `'all'` or array of names / `{name, position}`."
+                    },
+                    "agent_id": { "type": "string", "default": "ai" }
+                }
+            }),
+            write: true,
+            read_only_hint: false,
+            destructive_hint: false,
+            example_args: r#"{"auto_equip": true}"#,
+        },
+        ToolSpec {
+            name: "ai_use_item",
+            title: "Use consumable or throw combat capsule from backpack",
+            category: ToolCategory::Agent,
+            description: "Fair-play consumable & capsule use: strictly consumes 1 real item from the AI Engineer's backpack and \
+                          obeys Factorio's real prototype range, cooldown, and fog-of-war. Supports self-healing (`raw-fish`) \
+                          and thrown capsules (`grenade`, `cluster-grenade`, `poison-capsule`, `slowdown-capsule`, \
+                          `defender-capsule`, `distractor-capsule`, `destroyer-capsule`, `cliff-explosives`) at a charted target `(x, y)` or `target_unit_number`.",
+            input_schema: json!({
+                "type": "object",
+                "required": ["item"],
+                "properties": {
+                    "item": { "type": "string", "description": "Consumable or capsule item in backpack (e.g. 'raw-fish', 'grenade', 'poison-capsule', 'defender-capsule')." },
+                    "x": { "type": "number", "description": "Charted target X coordinate for thrown capsules." },
+                    "y": { "type": "number", "description": "Charted target Y coordinate for thrown capsules." },
+                    "position": { "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" } } },
+                    "target_unit_number": { "type": "integer", "description": "Optional visible entity unit_number to target." },
+                    "allow_at_full_health": { "type": "boolean", "default": false, "description": "Allow consuming healing items even at full health (default false)." },
+                    "agent_id": { "type": "string", "default": "ai" }
+                }
+            }),
+            write: true,
+            read_only_hint: false,
+            destructive_hint: false,
+            example_args: r#"{"item": "grenade", "x": 12.5, "y": -8.5}"#,
+        },
+        ToolSpec {
+            name: "ai_shoot",
+            title: "Fire equipped weapon at enemies (native shooting_state)",
+            category: ToolCategory::Agent,
+            description: "Fair-play native character combat: engages Factorio's real `character.shooting_state` using the AI Engineer's \
+                          equipped weapon and ammo (auto-reloads compatible ammo from backpack by default). Targets `target_unit_number`, \
+                          charted `(x, y)`, or automatically locks onto the nearest visible enemy within weapon range. \
+                          Includes built-in `retreat_hp` / `min_hp_ratio` safety stop so the AI Engineer never face-tanks lethal damage!",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "target_unit_number": { "type": "integer", "description": "Optional visible enemy entity unit_number." },
+                    "x": { "type": "number", "description": "Optional charted target X coordinate." },
+                    "y": { "type": "number", "description": "Optional charted target Y coordinate." },
+                    "position": { "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" } } },
+                    "duration_secs": { "type": "number", "default": 2.5, "description": "Max burst duration in seconds (0.25..15.0)." },
+                    "until_dead": { "type": "boolean", "default": true, "description": "Stop immediately once the locked target entity dies." },
+                    "auto_retarget": { "type": "boolean", "default": false, "description": "Automatically switch to the next visible enemy in weapon range when current target dies." },
+                    "auto_reload": { "type": "boolean", "default": true, "description": "Automatically reload compatible ammo from backpack if magazine empties." },
+                    "retreat_hp": { "type": "number", "description": "Abort firing immediately if character HP drops to or below this value." },
+                    "min_hp_ratio": { "type": "number", "default": 0.55, "description": "Fallback safety ratio of max_health when `retreat_hp` is omitted (default 0.55)." },
+                    "force_fire": { "type": "boolean", "default": false, "description": "Use `shooting_selected` (allows shooting rocks/trees/positions; default false uses safe `shooting_enemies`)." },
+                    "agent_id": { "type": "string", "default": "ai" }
+                }
+            }),
+            write: true,
+            read_only_hint: false,
+            destructive_hint: false,
+            example_args: r#"{"duration_secs": 3.0, "retreat_hp": 160, "auto_retarget": true}"#,
         },
     ]
 }
@@ -4196,6 +4290,54 @@ pub async fn dispatch(
                 "backpack_full": backpack_full,
                 "est_walk_secs": plan.get("est_walk_secs"),
             })
+        }
+        "ai_equip" => {
+            svc.ai_agent_active.store(true, Ordering::Relaxed);
+            args.insert("action".into(), json!("equip"));
+            args.insert("agent_id".into(), json!(agent_id));
+            svc.snip("ai_combat", args, None).await?
+        }
+        "ai_use_item" => {
+            svc.ai_agent_active.store(true, Ordering::Relaxed);
+            args.insert("action".into(), json!("use_item"));
+            args.insert("agent_id".into(), json!(agent_id));
+            svc.snip("ai_combat", args, None).await?
+        }
+        "ai_shoot" => {
+            svc.ai_agent_active.store(true, Ordering::Relaxed);
+            let max_dur = f64_or(&args, "duration_secs", 2.5).clamp(0.25, 15.0);
+            args.insert("action".into(), json!("shoot_start"));
+            args.insert("agent_id".into(), json!(agent_id.clone()));
+            let start = svc.snip("ai_combat", args, None).await?;
+            if start.get("ok").and_then(Value::as_bool) != Some(true) {
+                return Ok(ToolOutput::Json(start));
+            }
+            let deadline = Instant::now() + Duration::from_secs_f64(max_dur + 1.5);
+            let mut final_res;
+            loop {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let mut p_args = Map::new();
+                p_args.insert("action".into(), json!("shoot_poll"));
+                p_args.insert("agent_id".into(), json!(agent_id.clone()));
+                let poll = svc.snip("ai_combat", p_args, None).await?;
+                if poll.get("done").and_then(Value::as_bool) == Some(true) {
+                    final_res = poll;
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    let mut s_args = Map::new();
+                    s_args.insert("action".into(), json!("shoot_stop"));
+                    s_args.insert("agent_id".into(), json!(agent_id.clone()));
+                    let _ = svc.snip("ai_combat", s_args, None).await;
+                    final_res = poll;
+                    if let Some(obj) = final_res.as_object_mut() {
+                        obj.insert("done".into(), json!(true));
+                        obj.insert("stopped_reason".into(), json!("duration_complete"));
+                    }
+                    break;
+                }
+            }
+            final_res
         }
         _ => return Err(Error::Tool(format!("unknown agent tool '{name}'"))),
     };

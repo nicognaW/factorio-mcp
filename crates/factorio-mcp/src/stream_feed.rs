@@ -496,6 +496,13 @@ fn narrate_start(tool: &str, args: &Map<String, Value>) -> (&'static str, String
             ("物流图追踪", format!("正在构建 {item} 从产线到终端的完整物理物流图与劫持/断点定位..."))
         }
         "ai_flush_belt" => ("原位清带", "AI 工程师正在沿传送带段定向拾除混杂异物（不拆带）...".into()),
+        "ai_equip" => ("穿戴装备", "AI 工程师正在从背包穿戴护甲、武器、弹药或模块插件...".into()),
+        "ai_use_item" => {
+            let item = args.get("item").and_then(Value::as_str).unwrap_or("消耗品");
+            ("使用道具", format!("AI 工程师正在公平使用/投掷背包中的「{item}」..."))
+        }
+        "ai_shoot" => ("开火交战", "AI 工程师正在使用已装备武器与射程内敌对目标交战（含低血安全撤停）...".into()),
+        "prepare_mp_rejoin" => ("多人重连准备", "正在安全卸载动态事件钩子以便无头多人服观战/渲染客户端无阻重连...".into()),
         "blueprint_catalog" => ("黑盒目录", "正在查阅内置已验证标准化黑盒蓝图库...".into()),
         "blueprint_instantiate" => {
             let id = args.get("id").and_then(Value::as_str).unwrap_or("黑盒蓝图");

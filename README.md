@@ -213,12 +213,12 @@ cp -r skills/factorio-autonomous-engineer ~/.claude/skills/
 
 ---
 
-## Tool Reference (91 Tools)
+## Tool Reference (95 Tools)
 
 Tools marked `✏️` perform fair-play writes (AI Engineer actions, player backpack placement, or Helmod sheets) and are omitted in `--read-only` (60 tools). Use `--offline` for 13 guaranteed zero-RCON achievement-safe tools (blueprints, built-in black-box catalog, local library, `lookup_locale`, offline `code_mode`).
 
 <details open>
-<summary><b>AI Engineer Companion — Autonomous Spectator Mode (33 tools)</b></summary>
+<summary><b>AI Engineer Companion — Autonomous Spectator Mode (36 tools)</b></summary>
 
 | Tool | Description |
 | :--- | :--- |
@@ -248,10 +248,13 @@ Tools marked `✏️` perform fair-play writes (AI Engineer actions, player back
 | `✏️ ai_fetch_items` | Fair-play mall auto-procurement: scans charted chests (automatically protecting dedicated production/defense feeder chests via `skip_feeder_chests=true` + optional `exclude_unit_numbers`/`exclude_positions`) for an item list or blueprint BOM and walks a shortest TSP route to pull real items into the AI backpack |
 | `✏️ ai_maintenance_sweep` | Single-call fair-play P0/P1 patrol: refuels starving boilers, restocks empty ammo turrets, repairs damaged buildings, unjams inserters, and flushes contaminated belts |
 | `✏️ ai_flush_belt` | Fair-play connected belt-segment cleaner: traverses up to 200 connected belt tiles and picks up only unwanted items (`remove_items` or outside `keep_items`, per lane) into the AI backpack without dismantling any belt |
+| `✏️ ai_equip` | Fair-play character equipment manager: equips/unequips armor, weapons, ammo (`auto_equip=true`), selects weapon slots, and inserts/removes armor equipment-grid modules strictly from the AI backpack |
+| `✏️ ai_use_item` | Fair-play consumable & capsule use: eats `raw-fish` or throws `grenade`/`poison-capsule`/`slowdown-capsule`/`defender-capsule`/`cliff-explosives` from the AI backpack obeying real range, cooldown, and fog-of-war |
+| `✏️ ai_shoot` | Fair-play native combat: fires the AI Engineer's equipped weapon via `character.shooting_state` at visible enemies in range with auto-reload and `retreat_hp` safety stop |
 | `plan_belt_route` | Read-only A* belt route compiler on charted tiles with automatic `underground-belt` obstacle jumps & optional `walkway_gap_every` pedestrian tunnels, returning ready-to-build `entities` & `bom` |
 | `plan_pipe_route` | Read-only A* pipe route compiler on charted tiles with automatic `pipe-to-ground` compression & obstacle jumps, returning ready-to-build `entities` & `bom` |
 | `plan_pole_route` | Read-only electric-pole coverage & main-grid bridge planner for explicit targets or auto-discovered unpowered machines |
-| `plan_mining_outpost` | Read-only compact double-row mining drill layout compiler for charted ore patches (drills + shared central belts + poles + `bom` + `output_belt_ends`) |
+| `plan_mining_outpost` | Read-only mining & fluid-well outpost compiler: double-row drill arrays with `exclude_mixed_ore_tiles`, incremental packing + `patch_coverage_pct`, plus `pumpjack` + pipe-manifold layouts for `crude-oil` & Space Age fluid vents |
 | `diagnose_product` | Read-only end-to-end recursive supply-chain bottleneck tracer with exact per-ingredient `feed_status` (`no_feed_connected` + `nearest_source`, `inserter_misoriented_or_unpowered`, `same_lane_contamination`, `empty_supply_lane`) in 1 tick |
 | `diagnose_stalled_machines` | Read-only 1-call stalled/starved producer & mall health check listing `[machine, recipe, position, missing_ingredients, feed_status, nearest_source, upstream_cause]` sorted by severity |
 
@@ -343,7 +346,7 @@ Tools marked `✏️` perform fair-play writes (AI Engineer actions, player back
 </details>
 
 <details>
-<summary><b>Mods, Map Tags & Screenshots (4 read-only tools)</b></summary>
+<summary><b>Mods, Map Tags, Screenshots &amp; MP Control (5 tools)</b></summary>
 
 | Tool | Description |
 | :--- | :--- |
@@ -351,6 +354,7 @@ Tools marked `✏️` perform fair-play writes (AI Engineer actions, player back
 | `read_mod_storage` | Read an installed mod's `storage` table (scenario `level` internals are blocked) |
 | `map_tags` | Read-only listing of chart tags/pins on a surface |
 | `take_screenshot` | Capture a screenshot of an explored area at actual in-game daytime (client only) |
+| `✏️ prepare_mp_rejoin` | Cleanly detach dynamic `/sc` event hooks (`on_tick`, `on_script_path_request_finished`) on headless MP servers so rendering/spectator clients can rejoin without `multiplayer.script-event-mismatch` |
 
 </details>
 

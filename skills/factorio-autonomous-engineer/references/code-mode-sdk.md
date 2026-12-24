@@ -25,7 +25,7 @@ let tags = tool("map_tags", #{});
 | `diagnose_product(item)` | `diagnose_product` (end-to-end 1-tick supply-chain root-cause tracer) |
 | `trace_item_flow(item)` / `trace_item_flow(item, #{target_pos})` | `trace_item_flow` (1-tick physical item-flow graph, hijack/diversion detector, inventory hotspots & exact breakpoint tracer) |
 | `plan_belt_route(opts)` / `plan_pipe_route(opts)` | A* belt/pipe route compilers with auto underground jumps & straight pipe compression |
-| `plan_pole_route(opts)` / `plan_mining_outpost(opts)` | Electric-pole coverage/grid-bridge & compact double-row mining outpost compilers |
+| `plan_pole_route(opts)` / `plan_mining_outpost(opts)` | Electric-pole coverage/grid-bridge & mining/fluid-well outpost compilers (`exclude_mixed_ore_tiles`, incremental packing + `patch_coverage_pct`, `crude-oil` pumpjack manifolds) |
 | `find_build_site(opts)` | `find_build_site` (`mode`: `"area"` / `"offshore_pump"` / `"mining_drill"` / `"check"`) |
 | `verify_entities(expected)` / `verify_entities_opts(expected, opts)` | `verify_entities` (chunk-grouped bulk verification of up to 2,000 placements) |
 | `craft_plan(item)` / `craft_plan(item, count)` | `craft_plan` (recursive BOM + real backpack deficit + tech chain) |
@@ -91,4 +91,8 @@ let tags = tool("map_tags", #{});
 | `inspect_rail_network()` / `inspect_rail_network(#{position, radius})` | 1-tick rail-network & signal color/flashing/disconnected-stop/no-path deadlock inspector |
 | `trace_item_flow(item)` / `trace_item_flow(item, #{target_pos})` | 1-tick end-to-end physical item logistics graph & exact breakpoint tracer |
 | `ai_flush_belt(#{x, y, remove_items, keep_items, lane})` | Fair-play in-place selective flush along a connected belt segment into backpack |
+| `ai_equip(#{auto_equip, armor, weapon, ammo, grid_add, grid_remove})` | Fair-play armor/weapon/ammo/equipment-grid manager using backpack items |
+| `ai_use_item(item)` / `ai_use_item(item, x, y)` / `ai_use_item(opts)` | Fair-play consumable (`raw-fish`) or thrown combat capsule (`grenade`, `defender-capsule`, etc.) |
+| `ai_shoot()` / `ai_shoot(#{target_unit_number, duration_secs, retreat_hp})` | Fair-play native `shooting_state` weapon engagement with low-HP retreat guard |
+| `prepare_mp_rejoin()` | Cleanly detach runtime `/sc` event hooks (`on_tick`, `on_script_path_request_finished`) on headless MP servers so spectator/rendering clients can rejoin without `script-event-mismatch` |
 | `log(val)` / `sleep_ms(ms)` | Append debug log / bounded pacing pause (max 2000ms) |

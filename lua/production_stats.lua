@@ -109,26 +109,82 @@ r.fluids, r.fluid_count = fluids, nf
 -- Lightweight continuous-optimization signals: flag active supply deficits (with P0 boiler-fuel prioritization) and unused/backed-up lines
 local deficits = {}
 local boiler_fuel_deficits = {}
+local backed_up_fuel_jitter = {}
 local unused_outputs = {}
 pcall(function()
   local boiler_fuels = {}
   local boiler_cnt = 0
+  local boilers_no_fuel = 0
   pcall(function()
     local boilers = surface.find_entities_filtered({ force = force, type = "boiler" })
     boiler_cnt = #boilers
     for _, b in ipairs(boilers) do
-      if b.valid and b.burner then
-        local cb = b.burner.currently_burning
-        if cb and cb.name and cb.name.name then boiler_fuels[cb.name.name] = true end
-        local finv = b.get_fuel_inventory()
-        if finv and finv.valid then
-          for _, it in pairs(finv.get_contents()) do
-            if it and it.name then boiler_fuels[it.name] = true end
+      if b.valid then
+        local st = MCP.status_name(b)
+        if st == "no_fuel" then boilers_no_fuel = boilers_no_fuel + 1 end
+        if b.burner then
+          local cb = b.burner.currently_burning
+          if cb and cb.name and cb.name.name then boiler_fuels[cb.name.name] = true end
+          local finv = b.get_fuel_inventory()
+          if finv and finv.valid then
+            for _, it in pairs(finv.get_contents()) do
+              if it and it.name then boiler_fuels[it.name] = true end
+            end
           end
         end
       end
     end
     if boiler_cnt > 0 and next(boiler_fuels) == nil then boiler_fuels["coal"] = true end
+  end)
+
+  -- Check whether boiler-fuel producers (e.g. coal drills or solid-fuel plants) are actually backed up
+  -- (waiting_for_space_in_destination / full_output) so short-window jitter on a full belt never triggers a false P0 blackout panic!
+  local fuel_producer_stats = {}
+  pcall(function()
+    if next(boiler_fuels) ~= nil then
+      local drills = surface.find_entities_filtered({ force = force, type = "mining-drill" })
+      for _, d in ipairs(drills) do
+        if d.valid then
+          local st = MCP.status_name(d)
+          if st ~= "no_minable_resources" then
+            local mt = d.mining_target
+            local fname = mt and mt.valid and mt.name or nil
+            if fname and boiler_fuels[fname] then
+              local rec = fuel_producer_stats[fname] or { active = 0, backed_up = 0, working = 0 }
+              rec.active = rec.active + 1
+              if st == "waiting_for_space_in_destination" or st == "full_output" then
+                rec.backed_up = rec.backed_up + 1
+              elseif st == "working" then
+                rec.working = rec.working + 1
+              end
+              fuel_producer_stats[fname] = rec
+            end
+          end
+        end
+      end
+      local plants = surface.find_entities_filtered({ force = force, type = "assembling-machine" })
+      for _, m in ipairs(plants) do
+        if m.valid then
+          local r_ok, r_ent = pcall(function() return m.get_recipe() end)
+          if r_ok and r_ent and r_ent.products then
+            for _, pr in ipairs(r_ent.products) do
+              if pr.name and boiler_fuels[pr.name] then
+                local st = MCP.status_name(m)
+                local rec = fuel_producer_stats[pr.name] or { active = 0, backed_up = 0, working = 0 }
+                rec.active = rec.active + 1
+                if st == "full_output" or st == "waiting_for_space_in_destination" then
+                  rec.backed_up = rec.backed_up + 1
+                elseif st == "working" then
+                  rec.working = rec.working + 1
+                end
+                fuel_producer_stats[pr.name] = rec
+                break
+              end
+            end
+          end
+        end
+      end
+    end
   end)
 
   local function scan_rows(rows)
@@ -140,16 +196,35 @@ pcall(function()
         local c = tonumber(row.consumed_per_min) or 0
         local is_bf = (boiler_fuels[row.name] == true)
         if is_bf and c >= 10 and p < c * 0.98 then
-          local entry = {
-            name = row.name,
-            produced_per_min = p,
-            consumed_per_min = c,
-            deficit_per_min = MCP.round(c - p, 2),
-            is_boiler_fuel = true,
-            priority = "P0",
-          }
-          boiler_fuel_deficits[#boiler_fuel_deficits + 1] = entry
-          deficits[#deficits + 1] = entry
+          local fps = fuel_producer_stats[row.name]
+          local mostly_backed_up = fps and fps.active > 0 and (fps.backed_up * 2 >= fps.active)
+          if boilers_no_fuel == 0 and mostly_backed_up and p >= c * 0.85 then
+            backed_up_fuel_jitter[#backed_up_fuel_jitter + 1] = {
+              name = row.name,
+              produced_per_min = p,
+              consumed_per_min = c,
+              delta_per_min = MCP.round(p - c, 2),
+              active_producers = fps.active,
+              backed_up_producers = fps.backed_up,
+              boilers_no_fuel = 0,
+              status = "backed_up_buffer_jitter",
+              note = "Output belt is full (majority of fuel producers waiting_for_space) and 0 boilers lack fuel; short-window prod < cons is normal buffer jitter, NOT a blackout risk.",
+            }
+          else
+            local entry = {
+              name = row.name,
+              produced_per_min = p,
+              consumed_per_min = c,
+              deficit_per_min = MCP.round(c - p, 2),
+              is_boiler_fuel = true,
+              boilers_no_fuel = boilers_no_fuel,
+              active_producers = fps and fps.active or nil,
+              backed_up_producers = fps and fps.backed_up or nil,
+              priority = "P0",
+            }
+            boiler_fuel_deficits[#boiler_fuel_deficits + 1] = entry
+            deficits[#deficits + 1] = entry
+          end
         elseif (c >= 5 and c > p * 1.05) or (c >= 2 and c > p * 1.15) then
           deficits[#deficits + 1] = {
             name = row.name,
@@ -178,9 +253,10 @@ pcall(function()
   local top_def, top_un = {}, {}
   for i = 1, math.min(#deficits, 5) do top_def[i] = deficits[i] end
   for i = 1, math.min(#unused_outputs, 5) do top_un[i] = unused_outputs[i] end
-  if #top_def > 0 or #top_un > 0 then
+  if #top_def > 0 or #top_un > 0 or #backed_up_fuel_jitter > 0 then
     r.optimization_signals = {
       boiler_fuel_deficits = (#boiler_fuel_deficits > 0) and MCP.arr(boiler_fuel_deficits) or nil,
+      backed_up_fuel_jitter = (#backed_up_fuel_jitter > 0) and MCP.arr(backed_up_fuel_jitter) or nil,
       deficits = (#top_def > 0) and MCP.arr(top_def) or nil,
       zero_consumption_products = (#top_un > 0) and MCP.arr(top_un) or nil,
     }
@@ -196,7 +272,7 @@ pcall(function()
         parts[#parts + 1] = string.format("%s (-%.1f/m)", top_def[i].name, top_def[i].deficit_per_min)
       end
       r.action_nudge = "SUPPLY DEFICIT: " .. table.concat(parts, ", ") .. " -> expand upstream production immediately instead of idling/sleeping."
-    else
+    elseif #top_un > 0 then
       r.action_nudge = string.format("ZERO-CONSUMPTION OUTPUT: %s (%.1f/m produced, 0 consumed) -> verify downstream belt/inserter/filter connection instead of idling.", top_un[1].name, top_un[1].produced_per_min)
     end
   end

@@ -127,13 +127,16 @@ local function entity_legitimately_consumes(e, item_name)
         end
       end
     end
-    -- Also allow fuel into burner furnaces
+    -- Also allow fuel into burner furnaces (Factorio 2.0/2.1 compatible fuel_categories)
     if e.burner then
       local ip = prototypes.item[item_name]
       if ip and ip.fuel_value and ip.fuel_value > 0 then
-        local cats = e.prototype.burner_prototype and e.prototype.burner_prototype.fuel_categories
-        if cats and ip.fuel_category and cats[ip.fuel_category] then
-          return true, "fuel"
+        local ok_c, cats = pcall(function() return e.prototype.burner_prototype and e.prototype.burner_prototype.fuel_categories end)
+        if ok_c and type(cats) == "table" then
+          local fset = MCP.item_fuel_categories(ip)
+          for fc, _ in pairs(fset) do
+            if cats[fc] then return true, "fuel" end
+          end
         end
       end
     end
@@ -150,8 +153,11 @@ local function entity_legitimately_consumes(e, item_name)
     local ip = prototypes.item[item_name]
     if ip and ip.fuel_value and ip.fuel_value > 0 then
       local ok, cats = pcall(function() return e.prototype.burner_prototype and e.prototype.burner_prototype.fuel_categories end)
-      if ok and cats and ip.fuel_category and cats[ip.fuel_category] then
-        return true, "fuel"
+      if ok and type(cats) == "table" then
+        local fset = MCP.item_fuel_categories(ip)
+        for fc, _ in pairs(fset) do
+          if cats[fc] then return true, "fuel" end
+        end
       end
     end
     return false, t

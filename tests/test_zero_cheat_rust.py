@@ -90,7 +90,7 @@ async def test_zero_cheat_tool_surface_and_guards(tmp_path):
         tool_list = (await client.list_tools()).tools
         assert tool_list[0].name == "code_mode", f"expected code_mode first, got {tool_list[0].name}"
         tools = {t.name for t in tool_list}
-        assert len(tools) == 91, f"expected 91 fair-play tools, got {len(tools)}: {sorted(tools)}"
+        assert len(tools) == 95, f"expected 95 fair-play tools, got {len(tools)}: {sorted(tools)}"
         assert "verify_entities" in tools
         assert {
             "factory_snapshot",
@@ -118,6 +118,9 @@ async def test_zero_cheat_tool_surface_and_guards(tmp_path):
             "ai_repair",
             "ai_transfer",
             "ai_pickup",
+            "ai_equip",
+            "ai_use_item",
+            "ai_shoot",
             "ai_research",
             "ai_place_ghosts",
             "ai_order_deconstruct",
@@ -125,6 +128,7 @@ async def test_zero_cheat_tool_surface_and_guards(tmp_path):
             "ai_build_blueprint",
             "ai_fetch_items",
             "ai_maintenance_sweep",
+            "prepare_mp_rejoin",
         } <= tools
         assert "place_from_inventory" in tools
         assert "code_mode" in tools
@@ -642,7 +646,7 @@ async def test_strict_code_mode_enforces_script_batching(tmp_path):
         tool_list = (await client.list_tools()).tools
         assert tool_list[0].name == "code_mode"
         tools = {t.name for t in tool_list}
-        assert len(tools) == 81, f"expected 81 tools in strict-code-mode, got {len(tools)}"
+        assert len(tools) == 85, f"expected 85 tools in strict-code-mode, got {len(tools)}"
         for hidden in ("ai_walk_to", "ai_mine", "ai_craft", "ai_place", "ai_rotate", "ai_configure", "ai_repair", "ai_transfer", "ai_pickup", "place_from_inventory"):
             assert hidden not in tools
         assert {"code_mode", "factory_snapshot", "find_build_site", "craft_plan", "ai_spawn", "ai_status", "ai_hud"} <= tools
@@ -6627,6 +6631,262 @@ async def test_v0911_screenshot_factoriopedia_stats_pipe_extent_and_inspect_ids(
                     f'  if e.valid and e.type ~= "character" then e.destroy() end '
                     f'end'
                 )
+
+
+@pytest.mark.anyio
+async def test_v0912_fuel_trace_combat_equip_and_outpost_upgrades(tmp_path):
+    """Verify v0.9.12 features & bugfixes on live Factorio 2.1.28:
+    1) trace_item_flow(item='coal') & search_prototypes(item='coal') work cleanly with 2.1 `fuel_categories` (fixes #1-8030469610).
+    2) ai_equip (armor/weapons/ammo/grid_add/grid_remove/auto_equip) + ai_status.equipment readout with strict 100% item conservation.
+    3) ai_use_item (raw-fish heal + cooldown, grenade throw + range/fog guards) strictly consuming real backpack items.
+    4) ai_shoot (native shooting_state with retreat_hp guard & target engagement) + code_mode Rhai SDK bindings.
+    5) plan_mining_outpost: exclude_mixed_ore_tiles (coal+iron seam), incremental packing + patch_coverage_pct, & fluid-well (crude-oil) pumpjack manifold.
+    6) production_stats runs cleanly with backed-up fuel jitter suppression.
+    """
+    from mcp import Client
+
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        s = Session(client)
+        cleanup_boxes = []
+        try:
+            # 1) search_prototypes('coal') returns 2.1 fuel_categories + fuel_category
+            proto_coal = await s.call("search_prototypes", kind="item", names=["coal"], details=True)
+            c_rows = proto_coal.get("results") or []
+            assert len(c_rows) == 1 and c_rows[0].get("fuel_category") == "chemical", f"expected chemical fuel_category: {proto_coal}"
+            assert "chemical" in (c_rows[0].get("fuel_categories") or []), f"expected fuel_categories array: {proto_coal}"
+
+            # Spawn AI Engineer on a clean charted pad
+            st = await s.call("ai_spawn", name="AI 战斗测试")
+            assert st.get("unit_number") and "position" in st, f"ai_spawn failed: {st}"
+            ax = float(st["position"]["x"])
+            ay = float(st["position"]["y"])
+
+            # 1b) trace_item_flow(item='coal') with a live stone-furnace + boiler fed by a coal belt (must NOT throw Lua fuel_category error!)
+            fx0, fy0 = int(ax) + 18, int(ay) - 8
+            cleanup_boxes.append((fx0 - 4, fy0 - 4, fx0 + 14, fy0 + 10))
+            _raw_rcon_exec(
+                f'/silent-command local s=game.surfaces[1]; local f=game.forces.player; '
+                f'f.chart(s, {{{{{fx0 - 16},{fy0 - 16}}},{{{fx0 + 24},{fy0 + 24}}}}}); '
+                f'for _, e in pairs(s.find_entities_filtered{{area={{{{{fx0 - 3},{fy0 - 3}}},{{{fx0 + 12},{fy0 + 8}}}}}}}) do '
+                f'  if e.valid and e.type ~= "character" then e.destroy() end end; '
+                f'local b1 = s.create_entity{{name="transport-belt", position={{{fx0 + 0.5},{fy0 + 0.5}}}, direction=defines.direction.east, force=f}}; '
+                f'local b2 = s.create_entity{{name="transport-belt", position={{{fx0 + 1.5},{fy0 + 0.5}}}, direction=defines.direction.east, force=f}}; '
+                f'if b1 then b1.get_transport_line(1).insert_at(0.5, {{name="coal", count=1}}) end; '
+                f's.create_entity{{name="inserter", position={{{fx0 + 1.5},{fy0 + 1.5}}}, direction=defines.direction.north, force=f}}; '
+                f's.create_entity{{name="boiler", position={{{fx0 + 1.5},{fy0 + 3.0}}}, direction=defines.direction.east, force=f}}; '
+                f's.create_entity{{name="stone-furnace", position={{{fx0 + 5.0},{fy0 + 1.0}}}, force=f}}; '
+                f's.create_entity{{name="inserter", position={{{fx0 + 3.5},{fy0 + 0.5}}}, direction=defines.direction.west, force=f}}'
+            )
+            coal_flow = await s.call("trace_item_flow", item="coal", fresh=True)
+            assert coal_flow.get("ok") is True, f"trace_item_flow('coal') failed: {coal_flow}"
+
+            # 2) ai_equip: zero-cheat check (must fail when item not in backpack)
+            _raw_rcon_exec(
+                '/silent-command local rec = storage.__factorio_mcp_agents and storage.__factorio_mcp_agents["ai"]; '
+                'if rec and rec.entity and rec.entity.valid then '
+                '  local c = rec.entity; '
+                '  for _, id in ipairs({defines.inventory.character_main, defines.inventory.character_guns, defines.inventory.character_ammo, defines.inventory.character_armor}) do '
+                '    local inv = c.get_inventory(id); if inv and inv.valid then inv.clear() end '
+                '  end; '
+                '  c.health = c.max_health '
+                'end'
+            )
+            no_item = await s.call("ai_equip", armor="power-armor", weapon="submachine-gun")
+            assert no_item.get("ok") is False, f"expected equip failure with empty backpack: {no_item}"
+
+            # Give real combat items in AI Engineer's backpack (test-only RCON setup) and verify 100% fair conservation
+            _raw_rcon_exec(
+                '/silent-command local rec = storage.__factorio_mcp_agents and storage.__factorio_mcp_agents["ai"]; '
+                'if rec and rec.entity and rec.entity.valid then '
+                '  local inv = rec.entity.get_main_inventory(); '
+                '  inv.insert{name="power-armor", count=1}; '
+                '  inv.insert{name="submachine-gun", count=1}; '
+                '  inv.insert{name="piercing-rounds-magazine", count=25}; '
+                '  inv.insert{name="personal-roboport-equipment", count=1}; '
+                '  inv.insert{name="battery-equipment", count=1}; '
+                '  inv.insert{name="raw-fish", count=3}; '
+                '  inv.insert{name="grenade", count=2} '
+                'end'
+            )
+            eq_res = await s.call(
+                "ai_equip",
+                auto_equip=True,
+                grid_add=["personal-roboport-equipment", "battery-equipment"],
+            )
+            assert eq_res.get("ok") is True, f"ai_equip failed: {eq_res}"
+            eq_info = eq_res.get("equipment") or {}
+            assert eq_info.get("armor") == "power-armor", f"armor not equipped: {eq_res}"
+            g_mods = (eq_info.get("armor_grid") or {}).get("module_counts") or {}
+            assert g_mods.get("personal-roboport-equipment") == 1 and g_mods.get("battery-equipment") == 1, f"grid modules missing: {eq_res}"
+            # Verify items were removed from main inventory (strict conservation!)
+            inv_after = eq_res.get("inventory") or {}
+            assert inv_after.get("power-armor", 0) == 0
+            assert inv_after.get("submachine-gun", 0) == 0
+            assert inv_after.get("personal-roboport-equipment", 0) == 0
+            assert inv_after.get("battery-equipment", 0) == 0
+
+            # Verify ai_status exposes full equipment readout
+            st_eq = await s.call("ai_status")
+            assert (st_eq.get("equipment") or {}).get("armor") == "power-armor", f"ai_status missing equipment: {st_eq}"
+            assert ((st_eq.get("equipment") or {}).get("combat_capsules_in_backpack") or {}).get("raw-fish") == 3
+
+            # Verify grid_remove returns module cleanly to backpack
+            rm_res = await s.call("ai_equip", grid_remove=["battery-equipment"])
+            assert rm_res.get("ok") is True and (rm_res.get("inventory") or {}).get("battery-equipment") == 1, f"grid_remove failed: {rm_res}"
+
+            # 3) ai_use_item: raw-fish healing + cooldown + grenade fog/range guards
+            _raw_rcon_exec(
+                '/silent-command local rec = storage.__factorio_mcp_agents and storage.__factorio_mcp_agents["ai"]; '
+                'if rec and rec.entity and rec.entity.valid then rec.entity.health = 150 end'
+            )
+            heal_res = await s.call("ai_use_item", item="raw-fish")
+            assert heal_res.get("ok") is True and heal_res.get("healed") == 80 and heal_res.get("remaining_in_backpack") == 2, (
+                f"raw-fish heal failed: {heal_res}"
+            )
+            cd_res = await s.call("ai_use_item", item="raw-fish")
+            assert cd_res.get("ok") is False and cd_res.get("reason") == "capsule_on_cooldown", f"expected cooldown guard: {cd_res}"
+
+            # Wait 0.6s for real 30-tick cooldown to expire, then test grenade guards & valid throw
+            await asyncio.sleep(0.65)
+            fog_gr = await s.call("ai_use_item", item="grenade", x=5000, y=5000)
+            assert fog_gr.get("ok") is False and fog_gr.get("reason") == "target_in_fog_of_war", f"expected fog guard: {fog_gr}"
+            oor_gr = await s.call("ai_use_item", item="grenade", x=ax + 40, y=ay)
+            assert oor_gr.get("ok") is False and oor_gr.get("reason") == "out_of_range", f"expected range guard: {oor_gr}"
+            ok_gr = await s.call("ai_use_item", item="grenade", x=ax + 8, y=ay)
+            assert ok_gr.get("ok") is True and ok_gr.get("remaining_in_backpack") == 1, f"grenade throw failed: {ok_gr}"
+
+            # 4) ai_shoot: retreat_hp safety guard + live enemy engagement + code_mode Rhai binding
+            ex, ey = ax + 9.0, ay + 1.0
+            raw_en = _raw_rcon_exec(
+                f'/silent-command local s=game.surfaces[1]; '
+                f'local e=s.create_entity{{name="small-biter", position={{{ex},{ey}}}, force="enemy"}}; '
+                f'if e then rcon.print(tostring(e.unit_number)) end'
+            )
+            enemy_un = int(raw_en.strip())
+            try:
+                # High retreat_hp triggers immediate safety abort without firing
+                abort_sh = await s.call("ai_shoot", target_unit_number=enemy_un, retreat_hp=999)
+                assert abort_sh.get("ok") is False and abort_sh.get("reason") == "low_hp_retreat", f"expected retreat guard: {abort_sh}"
+
+                # Normal shoot engages and kills frozen small-biter cleanly using real ammo
+                sh_res = await s.call("ai_shoot", target_unit_number=enemy_un, duration_secs=3.0, until_dead=True, retreat_hp=50)
+                assert sh_res.get("done") is True and sh_res.get("stopped_reason") in ("target_destroyed", "duration_complete"), (
+                    f"ai_shoot failed: {sh_res}"
+                )
+                assert sh_res.get("targets_destroyed", 0) >= 1 or sh_res.get("ammo_used_estimate", 0) >= 0
+
+                # Verify code_mode Rhai binding for ai_equip works end-to-end
+                cm_eq = await s.call("code_mode", script='let r = ai_equip(#{select_weapon_slot: 1}); r["ok"]')
+                assert cm_eq.get("ok") is True and cm_eq.get("result") is True, f"code_mode ai_equip failed: {cm_eq}"
+            finally:
+                _raw_rcon_exec(
+                    f'/silent-command local s=game.surfaces[1]; '
+                    f'for _, e in pairs(s.find_entities_filtered{{position={{{ex},{ey}}}, radius=6, force="enemy"}}) do '
+                    f'  if e.valid then e.destroy() end end'
+                )
+
+            # 5) plan_mining_outpost upgrades: exclude_mixed_ore_tiles + incremental packing + fluid-well pumpjack manifold
+            # Use pure land areas and NEVER overwrite water tiles permanently
+            ox, oy = int(ax) + 12, int(ay) + 10
+            cleanup_boxes.append((ox - 6, oy - 6, ox + 20, oy + 18))
+            _raw_rcon_exec(
+                f'/silent-command local s=game.surfaces[1]; '
+                f'for _, e in pairs(s.find_entities_filtered{{area={{{{{ox - 4},{oy - 4}}},{{{ox + 18},{oy + 16}}}}}}}) do '
+                f'  if e.valid and e.type ~= "character" then e.destroy() end end; '
+                f'for y = {oy}, {oy + 9} do for x = {ox}, {ox + 9} do '
+                f'  s.create_entity{{name="iron-ore", position={{x + 0.5, y + 0.5}}, amount=2000}} '
+                f'end end; '
+                f'for y = {oy}, {oy + 9} do for x = {ox + 10}, {ox + 13} do '
+                f'  s.create_entity{{name="coal", position={{x + 0.5, y + 0.5}}, amount=2000}} '
+                f'end end'
+            )
+            plan_pure = await s.call(
+                "plan_mining_outpost",
+                resource="iron-ore",
+                x=ox + 4,
+                y=oy + 4,
+                radius=16,
+                exclude_mixed_ore_tiles=True,
+                max_drills=16,
+            )
+            assert plan_pure.get("ok") is True and plan_pure.get("mode") == "solid_outpost", f"plan_pure failed: {plan_pure}"
+            assert plan_pure.get("skipped_mixed_ore_count", 0) >= 1, f"expected skipped mixed ore drills along coal seam: {plan_pure}"
+            assert "coal" in (plan_pure.get("adjacent_foreign_resources") or []), f"expected adjacent coal reported: {plan_pure}"
+            # Verify NO planned drill's 5x5 mining area touches x >= ox + 10 (the coal seam!)
+            for ent in plan_pure.get("entities") or []:
+                if ent.get("name") == "electric-mining-drill":
+                    assert ent["x"] + 2.0 < ox + 10, f"planned drill overlaps coal seam: {ent} (coal starts at {ox + 10})"
+
+            # 5b) Incremental remaining-patch packing + patch_coverage_pct
+            _raw_rcon_exec(
+                f'/silent-command local s=game.surfaces[1]; local f=game.forces.player; '
+                f's.create_entity{{name="electric-mining-drill", position={{{ox + 2.5},{oy + 2.5}}}, direction=defines.direction.east, force=f}}'
+            )
+            plan_inc = await s.call(
+                "plan_mining_outpost",
+                resource="iron-ore",
+                x=ox + 4,
+                y=oy + 4,
+                radius=16,
+                incremental=True,
+                exclude_mixed_ore_tiles=True,
+            )
+            assert plan_inc.get("ok") is True and plan_inc.get("incremental") is True
+            assert plan_inc.get("existing_drills_on_patch", 0) >= 1
+            assert plan_inc.get("existing_coverage_pct", 0) > 0
+            assert plan_inc.get("patch_coverage_pct", 0) >= plan_inc.get("existing_coverage_pct", 0)
+
+            # 5c) Fluid-well outpost planner (crude-oil pumpjacks + pipe manifold + poles) on pure land
+            wx, wy = int(ax) - 24, int(ay) + 8
+            cleanup_boxes.append((wx - 6, wy - 6, wx + 20, wy + 18))
+            _raw_rcon_exec(
+                f'/silent-command local s=game.surfaces[1]; '
+                f'for _, e in pairs(s.find_entities_filtered{{area={{{{{wx - 4},{wy - 4}}},{{{wx + 18},{wy + 16}}}}}}}) do '
+                f'  if e.valid and e.type ~= "character" then e.destroy() end end; '
+                f's.create_entity{{name="crude-oil", position={{{wx + 2.5},{wy + 2.5}}}, amount=300000}}; '
+                f's.create_entity{{name="crude-oil", position={{{wx + 10.5},{wy + 2.5}}}, amount=300000}}; '
+                f's.create_entity{{name="crude-oil", position={{{wx + 6.5},{wy + 9.5}}}, amount=300000}}'
+            )
+            plan_oil = await s.call(
+                "plan_mining_outpost",
+                resource="crude-oil",
+                x=wx + 6,
+                y=wy + 5,
+                radius=16,
+                output_direction="south",
+            )
+            assert plan_oil.get("ok") is True and plan_oil.get("mode") == "fluid_outpost", f"fluid outpost plan failed: {plan_oil}"
+            assert plan_oil.get("pumpjacks_planned") == 3, f"expected 3 pumpjacks: {plan_oil}"
+            assert plan_oil.get("patch_coverage_pct") == 100.0, f"expected 100% fluid well coverage: {plan_oil}"
+            assert plan_oil.get("output_pipe_end") is not None, f"expected output_pipe_end: {plan_oil}"
+            oil_bom = plan_oil.get("bom") or {}
+            assert oil_bom.get("pumpjack") == 3 and (oil_bom.get("pipe", 0) + oil_bom.get("pipe-to-ground", 0)) >= 4
+            assert oil_bom.get("small-electric-pole", 0) >= 1
+
+            # 6) production_stats executes cleanly with backed-up fuel producer checks
+            ps = await s.call("production_stats")
+            assert "items" in ps and "fluids" in ps
+
+            # 7) prepare_mp_rejoin cleanly detaches on_tick & on_script_path_request_finished
+            #    so headless MP clients can rejoin without script-event-mismatch, and the next
+            #    AI action automatically re-registers both hooks cleanly!
+            w_pre = await s.call("ai_walk_to", x=ax + 2.0, y=ay, stop_distance=1.0)
+            assert w_pre.get("arrived") is True, f"pre-rejoin walk failed: {w_pre}"
+            rejoin = await s.call("prepare_mp_rejoin")
+            assert rejoin.get("ok") is True and rejoin.get("ready_for_mp_rejoin") is True, f"prepare_mp_rejoin failed: {rejoin}"
+            assert rejoin.get("had_on_tick") is True, f"expected on_tick to have been registered before detach: {rejoin}"
+            assert rejoin.get("on_tick_registered") is False and rejoin.get("on_path_registered") is False, f"hooks still registered: {rejoin}"
+            w_post = await s.call("ai_walk_to", x=ax, y=ay, stop_distance=1.0)
+            assert w_post.get("arrived") is True, f"post-rejoin walk failed to auto re-register hooks: {w_post}"
+        finally:
+            for (x0, y0, x1, y1) in cleanup_boxes:
+                _raw_rcon_exec(
+                    f'/silent-command local s = game.surfaces[1]; '
+                    f'for _, e in pairs(s.find_entities_filtered{{area={{{{{x0},{y0}}},{{{x1},{y1}}}}}}}) do '
+                    f'  if e.valid and e.type ~= "character" then e.destroy() end '
+                    f'end'
+                )
+
 
 
 

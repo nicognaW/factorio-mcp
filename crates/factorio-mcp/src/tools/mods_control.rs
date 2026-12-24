@@ -1,4 +1,4 @@
-//! Read-only Mod inspection + Read-only Map Tags + Screenshot tools (4 zero-cheat tools).
+//! Read-only Mod inspection + Read-only Map Tags + Screenshot + MP Rejoin helper (5 zero-cheat tools).
 
 use std::time::{Duration, Instant};
 
@@ -99,6 +99,23 @@ pub fn specs() -> Vec<ToolSpec> {
             read_only_hint: true,
             destructive_hint: false,
             example_args: r#"{"zoom": 0.5, "resolution": [1280, 720], "show_gui": false}"#,
+        },
+        ToolSpec {
+            name: "prepare_mp_rejoin",
+            title: "Prepare headless MP server for client rejoin",
+            category: ToolCategory::Control,
+            description: "Cleanly stop active tick-driven AI jobs and temporarily detach dynamic `/sc` event hooks (`on_tick` and `on_script_path_request_finished`) on a headless multiplayer server so a rendering/spectator client can reconnect without triggering `multiplayer.script-event-mismatch`. Strictly zero-cheat; runtime hooks automatically re-register in lockstep across all connected peers on the next AI action.",
+            input_schema: obj_schema(
+                json!({
+                    "cancel_crafting": { "type": "boolean", "default": false, "description": "Also cancel active AI hand-crafting queues (default false; native crafting continues safely without on_tick)." },
+                    "force_clear_handlers": { "type": "boolean", "default": false, "description": "Force both event handlers to nil instead of restoring any pre-MCP scenario handler (default false)." }
+                }),
+                &[],
+            ),
+            write: true,
+            read_only_hint: false,
+            destructive_hint: false,
+            example_args: "{}",
         },
     ]
 }
@@ -302,6 +319,10 @@ pub async fn dispatch(
                     rel
                 )
             })))
+        }
+        "prepare_mp_rejoin" => {
+            args.insert("action".into(), json!("prepare_mp_rejoin"));
+            Ok(ToolOutput::Json(svc.snip("ai_agent", args, None).await?))
         }
         _ => Err(Error::Tool(format!("unknown mod/control tool '{name}'"))),
     }

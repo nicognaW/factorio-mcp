@@ -195,6 +195,7 @@ return {
   inventory = MCP.contents(ainv) or {},
   inventory_slots = inv_slots,
   backpack_warning = bp_warn,
+  equipment = MCP.read_agent_equipment(c),
   active_jobs = jobs,
   corpses = corpses_out,
   idle_seconds = idle_secs,

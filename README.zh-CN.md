@@ -215,12 +215,12 @@ cp -r skills/factorio-autonomous-engineer ~/.claude/skills/
 
 ---
 
-## 工具清单（共 91 个公平模式工具）
+## 工具清单（共 95 个公平模式工具）
 
 标注 `✏️` 的工具执行公平模式写入（AI 工程师行动、背包直出建造或 Helmod 产线表），开启 `--read-only` 时不会注册（剩余 60 个工具）；开启 `--offline` 时硬保证 0 RCON / 0 `/sc`（保留 13 个纯离线工具，含内置已验证黑盒蓝图库）。
 
 <details open>
-<summary><b>独立 AI 工程师分身 · 全自主纯观战模式（33 个）</b></summary>
+<summary><b>独立 AI 工程师分身 · 全自主纯观战模式（36 个）</b></summary>
 
 | 工具名 | 功能说明 |
 | :--- | :--- |
@@ -250,10 +250,13 @@ cp -r skills/factorio-autonomous-engineer ~/.claude/skills/
 | `✏️ ai_fetch_items` | 公平商城一键配货：按目标物品清单或蓝图 BOM 扣除背包存量后，扫描已探索箱子（默认 `skip_feeder_chests=true` 自动保护产线/防线专用喂料箱，并支持 `exclude_unit_numbers`/`exclude_positions`）沿最短 TSP 路径步行取齐真实物资 |
 | `✏️ ai_maintenance_sweep` | 一键 P0/P1 全厂公平急救巡检：按优先级步行补煤缺燃料锅炉、补弹空炮塔、修战损建筑、清卡料机械臂、原地吸除混带杂物 |
 | `✏️ ai_flush_belt` | 公平传送带段定向清渣：从起点沿连通带段遍历最多 200 格，按 `remove_items`/`keep_items` 与左右车道沿最短路径原地吸走异物进 AI 背包，全程不拆一根带 |
+| `✏️ ai_equip` | 公平角色装备管理：严格从 AI 背包穿卸护甲、武器、弹药（支持 `auto_equip=true` 一键穿戴）、切换武器槽及装卸护甲模块插件 |
+| `✏️ ai_use_item` | 公平道具与胶囊使用：严格消耗 AI 背包实件并遵守真实射程、冷却与战争迷雾，支持吃 `raw-fish` 回血及投掷手雷/毒气/减速/防御机器人胶囊与悬崖炸药 |
+| `✏️ ai_shoot` | 公平原生武器交战：调用引擎原生 `character.shooting_state` 瞄准射程内可见敌对目标开火，内置自动装弹与 `retreat_hp` 低血安全撤停护栏 |
 | `plan_belt_route` | 只读 A* 传送带布线编译器：自动避障并插入合法跨距的地下传送带跳跃，支持 `walkway_gap_every` 长直带定期留人行地道，直接输出可建造的 `entities` 与 `bom` |
 | `plan_pipe_route` | 只读 A* 流体管道布线编译器：自动压缩直段并插入正确朝向的地下管道，直接输出可建造的 `entities` 与 `bom` |
 | `plan_pole_route` | 只读电线杆覆电与主网桥接规划器：为指定点位或自动发现的缺电机器计算最少电杆与主网连线 |
-| `plan_mining_outpost` | 只读高密度矿区布局编译器：扫描已探索矿脉一键生成双排采矿机 + 中央汇聚带 + 电杆全覆盖方案与预估产能 |
+| `plan_mining_outpost` | 只读矿区与油田布局编译器：固体矿支持 `exclude_mixed_ore_tiles` 避混矿、增量补钻与 `patch_coverage_pct` 覆盖率；原油/太空流体喷口自动规划抽油机 + 地下管道汇流管网与电杆 |
 | `diagnose_product` | 只读端到端供应链断链定位器：从目标产物递归逆向追溯机器、逐原料精确 `feed_status`（`no_feed_connected` + 最近料源、`inserter_misoriented_or_unpowered`、`same_lane_contamination`、`empty_supply_lane`）、流体、供电与叠放 |
 | `diagnose_stalled_machines` | 只读一键停工/缺料产线与商城体检：按严重度汇总全部卡机设备、配方、缺料、`feed_status`、最近供料提示与上游根因 |
 
@@ -345,7 +348,7 @@ cp -r skills/factorio-autonomous-engineer ~/.claude/skills/
 </details>
 
 <details>
-<summary><b>模组只读、地图标注与截图（4 个纯只读）</b></summary>
+<summary><b>模组只读、地图标注、截图与联机重连（5 个）</b></summary>
 
 | 工具名 | 功能说明 |
 | :--- | :--- |
@@ -353,6 +356,7 @@ cp -r skills/factorio-autonomous-engineer ~/.claude/skills/
 | `read_mod_storage` | 只读查询已安装模组的 `storage` 表（已屏蔽 `level` 剧本内部数据） |
 | `map_tags` | 只读列出指定表面上的玩家地图标注 |
 | `take_screenshot` | 在游戏实际昼夜光照下对已探索区域截图（仅渲染客户端可用） |
+| `✏️ prepare_mp_rejoin` | 临时安全卸载无头多人服的动态 `/sc` 事件钩子（`on_tick`、`on_script_path_request_finished`），让渲染/观战客户端无 `multiplayer.script-event-mismatch` 报错自由重连（下次 AI 动作自动锁步重挂） |
 
 </details>
 

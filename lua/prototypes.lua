@@ -260,7 +260,13 @@ for i = 1, count do
       e.stack_size = p.stack_size
       pcall(function() e.place_result = p.place_result and p.place_result.name end)
       pcall(function() e.fuel_value = p.fuel_value > 0 and p.fuel_value or nil end)
-      pcall(function() if p.fuel_category then e.fuel_category = p.fuel_category end end)
+      pcall(function()
+        local _, flist = MCP.item_fuel_categories(p)
+        if #flist > 0 then
+          e.fuel_category = flist[1]
+          e.fuel_categories = MCP.arr(flist)
+        end
+      end)
       pcall(function() if p.fuel_acceleration_multiplier and p.fuel_acceleration_multiplier ~= 1 then e.fuel_acceleration_multiplier = MCP.round(p.fuel_acceleration_multiplier, 3) end end)
       pcall(function() if p.fuel_top_speed_multiplier and p.fuel_top_speed_multiplier ~= 1 then e.fuel_top_speed_multiplier = MCP.round(p.fuel_top_speed_multiplier, 3) end end)
       pcall(function() if p.burnt_result then e.burnt_result = p.burnt_result.name end end)

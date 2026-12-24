@@ -3554,3 +3554,124 @@ function MCP.commute_summary(rec, c, last_walk_secs)
     warning = warn,
   }
 end
+
+-- Factorio 2.0/2.1 compatible fuel-category lookup for a LuaItemPrototype.
+-- Returns (set: { [cat] = true }, list: { cat, ... }).
+function MCP.item_fuel_categories(ip)
+  local set, list = {}, {}
+  if not ip then return set, list end
+  local ok_arr, cats = pcall(function() return ip.fuel_categories end)
+  if ok_arr and type(cats) == "table" then
+    for k, v in pairs(cats) do
+      local cname = (type(v) == "string") and v or ((v == true and type(k) == "string") and k or nil)
+      if cname and not set[cname] then
+        set[cname] = true
+        list[#list + 1] = cname
+      end
+    end
+  end
+  if #list == 0 then
+    local ok_one, single = pcall(function() return ip.fuel_category end)
+    if ok_one and type(single) == "string" and single ~= "" then
+      set[single] = true
+      list[#list + 1] = single
+    end
+  end
+  return set, list
+end
+
+-- Compact fair-play readout of a character's equipped armor, equipment grid, gun/ammo slots, and combat capsules.
+function MCP.read_agent_equipment(c)
+  local out = {
+    armor = nil,
+    armor_grid = nil,
+    selected_gun_index = nil,
+    weapons = {},
+    combat_capsules_in_backpack = {},
+  }
+  if not c or not c.valid then return out end
+  pcall(function() out.selected_gun_index = c.selected_gun_index end)
+  pcall(function()
+    local a_inv = c.get_inventory(defines.inventory.character_armor)
+    if a_inv and a_inv.valid and #a_inv >= 1 and a_inv[1].valid_for_read then
+      local st = a_inv[1]
+      out.armor = st.name
+      local g = st.grid
+      if g and g.valid then
+        local mod_counts = {}
+        local mod_list = {}
+        local used_cells = 0
+        for _, eq in ipairs(g.equipment or {}) do
+          if eq and eq.valid then
+            mod_counts[eq.name] = (mod_counts[eq.name] or 0) + 1
+            local sh = eq.shape or {}
+            local w, h = sh.width or 1, sh.height or 1
+            used_cells = used_cells + w * h
+            mod_list[#mod_list + 1] = {
+              name = eq.name,
+              position = { x = eq.position.x, y = eq.position.y },
+              width = w,
+              height = h,
+            }
+          end
+        end
+        out.armor_grid = {
+          width = g.width,
+          height = g.height,
+          used_cells = used_cells,
+          total_cells = g.width * g.height,
+          shield = MCP.round(g.shield or 0, 1),
+          max_shield = MCP.round(g.max_shield or 0, 1),
+          battery_charge = MCP.round(g.available_in_batteries or 0, 1),
+          battery_capacity = MCP.round(g.battery_capacity or 0, 1),
+          module_counts = mod_counts,
+          modules = MCP.arr(mod_list),
+        }
+      end
+    end
+  end)
+  pcall(function()
+    local g_inv = c.get_inventory(defines.inventory.character_guns)
+    local am_inv = c.get_inventory(defines.inventory.character_ammo)
+    local slots = math.max((g_inv and g_inv.valid) and #g_inv or 0, (am_inv and am_inv.valid) and #am_inv or 0)
+    local wlist = {}
+    for i = 1, slots do
+      local gname, grange = nil, nil
+      local aname, acnt = nil, 0
+      if g_inv and g_inv.valid and i <= #g_inv and g_inv[i].valid_for_read then
+        gname = g_inv[i].name
+        pcall(function()
+          local ap = g_inv[i].prototype and g_inv[i].prototype.attack_parameters
+          if ap and ap.range then grange = MCP.round(ap.range, 1) end
+        end)
+      end
+      if am_inv and am_inv.valid and i <= #am_inv and am_inv[i].valid_for_read then
+        aname = am_inv[i].name
+        acnt = am_inv[i].count
+      end
+      wlist[#wlist + 1] = {
+        slot = i,
+        selected = (out.selected_gun_index == i) or nil,
+        weapon = gname,
+        range = grange,
+        ammo = aname,
+        ammo_count = acnt,
+      }
+    end
+    out.weapons = MCP.arr(wlist)
+  end)
+  pcall(function()
+    local main = c.get_main_inventory()
+    if main and main.valid then
+      local caps = {}
+      for _, it in pairs(main.get_contents()) do
+        local ip = it and it.name and prototypes.item[it.name]
+        if ip and ip.capsule_action then
+          caps[it.name] = (caps[it.name] or 0) + (it.count or 0)
+        end
+      end
+      out.combat_capsules_in_backpack = caps
+    end
+  end)
+  return out
+end
