@@ -1812,10 +1812,14 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
             let placed = v["placed_count"].as_u64().unwrap_or(0);
             let ghosts = v["ghosts_placed"].as_u64().unwrap_or(0);
             let wires = v["wires_connected"].as_u64().unwrap_or(0);
+            let blocked = v["blocked_count"].as_u64().unwrap_or(0);
             metrics.push(("实建".into(), format!("{placed}")));
             metrics.push(("虚影".into(), format!("{ghosts}")));
             if wires > 0 {
                 metrics.push(("连线".into(), format!("{wires}")));
+            }
+            if blocked > 0 {
+                metrics.push(("受阻".into(), format!("{blocked}")));
             }
             metrics.push(("耗时".into(), format!("{duration_ms} ms")));
             let has_work = placed > 0 || ghosts > 0 || wires > 0;
@@ -1827,6 +1831,8 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
                 } else {
                     format!("蓝图「{lbl}」施工完成（实建 {placed} / 虚影 {ghosts}，{duration_ms} ms）")
                 }
+            } else if blocked > 0 {
+                format!("蓝图「{lbl}」受阻未落点（{blocked} 处被障碍/地形阻挡，{duration_ms} ms）")
             } else {
                 format!("蓝图「{lbl}」核验完成（均已就位，无需补建，{duration_ms} ms）")
             };
@@ -1844,6 +1850,40 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
                     progress_pct: Some(100),
                     tasks: None,
                 }),
+                ..Default::default()
+            });
+            (narration, None, None, None, None, metrics, patch)
+        }
+        "alerts" => {
+            let total = v["total"].as_i64().unwrap_or(0);
+            let atk = v.pointer("/by_type/entity_under_attack").and_then(Value::as_i64).unwrap_or(0);
+            let dst = v.pointer("/by_type/entity_destroyed").and_then(Value::as_i64).unwrap_or(0);
+            let tfire = v.pointer("/by_type/turret_fire").and_then(Value::as_i64).unwrap_or(0);
+            let nomat = v.pointer("/by_type/no_material_for_construction").and_then(Value::as_i64).unwrap_or(0);
+            metrics.push(("总告警".into(), format!("{total}")));
+            if atk > 0 {
+                metrics.push(("受袭".into(), format!("{atk}")));
+            }
+            if dst > 0 {
+                metrics.push(("摧毁".into(), format!("{dst}")));
+            }
+            metrics.push(("耗时".into(), format!("{duration_ms} ms")));
+            let narration = if atk > 0 || dst > 0 {
+                format!("防线红警：受袭 {atk} 处 / 摧毁 {dst} 处（总告警 {total}，{duration_ms} ms）")
+            } else if tfire > 0 {
+                format!("防线交火中：{tfire} 座炮塔开火（总告警 {total}，{duration_ms} ms）")
+            } else if nomat > 0 {
+                format!("施工缺料告警：{nomat} 处（总告警 {total}，{duration_ms} ms）")
+            } else {
+                format!("游戏告警检查完成：共 {total} 条（{duration_ms} ms）")
+            };
+            let alert_banner = if atk > 0 || dst > 0 {
+                Some(format!("防线告警：检测到 {atk} 处受袭 / {dst} 处损毁，正在紧急驰援防线"))
+            } else {
+                None
+            };
+            let patch = alert_banner.map(|b| LiveTelemetryPatch {
+                alert_banner: Some(b),
                 ..Default::default()
             });
             (narration, None, None, None, None, metrics, patch)
@@ -2034,18 +2074,32 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
                 "insufficient_capacity" => "产能不足",
                 "output_backed_up" => "成品满堵",
                 "delivery_deadlock" => "供需堵死",
-                "contaminated_belt" => "混带污染",
+                "contaminated_belt" | "belt_contamination" => "混带污染",
                 "no_feed_connected" => "未接料带",
                 "no_power" => "设备断电",
                 "no_fuel" => "燃料耗尽",
                 "no_producers_built" => "尚未建线",
                 _ => "存在瓶颈",
             };
+            let dd = v.pointer("/causal_chain/0/downstream_demand");
+            let detail_suffix = if let Some(d) = dd.filter(|x| x.is_object()) {
+                let starved = d.get("consumers_starved").and_then(Value::as_u64).unwrap_or(0);
+                let total = d.get("consumers_total").and_then(Value::as_u64).unwrap_or(0);
+                let prod = d.get("actual_prod_per_min").and_then(Value::as_f64).unwrap_or(0.0);
+                let dem = d.get("estimated_demand_per_min").and_then(Value::as_f64).unwrap_or(0.0);
+                if starved > 0 && dem > 0.0 {
+                    format!("，{starved}/{total} 下游缺料，{prod:.0}/m < 需求 {dem:.0}/m")
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            };
             metrics.push(("产线".into(), item.clone()));
             metrics.push(("根因".into(), kind_cn.into()));
             metrics.push(("耗时".into(), format!("{duration_ms} ms")));
             (
-                format!("断链溯源「{item}」：{kind_cn}（{duration_ms} ms）"),
+                format!("断链溯源「{item}」：{kind_cn}{detail_suffix}（{duration_ms} ms）"),
                 None,
                 None,
                 None,
@@ -3021,6 +3075,7 @@ pub fn sanitize_obs_hud_text(raw: &str) -> String {
         .replace('\n', " ")
         .trim()
         .replace("商场", "商城")
+        .replace("家区", "主基地")
         .replace("幽灵", "虚影")
         .replace("鬼影", "虚影")
         .replace("化工包", "化学科技包")
@@ -3038,6 +3093,7 @@ pub fn sanitize_obs_hud_text(raw: &str) -> String {
         .replace("二号制造机", "二号组装机")
         .replace("建筑单元", "建造机器人")
         .replace("齿轮种子", "齿轮补料")
+        .replace("插电机", "机械臂")
         .replace("插入机", "机械臂")
         .replace("插入器", "机械臂")
         .replace("装弹插件", "装弹机械臂")
@@ -3152,7 +3208,18 @@ pub fn sanitize_obs_hud_text(raw: &str) -> String {
         || s.contains("代码里的")
         || s.contains("v0.10.")
         || s.contains("v0.11.")
+        || s.contains("0.10.")
+        || s.contains("0.11.")
         || s.contains("MCP")
+        || s.contains("热更新")
+        || s.contains("更新到新版")
+        || s.contains("回报修复")
+        || s.contains("汇报进展")
+        || s.contains("审阅方")
+        || s.contains("记录位置")
+        || s.contains("误报失败")
+        || s.contains("副本用错")
+        || s.contains("卡住守护")
         || s.contains("归档旧任务")
         || s.contains("修复解构")
         || s.contains("守卫用例")
@@ -3887,5 +3954,23 @@ mod tests {
         assert_eq!(sanitize_obs_hud_text("石墙取货插件转向与电杆和插件"), "石墙取货机械臂转向与电杆和机械臂");
         assert_eq!(sanitize_obs_hud_text("给组装机安装速度插件"), "给组装机安装速度插件");
         assert_eq!(sanitize_obs_hud_text("现在读取消息确认 v0.10.9 MCP 状态"), "工厂自动化巡检");
+
+        // Verify v0.10.11 fixes: 家区 -> 主基地, 插电机 -> 机械臂, blocked ai_build_blueprint honesty, alerts red banner.
+        assert_eq!(sanitize_obs_hud_text("P98 家区库存箱补插电机"), "P98 主基地库存箱补机械臂");
+        let bp_blk = ToolOutput::Json(serde_json::json!({
+            "label": "东北防线",
+            "placed_count": 0,
+            "ghosts_placed": 0,
+            "blocked_count": 4
+        }));
+        let ev_blk = build_finish_event("mcp", "ai_build_blueprint", &Map::new(), 198, &Ok(bp_blk));
+        assert!(ev_blk.narration.contains("受阻未落点") && !ev_blk.narration.contains("均已就位"), "got: {}", ev_blk.narration);
+        let al_red = ToolOutput::Json(serde_json::json!({
+            "total": 4,
+            "by_type": {"entity_under_attack": 2, "entity_destroyed": 1}
+        }));
+        let ev_al = build_finish_event("mcp", "alerts", &Map::new(), 65, &Ok(al_red));
+        assert!(ev_al.narration.contains("防线红警"), "got: {}", ev_al.narration);
+        assert!(ev_al.telemetry.as_ref().and_then(|p| p.alert_banner.as_deref()).unwrap_or("").contains("防线告警"));
     }
 }

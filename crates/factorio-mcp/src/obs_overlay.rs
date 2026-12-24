@@ -1995,7 +1995,7 @@ body.mode-hud .swim-pane, body.mode-card .swim-pane, body.mode-ticker .swim-pane
     $("res-pct").textContent = t.research_pct != null ? rpct.toFixed(1) + "%" : "--%";
     $("res-bar").style.width = rpct + "%";
     if ($("res-ring")) $("res-ring").setAttribute("stroke-dashoffset", String(75.4 * (1 - rpct / 100)));
-    if ($("res-gauge-txt")) $("res-gauge-txt").textContent = t.research_pct != null ? Math.round(rpct) + "%" : "--%";
+    if ($("res-gauge-txt")) $("res-gauge-txt").textContent = t.research_pct != null ? Math.floor(rpct) + "%" : "--%";
     const validDone = (t.research_done != null && t.research_done > 0) ? t.research_done : (window.__lastResearchDone ?? t.research_done);
     if (validDone != null && validDone > 0) window.__lastResearchDone = validDone;
     $("res-sub").textContent = validDone != null

@@ -412,7 +412,8 @@ fn telemetry_deck(t: &LiveTelemetryState, glass: bool) -> El {
         ));
 
     // 2. Research Engine (GPU Holographic Shimmer + Radial Progress Gauge)
-    let res_pct = t.research_pct.unwrap_or(0.0) as f32;
+    // Floor to match Factorio's native HUD percentage readout (e.g. 64.9% -> 64%).
+    let res_pct = t.research_pct.unwrap_or(0.0).floor() as f32;
     let res_name = t.research_name.as_deref().unwrap_or("等待科研数据");
     let res_sub = match (t.research_done, t.research_queue.get(1)) {
         (Some(d), Some(next)) => format!("解锁 {d} · 下项 {next}"),
@@ -1091,6 +1092,11 @@ fn localize_deficit_cn(def: &str) -> String {
         "low-density-structure" => "轻质结构",
         "rocket-fuel" => "火箭燃料",
         "water" => "水",
+        "steam" => "蒸汽",
+        "solid-fuel" => "固体燃料",
+        "concrete" => "混凝土",
+        "refined-concrete" => "钢筋混凝土",
+        "uranium-ore" => "铀矿",
         "crude-oil" => "原油",
         "petroleum-gas" => "石油气",
         "light-oil" => "轻油",
@@ -1257,7 +1263,7 @@ fn research_and_system_card(t: &LiveTelemetryState, glass: bool) -> El {
         for (idx, tech) in t.research_queue.iter().take(2).enumerate() {
             let lbl = if idx == 0 {
                 if let Some(pct) = t.research_pct {
-                    format!("#1 {tech} ({pct:.0}%)")
+                    format!("#1 {tech} ({:.0}%)", pct.floor())
                 } else {
                     format!("#1 {tech}")
                 }

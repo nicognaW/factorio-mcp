@@ -277,13 +277,13 @@ local function sanitize_hud_text(raw)
   local s = raw:gsub("[%c\r\n]+", " "):gsub("[%[%]]", ""):gsub("^%s+", ""):gsub("%s+$", "")
   if s == "" then return "" end
   -- Fix common Chinese mall typo ("商场" -> "商城"), ghost/lane/science-pack terminology, and inserter mistranslations
-  s = s:gsub("商场", "商城"):gsub("幽灵", "虚影"):gsub("鬼影", "虚影"):gsub("化工包", "化学科技包"):gsub("批准的冲洗", "传送带清杂")
+  s = s:gsub("商场", "商城"):gsub("家区", "主基地"):gsub("幽灵", "虚影"):gsub("鬼影", "虚影"):gsub("化工包", "化学科技包"):gsub("批准的冲洗", "传送带清杂")
   s = s:gsub("干线车道", "主干传送带"):gsub("主干车道", "主干传送带"):gsub("传送车道", "传送带")
   s = s:gsub("科研车道", "科研传送带"):gsub("实验室车道", "实验室传送带"):gsub("铁板车道", "铁板传送带")
   s = s:gsub("单车道", "单侧带道"):gsub("双车道", "双侧带道"):gsub("车道", "带道")
   s = s:gsub("二号造物台", "二号组装机"):gsub("二号制造机", "二号组装机")
   s = s:gsub("建筑单元", "建造机器人"):gsub("齿轮种子", "齿轮补料")
-  s = s:gsub("插入机", "机械臂"):gsub("插入器", "机械臂")
+  s = s:gsub("插电机", "机械臂"):gsub("插入机", "机械臂"):gsub("插入器", "机械臂")
   s = s:gsub("装弹插件", "装弹机械臂"):gsub("弹药箱插件", "弹药箱机械臂"):gsub("段的插件", "段的机械臂")
   s = s:gsub("输出插件", "输出机械臂"):gsub("取货插件", "取货机械臂"):gsub("供料插件", "供料机械臂")
   s = s:gsub("补料插件", "补料机械臂"):gsub("电杆和插件", "电杆和机械臂"):gsub("放置插件", "放置机械臂")
@@ -402,7 +402,9 @@ local function sanitize_hud_text(raw)
       or s:find("[Nn]etwork%s+lacks")
       or s:find("新版工具") or s:find("新版模块") or s:find("拆除红叉闸门")
       or s:find("回复评审") or s:find("跑测试确认")
-      or s:find("代码里的") or s:find("v0%.10%.") or s:find("v0%.11%.") or s:find("MCP") or s:find("修复解构")
+      or s:find("代码里的") or s:find("v0%.10%.") or s:find("v0%.11%.") or s:find("0%.10%.") or s:find("0%.11%.") or s:find("MCP") or s:find("修复解构")
+      or s:find("热更新") or s:find("更新到新版") or s:find("回报修复") or s:find("汇报进展")
+      or s:find("审阅方") or s:find("记录位置") or s:find("误报失败") or s:find("副本用错") or s:find("卡住守护")
       or s:find("热重启") or s:find("写进代码")
       or s:find("运行器") or s:find("走位代码") or s:find("守卫逻辑")
       or s:find("规划方") or s:find("规划员") or s:find("交给规划")
@@ -8002,6 +8004,64 @@ if action == "transfer" then
     warning = ((put_ins_total or 0) > 0) and "partial_put_transfer" or "put_had_shortfalls"
   end
 
+  -- Fair-play local power check: when loading materials into a machine/chest, flag if the target itself
+  -- or any adjacent electric inserter serving it is disconnected from an electric network (`⚡` icon).
+  local power_warnings = nil
+  local power_hint = nil
+  if (put_ins_total or 0) > 0 and target and target.valid then
+    local pw = {}
+    pcall(function()
+      local function is_unpowered_electric(e)
+        if not (e and e.valid) then return false end
+        local ok_ep, ep = pcall(function() return e.prototype.electric_energy_source_prototype end)
+        if not (ok_ep and ep ~= nil) then return false end
+        local ok_nid, nid = pcall(function() return e.electric_network_id end)
+        return ok_nid and nid == nil
+      end
+      if is_unpowered_electric(target) then
+        pw[#pw + 1] = {
+          name = target.name,
+          unit_number = target.unit_number,
+          position = MCP.P(target.position),
+          role = "target",
+          reason = "no_electric_network",
+        }
+      end
+      local adj = s.find_entities_filtered({
+        position = target.position,
+        radius = 3.5,
+        force = c.force,
+        type = "inserter",
+      })
+      for _, ins in ipairs(adj) do
+        if is_unpowered_electric(ins) then
+          local serves = false
+          pcall(function()
+            if (ins.pickup_target and ins.pickup_target == target) or (ins.drop_target and ins.drop_target == target) then
+              serves = true
+            end
+          end)
+          if serves then
+            pw[#pw + 1] = {
+              name = ins.name,
+              unit_number = ins.unit_number,
+              position = MCP.P(ins.position),
+              role = "adjacent_inserter",
+              reason = "no_electric_network",
+            }
+          end
+        end
+      end
+    end)
+    if #pw > 0 then
+      power_warnings = MCP.arr(pw)
+      power_hint = string.format(
+        "POWER WARNING: %d loaded machine/adjacent inserter(s) have NO electric power (⚡) — place an electric pole nearby before assuming this line is running!",
+        #pw
+      )
+    end
+  end
+
   ensure_tick_pilot()
   set_hud(rec, {
     state = "working",
@@ -8017,6 +8077,8 @@ if action == "transfer" then
     ok = not put_zero_failed,
     reason = primary_reason,
     warning = warning,
+    power_warnings = power_warnings,
+    hint = power_hint,
     target = { name = target.name, unit_number = target.unit_number, position = MCP.P(target.position) },
     put = put_done,
     taken = take_done,

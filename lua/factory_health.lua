@@ -299,21 +299,59 @@ local backlog = {
 -- Fast path: single get_health_ratio() C++ call per entity instead of 2 (max_health + health).
 local damaged = {}
 local damaged_total = 0
+local off_network_damaged_count = 0
 local dmg_flt = { force = f }
 if area then dmg_flt.area = area end
 local dmg_list = s.find_entities_filtered(dmg_flt)
+-- Pre-collect own-force roboport construction cells (O(roboports), microseconds) only if damaged entities exist
+local dmg_cells = nil
 for i = 1, #dmg_list do
   local e = dmg_list[i]
   local ratio = e.get_health_ratio()
   if ratio and ratio < 0.85 then
     damaged_total = damaged_total + 1
+    if dmg_cells == nil then
+      dmg_cells = {}
+      pcall(function()
+        local lnets = f.logistic_networks and f.logistic_networks[s.name] or nil
+        if lnets then
+          for _, ln in ipairs(lnets) do
+            if ln and ln.valid and (ln.all_construction_robots or 0) > 0 then
+              for _, cell in ipairs(ln.cells or {}) do
+                if cell and cell.valid and cell.owner and cell.owner.valid then
+                  local cr = cell.construction_radius or 0
+                  if cr > 0 then
+                    local cp = cell.owner.position
+                    dmg_cells[#dmg_cells + 1] = { x = cp.x, y = cp.y, cr = cr }
+                  end
+                end
+              end
+            end
+          end
+        end
+      end)
+    end
+    local ep = e.position
+    local covered_by_bots = false
+    for ci = 1, #dmg_cells do
+      local c = dmg_cells[ci]
+      if math.abs(ep.x - c.x) <= c.cr and math.abs(ep.y - c.y) <= c.cr then
+        covered_by_bots = true
+        break
+      end
+    end
+    if not covered_by_bots then
+      off_network_damaged_count = off_network_damaged_count + 1
+    end
     if #damaged < max_samples then
       damaged[#damaged + 1] = {
         name = e.name,
         unit_number = e.unit_number,
-        position = MCP.P(e.position),
+        position = MCP.P(ep),
         health = MCP.round(e.health or 0, 1),
         max_health = e.max_health or 0,
+        outside_roboport_coverage = (not covered_by_bots) or nil,
+        manual_repair_required = (not covered_by_bots) or nil,
       }
     end
   end
@@ -1476,7 +1514,19 @@ if low_ammo_total > 0 then
 end
 if damaged_total > 0 then
   local sample = damaged[1]
-  push_opt("P0", "damaged_buildings", damaged_total, "Repair damaged buildings via ai_repair(radius=32)", sample and sample.position or nil)
+  for _, d in ipairs(damaged) do
+    if d.outside_roboport_coverage then
+      sample = d
+      break
+    end
+  end
+  local act = (off_network_damaged_count > 0)
+    and string.format(
+      "%d damaged building(s) (%d OUTSIDE active construction-robot coverage — bots CANNOT repair them; do NOT leave them unaddressed!) -> carry repair-pack and run ai_maintenance_sweep(repair_health_ratio=0.99) or ai_walk_to + ai_repair at (%.1f, %.1f)!",
+      damaged_total, off_network_damaged_count, sample and sample.position.x or 0, sample and sample.position.y or 0
+    )
+    or "Repair damaged buildings via ai_repair(radius=32)"
+  push_opt("P0", "damaged_buildings", damaged_total, act, sample and sample.position or nil)
 end
 if remnants_total > 0 then
   local sample = remnants_samples[1]
@@ -1711,6 +1761,7 @@ return {
   construction_backlog = backlog,
   damaged = {
     total = damaged_total,
+    off_network_total = (off_network_damaged_count > 0) and off_network_damaged_count or nil,
     samples = MCP.arr(damaged),
   },
   destroyed_remnants = (remnants_total > 0) and {

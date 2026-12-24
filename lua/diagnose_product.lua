@@ -391,6 +391,175 @@ local function analyze(item_name, depth)
     end)
   end
 
+  -- Universal downstream demand & consumer starvation check (depth == 1, zero-cheat own-force scan).
+  -- Catches rate-limited lines (e.g. 1 military-science-pack assembler running at 100% while 10/12 labs
+  -- sit dark waiting for packs) where actual consumption cannot exceed production so `cons > prod` is false!
+  local downstream_demand = nil
+  if depth == 1 then
+    pcall(function()
+      local ip = prototypes.item[item_name]
+      local is_science_tool = (ip ~= nil and ip.type == "tool")
+      local is_fluid = (prototypes.fluid[item_name] ~= nil)
+      local consumers_total = 0
+      local consumers_starved = 0
+      local est_demand = 0
+      local sample_starved = {}
+      local consumer_kind = "machines"
+
+      if is_science_tool then
+        local cur = force.current_research
+        local req_amt = nil
+        if cur and cur.valid then
+          for _, ing in ipairs(cur.research_unit_ingredients or {}) do
+            if ing and ing.name == item_name then
+              req_amt = tonumber(ing.amount) or 1
+              break
+            end
+          end
+        end
+        if req_amt and req_amt > 0 then
+          consumer_kind = "labs"
+          local unit_secs = math.max(1.0, (tonumber(cur.research_unit_energy) or 1800) / 60.0)
+          local speed_mod = tonumber(force.laboratory_speed_modifier) or 0
+          local labs = surface.find_entities_filtered({ force = force, type = "lab" })
+          for _, lb in ipairs(labs) do
+            if lb.valid and (not fair or MCP.can_see(surface, force, lb)) then
+              consumers_total = consumers_total + 1
+              local lspd = 1.0
+              pcall(function()
+                local pr = lb.prototype
+                if pr.get_researching_speed then
+                  lspd = tonumber(pr.get_researching_speed(lb.quality)) or 1.0
+                elseif pr.researching_speed then
+                  lspd = tonumber(pr.researching_speed) or 1.0
+                end
+              end)
+              est_demand = est_demand + ((lspd * (1.0 + speed_mod)) / unit_secs) * 60.0 * req_amt
+              local st = lb.status
+              if st == defines.entity_status.missing_science_packs then
+                local has_cnt = 0
+                pcall(function()
+                  local inv = lb.get_inventory(defines.inventory.lab_input)
+                  if inv and inv.valid then
+                    has_cnt = inv.get_item_count(item_name) or 0
+                  end
+                end)
+                if has_cnt < req_amt then
+                  consumers_starved = consumers_starved + 1
+                  if #sample_starved < 4 then
+                    sample_starved[#sample_starved + 1] = {
+                      name = lb.name,
+                      unit_number = lb.unit_number,
+                      position = MCP.P(lb.position),
+                      status = "missing_science_packs",
+                    }
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+
+      -- Reuse the already-scanned `all_machines` list for downstream recipe consumers (zero extra surface scan)
+      if consumers_total == 0 then
+        for _, m in ipairs(all_machines) do
+          if m.valid and (not fair or MCP.can_see(surface, force, m)) and m.type ~= "mining-drill" and m.type ~= "offshore-pump" then
+            local rec = nil
+            pcall(function()
+              rec = m.get_recipe()
+              if not rec and m.type == "furnace" then rec = m.previous_recipe end
+            end)
+            if rec and rec.ingredients then
+              local req_amt = nil
+              for _, ing in ipairs(rec.ingredients) do
+                if ing and ing.name == item_name then
+                  req_amt = tonumber(ing.amount) or 1
+                  break
+                end
+              end
+              if req_amt and req_amt > 0 then
+                consumers_total = consumers_total + 1
+                local spd = tonumber(m.crafting_speed) or 0
+                local ene = tonumber(rec.energy) or 0
+                if spd > 0 and ene > 0 then
+                  est_demand = est_demand + (spd / ene) * 60.0 * req_amt
+                end
+                local st = m.status
+                local maybe_starved = (
+                  st == defines.entity_status.no_ingredients
+                  or st == defines.entity_status.item_ingredient_shortage
+                  or (is_fluid and (st == defines.entity_status.no_input_fluid or st == defines.entity_status.fluid_ingredient_shortage))
+                )
+                if maybe_starved then
+                  local lacking = false
+                  if is_fluid then
+                    local fcnt = 0
+                    pcall(function() fcnt = m.get_fluid_count(item_name) or 0 end)
+                    lacking = (fcnt < req_amt)
+                  else
+                    local icnt = 0
+                    pcall(function()
+                      local inv = nil
+                      if m.type == "furnace" and defines.inventory.furnace_source then
+                        inv = m.get_inventory(defines.inventory.furnace_source)
+                      elseif defines.inventory.crafter_input then
+                        inv = m.get_inventory(defines.inventory.crafter_input)
+                      elseif defines.inventory.assembling_machine_input then
+                        inv = m.get_inventory(defines.inventory.assembling_machine_input)
+                      end
+                      if inv and inv.valid then
+                        icnt = inv.get_item_count(item_name) or 0
+                      end
+                    end)
+                    lacking = (icnt < req_amt)
+                  end
+                  if lacking then
+                    consumers_starved = consumers_starved + 1
+                    if #sample_starved < 4 then
+                      sample_starved[#sample_starved + 1] = {
+                        name = m.name,
+                        unit_number = m.unit_number,
+                        position = MCP.P(m.position),
+                        status = MCP.status_name(m) or tostring(st),
+                      }
+                    end
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+
+      if consumers_total > 0 then
+        local max_out = throughput_budget and throughput_budget.max_output_per_min or nil
+        local effective_out = math.max(prod, 0)
+        if effective_out == 0 and max_out and working > 0 then
+          effective_out = max_out * (working / math.max(1, #list))
+        end
+        local add_needed = nil
+        if est_demand > 0 and max_out and max_out > 0 and #list > 0 then
+          local per_machine = max_out / #list
+          if per_machine > 0 and est_demand > max_out then
+            add_needed = math.ceil((est_demand - max_out) / per_machine)
+          end
+        end
+        downstream_demand = {
+          consumer_kind = consumer_kind,
+          consumers_total = consumers_total,
+          consumers_starved = consumers_starved,
+          estimated_demand_per_min = MCP.round(est_demand, 1),
+          actual_prod_per_min = prod,
+          max_producer_output_per_min = max_out,
+          coverage_pct = (est_demand > 0) and MCP.round((effective_out / est_demand) * 100.0, 1) or nil,
+          additional_machines_needed = add_needed,
+          sample_starved = (#sample_starved > 0) and MCP.arr(sample_starved) or nil,
+        }
+      end
+    end)
+  end
+
   local node = {
     depth = depth,
     item = item_name,
@@ -400,6 +569,7 @@ local function analyze(item_name, depth)
     machines_working = working,
     machines_stalled = stalled,
     throughput_budget = throughput_budget,
+    downstream_demand = downstream_demand,
     producer_clusters = producer_clusters,
     stalled_by_status = next(by_status) and by_status or nil,
     missing_ingredients = (#sorted_missing > 0) and MCP.arr(sorted_missing) or nil,
@@ -558,8 +728,44 @@ local function analyze(item_name, depth)
     root_cause = {
       kind = "insufficient_capacity",
       item = item_name,
+      downstream_demand = downstream_demand,
       summary = string.format("'%s' producers are working (%d/%d) but under-sized (prod %.1f/m < cons %.1f/m) — add more machines or upgrade to faster tier via ai_order_upgrade / ai_place(replace_existing=true).", item_name, working, #list, prod, cons),
     }
+  elseif depth == 1 and not root_cause and downstream_demand and downstream_demand.consumers_starved > 0 then
+    local dd = downstream_demand
+    local starved_ratio = dd.consumers_starved / math.max(1, dd.consumers_total)
+    local significant = (dd.consumer_kind == "labs" and (dd.consumers_starved >= 2 or starved_ratio >= 0.25))
+      or (dd.consumers_starved >= 2)
+      or (dd.consumers_total == 1 and dd.consumers_starved == 1 and (dd.coverage_pct or 100) < 70)
+    if significant then
+      if backed_sample then
+        local blk = node_output_blockage or MCP.inspect_output_blockage(surface, force, backed_sample, item_name, 96)
+        root_cause = {
+          kind = "delivery_deadlock",
+          item = item_name,
+          downstream_demand = dd,
+          output_blockage = blk,
+          summary = string.format(
+            "Delivery bottleneck: %d/%d downstream %s are starved for '%s' while producer(s) are output-backed-up (prod %.1f/m vs demand %.1f/m) — run trace_item_flow(item='%s') and clear downstream belt jam / missing inserter!",
+            dd.consumers_starved, dd.consumers_total, dd.consumer_kind, item_name, prod, dd.estimated_demand_per_min or 0, item_name
+          ),
+        }
+      else
+        local scale_hint = dd.additional_machines_needed
+          and string.format(" (add ~%d more producer machine(s) or upgrade tier to match %.1f/m demand)", dd.additional_machines_needed, dd.estimated_demand_per_min or 0)
+          or " (add more producer machines or check delivery belt throughput via trace_item_flow)"
+        root_cause = {
+          kind = "insufficient_capacity",
+          item = item_name,
+          downstream_demand = dd,
+          summary = string.format(
+            "INSUFFICIENT THROUGHPUT: '%s' producers (%d/%d working, prod %.1f/m, max %.1f/m) cannot keep up with %d/%d starved downstream %s (estimated demand %.1f/m)%s — DO NOT treat this line as healthy!",
+            item_name, working, #list, prod, dd.max_producer_output_per_min or prod,
+            dd.consumers_starved, dd.consumers_total, dd.consumer_kind, dd.estimated_demand_per_min or 0, scale_hint
+          ),
+        }
+      end
+    end
   end
 end
 

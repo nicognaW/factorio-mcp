@@ -8906,6 +8906,138 @@ async def test_v01010_inspect_64_targets_and_hud_sanitization(tmp_path):
             await s.call("ai_spawn", agent_id="test_v01010", dismiss=True)
 
 
+@pytest.mark.anyio
+async def test_v01011_diagnose_downstream_demand_off_network_damage_and_hud(tmp_path):
+    """Live server verification of v0.10.11 fixes:
+    1) diagnose_product detects downstream consumer starvation / insufficient throughput instead of
+       falsely reporting `healthy_or_demand_limited` when working producers cannot keep up with starved consumers
+    2) factory_health_check flags off-network damaged turrets (`outside_roboport_coverage`, `off_network_total`)
+    3) Lua ai_hud sanitizer blocks hot-update / ops phrases (`热更新`, `审阅方`, `0.10.10`)
+    """
+    from mcp import Client
+
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        s = Session(client)
+        rcon_units: list[int] = []
+        bx, by = 0.0, 0.0
+        try:
+            setup = json.loads(
+                _raw_rcon_exec(
+                    '/silent-command local s=game.surfaces[1] local f=game.forces["player"] '
+                    'local base=s.find_non_colliding_position("rocket-silo", {-185, 175}, 90, 1) '
+                    'local bx, by = math.floor(base.x)+0.5, math.floor(base.y)+0.5 '
+                    'f.chart(s, {{bx-24, by-24}, {bx+24, by+24}}) '
+                    'for _, e in pairs(s.find_entities_filtered{area={{bx-14,by-14},{bx+18,by+14}}, type={"tree","simple-entity"}}) do if e.valid then e.destroy() end end '
+                    'local eei = s.create_entity{name="electric-energy-interface", position={bx-6, by}, force=f} '
+                    'local pole = s.create_entity{name="substation", position={bx, by}, force=f} '
+                    'local pole2 = s.create_entity{name="substation", position={bx+8, by}, force=f} '
+                    'local ci = defines.inventory.crafter_input or defines.inventory.assembling_machine_input '
+                    'local prod_am = s.create_entity{name="assembling-machine-1", position={bx-3, by-3}, force=f, recipe="pipe"} '
+                    'prod_am.get_inventory(ci).insert{name="iron-plate", count=100} '
+                    'local c1 = s.create_entity{name="assembling-machine-1", position={bx+3, by-3}, force=f, recipe="pipe-to-ground"} '
+                    'local c2 = s.create_entity{name="assembling-machine-1", position={bx+6, by-3}, force=f, recipe="pipe-to-ground"} '
+                    'local c3 = s.create_entity{name="assembling-machine-1", position={bx+9, by-3}, force=f, recipe="pipe-to-ground"} '
+                    'for _, c in ipairs({c1, c2, c3}) do '
+                    '  c.get_inventory(ci).insert{name="iron-plate", count=50} '
+                    'end '
+                    'local tur = s.create_entity{name="gun-turret", position={bx+12, by+4}, force=f} '
+                    'tur.health = tur.health * 0.5 '
+                    'local units = {} '
+                    'for _, e in ipairs({eei, pole, pole2, prod_am, c1, c2, c3, tur}) do '
+                    '  if e and e.valid and e.unit_number then units[#units+1] = e.unit_number end '
+                    'end '
+                    'rcon.print(helpers.table_to_json({bx=bx, by=by, units=units, tur_u=tur.unit_number}))'
+                )
+            )
+            bx, by = setup["bx"], setup["by"]
+            rcon_units.extend(setup["units"])
+
+            # Spawn agent & let a couple ticks pass so machine statuses settle
+            await s.call("ai_spawn", agent_id="test_v01011", name="巡检v01011", position={"x": bx, "y": by + 4.0})
+
+            # 1) diagnose_product on pipe MUST report insufficient_capacity (NOT healthy_or_demand_limited!)
+            diag = await s.call("diagnose_product", item="pipe", fresh=True)
+            dd = (diag.get("causal_chain") or [{}])[0].get("downstream_demand")
+
+            assert dd and dd.get("consumers_total", 0) >= 3 and dd.get("consumers_starved", 0) >= 3, (
+                f"expected downstream_demand with >=3 starved consumers: {diag}"
+            )
+            rc = diag.get("root_cause") or {}
+            assert rc.get("kind") == "insufficient_capacity", (
+                f"expected insufficient_capacity instead of healthy_or_demand_limited: {diag}"
+            )
+
+            # 2) factory_health_check flags off-network damaged turret
+            hc = await s.call(
+                "factory_health_check",
+                area={"left_top": {"x": bx - 10.0, "y": by - 10.0}, "right_bottom": {"x": bx + 16.0, "y": by + 10.0}},
+                fresh=True,
+            )
+            dmg = hc.get("damaged") or {}
+            assert dmg.get("total", 0) >= 1 and dmg.get("off_network_total", 0) >= 1, (
+                f"expected off_network_total >= 1 in damaged summary: {hc}"
+            )
+            dmg_samples = dmg.get("samples") or []
+            assert any(d.get("outside_roboport_coverage") is True for d in dmg_samples), (
+                f"expected outside_roboport_coverage on damaged turret: {dmg_samples}"
+            )
+            opt_dmg = [o for o in (hc.get("optimization_queue") or []) if o.get("category") == "damaged_buildings"]
+            assert opt_dmg and "OUTSIDE active construction-robot coverage" in (opt_dmg[0].get("action") or ""), (
+                f"expected off-network repair directive in optimization_queue: {opt_dmg}"
+            )
+
+            # 3) Lua HUD sanitizer blocks newly observed hot-update / reviewer / bare-version leakage
+            h1 = await s.call("ai_hud", agent_id="test_v01011", state="thinking", text="正在热更新到新版并回报修复结果 0.10.10")
+            txt1 = (h1.get("hud") or {}).get("text") or ""
+            assert "热更新" not in txt1 and "0.10.10" not in txt1, f"leaked ops text in HUD: {h1}"
+
+            h2 = await s.call("ai_hud", agent_id="test_v01011", state="thinking", text="随后向审阅方汇报进展")
+            txt2 = (h2.get("hud") or {}).get("text") or ""
+            assert "审阅方" not in txt2, f"leaked reviewer text in HUD: {h2}"
+
+            # 4) ai_transfer into an unpowered assembling machine emits fair-play `power_warnings` (⚡ guard)
+            unp = json.loads(
+                _raw_rcon_exec(
+                    f'/silent-command local s=game.surfaces[1] local f=game.forces["player"] '
+                    f'local ux, uy = nil, nil '
+                    f'for _, cand in ipairs({{{{{bx+35},{by+35}}}, {{{bx-35},{by+35}}}, {{{bx+35},{by-35}}}, {{260, 260}}, {{-260, -260}}}}) do '
+                    f'  f.chart(s, {{{{cand[1]-8, cand[2]-8}}, {{cand[1]+8, cand[2]+8}}}}) '
+                    f'  local p = s.find_non_colliding_position("assembling-machine-1", cand, 24, 1) '
+                    f'  if p and s.count_entities_filtered{{position=p, radius=14, type="electric-pole"}} == 0 then ux, uy = p.x, p.y break end '
+                    f'end '
+                    f'assert(ux, "no pole-free spot found") '
+                    f'local uam=s.create_entity{{name="assembling-machine-1", position={{ux, uy}}, force=f, recipe="iron-gear-wheel"}} '
+                    f'local c=storage.__factorio_mcp_agents["test_v01011"].entity '
+                    f'c.teleport({{ux-2, uy}}) '
+                    f'c.get_main_inventory().insert{{name="iron-plate", count=20}} '
+                    f'rcon.print(helpers.table_to_json({{unit=uam and uam.unit_number or 0, nid=uam and uam.electric_network_id or nil}}))'
+                )
+            )
+            if unp.get("unit"):
+                rcon_units.append(unp["unit"])
+            tr = await s.call("ai_transfer", agent_id="test_v01011", unit_number=unp["unit"], put={"iron-plate": 10})
+            assert tr.get("ok") is True, f"transfer into unpowered assembler failed: {tr}"
+            pws = tr.get("power_warnings") or []
+            assert len(pws) >= 1 and pws[0].get("reason") == "no_electric_network", (
+                f"expected power_warnings on unpowered assembler transfer: {tr}"
+            )
+            assert "POWER WARNING" in (tr.get("hint") or ""), f"expected POWER WARNING hint: {tr}"
+        finally:
+            if rcon_units:
+                id_set = ",".join(f"[{u}]=true" for u in rcon_units)
+                _raw_rcon_exec(
+                    f'/silent-command local s=game.surfaces[1] local kill={{{id_set}}} '
+                    'for _, e in pairs(s.find_entities_filtered{force="player"}) do '
+                    'if e.valid and e.unit_number and kill[e.unit_number] then e.destroy() end end'
+                )
+            await s.call("ai_spawn", agent_id="test_v01011", dismiss=True)
+
+
+
+
+
+
+
 
 
 

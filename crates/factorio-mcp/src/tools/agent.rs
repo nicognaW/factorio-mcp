@@ -4598,14 +4598,30 @@ pub async fn dispatch(
                 let gh = svc.snip("ai_agent", gh_args, None).await?;
                 let placed_gh = gh.get("ghosts_placed").and_then(Value::as_u64).unwrap_or(0);
                 let wires_conn = gh.get("wires_connected").and_then(Value::as_u64).unwrap_or(0);
+                let total_req = plan.get("total_requested").and_then(Value::as_u64).unwrap_or(0);
+                let already_b = plan.get("already_built").and_then(Value::as_u64).unwrap_or(0);
+                let blocked_cnt = total_req.saturating_sub(already_b.saturating_add(placed_gh));
                 let mut out = json!({
                     "ok": gh.get("ok").and_then(Value::as_bool).unwrap_or(false),
                     "mode_used": "ghosts_for_construction_robots",
+                    "total_requested": plan.get("total_requested"),
                     "ghosts_placed": gh.get("ghosts_placed"),
                     "already_built": plan.get("already_built"),
                     "bom": plan.get("bom"),
                     "construction_coverage": plan.get("construction_coverage"),
                 });
+                if blocked_cnt > 0 && placed_gh == 0 && wires_conn == 0 && let Some(obj) = out.as_object_mut() {
+                    obj.insert("blocked_count".into(), json!(blocked_cnt));
+                    if let Some(obs) = plan.get("obstacles").filter(|v| v.as_array().is_some_and(|a| !a.is_empty())) {
+                        obj.insert("obstacles".into(), obs.clone());
+                    }
+                    obj.insert(
+                        "action_nudge".into(),
+                        json!(format!(
+                            "BLOCKED BLUEPRINT: 0 ghosts placed ({blocked_cnt}/{total_req} entities blocked by trees, rocks, colliding entities, or unbuildable tiles in normal ghost mode) — clear obstacles first via ai_order_deconstruct/ai_mine or pick a clear anchor via find_build_site; do NOT retry ai_build_blueprint on the same blocked anchor!"
+                        )),
+                    );
+                }
                 if (wires_conn > 0 || !bp_wire_conns.is_empty())
                     && let Some(obj) = out.as_object_mut()
                 {

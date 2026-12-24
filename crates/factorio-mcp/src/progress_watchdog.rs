@@ -74,6 +74,8 @@ pub struct ProgressWatchdog {
     power_sat_pct: f64,
     boiler_fuel_deficit: Option<String>,
     empty_turrets: i64,
+    off_network_damaged: i64,
+    off_network_damaged_sample: Option<String>,
     p0_crisis_since: Option<Instant>,
 
     // Channel E: Commute ping-pong waste tracker (6-minute rolling window) + chained walk marathon tracker
@@ -87,6 +89,8 @@ pub struct ProgressWatchdog {
 
     // Channel F: Core raw-material foundation deficit tracker (iron/copper/ore/coal/steel + depleted drills)
     foundation_deficits: Vec<String>,
+    severe_foundation_deficit: bool,
+    top_foundation_deficit_item: Option<String>,
     depleted_drills: i64,
     foundation_deficit_since: Option<Instant>,
 
@@ -102,6 +106,12 @@ pub struct ProgressWatchdog {
     under_attack_until: Option<Instant>,
     under_attack_detail: Option<String>,
     under_attack_retreat: Option<(f64, f64)>,
+
+    // Channel H2: Base perimeter red alert (`alerts` tool reporting entity_under_attack / entity_destroyed)
+    base_attack_until: Option<Instant>,
+    base_attack_count: i64,
+    base_destroyed_count: i64,
+    base_attack_samples: Vec<String>,
 }
 
 impl Default for ProgressWatchdog {
@@ -149,6 +159,8 @@ impl ProgressWatchdog {
             power_sat_pct: 100.0,
             boiler_fuel_deficit: None,
             empty_turrets: 0,
+            off_network_damaged: 0,
+            off_network_damaged_sample: None,
             p0_crisis_since: None,
             recent_walks: VecDeque::new(),
             recent_ops: VecDeque::new(),
@@ -158,6 +170,8 @@ impl ProgressWatchdog {
             consecutive_empty_inspects: 0,
             consecutive_noop_blueprints: 0,
             foundation_deficits: Vec::new(),
+            severe_foundation_deficit: false,
+            top_foundation_deficit_item: None,
             depleted_drills: 0,
             foundation_deficit_since: None,
             last_known_ghosts: 0,
@@ -169,6 +183,10 @@ impl ProgressWatchdog {
             under_attack_until: None,
             under_attack_detail: None,
             under_attack_retreat: None,
+            base_attack_until: None,
+            base_attack_count: 0,
+            base_destroyed_count: 0,
+            base_attack_samples: Vec::new(),
         }
     }
 
@@ -526,6 +544,27 @@ impl ProgressWatchdog {
                     .pointer("/empty_turrets/total")
                     .and_then(Value::as_i64)
                     .unwrap_or(0);
+                self.off_network_damaged = val
+                    .pointer("/damaged/off_network_total")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                self.off_network_damaged_sample = if self.off_network_damaged > 0 {
+                    val.pointer("/damaged/samples")
+                        .and_then(Value::as_array)
+                        .and_then(|arr| {
+                            arr.iter()
+                                .find(|d| d.get("outside_roboport_coverage").and_then(Value::as_bool) == Some(true))
+                                .or_else(|| arr.first())
+                        })
+                        .and_then(|d| {
+                            let x = d.pointer("/position/x").and_then(Value::as_f64)?;
+                            let y = d.pointer("/position/y").and_then(Value::as_f64)?;
+                            let nm = d.get("name").and_then(Value::as_str).unwrap_or("entity");
+                            Some(format!("{nm}@({x:.1},{y:.1})"))
+                        })
+                } else {
+                    None
+                };
                 if let Some(rd) = val.get("research_diagnosis").filter(|v| v.is_object()) {
                     self.active_labs = rd.get("active_labs").and_then(Value::as_i64);
                     self.total_labs = rd
@@ -630,6 +669,7 @@ impl ProgressWatchdog {
             let p0_active = self.no_fuel_boilers > 0
                 || self.power_sat_pct < 95.0
                 || self.empty_turrets > 0
+                || self.off_network_damaged > 0
                 || self.boiler_fuel_deficit.is_some();
             if p0_active {
                 if self.p0_crisis_since.is_none() {
@@ -728,15 +768,18 @@ impl ProgressWatchdog {
 
         // 5. Channel F & G: Core raw-material/ore foundation deficits, depleted drills & empty roboport network
         let mut saw_foundation = false;
-        let collect_core_deficits = |arr: &[Value]| -> Vec<String> {
+        let collect_core_deficits = |arr: &[Value]| -> (Vec<String>, bool, Option<String>) {
             let mut defs = Vec::new();
+            let mut severe = false;
+            let mut worst_net = 0.0f64;
+            let mut worst_item: Option<String> = None;
             for it in arr {
                 let nm = it.get("name").and_then(Value::as_str).unwrap_or("");
-                let thresh = match nm {
-                    "coal" => Some(-10.0),
-                    "iron-plate" | "copper-plate" | "steel-plate" => Some(-30.0),
-                    "iron-ore" | "copper-ore" => Some(-40.0),
-                    _ => None,
+                let (thresh, sev_thresh) = match nm {
+                    "coal" => (Some(-10.0), -25.0),
+                    "iron-plate" | "copper-plate" | "steel-plate" => (Some(-30.0), -75.0),
+                    "iron-ore" | "copper-ore" => (Some(-40.0), -90.0),
+                    _ => (None, -9999.0),
                 };
                 if let Some(th) = thresh {
                     let p = it
@@ -752,17 +795,27 @@ impl ProgressWatchdog {
                     let net = it.get("net_per_min").and_then(Value::as_f64).unwrap_or(p - c);
                     if net <= th {
                         defs.push(format!("{nm} {net:.0}/m"));
+                        if net <= sev_thresh {
+                            severe = true;
+                        }
+                        if net < worst_net {
+                            worst_net = net;
+                            worst_item = Some(nm.to_owned());
+                        }
                     }
                 }
             }
-            defs
+            (defs, severe, worst_item)
         };
         if tool == "production_stats" {
-            self.foundation_deficits = val
+            let (defs, sev, top) = val
                 .get("items")
                 .and_then(Value::as_array)
                 .map(|a| collect_core_deficits(a))
                 .unwrap_or_default();
+            self.foundation_deficits = defs;
+            self.severe_foundation_deficit = sev;
+            self.top_foundation_deficit_item = top;
             saw_foundation = true;
         } else if tool == "factory_health_check" {
             self.depleted_drills = val
@@ -869,9 +922,11 @@ impl ProgressWatchdog {
                 .and_then(Value::as_i64)
                 .unwrap_or(0);
             if let Some(top) = val.pointer("/economy/top_items_1m").and_then(Value::as_array) {
-                let defs = collect_core_deficits(top);
+                let (defs, sev, top_item) = collect_core_deficits(top);
                 if !defs.is_empty() || !top.is_empty() {
                     self.foundation_deficits = defs;
+                    self.severe_foundation_deficit = sev;
+                    self.top_foundation_deficit_item = top_item;
                 }
             }
             if let Some(g) = val.pointer("/factory/ghosts").and_then(Value::as_i64) {
@@ -943,6 +998,47 @@ impl ProgressWatchdog {
                     .get("retreat_position")
                     .and_then(|rp| Some((rp.get("x")?.as_f64()?, rp.get("y")?.as_f64()?)));
             }
+        } else if tool == "alerts" {
+            let atk = val
+                .pointer("/by_type/entity_under_attack")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let dst = val
+                .pointer("/by_type/entity_destroyed")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            if atk > 0 || dst > 0 {
+                self.base_attack_until = Some(now + Duration::from_secs(75));
+                self.base_attack_count = atk;
+                self.base_destroyed_count = dst;
+                let mut samples = Vec::new();
+                if let Some(arr) = val.get("alerts").and_then(Value::as_array) {
+                    for al in arr {
+                        let t = al.get("type").and_then(Value::as_str).unwrap_or("");
+                        if matches!(t, "entity_under_attack" | "entity_destroyed")
+                            && let (Some(x), Some(y)) = (
+                                al.pointer("/position/x").and_then(Value::as_f64),
+                                al.pointer("/position/y").and_then(Value::as_f64),
+                            )
+                        {
+                            let ent = al.get("entity").and_then(Value::as_str).unwrap_or("entity");
+                            let tag = format!("{ent}@({x:.0},{y:.0})");
+                            if !samples.contains(&tag) {
+                                samples.push(tag);
+                                if samples.len() >= 3 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                self.base_attack_samples = samples;
+            } else if val.get("total").is_some() {
+                self.base_attack_until = None;
+                self.base_attack_count = 0;
+                self.base_destroyed_count = 0;
+                self.base_attack_samples.clear();
+            }
         }
     }
 
@@ -977,6 +1073,37 @@ impl ProgressWatchdog {
                 self.under_attack_until = None;
                 self.under_attack_detail = None;
                 self.under_attack_retreat = None;
+            }
+        }
+
+        // Channel H2: Active perimeter red alert (`entity_under_attack` / `entity_destroyed`)
+        if let Some(until) = self.base_attack_until {
+            if now < until && (self.base_attack_count > 0 || self.base_destroyed_count > 0) {
+                let lv = if self.base_destroyed_count > 0 || self.base_attack_count >= 2 {
+                    PressureLevel::Critical
+                } else {
+                    PressureLevel::Escalated
+                };
+                level = level.max(lv);
+                let loc = if self.base_attack_samples.is_empty() {
+                    String::new()
+                } else {
+                    format!(" at [{}]", self.base_attack_samples.join(", "))
+                };
+                blockers.push(format!(
+                    "BASE_UNDER_ATTACK: {} entity(s) under attack, {} destroyed{loc} — preempt belt/mall side-quests and reinforce/repair that perimeter NOW!",
+                    self.base_attack_count, self.base_destroyed_count
+                ));
+                if required_action.is_none() {
+                    required_action = Some(format!(
+                        "Preempt non-urgent work and respond to active perimeter red alert{loc}: reinforce turrets/ammo & repair via ai_maintenance_sweep(min_turret_ammo=10, repair_health_ratio=0.99) or turret placement!"
+                    ));
+                }
+            } else {
+                self.base_attack_until = None;
+                self.base_attack_count = 0;
+                self.base_destroyed_count = 0;
+                self.base_attack_samples.clear();
             }
         }
 
@@ -1027,6 +1154,13 @@ impl ProgressWatchdog {
                 if self.empty_turrets > 0 {
                     parts.push(format!("{} empty turret(s)", self.empty_turrets));
                 }
+                if self.off_network_damaged > 0 {
+                    if let Some(ref smp) = self.off_network_damaged_sample {
+                        parts.push(format!("{} off-network damaged ({smp}, bots cannot reach)", self.off_network_damaged));
+                    } else {
+                        parts.push(format!("{} off-network damaged (bots cannot reach)", self.off_network_damaged));
+                    }
+                }
                 let msg = format!(
                     "P0_SURVIVAL_STALLED ({}m unresolved): {} — fix fuel/power/ammo BEFORE side-quests!",
                     secs / 60,
@@ -1044,6 +1178,14 @@ impl ProgressWatchdog {
                         }
                     } else if self.empty_turrets > 0 {
                         "Restock empty turrets immediately via ai_maintenance_sweep(min_turret_ammo=10).".into()
+                    } else if self.off_network_damaged > 0 {
+                        let loc = self
+                            .off_network_damaged_sample
+                            .as_deref()
+                            .unwrap_or("remote defense");
+                        format!(
+                            "Off-network damaged defense at {loc} is OUTSIDE roboport coverage (bots CANNOT repair it) — carry repair-pack and run ai_maintenance_sweep(repair_health_ratio=0.99) or ai_walk_to + ai_repair!"
+                        )
                     } else {
                         "Expand power generation immediately to end brownout.".into()
                     });
@@ -1289,7 +1431,17 @@ impl ProgressWatchdog {
         // Channel D2: Core raw-material foundation deficits & depleted mining drills
         if let Some(since) = self.foundation_deficit_since {
             let secs = now.saturating_duration_since(since).as_secs();
-            let lv = if secs >= 600 {
+            let lv = if self.severe_foundation_deficit {
+                if secs >= 540 {
+                    PressureLevel::Critical
+                } else if secs >= 300 {
+                    PressureLevel::Escalated
+                } else if secs >= 120 {
+                    PressureLevel::Warning
+                } else {
+                    PressureLevel::None
+                }
+            } else if secs >= 600 {
                 PressureLevel::Escalated
             } else if secs >= 240 {
                 PressureLevel::Warning
@@ -1308,10 +1460,14 @@ impl ProgressWatchdog {
                     fparts.join(", ")
                 ));
                 if required_action.is_none() {
-                    required_action = Some(
-                        "Recycle depleted drills & fix deficient/belt-overloaded smelting lines (`scan_belt_lines(anomalies_only=true)` + `diagnose_product`) before new tech expansion."
-                            .into(),
-                    );
+                    let diag_cmd = self
+                        .top_foundation_deficit_item
+                        .as_deref()
+                        .map(|it| format!("diagnose_product(item='{it}')"))
+                        .unwrap_or_else(|| "diagnose_product(...)".into());
+                    required_action = Some(format!(
+                        "Stabilize severe foundation deficit now: run `{diag_cmd}` + `scan_belt_lines(anomalies_only=true)` and expand smelting/mining before new tech expansion."
+                    ));
                 }
             }
         }
@@ -2057,5 +2213,67 @@ mod tests {
             .expect("expected WARNING on repeated empty inspect_entity probes");
         assert_eq!(p2["level"], "WARNING");
         assert!(p2["blockers"][0].as_str().unwrap().contains("empty 0/N inspect_entity"));
+    }
+
+    #[test]
+    fn escalates_off_network_damaged_and_severe_iron_deficit() {
+        let t0 = Instant::now();
+        let mut wd = ProgressWatchdog::new_at(t0);
+        wd.observe(
+            "factory_health_check",
+            &json!({
+                "machines": {"no_fuel_boilers": 0, "by_issue": []},
+                "empty_turrets": {"total": 0},
+                "damaged": {
+                    "total": 3,
+                    "off_network_total": 3,
+                    "samples": [
+                        {"name": "gun-turret", "position": {"x": -120.5, "y": 44.5}, "outside_roboport_coverage": true}
+                    ]
+                }
+            }),
+            t0,
+        );
+        let p = wd
+            .maybe_pressure("ai_status", t0 + Duration::from_secs(95))
+            .expect("expected P0 survival warning for off-network damaged turrets");
+        assert!(p["required_action"].as_str().unwrap().contains("OUTSIDE roboport coverage"));
+
+        // Severe iron-plate -100/m deficit escalates quickly at 120s WARNING / 300s ESCALATED
+        let mut wd2 = ProgressWatchdog::new_at(t0);
+        wd2.observe(
+            "production_stats",
+            &json!({
+                "items": [
+                    {"name": "iron-plate", "produced_per_min": 611.0, "consumed_per_min": 711.0, "net_per_min": -100.0}
+                ]
+            }),
+            t0,
+        );
+        let p2 = wd2
+            .maybe_pressure("ai_status", t0 + Duration::from_secs(125))
+            .expect("expected fast WARNING at 120s for severe -100/m iron-plate deficit");
+        assert_eq!(p2["level"], "WARNING");
+        assert!(p2["required_action"].as_str().unwrap().contains("diagnose_product(item='iron-plate')"));
+
+        // Active red combat alert (`alerts` tool with entity_under_attack >= 2) preempts immediately!
+        let mut wd3 = ProgressWatchdog::new_at(t0);
+        wd3.observe(
+            "alerts",
+            &json!({
+                "total": 4,
+                "by_type": {"entity_under_attack": 2, "no_material_for_construction": 2},
+                "alerts": [
+                    {"type": "entity_under_attack", "entity": "gun-turret", "position": {"x": 88.0, "y": -44.0}}
+                ]
+            }),
+            t0,
+        );
+        let p3 = wd3
+            .maybe_pressure("find_entities", t0 + Duration::from_secs(5))
+            .expect("expected immediate CRITICAL preemption on base red alert");
+        assert_eq!(p3["level"], "CRITICAL");
+        assert!(p3["blockers"][0].as_str().unwrap().contains("BASE_UNDER_ATTACK"));
+        assert!(p3["blockers"][0].as_str().unwrap().contains("gun-turret@(88,-44)"));
     }
 }

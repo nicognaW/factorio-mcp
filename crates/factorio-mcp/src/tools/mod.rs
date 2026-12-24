@@ -694,13 +694,14 @@ impl FactorioService {
 
         let is_coalesced_summary = matches!(
             name,
-            "research_status" | "production_stats" | "power_networks" | "logistic_networks"
+            "research_status" | "production_stats" | "power_networks" | "logistic_networks" | "trains"
         ) && !map.contains_key("area")
             && !map.contains_key("position")
             && !map.contains_key("include_coverage");
 
         let is_short_inspect = name == "inspect_entity";
         let is_short_find_entities = name == "find_entities";
+        let is_noop_blueprint_cacheable = name == "ai_build_blueprint";
 
         // In-process cache for repeated queries (auto-invalidated on any real world-mutating write tool):
         // - 30s TTL for static prototype/recipe lookups (`recipe_info`, `search_prototypes`)
@@ -708,12 +709,13 @@ impl FactorioService {
         //   or explicit `max_age_secs`): 15s for `factory_health_check`, 12s for belt/pipe/pollution/rail audits,
         //   8s for `factory_snapshot`/`trace_item_flow`/`diagnose_*` — eliminates MP lockstep frame hitches
         //   while keeping small bases instant & fresh (bypass anytime with `fresh=true`)
-        // - 5–6s TTL + single-flight coalescing for high-frequency polling (`research_status`, `production_stats`,
-        //   `power_networks`, `logistic_networks`, `count_entities`, bounded `audit_belt_network`) so GUI + agent
-        //   bursts never double-freeze Factorio ticks
-        // - 4s short TTL for repeated identical `inspect_entity` polls (`ms >= 20`) and 2s short TTL for
-        //   identical `find_entities` storms on large/live bases (`ms >= 25`) — always busted immediately by
-        //   real world-mutating writes, while tiny test maps stay 100% real-time.
+        // - 15–20s TTL for `research_status` (busted immediately by `ai_research` / writes), 10s for `trains`,
+        //   and 5s TTL + single-flight coalescing for high-frequency polling (`production_stats`,
+        //   `power_networks`, `logistic_networks`, `count_entities`, bounded `audit_belt_network`)
+        // - 4s short TTL for repeated identical `inspect_entity` polls (`ms >= 20`), 2s short TTL for
+        //   identical `find_entities` storms on large/live bases (`ms >= 25`), and 4s cooldown cache for
+        //   clean 0-op `ai_build_blueprint` re-verifications (all entities already built/ghosted, 0 failures,
+        //   0 missing items) — always busted immediately by real world-mutating writes.
         let default_heavy_ttl = match name {
             "factory_health_check" => 15,
             "audit_belt_network"
@@ -732,7 +734,12 @@ impl FactorioService {
                 _ if is_bounded_belt_audit => Some(explicit_max_age_secs.unwrap_or(5)),
                 _ if is_short_inspect => Some(explicit_max_age_secs.unwrap_or(4)),
                 _ if is_short_find_entities => Some(explicit_max_age_secs.unwrap_or(2)),
-                "research_status" => Some(explicit_max_age_secs.unwrap_or(6)),
+                _ if is_noop_blueprint_cacheable => Some(explicit_max_age_secs.unwrap_or(4)),
+                "research_status" => {
+                    let is_tech_query = map.contains_key("technology") || map.contains_key("technologies");
+                    Some(explicit_max_age_secs.unwrap_or(if is_tech_query { 20 } else { 15 }))
+                }
+                "trains" => Some(explicit_max_age_secs.unwrap_or(10)),
                 "count_entities"
                 | "production_stats"
                 | "power_networks"
@@ -845,8 +852,43 @@ impl FactorioService {
         let ms = t0.elapsed().as_millis() as u64;
 
         // Update cached_mods, cached_game_version, and static_cache on success
-        if let Ok(ToolOutput::Json(ref val)) = res {
+        if let Ok(ToolOutput::Json(ref mut val)) = res {
             let mutated_world = spec.write && Self::did_mutate_world(name, val);
+            let is_clean_noop_bp = is_noop_blueprint_cacheable
+                && !mutated_world
+                && val.get("ok").and_then(Value::as_bool) == Some(true)
+                && val.get("failed_count").and_then(Value::as_u64).unwrap_or(0) == 0
+                && val.get("blocked_count").and_then(Value::as_u64).unwrap_or(0) == 0
+                && val
+                    .get("missing_items")
+                    .and_then(Value::as_object)
+                    .is_none_or(|m| m.is_empty())
+                && val.get("total_requested").and_then(Value::as_u64).is_none_or(|req| {
+                    let already = val
+                        .get("already_built")
+                        .or_else(|| val.get("already_present"))
+                        .or_else(|| val.get("already_placed"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    already >= req
+                });
+            if is_clean_noop_bp
+                && let Value::Object(ref mut obj) = *val
+                && !obj.contains_key("idempotent_noop_hint")
+            {
+                let already = obj
+                    .get("already_built")
+                    .or_else(|| obj.get("already_present"))
+                    .or_else(|| obj.get("already_placed"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                obj.insert(
+                    "idempotent_noop_hint".into(),
+                    json!(format!(
+                        "IDEMPOTENT NO-OP: all blueprint entities ({already} already present/ghosted) are in place with 0 new placements/ghosts/wires — do NOT re-call ai_build_blueprint on this same anchor; move on to the next physical task!"
+                    )),
+                );
+            }
             if mutated_world
                 && let Ok(mut guard) = self.last_physical_action.lock()
             {
@@ -927,13 +969,17 @@ impl FactorioService {
                     // for 2s to curb 450+/window scan storms without impacting fast test maps.
                     ms >= 25
                 }
+            } else if is_noop_blueprint_cacheable {
+                // Only cache clean 0-op `ai_build_blueprint` verifications on live/non-trivial runs so
+                // repeated identical re-verifications (11+ consecutive no-op checks) coalesce cleanly.
+                is_clean_noop_bp && ms >= 20
             } else if is_coalesced_summary {
                 if explicit_max_age_secs.is_some() {
                     explicit_max_age_secs.unwrap_or(0) > 0
                 } else {
-                    // Populate the 5s summary cache on real factories (scan cost >= 55ms, mature save
-                    // with >= 15 researched techs, tech lookup on busy server, or >= 2 roboports) so
-                    // high-frequency `research_status` and `logistic_networks` polling coalesces cleanly.
+                    // Populate the summary cache on real factories (scan cost >= 55ms, mature save
+                    // with >= 15 researched techs, tech lookup / trains on busy server, or >= 2 roboports) so
+                    // high-frequency `research_status`, `trains`, and `logistic_networks` polling coalesces cleanly.
                     let researched_cnt = val
                         .get("researched_count")
                         .and_then(Value::as_u64)
@@ -944,7 +990,8 @@ impl FactorioService {
                         .unwrap_or(0);
                     let is_tech_lookup = name == "research_status"
                         && (val.get("technology").is_some() || val.get("technologies").is_some());
-                    ms >= 55 || researched_cnt >= 15 || roboports_cnt >= 2 || (is_tech_lookup && ms >= 25)
+                    let is_trains_live = name == "trains" && ms >= 25;
+                    ms >= 55 || researched_cnt >= 15 || roboports_cnt >= 2 || (is_tech_lookup && ms >= 25) || is_trains_live
                 }
             } else {
                 true

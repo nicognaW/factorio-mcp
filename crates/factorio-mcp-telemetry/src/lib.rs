@@ -436,8 +436,15 @@ pub fn classify_swimlane(tool: &str) -> u8 {
 
 /// Classify a full `StreamEvent` into one of 5 semantic broadcast swimlanes,
 /// promoting combat defense placements (`ai_place` / `ai_build_blueprint` of turrets, walls, gates, mines)
-/// into lane 4 (`防御清障`) so emergency defense responses register accurately on the HUD.
+/// into lane 4 (`防御清障`) so emergency defense responses register accurately on the HUD,
+/// and routing pure 0-op blueprint verifications (`均已就位，无需补建`) to lane 2 (`科研蓝图`)
+/// so they never inflate the `建造产线` construction lane.
 pub fn classify_swimlane_event(ev: &StreamEvent) -> u8 {
+    if matches!(ev.tool.as_str(), "ai_build_blueprint" | "ai_place_ghosts")
+        && ev.narration.contains("均已就位，无需补建")
+    {
+        return 2;
+    }
     if matches!(ev.tool.as_str(), "ai_place" | "ai_build_blueprint" | "ai_place_ghosts") {
         let is_defense_text = |s: &str| {
             s.contains("炮塔")
@@ -470,7 +477,13 @@ fn short_swimlane_label(ev: &StreamEvent) -> String {
     }
     let mapped = match ev.tool.as_str() {
         "ai_place" | "ai_place_ghosts" => "放置建筑",
-        "ai_build_blueprint" => "铺设蓝图",
+        "ai_build_blueprint" => {
+            if ev.narration.contains("均已就位，无需补建") {
+                "蓝图核验"
+            } else {
+                "铺设蓝图"
+            }
+        }
         "ai_configure" => "配置机器",
         "ai_rotate" => "旋转实体",
         "ai_wire" => "连接信号线",
@@ -633,6 +646,25 @@ pub fn mission_dedupe_key(title: &str) -> String {
         }
     }
     trimmed.to_owned()
+}
+
+/// Strip a leading task code (`P0D`, `P95C`, etc.) to inspect the human body text of a mission title.
+fn mission_body_text(title: &str) -> &str {
+    let trimmed = title.trim();
+    if let Some((first, rest)) = trimmed.split_once(char::is_whitespace) {
+        let code = first.trim_matches(|c: char| "✓✗▶•·:-：()[]".contains(c));
+        let looks_task_code = code.len() >= 2
+            && code.len() <= 12
+            && code.bytes().next().is_some_and(|b| b.is_ascii_uppercase())
+            && code.bytes().any(|b| b.is_ascii_digit())
+            && code
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        if looks_task_code {
+            return rest.trim();
+        }
+    }
+    trimmed
 }
 
 impl LiveTelemetryState {
@@ -808,6 +840,7 @@ impl LiveTelemetryState {
                         .rev()
                         .find(|s| s.status == "running" && s.tool == ev.tool)
                     {
+                        existing.lane = lane;
                         existing.duration_ms = ev.duration_ms.max(1);
                         existing.status = st.into();
                         if !label.is_empty() {
@@ -866,20 +899,50 @@ impl LiveTelemetryState {
                     cloned.started_at = timestamp.to_owned();
                 }
                 let key = mission_dedupe_key(&cloned.title);
-                if cloned.ops_count == 0
-                    && let Some(prev) = self
-                        .missions
-                        .iter()
-                        .find(|m| mission_dedupe_key(&m.title) == key)
-                {
-                    cloned.ops_count = prev.ops_count;
-                    cloned.started_at = prev.started_at.clone();
+                let prev_match = self
+                    .missions
+                    .iter()
+                    .find(|m| mission_dedupe_key(&m.title) == key);
+                if let Some(prev) = prev_match {
+                    if cloned.ops_count == 0 {
+                        cloned.ops_count = prev.ops_count;
+                        cloned.started_at = prev.started_at.clone();
+                    }
+                    // Freeze immutable `task_id -> title` for already-Done tasks so concurrent agents
+                    // never flip-flop completed checklist titles (e.g. P0D rewritten 6x in 2 minutes)
+                    // or overwrite a completed task with a sibling task's description (e.g. P95C <- P94).
+                    if key.starts_with("code:") {
+                        let prev_body = mission_body_text(&prev.title);
+                        let new_body = mission_body_text(&cloned.title);
+                        let done_freeze = prev.status == MissionStatus::Done
+                            && cloned.status == MissionStatus::Done
+                            && prev_body.chars().count() >= 4;
+                        let cross_code_collision = !new_body.is_empty()
+                            && new_body.chars().count() >= 6
+                            && prev_body != new_body
+                            && prev_body.chars().count() >= 4
+                            && self.missions.iter().any(|other| {
+                                let okey = mission_dedupe_key(&other.title);
+                                okey.starts_with("code:")
+                                    && okey != key
+                                    && mission_body_text(&other.title) == new_body
+                            });
+                        if done_freeze || cross_code_collision {
+                            cloned.title = prev.title.clone();
+                        }
+                    }
                 }
                 if let Some(pos) = next
                     .iter()
                     .position(|existing| mission_dedupe_key(&existing.title) == key)
                 {
-                    next[pos] = cloned;
+                    if !(key.starts_with("code:")
+                        && next[pos].status == MissionStatus::Done
+                        && cloned.status == MissionStatus::Done
+                        && mission_body_text(&next[pos].title).chars().count() >= 4)
+                    {
+                        next[pos] = cloned;
+                    }
                 } else {
                     next.push(cloned);
                 }
@@ -1156,8 +1219,75 @@ mod tests {
         assert_eq!(classify_swimlane_event(&turret_ev), 4);
         let belt_ev = StreamEvent {
             narration: "AI 工程师放置了 传送带 ×8（45 ms）".into(),
-            ..turret_ev
+            ..turret_ev.clone()
         };
         assert_eq!(classify_swimlane_event(&belt_ev), 1);
+
+        // Started -> Finished must update existing running span's lane (e.g. 0-op blueprint -> lane 2, turret -> lane 4)
+        let mut st = LiveTelemetryState::default();
+        let bp_start = StreamEvent {
+            id: 10,
+            phase: StreamPhase::Started,
+            tool: "ai_build_blueprint".into(),
+            narration: "正在按蓝图施工...".into(),
+            ..turret_ev.clone()
+        };
+        st.apply_event(&bp_start);
+        assert_eq!(st.swimlanes.back().unwrap().lane, 1);
+        let bp_noop_fin = StreamEvent {
+            id: 11,
+            phase: StreamPhase::Finished,
+            tool: "ai_build_blueprint".into(),
+            narration: "蓝图「工程蓝图」核验完成（均已就位，无需补建，145 ms）".into(),
+            duration_ms: 145,
+            ..turret_ev.clone()
+        };
+        st.apply_event(&bp_noop_fin);
+        assert_eq!(st.swimlanes.back().unwrap().lane, 2);
+        assert_eq!(st.swimlanes.back().unwrap().label, "蓝图核验");
+    }
+
+    #[test]
+    fn completed_mission_titles_stay_frozen_against_concurrent_rewrites() {
+        let mut st = LiveTelemetryState::default();
+        let mk = |id: &str, title: &str, status: MissionStatus| MissionItem {
+            id: id.into(),
+            title: title.into(),
+            category: "主控任务".into(),
+            status,
+            detail: None,
+            progress_pct: None,
+            started_at: String::new(),
+            updated_at: None,
+            ops_count: 0,
+        };
+        st.apply_mission_update(
+            &MissionUpdate {
+                tasks: Some(vec![
+                    mk("1", "P94 商城39台组装机升二级", MissionStatus::Done),
+                    mk("2", "P95C 炼油厂一次性装料", MissionStatus::Done),
+                    mk("3", "P0D 清理东北弹药线挡路树木", MissionStatus::Done),
+                    mk("4", "P95B 为炼油厂准备齿轮", MissionStatus::InProgress),
+                ]),
+                ..Default::default()
+            },
+            "05:45:00",
+        );
+        // Concurrent noisy sync tries to reword P0D, copy P94's title onto P95C and P95B
+        st.apply_mission_update(
+            &MissionUpdate {
+                tasks: Some(vec![
+                    mk("1", "P94 商城39台组装机升二级", MissionStatus::Done),
+                    mk("2", "P95C 商城39台组装机升二级", MissionStatus::Done),
+                    mk("3", "P0D 东北炮塔弹药线补树开路", MissionStatus::Done),
+                    mk("4", "P95B 商城39台组装机升二级", MissionStatus::InProgress),
+                ]),
+                ..Default::default()
+            },
+            "05:46:00",
+        );
+        assert_eq!(st.missions[1].title, "P95C 炼油厂一次性装料");
+        assert_eq!(st.missions[2].title, "P0D 清理东北弹药线挡路树木");
+        assert_eq!(st.missions[3].title, "P95B 为炼油厂准备齿轮");
     }
 }
