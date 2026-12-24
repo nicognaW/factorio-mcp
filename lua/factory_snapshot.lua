@@ -402,8 +402,10 @@ pcall(function()
   while #unpowered_aux_list > sample_limit do table.remove(unpowered_aux_list) end
 end)
 
--- 3c. Empty ammo turrets check (own force defense gap)
+-- 3c. Empty & low-ammo turrets check (own force proactive defense gap)
 local empty_turrets_count = 0
+local low_ammo_turrets_count = 0
+local low_ammo_turrets_list = {}
 pcall(function()
   local turrets = surface.find_entities_filtered({ force = force, type = "ammo-turret" })
   for _, t in ipairs(turrets) do
@@ -416,8 +418,26 @@ pcall(function()
     end)
     if ammo_cnt <= 0 then
       empty_turrets_count = empty_turrets_count + 1
+    elseif ammo_cnt < 10 then
+      low_ammo_turrets_count = low_ammo_turrets_count + 1
+      local p = t.position
+      local d = math.sqrt((p.x - ref_x)^2 + (p.y - ref_y)^2)
+      low_ammo_turrets_list[#low_ammo_turrets_list + 1] = {
+        unit_number = t.unit_number,
+        name = t.name,
+        position = MCP.P(p),
+        ammo_count = ammo_cnt,
+        distance = MCP.round(d, 1),
+      }
     end
   end
+  if #low_ammo_turrets_list > 1 then
+    table.sort(low_ammo_turrets_list, function(a, b)
+      if a.ammo_count ~= b.ammo_count then return a.ammo_count < b.ammo_count end
+      return a.distance < b.distance
+    end)
+  end
+  while #low_ammo_turrets_list > 4 do table.remove(low_ammo_turrets_list) end
 end)
 
 -- 4. Research summary + next 8 available technologies (with Factorio 2.1 research_trigger!)
@@ -537,7 +557,7 @@ end
 local pack_diag = nil
 if cr then
   local d = MCP.diagnose_research_packs(surface, force)
-  if d and ((issues_by_status["missing_science_packs"] or 0) > 0 or (type(d.unproduced_missing_packs) == "table" and #d.unproduced_missing_packs > 0)) then
+  if d and ((issues_by_status["missing_science_packs"] or 0) > 0 or d.lab_utilization_degraded == true or (type(d.unproduced_missing_packs) == "table" and #d.unproduced_missing_packs > 0)) then
     pack_diag = d
   end
 end
@@ -644,6 +664,12 @@ if empty_turrets_count > 0 then
     empty_turrets_count
   )
 end
+if low_ammo_turrets_count > 0 then
+  hints[#hints + 1] = string.format(
+    "%d ammo turret(s) have low ammo (<10 mags) -> proactively restock via ai_maintenance_sweep(min_turret_ammo=10) before biter attacks drain them",
+    low_ammo_turrets_count
+  )
+end
 if (issues_by_status["full_output"] or 0) > 0 or (issues_by_status["waiting_for_space_in_destination"] or 0) > 0 then
   hints[#hints + 1] = "output backed up -> run ai_transfer(radius=32, take_all=true) to sweep finished products"
 end
@@ -682,6 +708,10 @@ if unpowered_aux_count > 0 then
 end
 if empty_turrets_count > 0 then
   push_opt("P0", "empty_turrets", empty_turrets_count, "Restock ammo into empty turrets via ai_transfer (see factory_health_check().empty_turrets)", nil)
+end
+if low_ammo_turrets_count > 0 then
+  local t1 = low_ammo_turrets_list[1]
+  push_opt("P1", "low_ammo_turrets", low_ammo_turrets_count, "Proactively restock low-ammo turrets (<10 mags) via ai_maintenance_sweep(min_turret_ammo=10)", t1 and t1.position or nil)
 end
 if jammed_inserters_count > 0 then
   push_opt("P1", "jammed_inserters", jammed_inserters_count, "Clear jammed inserter hand via ai_transfer(take_all=true) or ai_configure(filters=...)", nil)
@@ -752,6 +782,8 @@ return {
     unpowered_auxiliary_count = (unpowered_aux_count > 0) and unpowered_aux_count or nil,
     unpowered_auxiliary = (unpowered_aux_count > 0) and MCP.arr(unpowered_aux_list) or nil,
     empty_turrets_count = (empty_turrets_count > 0) and empty_turrets_count or nil,
+    low_ammo_turrets_count = (low_ammo_turrets_count > 0) and low_ammo_turrets_count or nil,
+    low_ammo_turrets = (low_ammo_turrets_count > 0) and MCP.arr(low_ammo_turrets_list) or nil,
     entity_counts = entity_counts,
     issues_by_status = issues_by_status,
     actionable_stalled = MCP.arr(actionable),

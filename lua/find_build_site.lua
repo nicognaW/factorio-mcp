@@ -717,6 +717,7 @@ end
 local width = math.max(2, math.min(40, math.floor(tonumber(args.width) or 8)))
 local height = math.max(2, math.min(40, math.floor(tonumber(args.height) or 8)))
 local radius = math.max(12, math.min(160, tonumber(args.radius) or 64))
+local explicit_step = args.step ~= nil
 local step = math.max(2, math.floor(tonumber(args.step) or 4))
 local allow_trees = args.allow_trees ~= false
 local hw, hh = width * 0.5, height * 0.5
@@ -729,65 +730,81 @@ for name, tp in pairs(prototypes.tile) do
 end
 
 local best = nil
-for r = 0, radius, step do
+local evals = 0
+local max_evals = 900
+local budget_hit = false
+local r = 0
+while r <= radius do
+  -- Exact branch-and-bound: every point on ring r has Euclidean distance >= r,
+  -- so score = dist + tree_penalty + char_penalty >= r. No later ring can beat best.score.
+  if best and r >= best.score then break end
+  if evals >= max_evals then budget_hit = true break end
+  local cur_step = (not explicit_step and r >= 48) and math.max(step, 8) or step
   local rings = (r == 0) and { { 0, 0 } } or {}
   if r > 0 then
-    for dx = -r, r, step do
+    for dx = -r, r, cur_step do
       rings[#rings + 1] = { dx, -r }
       rings[#rings + 1] = { dx, r }
     end
-    for dy = -r + step, r - step, step do
+    for dy = -r + cur_step, r - cur_step, cur_step do
       rings[#rings + 1] = { -r, dy }
       rings[#rings + 1] = { r, dy }
     end
   end
   for _, off in ipairs(rings) do
+    if evals >= max_evals then budget_hit = true break end
     local cx = math.floor(ref_x + off[1])
     local cy = math.floor(ref_y + off[2])
-    local x1, y1, x2, y2 = cx - hw, cy - hh, cx + hw, cy + hh
-    if charted_box(x1, y1, x2, y2) then
-      local blocked_tiles = (#bad_tile_names > 0) and surface.count_tiles_filtered({ area = { { x1, y1 }, { x2, y2 } }, name = bad_tile_names }) or 0
-      if blocked_tiles == 0 then
-        local ents = surface.find_entities_filtered({ area = { { x1, y1 }, { x2, y2 } } })
-        local hard_block = false
-        local has_char = false
-        local trees = {}
-        for _, e in ipairs(ents) do
-          local et = e.type
-          if et == "tree" or et == "simple-entity" then
-            if not allow_trees then hard_block = true break end
-            if #trees < 12 then trees[#trees + 1] = { name = e.name, type = et, position = MCP.P(e.position) } end
-          elseif et == "character" then
-            has_char = true
-          elseif et ~= "resource" and et ~= "corpse" and et ~= "item-entity" and et ~= "fish" then
-            hard_block = true
-            break
+    local dist = math.sqrt((cx - ref_x)^2 + (cy - ref_y)^2)
+    if not best or dist < best.score then
+      local x1, y1, x2, y2 = cx - hw, cy - hh, cx + hw, cy + hh
+      if charted_box(x1, y1, x2, y2) then
+        evals = evals + 1
+        local blocked_tiles = (#bad_tile_names > 0)
+          and surface.count_tiles_filtered({ area = { { x1, y1 }, { x2, y2 } }, name = bad_tile_names, limit = 1 })
+          or 0
+        if blocked_tiles == 0 then
+          local ents = surface.find_entities_filtered({ area = { { x1, y1 }, { x2, y2 } } })
+          local hard_block = false
+          local has_char = false
+          local trees = {}
+          for _, e in ipairs(ents) do
+            local et = e.type
+            if et == "tree" or et == "simple-entity" then
+              if not allow_trees then hard_block = true break end
+              if #trees < 12 then trees[#trees + 1] = { name = e.name, type = et, position = MCP.P(e.position) } end
+            elseif et == "character" then
+              has_char = true
+            elseif et ~= "resource" and et ~= "corpse" and et ~= "item-entity" and et ~= "fish" then
+              hard_block = true
+              break
+            end
           end
-        end
-        if not hard_block then
-          local dist = math.sqrt((cx - ref_x)^2 + (cy - ref_y)^2)
-          -- Prefer an immediately buildable spot right beside the engineer rather than directly under its feet
-          local score = dist + (#trees * 3.0) + (has_char and 12.0 or 0.0)
-          if not best or score < best.score then
-            best = {
-              score = score,
-              center = { x = cx, y = cy },
-              area = { left_top = { x = x1, y = y1 }, right_bottom = { x = x2, y = y2 } },
-              distance = MCP.round(dist, 1),
-              trees_to_clear = MCP.arr(trees),
-              tree_count = #trees,
-              contains_character = has_char or nil,
-            }
+          if not hard_block then
+            -- Prefer an immediately buildable spot right beside the engineer rather than directly under its feet
+            local score = dist + (#trees * 3.0) + (has_char and 12.0 or 0.0)
+            if not best or score < best.score then
+              best = {
+                score = score,
+                center = { x = cx, y = cy },
+                area = { left_top = { x = x1, y = y1 }, right_bottom = { x = x2, y = y2 } },
+                distance = MCP.round(dist, 1),
+                trees_to_clear = MCP.arr(trees),
+                tree_count = #trees,
+                contains_character = has_char or nil,
+              }
+            end
           end
         end
       end
     end
   end
   if best and best.tree_count == 0 and not best.contains_character then break end
+  r = r + cur_step
 end
 
 if not best then
-  return { mode = "area", found = false, width = width, height = height, searched_radius = radius }
+  return { mode = "area", found = false, width = width, height = height, searched_radius = radius, search_budget_reached = budget_hit or nil }
 end
 if args._stream_fx then
   MCP.fx_area(surface, force, best.area, string.format("[AI] 推荐建厂空地 %dx%d", width, height), { r = 0.35, g = 0.95, b = 0.65, a = 0.95 }, 600)

@@ -218,6 +218,8 @@ if cr == nil and #available > 0 then
   r.action_nudge = string.format("IDLE LABS: No active research (%d technologies ready)! Queue research immediately via ai_research instead of idling.", #available)
 elseif r.pack_diagnosis and type(r.pack_diagnosis.unproduced_missing_packs) == "table" and #r.pack_diagnosis.unproduced_missing_packs > 0 then
   r.action_nudge = "RESEARCH BLOCKED: " .. tostring(r.pack_diagnosis.hint or "missing science packs") .. " — act immediately instead of sleeping."
+elseif r.pack_diagnosis and r.pack_diagnosis.lab_utilization_degraded == true then
+  r.action_nudge = "RESEARCH DEGRADED: " .. tostring(r.pack_diagnosis.hint or "most labs starved for science packs") .. " — fix bottleneck science pack supply now!"
 elseif cr ~= nil and (r.stalled_seconds or 0) >= 120 then
   r.action_nudge = string.format("RESEARCH STALLED: '%s' stuck at %.2f%% (HUD %d%%) for %.0fs with zero progress — fix science pack supply / upstream bottlenecks instead of sleeping!", cr.name, r.progress_percent or 0, r.hud_progress_percent or 0, r.stalled_seconds or 0)
 elseif #queue < 2 and #available > 1 then

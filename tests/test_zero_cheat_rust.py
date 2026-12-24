@@ -5384,6 +5384,162 @@ async def test_v095_trace_item_flow_train_configure_power_fragment_and_recipe_in
             await s.call("ai_spawn", agent_id="test_v095", dismiss=True)
 
 
+@pytest.mark.anyio
+async def test_v096_low_ammo_turrets_lab_starvation_power_fragment_and_fast_build_site(tmp_path):
+    """Live server verification of v0.9.6 fixes:
+    1) factory_health_check & factory_snapshot proactive low_ammo_turrets detection (unfed prioritized over belt-fed, custom threshold)
+    2) research_status / MCP.diagnose_research_packs partial lab starvation (<50% active labs) & bottleneck_packs detection
+    3) factory_health_check isolated zero-generation pole fragment classified as unpowered_island (not brownout) with non-null target coords
+    4) find_build_site(mode='area', radius=160) fast exact branch-and-bound execution
+    """
+    import time
+    from mcp import Client
+
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        s = Session(client)
+        clear_area = None
+        saved_day = None
+        saved_research = None
+        try:
+            day_info = json.loads(
+                _raw_rcon_exec(
+                    '/silent-command local s = game.surfaces[1] local f = game.forces["player"] '
+                    'local cr = f.current_research and f.current_research.name or nil '
+                    'rcon.print(helpers.table_to_json({daytime=s.daytime, freeze=s.freeze_daytime, cur_research=cr}))'
+                )
+            )
+            saved_day = (day_info["daytime"], day_info["freeze"])
+            saved_research = day_info.get("cur_research")
+
+            # Find a clean open patch & place:
+            # - 2 low-ammo gun-turrets: t_unfed (2 mags, no inserter) & t_fed (4 mags, with inserter dropping into it)
+            # - 1 healthy gun-turret (25 mags)
+            # - 3 powered labs (1 with automation-science-pack, 2 empty) + solar panel powering them
+            # - 1 isolated unpowered pole + assembler fragment (0 generators)
+            setup = json.loads(
+                _raw_rcon_exec(
+                    '/silent-command local s = game.surfaces[1] local f = game.forces["player"] '
+                    's.daytime = 0 s.freeze_daytime = true '
+                    'local base = s.find_non_colliding_position("rocket-silo", {140, 140}, 80, 1) '
+                    'if not base then base = {x=140, y=140} end '
+                    'local bx, by = math.floor(base.x), math.floor(base.y) '
+                    'local x0, y0, x1, y1 = bx - 20, by - 14, bx + 26, by + 18 '
+                    'for _, e in pairs(s.find_entities_filtered{area={{x0,y0},{x1,y1}}}) do '
+                    '  if e.valid and e.type ~= "character" and e.type ~= "resource" then e.destroy() end '
+                    'end '
+                    'f.chart(s, {{x0 - 40, y0 - 40}, {x1 + 40, y1 + 40}}) '
+                    'local t_unfed = s.create_entity{name="gun-turret", position={bx - 10, by}, force=f} '
+                    't_unfed.get_inventory(defines.inventory.turret_ammo).insert{name="firearm-magazine", count=2} '
+                    'local t_fed = s.create_entity{name="gun-turret", position={bx - 4, by}, force=f} '
+                    't_fed.get_inventory(defines.inventory.turret_ammo).insert{name="firearm-magazine", count=4} '
+                    'local ins = s.create_entity{name="burner-inserter", position={bx - 4, by + 1.5}, direction=defines.direction.south, force=f} '
+                    'local t_ok = s.create_entity{name="gun-turret", position={bx + 2, by}, force=f} '
+                    't_ok.get_inventory(defines.inventory.turret_ammo).insert{name="firearm-magazine", count=25} '
+                    'local sp = s.create_entity{name="solar-panel", position={bx + 8.5, by - 4.5}, force=f} '
+                    'local p_main = s.create_entity{name="medium-electric-pole", position={bx + 8.5, by - 1.5}, force=f} '
+                    'local l1 = s.create_entity{name="lab", position={bx + 6.5, by + 2.5}, force=f} '
+                    'local l2 = s.create_entity{name="lab", position={bx + 9.5, by + 2.5}, force=f} '
+                    'local l3 = s.create_entity{name="lab", position={bx + 12.5, by + 2.5}, force=f} '
+                    'local picked_tech = nil '
+                    'for tn, tech in pairs(f.technologies) do '
+                    '  if not tech.researched and tech.enabled and not tech.prototype.research_trigger then '
+                    '    local pre_ok = true '
+                    '    for _, pr in pairs(tech.prerequisites) do if not pr.researched then pre_ok = false break end end '
+                    '    if pre_ok and #(tech.research_unit_ingredients or {}) > 0 then '
+                    '      f.add_research(tn) '
+                    '      picked_tech = tn '
+                    '      for _, ing in pairs(tech.research_unit_ingredients) do '
+                    '        l1.get_inventory(defines.inventory.lab_input).insert{name=ing.name, count=5} '
+                    '      end '
+                    '      break '
+                    '    end '
+                    '  end '
+                    'end '
+                    'local p_iso = s.create_entity{name="small-electric-pole", position={bx - 16.5, by - 10.5}, force=f} '
+                    'local a_iso = s.create_entity{name="assembling-machine-1", position={bx - 16.5, by - 7.5}, force=f} '
+                    'rcon.print(helpers.table_to_json({bx=bx, by=by, x0=x0, y0=y0, x1=x1, y1=y1, '
+                    '  t_unfed=t_unfed.unit_number, t_fed=t_fed.unit_number, t_ok=t_ok.unit_number, '
+                    '  picked_tech=picked_tech, drop_matches=(ins.drop_target == t_fed)}))'
+                )
+            )
+            clear_area = (setup["x0"], setup["y0"], setup["x1"], setup["y1"])
+            bx, by = setup["bx"], setup["by"]
+
+            # Spawn AI engineer near (bx, by) so surrounding chunks are legitimately charted
+            sp = await s.call("ai_spawn", agent_id="test_v096", x=bx, y=by - 4.0)
+            assert sp.get("spawned") is True, f"ai_spawn failed: {sp}"
+
+            # Give labs & charting a moment to tick
+            await s.call("ai_wait", agent_id="test_v096", seconds=0.6)
+
+            # 1) factory_health_check detects low_ammo_turrets (unfed first, excludes healthy 25-mag turret)
+            hc = await s.call(
+                "factory_health_check",
+                area={"left_top": {"x": setup["x0"], "y": setup["y0"]}, "right_bottom": {"x": setup["x1"], "y": setup["y1"]}},
+                low_ammo_threshold=10,
+                fresh=True,
+            )
+            la = hc.get("low_ammo_turrets") or {}
+            assert la.get("total") == 2, f"expected 2 low-ammo turrets, got: {la}"
+            assert la.get("unfed_total") >= 1, f"expected >=1 unfed low-ammo turret: {la}"
+            samples = la.get("samples") or []
+            assert samples[0].get("unit_number") == setup["t_unfed"], f"expected unfed lowest-ammo turret first: {samples}"
+            assert samples[0].get("has_feeder_inserter") is False, f"expected has_feeder_inserter=False: {samples[0]}"
+            assert all(x.get("unit_number") != setup["t_ok"] for x in samples), f"25-mag turret should not be flagged: {samples}"
+            assert any(o.get("category") == "low_ammo_turrets" for o in (hc.get("optimization_queue") or [])), (
+                f"expected low_ammo_turrets in optimization_queue: {hc.get('optimization_queue')}"
+            )
+
+            # 1b) factory_snapshot exposes low_ammo_turrets_count & low_ammo_turrets
+            snap = await s.call("factory_snapshot", fresh=True)
+            fac = snap.get("factory") or {}
+            assert (fac.get("low_ammo_turrets_count") or 0) >= 2, f"snapshot missing low_ammo_turrets_count: {fac}"
+
+            # 2) research_status detects partial lab starvation (<50% active labs) even though 1 lab still has packs!
+            if setup.get("picked_tech"):
+                rs = await s.call("research_status")
+                pd = rs.get("pack_diagnosis") or {}
+                assert (pd.get("lab_count") or 0) >= 3, f"expected >=3 labs in pack_diagnosis: {pd}"
+                assert pd.get("lab_utilization_degraded") is True, f"expected lab_utilization_degraded=True: {pd}"
+                assert (pd.get("active_lab_ratio") or 1.0) < 0.5, f"expected active_lab_ratio < 0.5: {pd}"
+                bps = pd.get("bottleneck_packs") or []
+                assert len(bps) >= 1 and (bps[0].get("labs_missing") or 0) >= 2, f"missing bottleneck_packs: {pd}"
+                assert "RESEARCH DEGRADED" in (rs.get("action_nudge") or "") or "RESEARCH BLOCKED" in (rs.get("action_nudge") or ""), (
+                    f"expected immediate research action_nudge: {rs.get('action_nudge')}"
+                )
+
+            # 3) Isolated zero-generation pole island in factory_health_check has reason='unpowered_island' (not brownout) and non-null opt target
+            pws = hc.get("power_warnings") or []
+            iso_pws = [w for w in pws if w.get("reason") == "unpowered_island"]
+            assert len(iso_pws) >= 1, f"expected unpowered_island power warning: {pws}"
+            assert all(w.get("position") is not None for w in iso_pws), f"expected non-null position on power warning: {iso_pws}"
+
+            # 4) find_build_site(mode='area', radius=160) completes fast with branch-and-bound
+            t0 = time.monotonic()
+            fbs = await s.call("find_build_site", mode="area", x=bx, y=by, width=6, height=6, radius=160)
+            elapsed = time.monotonic() - t0
+            assert fbs.get("found") is True, f"find_build_site failed: {fbs}"
+            assert elapsed < 2.0, f"find_build_site(radius=160) too slow: {elapsed:.2f}s"
+        finally:
+            if saved_day is not None:
+                dt, fr = saved_day
+                _raw_rcon_exec(
+                    f'/silent-command local s = game.surfaces[1] s.daytime = {dt} s.freeze_daytime = {"true" if fr else "false"}'
+                )
+            if saved_research is None:
+                _raw_rcon_exec('/silent-command game.forces["player"].cancel_current_research()')
+            if clear_area:
+                x0, y0, x1, y1 = clear_area
+                _raw_rcon_exec(
+                    f'/silent-command local s = game.surfaces[1] '
+                    f'for _, e in pairs(s.find_entities_filtered{{area={{{{{x0},{y0}}},{{{x1},{y1}}}}}}}) do '
+                    f'  if e.valid and e.type ~= "character" and e.type ~= "resource" then e.destroy() end '
+                    f'end'
+                )
+            await s.call("ai_spawn", agent_id="test_v096", dismiss=True)
+
+
+
 
 
 

@@ -441,13 +441,15 @@ for _, pole in pairs(poles) do
           end
         end)
       end
-      local rt_sat, rt_load = nil, nil
+      local rt_sat, rt_load, rt_max_prod, rt_acc = nil, nil, nil, nil
       if parent_net then
         pcall(function()
           local fl = parent_net.flow_last_tick
           if fl then
             if fl.consumption_satisfaction ~= nil then rt_sat = fl.consumption_satisfaction end
             if fl.production_satisfaction ~= nil then rt_load = fl.production_satisfaction end
+            if fl.maximum_production ~= nil then rt_max_prod = fl.maximum_production end
+            if fl.accumulator_energy ~= nil then rt_acc = fl.accumulator_energy end
           end
         end)
       end
@@ -468,7 +470,8 @@ for _, pole in pairs(poles) do
           end
         end)
       end
-      if cons > 0 then
+      local zero_supply = (prod == 0) and ((rt_max_prod or 0) == 0) and ((rt_acc or 0) == 0)
+      if cons > 0 and not zero_supply then
         local sat = (rt_sat ~= nil) and rt_sat or (prod / cons)
         if sat < 0.95 then
           power_warnings[#power_warnings + 1] = {
@@ -492,13 +495,18 @@ for _, pole in pairs(poles) do
             ),
           }
         end
-      elseif prod == 0 and stalled_on_net > 0 then
+      elseif zero_supply and (stalled_on_net > 0 or cons > 0) then
         power_warnings[#power_warnings + 1] = {
           network_id = nid,
           reason = "unpowered_island",
+          is_unpowered_fragment = (cons > 0) or nil,
           satisfaction_pct = 0.0,
-          stalled_consumers = stalled_on_net,
+          stalled_consumers = (stalled_on_net > 0) and stalled_on_net or nil,
           position = MCP.P(pole.position),
+          hint = string.format(
+            "Disconnected pole island #%d has 0 generators%s — bridge to main power grid via plan_pole_route(only_unpowered=true).",
+            nid, stalled_on_net > 0 and string.format(" (%d unpowered consumers)", stalled_on_net) or ""
+          ),
         }
       end
     end
@@ -664,9 +672,13 @@ pcall(function()
   end
 end)
 
--- 7. Empty ammo turrets (own force defense gap)
+-- 7. Empty & low-ammo turrets (own force proactive defense gap detection)
+local low_ammo_threshold = math.max(1, math.min(200, math.floor(tonumber(args.low_ammo_threshold) or 10)))
 local empty_turrets_total = 0
 local empty_turrets_samples = {}
+local low_ammo_total = 0
+local low_ammo_unfed_total = 0
+local low_ammo_all = {}
 pcall(function()
   local t_flt = { force = f, type = "ammo-turret" }
   if area then t_flt.area = area end
@@ -695,9 +707,57 @@ pcall(function()
         local p = t.position
         fx_stalled[#fx_stalled + 1] = { e = t, status = "empty_turret", cn = "缺弹药", x = p.x, y = p.y }
       end
+    elseif ammo_cnt < low_ammo_threshold then
+      low_ammo_total = low_ammo_total + 1
+      local has_feeder = false
+      pcall(function()
+        local tp = t.position
+        local near_ins = s.find_entities_filtered({
+          force = f,
+          type = "inserter",
+          area = { { tp.x - 3.0, tp.y - 3.0 }, { tp.x + 3.0, tp.y + 3.0 } },
+        })
+        for _, ins in ipairs(near_ins) do
+          if ins.valid and ins.drop_target == t then
+            has_feeder = true
+            break
+          end
+        end
+      end)
+      if not has_feeder then low_ammo_unfed_total = low_ammo_unfed_total + 1 end
+      low_ammo_all[#low_ammo_all + 1] = {
+        e = t,
+        unit_number = t.unit_number,
+        name = t.name,
+        position = MCP.P(t.position),
+        ammo_count = ammo_cnt,
+        has_feeder_inserter = has_feeder,
+      }
+      if args._stream_fx and #fx_stalled < 128 then
+        local p = t.position
+        fx_stalled[#fx_stalled + 1] = { e = t, status = "low_ammo_turret", cn = "低弹药", x = p.x, y = p.y }
+      end
     end
   end
 end)
+table.sort(low_ammo_all, function(a, b)
+  if a.has_feeder_inserter ~= b.has_feeder_inserter then
+    return not a.has_feeder_inserter
+  end
+  if a.ammo_count ~= b.ammo_count then return a.ammo_count < b.ammo_count end
+  return (a.unit_number or 0) < (b.unit_number or 0)
+end)
+local low_ammo_samples = {}
+for i = 1, math.min(#low_ammo_all, max_samples) do
+  local row = low_ammo_all[i]
+  low_ammo_samples[i] = {
+    unit_number = row.unit_number,
+    name = row.name,
+    position = row.position,
+    ammo_count = row.ammo_count,
+    has_feeder_inserter = row.has_feeder_inserter,
+  }
+end
 
 -- 8. Unpaired underground belts (orphan input dead-ends/leaks or orphan output dry belts)
 local unpaired_ug_total = 0
@@ -791,6 +851,14 @@ pcall(function()
       missing_in_labs_set[pname] = true
     end
   end
+  if research_diag and type(research_diag.bottleneck_packs) == "table" then
+    local half_labs = math.max(1, math.ceil((research_diag.lab_count or 1) * 0.5))
+    for _, bp in ipairs(research_diag.bottleneck_packs) do
+      if (bp.labs_missing or 0) >= half_labs and bp.name then
+        missing_in_labs_set[bp.name] = true
+      end
+    end
+  end
   for prod_item, binfo in pairs(backed_up_by_product) do
     local starved_n = starved_ing_counts[prod_item] or 0
     local lab_missing = missing_in_labs_set[prod_item] == true
@@ -842,6 +910,7 @@ if args._stream_fx then
     boiler_no_fuel = 98,
     low_power = 95,
     empty_turret = 92,
+    low_ammo_turret = 89,
     no_input_fluid = 90,
     unpaired_underground_belt = 89,
     fluid_ingredient_shortage = 88,
@@ -974,6 +1043,9 @@ if args._stream_fx then
   if empty_turrets_total > 0 then
     extra_tail = extra_tail .. string.format(" / 缺弹炮塔 %d", empty_turrets_total)
   end
+  if low_ammo_total > 0 then
+    extra_tail = extra_tail .. string.format(" / 低弹炮塔 %d", low_ammo_total)
+  end
   if damaged_total > 0 then
     extra_tail = extra_tail .. string.format(" / 受损 %d", damaged_total)
   end
@@ -1088,7 +1160,7 @@ if no_fuel_boilers > 0 then
 end
 if #power_warnings > 0 then
   local pw1 = power_warnings[1]
-  push_opt("P0", "power_" .. tostring(pw1.reason or "warning"), #power_warnings, tostring(pw1.hint or "Fix power brownout / expand boilers & steam-engines immediately"), pw1.sample_pole)
+  push_opt("P0", "power_" .. tostring(pw1.reason or "warning"), #power_warnings, tostring(pw1.hint or "Fix power brownout / expand boilers & steam-engines immediately"), pw1.position or pw1.sample_pole)
 end
 if (issues_by_status["no_power"] or 0) > 0 then
   local sample = (samples_by_status["no_power"] and samples_by_status["no_power"][1]) or nil
@@ -1105,6 +1177,11 @@ end
 if empty_turrets_total > 0 then
   local sample = empty_turrets_samples[1]
   push_opt("P0", "empty_turrets", empty_turrets_total, "Restock magazines into empty turrets via ai_transfer", sample and sample.position or nil)
+end
+if low_ammo_total > 0 then
+  local sample = low_ammo_samples[1]
+  local prio = (low_ammo_unfed_total > 0 and sample and (sample.ammo_count or 99) <= 3) and "P0" or "P1"
+  push_opt(prio, "low_ammo_turrets", low_ammo_total, string.format("Proactively restock %d low-ammo turret(s) (<%d mags, %d unfed) via ai_maintenance_sweep(min_turret_ammo=%d) or ai_transfer before biter attacks drain them", low_ammo_total, low_ammo_threshold, low_ammo_unfed_total, low_ammo_threshold), sample and sample.position or nil)
 end
 if damaged_total > 0 then
   local sample = damaged[1]
@@ -1253,6 +1330,12 @@ return {
     total = empty_turrets_total,
     samples = MCP.arr(empty_turrets_samples),
   },
+  low_ammo_turrets = (low_ammo_total > 0) and {
+    total = low_ammo_total,
+    unfed_total = low_ammo_unfed_total,
+    threshold = low_ammo_threshold,
+    samples = MCP.arr(low_ammo_samples),
+  } or nil,
   overlapping_entities = (overlapping_total > 0) and {
     total = overlapping_total,
     samples = MCP.arr(overlapping_samples),

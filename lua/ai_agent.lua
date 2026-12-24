@@ -6028,7 +6028,7 @@ if action == "transfer_plan" then
 
   local want_types = args.types
   if type(want_types) ~= "table" or #want_types == 0 then
-    want_types = { "furnace", "assembling-machine", "container", "logistic-container", "mining-drill", "boiler", "lab" }
+    want_types = { "furnace", "assembling-machine", "container", "logistic-container", "mining-drill", "boiler", "lab", "locomotive", "rocket-silo" }
   end
   local item_filter = nil
   if type(args.items) == "table" and #args.items > 0 then
@@ -6171,8 +6171,17 @@ if action == "transfer_batch" then
     if not target then
       missing_list[#missing_list + 1] = { unit_number = spec.unit_number, x = spec.x, y = spec.y }
     else
+      local ent_r = 0.5
+      pcall(function()
+        local bb = target.bounding_box
+        if bb then
+          local ew = bb.right_bottom.x - bb.left_top.x
+          local eh = bb.right_bottom.y - bb.left_top.y
+          ent_r = math.sqrt(ew * ew + eh * eh) * 0.5
+        end
+      end)
       local dist = math.sqrt((target.position.x - c.position.x)^2 + (target.position.y - c.position.y)^2)
-      if dist > rd + 1.5 then
+      if dist > rd + ent_r + 1.0 then
         out_of_reach_list[#out_of_reach_list + 1] = {
           unit_number = target.unit_number,
           name = target.name,
@@ -6295,9 +6304,18 @@ if action == "transfer" then
   end
   local rd = 10
   pcall(function() rd = c.reach_distance end)
+  local ent_r = 0.5
+  pcall(function()
+    local bb = target.bounding_box
+    if bb then
+      local ew = bb.right_bottom.x - bb.left_top.x
+      local eh = bb.right_bottom.y - bb.left_top.y
+      ent_r = math.sqrt(ew * ew + eh * eh) * 0.5
+    end
+  end)
   local dx, dy = target.position.x - c.position.x, target.position.y - c.position.y
   local dist = math.sqrt(dx * dx + dy * dy)
-  if dist > rd + 1.5 then
+  if dist > rd + ent_r + 1.0 then
     return {
       ok = false,
       reason = "out_of_reach",

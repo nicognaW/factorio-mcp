@@ -2107,10 +2107,29 @@ function MCP.diagnose_research_packs(surface, force)
 
     local in_labs = {}
     local present = {}
+    local labs_missing_pack = {}
+    for _, pname in ipairs(req) do labs_missing_pack[pname] = 0 end
     local lab_count = 0
+    local active_labs = 0
+    local stalled_labs = 0
+    local missing_pack_labs = 0
+    local ok_lab_st = {
+      [defines.entity_status.working] = true,
+      [defines.entity_status.normal] = true,
+    }
     local labs = surface.find_entities_filtered({ force = force, type = "lab" })
     lab_count = #labs
     for _, lab in ipairs(labs) do
+      local lst = lab.status
+      if lst == nil or ok_lab_st[lst] then
+        active_labs = active_labs + 1
+      else
+        stalled_labs = stalled_labs + 1
+        if lst == defines.entity_status.missing_science_packs then
+          missing_pack_labs = missing_pack_labs + 1
+        end
+      end
+      local lab_has = {}
       pcall(function()
         local inv = lab.get_inventory(defines.inventory.lab_input)
         if inv and inv.valid then
@@ -2118,10 +2137,16 @@ function MCP.diagnose_research_packs(surface, force)
             if it and it.name and (it.count or 0) > 0 then
               in_labs[it.name] = (in_labs[it.name] or 0) + it.count
               present[it.name] = true
+              lab_has[it.name] = true
             end
           end
         end
       end)
+      for _, pname in ipairs(req) do
+        if not lab_has[pname] then
+          labs_missing_pack[pname] = (labs_missing_pack[pname] or 0) + 1
+        end
+      end
     end
 
     local prod_1m = {}
@@ -2152,6 +2177,7 @@ function MCP.diagnose_research_packs(surface, force)
     local in_labs_out = {}
     local missing_in_labs = {}
     local unproduced_missing = {}
+    local bottleneck_packs = {}
     for _, pname in ipairs(req) do
       local cnt = in_labs[pname] or 0
       in_labs_out[pname] = cnt
@@ -2162,10 +2188,28 @@ function MCP.diagnose_research_packs(surface, force)
           unproduced_missing[#unproduced_missing + 1] = pname
         end
       end
+      local lmiss = labs_missing_pack[pname] or 0
+      if lmiss > 0 then
+        bottleneck_packs[#bottleneck_packs + 1] = {
+          name = pname,
+          labs_missing = lmiss,
+          total_labs = lab_count,
+          in_labs = cnt,
+          prod_1m = prod_1m[pname] or 0,
+        }
+      end
     end
+    table.sort(bottleneck_packs, function(a, b)
+      if a.labs_missing ~= b.labs_missing then return a.labs_missing > b.labs_missing end
+      if a.prod_1m ~= b.prod_1m then return a.prod_1m < b.prod_1m end
+      return a.name < b.name
+    end)
     for pname, cnt in pairs(in_labs) do
       if in_labs_out[pname] == nil then in_labs_out[pname] = cnt end
     end
+    local active_lab_ratio = (lab_count > 0) and round(active_labs / lab_count, 3) or nil
+    local lab_utilization_degraded = (lab_count >= 2 and active_lab_ratio ~= nil and active_lab_ratio < 0.5 and #bottleneck_packs > 0)
+      or (lab_count == 1 and missing_pack_labs >= 1 and #bottleneck_packs > 0)
 
     local ready = {}
     if #unproduced_missing > 0 and next(present) ~= nil then
@@ -2234,16 +2278,33 @@ function MCP.diagnose_research_packs(surface, force)
         table.concat(missing_in_labs, ", "),
         table.concat(missing_in_labs, ", ")
       )
+    elseif lab_utilization_degraded and #bottleneck_packs > 0 then
+      local bparts = {}
+      for i = 1, math.min(#bottleneck_packs, 3) do
+        local bp = bottleneck_packs[i]
+        bparts[#bparts + 1] = string.format("%s (missing in %d/%d labs, %.1f/m)", bp.name, bp.labs_missing, bp.total_labs, bp.prod_1m)
+      end
+      local top_pack = bottleneck_packs[1].name
+      hint = string.format(
+        "Research degraded: only %d/%d labs (%.0f%%) active for '%s' — bottleneck pack(s): %s -> call diagnose_product('%s') or trace_item_flow('%s')!",
+        active_labs, lab_count, (active_lab_ratio or 0) * 100, cr.name,
+        table.concat(bparts, ", "), top_pack, top_pack
+      )
     end
 
     out = {
       technology = cr.name,
       lab_count = lab_count,
+      active_labs = active_labs,
+      stalled_labs = stalled_labs,
+      active_lab_ratio = active_lab_ratio,
+      lab_utilization_degraded = lab_utilization_degraded or nil,
       required_packs = MCP.arr(req),
       in_labs = in_labs_out,
       prod_1m = prod_1m,
       missing_in_labs = MCP.arr(missing_in_labs),
       unproduced_missing_packs = MCP.arr(unproduced_missing),
+      bottleneck_packs = (#bottleneck_packs > 0) and MCP.arr(bottleneck_packs) or nil,
       researchable_now = MCP.arr(ready_top),
       hint = hint,
     }

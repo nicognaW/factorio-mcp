@@ -521,7 +521,7 @@ pub fn specs() -> Vec<ToolSpec> {
             name: "factory_health_check",
             title: "Factory health check",
             category: ToolCategory::Map,
-            description: "One-shot factory diagnostic scan: finds stalled/idle machines grouped by reason (no_ingredients, output_full, no_power...), power brownouts, ghost/deconstruction/upgrade backlog, damaged buildings, and stalled trains.",
+            description: "One-shot factory diagnostic scan: finds stalled/idle machines grouped by reason (no_ingredients, output_full, no_power...), power brownouts/isolated fragments, ghost/deconstruction/upgrade backlog, damaged buildings, destroyed remnants, empty & low-ammo turrets, and stalled trains.",
             input_schema: obj_schema(
                 json!({
                     "surface": surface_prop(),
@@ -529,7 +529,8 @@ pub fn specs() -> Vec<ToolSpec> {
                     "position": pos_prop(),
                     "radius": { "type": "number", "description": "optional search radius (omit for whole surface)" },
                     "area": area_prop(),
-                    "sample_limit": { "type": "integer", "default": 8, "description": "max sample entities per issue category" }
+                    "sample_limit": { "type": "integer", "default": 8, "description": "max sample entities per issue category" },
+                    "low_ammo_threshold": { "type": "integer", "default": 10, "description": "flag ammo turrets with 0 < ammo < threshold as low_ammo_turrets (default 10)" }
                 }),
                 &[],
             ),
