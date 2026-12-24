@@ -327,6 +327,21 @@ pub fn specs() -> Vec<ToolSpec> {
                     "output_priority": { "type": "string", "enum": ["left", "right", "none"], "description": "Splitter output priority." },
                     "splitter_filter": { "type": "string", "description": "Splitter output filter item name ('' or 'none' to clear)." },
                     "filter": { "type": "string", "description": "Alias for `splitter_filter` on splitters." },
+                    "circuit_enable_disable": { "type": "boolean", "description": "Enable/disable circuit network condition on pumps, inserters, belts, lamps, etc." },
+                    "circuit_condition": {
+                        "type": "object",
+                        "description": "Circuit condition, e.g. {\"first_signal\": {\"type\": \"fluid\", \"name\": \"heavy-oil\"}, \"comparator\": \">\", \"constant\": 15000} (first_signal may also be a plain item/fluid string).",
+                        "properties": {
+                            "first_signal": {},
+                            "signal": {},
+                            "comparator": { "type": "string", "enum": ["<", ">", "=", "==", "≥", ">=", "≤", "<=", "≠", "!="] },
+                            "constant": { "type": "integer" },
+                            "second_signal": {}
+                        }
+                    },
+                    "read_contents": { "type": "boolean", "description": "Toggle reading chest/belt/inserter contents to circuit network." },
+                    "read_hand_contents": { "type": "boolean", "description": "Toggle reading inserter hand contents to circuit network." },
+                    "read_mode": { "type": "string", "enum": ["pulse", "hold", "entire_belt_hold"], "description": "Optional circuit content read mode." },
                     "targets": {
                         "type": "array",
                         "maxItems": 32,
@@ -515,6 +530,11 @@ pub fn specs() -> Vec<ToolSpec> {
                         "items": { "type": "integer" },
                         "description": "Own-force machine unit_numbers to verify crafting progress/output on (fails fast after fail_fast_secs with diagnosis if all are stalled)."
                     },
+                    "until_events": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Event-driven early wakeup triggers replacing blind bash sleep: any of ['any_p0', 'turret_empty', 'entity_damaged', 'power_brownout', 'boiler_no_fuel', 'no_power', 'research_done']."
+                    },
                     "fail_fast_secs": { "type": "number", "default": 3.0, "description": "Early-exit stall check delay in seconds when using watch_entities (1..15s)." },
                     "mode": { "type": "string", "enum": ["all", "any"], "default": "all" },
                     "timeout_secs": { "type": "number", "default": 25.0 },
@@ -571,6 +591,183 @@ pub fn specs() -> Vec<ToolSpec> {
             read_only_hint: false,
             destructive_hint: false,
             example_args: r#"{"blueprint_string": "", "x": 10, "y": 10}"#,
+        },
+        ToolSpec {
+            name: "ai_order_deconstruct",
+            title: "Mark area/entities for robot deconstruction (Alt+D)",
+            category: ToolCategory::Agent,
+            description: "Strictly fair-play deconstruction planner (equivalent to Alt+D in Factorio): marks own-force buildings \
+                          or charted trees/rocks/cliffs with `order_deconstruction` (or cancels with `cancel=true`). \
+                          ZERO instant removal — real construction robots (with storage chests) or `ai_mine` must physically remove them. \
+                          Supports convenience filters `only_depleted_drills=true`, `only_dangling_inserters=true`, `trees_and_rocks_only=true`.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "area": { "description": "{left_top:{x,y}, right_bottom:{x,y}} (max 128x128)." },
+                    "position": { "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" } } },
+                    "radius": { "type": "number", "default": 24 },
+                    "unit_numbers": { "type": "array", "items": { "type": "integer" } },
+                    "names": { "type": "array", "items": { "type": "string" } },
+                    "types": { "type": "array", "items": { "type": "string" } },
+                    "exclude_names": { "type": "array", "items": { "type": "string" } },
+                    "only_depleted_drills": { "type": "boolean", "default": false },
+                    "only_dangling_inserters": { "type": "boolean", "default": false },
+                    "trees_and_rocks_only": { "type": "boolean", "default": false },
+                    "include_trees_and_rocks": { "type": "boolean", "default": false },
+                    "cancel": { "type": "boolean", "default": false },
+                    "limit": { "type": "integer", "default": 200 },
+                    "surface": { "description": "Optional surface name." }
+                }
+            }),
+            write: true,
+            read_only_hint: false,
+            destructive_hint: false,
+            example_args: r#"{"only_depleted_drills": true, "radius": 64}"#,
+        },
+        ToolSpec {
+            name: "ai_order_upgrade",
+            title: "Mark area/entities for robot upgrade (Alt+U)",
+            category: ToolCategory::Agent,
+            description: "Strictly fair-play upgrade planner (equivalent to Alt+U in Factorio): marks own-force buildings \
+                          with `order_upgrade` (or cancels with `cancel=true`) using `from`/`to` or a multi-rule `mapping` \
+                          (e.g. `{\"assembling-machine-1\": \"assembling-machine-2\", \"stone-furnace\": \"steel-furnace\"}`). \
+                          ZERO free upgrades — real construction robots + real replacement items in logistic storage perform the swap.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "from": { "type": "string", "description": "Source entity prototype name." },
+                    "to": { "type": "string", "description": "Target fast-replaceable entity prototype name." },
+                    "mapping": { "type": "object", "description": "Multi-rule upgrade map {source_name: target_name}." },
+                    "area": { "description": "{left_top:{x,y}, right_bottom:{x,y}} (max 128x128)." },
+                    "position": { "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" } } },
+                    "radius": { "type": "number", "default": 32 },
+                    "unit_numbers": { "type": "array", "items": { "type": "integer" } },
+                    "cancel": { "type": "boolean", "default": false },
+                    "limit": { "type": "integer", "default": 200 },
+                    "surface": { "description": "Optional surface name." }
+                }
+            }),
+            write: true,
+            read_only_hint: false,
+            destructive_hint: false,
+            example_args: r#"{"from": "assembling-machine-1", "to": "assembling-machine-2", "radius": 48}"#,
+        },
+        ToolSpec {
+            name: "ai_build_blueprint",
+            title: "Build whole blueprint / entity layout (hybrid bot + TSP hand)",
+            category: ToolCategory::Agent,
+            description: "High-level fair-play blueprint/layout builder! Accepts `blueprint_string`, `library_path`, OR raw `entities` \
+                          (e.g. directly from `plan_belt_route` / `plan_pipe_route` / `plan_pole_route` / `plan_mining_outpost`), \
+                          plus optional global `upgrade_map` (e.g. `{\"assembling-machine-1\": \"assembling-machine-2\"}`). \
+                          In `mode='auto'` (default), stamps ghosts automatically when covered by active construction robots; \
+                          otherwise skips already-built entities (idempotent resume), orders remaining builds by nearest-neighbor TSP, \
+                          optionally mines blocking trees/rocks, and builds from the AI Engineer's real backpack via `ai_place`.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "blueprint_string": { "type": "string" },
+                    "library_path": { "type": "string" },
+                    "entities": { "type": "array", "items": { "type": "object" }, "description": "Or raw world-space entity list [{name, x, y, direction?, type?, recipe?}]." },
+                    "x": { "type": "number", "description": "Anchor X when placing a blueprint_string / library_path." },
+                    "y": { "type": "number", "description": "Anchor Y when placing a blueprint_string / library_path." },
+                    "position": { "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" } } },
+                    "direction": { "description": "Optional blueprint rotation: north/east/south/west or 0/4/8/12." },
+                    "upgrade_map": { "type": "object", "description": "Optional global prototype upgrade map, e.g. {\"assembling-machine-1\": \"assembling-machine-2\"}." },
+                    "mode": { "type": "string", "enum": ["auto", "hand", "ghosts"], "default": "auto" },
+                    "clear_obstacles": { "type": "boolean", "default": true, "description": "Automatically hand-mine blocking trees/rocks in hand mode." },
+                    "replace_existing": { "type": "boolean", "default": false },
+                    "max_entities": { "type": "integer", "default": 64 },
+                    "hud": { "type": "string" },
+                    "agent_id": { "type": "string", "default": "ai" }
+                }
+            }),
+            write: true,
+            read_only_hint: false,
+            destructive_hint: false,
+            example_args: r#"{"entities": [{"name": "transport-belt", "x": 4.5, "y": 2.5, "direction": "east"}], "mode": "auto"}"#,
+        },
+        ToolSpec {
+            name: "ai_wire",
+            title: "Connect / disconnect circuit & copper wires (Alt+R / Alt+G)",
+            category: ToolCategory::Agent,
+            description: "Fair-play equivalent of Factorio's free Alt+R (red), Alt+G (green), or Alt+C (copper) wire tool within \
+                          real `reach_distance` (auto-walks into reach when `auto_walk=true`, respects native max wire span). \
+                          Essential for advanced oil cracking pump control and mall chest caps! Supports single wire or batch `connections` (up to 32).",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "wire": { "type": "string", "enum": ["red", "green", "copper"], "default": "red" },
+                    "op": { "type": "string", "enum": ["connect", "disconnect"], "default": "connect" },
+                    "from_unit": { "type": "integer" },
+                    "to_unit": { "type": "integer" },
+                    "from": { "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" } } },
+                    "to": { "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" } } },
+                    "from_connector": { "type": "string", "enum": ["input", "output"], "description": "Combinator side (default 'input')." },
+                    "to_connector": { "type": "string", "enum": ["input", "output"] },
+                    "connections": { "type": "array", "maxItems": 32, "items": { "type": "object" }, "description": "Batch list of wire connection objects." },
+                    "auto_walk": { "type": "boolean", "default": true },
+                    "hud": { "type": "string" },
+                    "agent_id": { "type": "string", "default": "ai" }
+                }
+            }),
+            write: true,
+            read_only_hint: false,
+            destructive_hint: false,
+            example_args: r#"{"wire": "red", "from_unit": 100, "to_unit": 101}"#,
+        },
+        ToolSpec {
+            name: "ai_fetch_items",
+            title: "Auto-procure items / blueprint BOM from mall chests",
+            category: ToolCategory::Agent,
+            description: "Fair-play mall & storage auto-procurement: given `items: {name: count}` OR a `blueprint_string`/`library_path` \
+                          (with optional `upgrade_map`), subtracts what's already in the AI Engineer's backpack, scans charted \
+                          own-force chests within `radius`, walks a shortest nearest-neighbor TSP route, and transfers real items \
+                          into the AI Engineer's backpack. Returns `fetched`, `already_had`, and exact `still_missing`.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "items": { "type": "object", "description": "Map of desired total items in backpack, e.g. {\"assembling-machine-2\": 6, \"fast-inserter\": 12}." },
+                    "blueprint_string": { "type": "string", "description": "Optional blueprint whose BOM should be fetched." },
+                    "library_path": { "type": "string" },
+                    "upgrade_map": { "type": "object", "description": "Optional entity upgrade map applied to blueprint BOM." },
+                    "radius": { "type": "number", "default": 256 },
+                    "hud": { "type": "string" },
+                    "agent_id": { "type": "string", "default": "ai" }
+                }
+            }),
+            write: true,
+            read_only_hint: false,
+            destructive_hint: false,
+            example_args: r#"{"items": {"transport-belt": 50, "small-electric-pole": 10}}"#,
+        },
+        ToolSpec {
+            name: "ai_maintenance_sweep",
+            title: "One-call P0/P1 factory first-aid patrol",
+            category: ToolCategory::Agent,
+            description: "Fair-play single-call factory maintenance sweep: scans charted own-force P0/P1 emergencies within `radius` \
+                          and physically walks a priority TSP route to (1) refuel starving boilers, (2) restock empty ammo turrets, \
+                          (3) repair damaged (<85% HP) buildings with real repair-packs, (4) clear jammed inserter hands, and \
+                          (5) selectively flush contaminated belt items without dismantling belts — 100% real walking & item conservation.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "radius": { "type": "number", "default": 160 },
+                    "max_actions": { "type": "integer", "default": 24 },
+                    "refuel_boilers": { "type": "boolean", "default": true },
+                    "restock_turrets": { "type": "boolean", "default": true },
+                    "repair_damaged": { "type": "boolean", "default": true },
+                    "clear_jammed_inserters": { "type": "boolean", "default": true },
+                    "flush_contaminated_belts": { "type": "boolean", "default": true },
+                    "fuel_item": { "type": "string", "default": "coal" },
+                    "ammo_item": { "type": "string" },
+                    "hud": { "type": "string" },
+                    "agent_id": { "type": "string", "default": "ai" }
+                }
+            }),
+            write: true,
+            read_only_hint: false,
+            destructive_hint: false,
+            example_args: r#"{"radius": 160, "max_actions": 20}"#,
         },
     ]
 }
@@ -1365,8 +1562,75 @@ pub async fn dispatch(
                 .and_then(Value::as_array)
                 .map(|arr| arr.iter().filter_map(Value::as_u64).collect())
                 .unwrap_or_default();
+            let until_events: Vec<String> = args
+                .get("until_events")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
 
-            if !watch_items.is_empty() || !watch_entities.is_empty() {
+            if !until_events.is_empty() && watch_items.is_empty() && watch_entities.is_empty() {
+                let default_t = if args.get("timeout_secs").is_some() { 25.0 } else { 20.0 };
+                let timeout = f64_or(&args, "timeout_secs", default_t).clamp(1.0, 60.0);
+                let t0 = Instant::now();
+                let deadline = t0 + Duration::from_secs_f64(timeout);
+                let mut probe_args = Map::new();
+                probe_args.insert("action".into(), json!("event_probe"));
+                probe_args.insert("agent_id".into(), json!(agent_id.clone()));
+                probe_args.insert("events".into(), json!(until_events));
+                let base = svc.snip("ai_sweeps", probe_args.clone(), None).await?;
+                let base_res_count = base.get("researched_count").and_then(Value::as_u64).unwrap_or(0);
+                let base_res_name = base.get("current_research").and_then(Value::as_str).map(ToOwned::to_owned);
+                let want_res_done = until_events.iter().any(|e| e.eq_ignore_ascii_case("research_done"));
+
+                let mut triggered = Map::new();
+                if let Some(ev_obj) = base.get("events").and_then(Value::as_object) {
+                    for (k, v) in ev_obj {
+                        triggered.insert(k.clone(), v.clone());
+                    }
+                }
+                while triggered.is_empty() && Instant::now() < deadline {
+                    tokio::time::sleep(Duration::from_millis(800)).await;
+                    let cur = svc.snip("ai_sweeps", probe_args.clone(), None).await?;
+                    if let Some(ev_obj) = cur.get("events").and_then(Value::as_object) {
+                        for (k, v) in ev_obj {
+                            triggered.insert(k.clone(), v.clone());
+                        }
+                    }
+                    if want_res_done {
+                        let cur_cnt = cur.get("researched_count").and_then(Value::as_u64).unwrap_or(0);
+                        let cur_name = cur.get("current_research").and_then(Value::as_str).map(ToOwned::to_owned);
+                        if cur_cnt > base_res_count || (base_res_name.is_some() && cur_name != base_res_name) {
+                            triggered.insert(
+                                "research_done".into(),
+                                json!({
+                                    "previous_research": base_res_name,
+                                    "current_research": cur_name,
+                                    "researched_count": cur_cnt,
+                                }),
+                            );
+                        }
+                    }
+                }
+                let elapsed_round = (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0;
+                let woke = !triggered.is_empty();
+                json!({
+                    "ok": true,
+                    "mode": "events",
+                    "triggered": woke,
+                    "timed_out": !woke,
+                    "elapsed_secs": elapsed_round,
+                    "events": triggered,
+                    "hint": if woke {
+                        "Subscribed factory event triggered immediately — handle it now (e.g. ai_maintenance_sweep or ai_research)!"
+                    } else {
+                        "No subscribed alert fired during wait window — continue executing top optimization_queue tasks."
+                    },
+                })
+            } else if !watch_items.is_empty() || !watch_entities.is_empty() {
                 let default_t = if args.get("timeout_secs").is_some() { 25.0 } else { 15.0 };
                 let timeout = f64_or(&args, "timeout_secs", default_t).clamp(1.0, 60.0);
                 let fail_fast = f64_or(&args, "fail_fast_secs", 3.0).clamp(1.0, 15.0);
@@ -2602,6 +2866,552 @@ pub async fn dispatch(
             args.insert("action".into(), json!("place_ghosts"));
             args.insert("blueprint_string".into(), json!(bp_str));
             svc.snip("ai_agent", args, None).await?
+        }
+        "ai_order_deconstruct" => {
+            args.insert("action".into(), json!("deconstruct"));
+            svc.snip("ai_robot_orders", args, None).await?
+        }
+        "ai_order_upgrade" => {
+            args.insert("action".into(), json!("upgrade"));
+            svc.snip("ai_robot_orders", args, None).await?
+        }
+        "ai_wire" => {
+            let auto_walk = bool_or(&args, "auto_walk", true);
+            let hud_note = str_opt(&args, "hud").map(ToOwned::to_owned);
+            svc.ai_agent_active.store(true, Ordering::Relaxed);
+            if let Some(arr) = args.get("connections").and_then(Value::as_array) {
+                if arr.is_empty() {
+                    return Err(Error::Tool("connections array cannot be empty".into()));
+                }
+                if arr.len() > 32 {
+                    return Err(Error::Tool("maximum 32 connections per ai_wire call".into()));
+                }
+                let mut ok_list = Vec::new();
+                let mut fail_list = Vec::new();
+                for (idx, item) in arr.iter().enumerate() {
+                    let mut call_args = match item {
+                        Value::Object(m) => m.clone(),
+                        _ => Map::new(),
+                    };
+                    call_args.insert("action".into(), json!("wire"));
+                    call_args.insert("agent_id".into(), json!(agent_id.clone()));
+                    if let Some(ref h) = hud_note {
+                        call_args.entry("hud").or_insert_with(|| json!(h));
+                    }
+                    let mut res = svc.snip("ai_agent", call_args.clone(), None).await?;
+                    if res.get("reason").and_then(Value::as_str) == Some("out_of_reach") && auto_walk {
+                        if let (Some(tx), Some(ty)) = (
+                            res.pointer("/target_position/x").and_then(Value::as_f64),
+                            res.pointer("/target_position/y").and_then(Value::as_f64),
+                        ) {
+                            let wk = walk_loop(svc, &agent_id, tx, ty, 6.0, auto_walk_timeout_for(&res), hud_note.as_deref()).await?;
+                            res = svc.snip("ai_agent", call_args, None).await?;
+                            attach_walk_failure(&mut res, &wk);
+                        }
+                    }
+                    if res.get("ok").and_then(Value::as_bool) == Some(true) {
+                        ok_list.push(res);
+                    } else {
+                        if let Some(obj) = res.as_object_mut() {
+                            obj.insert("index".into(), json!(idx));
+                        }
+                        fail_list.push(res);
+                    }
+                }
+                json!({
+                    "ok": fail_list.is_empty(),
+                    "agent_id": agent_id,
+                    "requested": arr.len(),
+                    "connected_count": ok_list.len(),
+                    "failed_count": fail_list.len(),
+                    "results": ok_list,
+                    "failed": fail_list,
+                })
+            } else {
+                args.insert("action".into(), json!("wire"));
+                args.insert("agent_id".into(), json!(agent_id.clone()));
+                let mut res = svc.snip("ai_agent", args.clone(), None).await?;
+                if res.get("reason").and_then(Value::as_str) == Some("out_of_reach") && auto_walk {
+                    if let (Some(tx), Some(ty)) = (
+                        res.pointer("/target_position/x").and_then(Value::as_f64),
+                        res.pointer("/target_position/y").and_then(Value::as_f64),
+                    ) {
+                        let wk = walk_loop(svc, &agent_id, tx, ty, 6.0, auto_walk_timeout_for(&res), hud_note.as_deref()).await?;
+                        res = svc.snip("ai_agent", args, None).await?;
+                        attach_walk_failure(&mut res, &wk);
+                    }
+                }
+                res
+            }
+        }
+        "ai_build_blueprint" => {
+            let mode = str_opt(&args, "mode").unwrap_or("auto");
+            let clear_obstacles = bool_or(&args, "clear_obstacles", true);
+            let replace_existing = bool_or(&args, "replace_existing", false);
+            let max_entities = args.get("max_entities").and_then(Value::as_u64).unwrap_or(64).clamp(1, 200) as usize;
+            let hud_note = str_opt(&args, "hud").map(ToOwned::to_owned);
+            let upgrade_map: BTreeMap<String, String> = args
+                .get("upgrade_map")
+                .and_then(Value::as_object)
+                .map(|m| {
+                    m.iter()
+                        .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let anchor_x = args
+                .get("x")
+                .and_then(Value::as_f64)
+                .or_else(|| args.get("position").and_then(|p| p.get("x")).and_then(Value::as_f64));
+            let anchor_y = args
+                .get("y")
+                .and_then(Value::as_f64)
+                .or_else(|| args.get("position").and_then(|p| p.get("y")).and_then(Value::as_f64));
+
+            // Resolve either raw entities OR decoded blueprint_string/library_path
+            let mut bp_str_opt: Option<String> = None;
+            let mut raw_entities: Vec<Value> = if let Some(arr) = args.get("entities").and_then(Value::as_array) {
+                arr.clone()
+            } else {
+                let mut bp_str = svc.resolve_bp(
+                    str_opt(&args, "blueprint_string"),
+                    str_opt(&args, "library_path"),
+                )?;
+                let mut decoded = crate::blueprint::decode(&bp_str)?;
+                if !upgrade_map.is_empty()
+                    && let Some(ents) = decoded.pointer_mut("/blueprint/entities").and_then(Value::as_array_mut)
+                {
+                    for e in ents.iter_mut() {
+                        if let Some(nm) = e.get("name").and_then(Value::as_str)
+                            && let Some(up) = upgrade_map.get(nm)
+                            && let Some(obj) = e.as_object_mut()
+                        {
+                            obj.insert("name".into(), json!(up));
+                        }
+                    }
+                    bp_str = crate::blueprint::encode(&decoded)?;
+                }
+                bp_str_opt = Some(bp_str);
+                let ax = anchor_x.ok_or_else(|| Error::Tool("ai_build_blueprint with blueprint_string requires anchor x, y (or position)".into()))?;
+                let ay = anchor_y.ok_or_else(|| Error::Tool("ai_build_blueprint with blueprint_string requires anchor x, y (or position)".into()))?;
+                let rot_steps: i32 = match args.get("direction") {
+                    Some(Value::Number(n)) => ((n.as_i64().unwrap_or(0) / 4).rem_euclid(4)) as i32,
+                    Some(Value::String(s)) => match s.to_ascii_lowercase().as_str() {
+                        "east" => 1,
+                        "south" => 2,
+                        "west" => 3,
+                        _ => 0,
+                    },
+                    _ => 0,
+                };
+                decoded
+                    .pointer("/blueprint/entities")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|e| {
+                        let name = e.get("name")?.as_str()?.to_owned();
+                        let px = e.pointer("/position/x")?.as_f64()?;
+                        let py = e.pointer("/position/y")?.as_f64()?;
+                        let (rx, ry) = match rot_steps {
+                            1 => (-py, px),
+                            2 => (-px, -py),
+                            3 => (py, -px),
+                            _ => (px, py),
+                        };
+                        let mut out = Map::new();
+                        out.insert("name".into(), json!(name));
+                        out.insert("x".into(), json!(ax + rx));
+                        out.insert("y".into(), json!(ay + ry));
+                        if let Some(d) = e.get("direction").and_then(Value::as_i64) {
+                            out.insert("direction".into(), json!((d + (rot_steps as i64) * 4).rem_euclid(16)));
+                        } else if rot_steps != 0 {
+                            out.insert("direction".into(), json!((rot_steps as i64) * 4));
+                        }
+                        for k in ["type", "recipe", "quality", "bar", "filters", "input_priority", "output_priority"] {
+                            if let Some(v) = e.get(k) {
+                                out.insert(k.into(), v.clone());
+                            }
+                        }
+                        Some(Value::Object(out))
+                    })
+                    .collect()
+            };
+
+            // Apply upgrade_map to raw entities as well
+            if !upgrade_map.is_empty() {
+                for e in raw_entities.iter_mut() {
+                    if let Some(nm) = e.get("name").and_then(Value::as_str).map(ToOwned::to_owned)
+                        && let Some(up) = upgrade_map.get(&nm)
+                        && let Some(obj) = e.as_object_mut()
+                    {
+                        obj.insert("name".into(), json!(up));
+                    }
+                }
+            }
+            if raw_entities.is_empty() {
+                return Err(Error::Tool("blueprint/entities list is empty".into()));
+            }
+            if raw_entities.len() > max_entities {
+                raw_entities.truncate(max_entities);
+            }
+
+            // Pre-plan in Lua: coverage check, idempotent already-built filter, TSP order, obstacles, BOM
+            let mut plan_args = Map::new();
+            plan_args.insert("action".into(), json!("blueprint_plan"));
+            plan_args.insert("agent_id".into(), json!(agent_id.clone()));
+            plan_args.insert("entities".into(), Value::Array(raw_entities.clone()));
+            let plan = svc.snip("ai_robot_orders", plan_args, None).await?;
+            if plan.get("ok").and_then(Value::as_bool) != Some(true) {
+                return Ok(ToolOutput::Json(plan));
+            }
+            let covered = plan.pointer("/construction_coverage/covered").and_then(Value::as_bool).unwrap_or(false);
+            let bots = plan.pointer("/construction_coverage/construction_robots").and_then(Value::as_u64).unwrap_or(0);
+
+            if mode == "ghosts" || (mode == "auto" && covered && bots > 0) {
+                // Delegate cleanly to construction robots via fair-play ghosts only!
+                let final_bp = if let Some(s) = bp_str_opt {
+                    s
+                } else {
+                    // Build a temporary blueprint from raw_entities anchored at first entity
+                    let cx = plan.pointer("/center/x").and_then(Value::as_f64).unwrap_or(0.0);
+                    let cy = plan.pointer("/center/y").and_then(Value::as_f64).unwrap_or(0.0);
+                    let rel_ents: Vec<Value> = raw_entities
+                        .iter()
+                        .filter_map(|e| {
+                            let mut obj = e.as_object()?.clone();
+                            let x = obj.get("x")?.as_f64()?;
+                            let y = obj.get("y")?.as_f64()?;
+                            obj.insert("x".into(), json!(x - cx));
+                            obj.insert("y".into(), json!(y - cy));
+                            Some(Value::Object(obj))
+                        })
+                        .collect();
+                    let ver = svc.blueprint_version(None)?;
+                    let bp_obj = crate::blueprint::create_blueprint(
+                        &rel_ents,
+                        crate::blueprint::CreateBlueprintOpts {
+                            label: Some("AI Blueprint"),
+                            version: ver,
+                            check_overlap: false,
+                            ..Default::default()
+                        },
+                    )?;
+                    crate::blueprint::encode(&bp_obj)?
+                };
+                let gx = anchor_x.or_else(|| plan.pointer("/center/x").and_then(Value::as_f64)).unwrap_or(0.0);
+                let gy = anchor_y.or_else(|| plan.pointer("/center/y").and_then(Value::as_f64)).unwrap_or(0.0);
+                let mut gh_args = Map::new();
+                gh_args.insert("action".into(), json!("place_ghosts"));
+                gh_args.insert("blueprint_string".into(), json!(final_bp));
+                gh_args.insert("x".into(), json!(gx));
+                gh_args.insert("y".into(), json!(gy));
+                if let Some(d) = args.get("direction") {
+                    gh_args.insert("direction".into(), d.clone());
+                }
+                let gh = svc.snip("ai_agent", gh_args, None).await?;
+                json!({
+                    "ok": gh.get("ok").and_then(Value::as_bool).unwrap_or(false),
+                    "mode_used": "ghosts_for_construction_robots",
+                    "ghosts_placed": gh.get("ghosts_placed"),
+                    "already_built": plan.get("already_built"),
+                    "bom": plan.get("bom"),
+                    "construction_coverage": plan.get("construction_coverage"),
+                })
+            } else {
+                svc.ai_agent_active.store(true, Ordering::Relaxed);
+                let mut cleared_obs: usize = 0;
+                if clear_obstacles
+                    && let Some(obs_arr) = plan.get("obstacles").and_then(Value::as_array)
+                {
+                    for ob in obs_arr.iter().take(16) {
+                        if let (Some(ox), Some(oy)) = (ob.get("x").and_then(Value::as_f64), ob.get("y").and_then(Value::as_f64)) {
+                            let mut m_args = Map::new();
+                            m_args.insert("agent_id".into(), json!(agent_id.clone()));
+                            m_args.insert("x".into(), json!(ox));
+                            m_args.insert("y".into(), json!(oy));
+                            if let Some(on) = ob.get("name").and_then(Value::as_str) {
+                                m_args.insert("name".into(), json!(on));
+                            }
+                            m_args.insert("count".into(), json!(1));
+                            m_args.insert("auto_walk".into(), json!(true));
+                            m_args.insert("timeout_secs".into(), json!(12.0));
+                            if let Ok(ToolOutput::Json(mr)) = Box::pin(dispatch(svc, "ai_mine", m_args)).await
+                                && mr.get("ok").and_then(Value::as_bool) == Some(true)
+                            {
+                                cleared_obs += 1;
+                            }
+                        }
+                    }
+                }
+                let pending = plan.get("ordered_entities").and_then(Value::as_array).cloned().unwrap_or_default();
+                let mut placed_total = 0u64;
+                let mut already_extra = 0u64;
+                let mut failed_samples: Vec<Value> = Vec::new();
+                let mut consumed_total: BTreeMap<String, u64> = BTreeMap::new();
+                let mut missing_items: BTreeMap<String, u64> = BTreeMap::new();
+
+                for chunk in pending.chunks(MAX_BATCH_PLACE) {
+                    let mut p_args = Map::new();
+                    p_args.insert("agent_id".into(), json!(agent_id.clone()));
+                    p_args.insert("entities".into(), Value::Array(chunk.to_vec()));
+                    p_args.insert("auto_walk".into(), json!(true));
+                    if replace_existing {
+                        p_args.insert("replace_existing".into(), json!(true));
+                    }
+                    if let Some(ref h) = hud_note {
+                        p_args.insert("hud".into(), json!(h));
+                    }
+                    let ToolOutput::Json(pr) = Box::pin(dispatch(svc, "ai_place", p_args)).await? else {
+                        continue;
+                    };
+                    placed_total += pr.get("placed_count").and_then(Value::as_u64).unwrap_or(0);
+                    already_extra += pr.get("already_placed_count").and_then(Value::as_u64).unwrap_or(0);
+                    if let Some(cons) = pr.get("consumed").and_then(Value::as_object) {
+                        for (k, v) in cons {
+                            *consumed_total.entry(k.clone()).or_insert(0) += v.as_u64().unwrap_or(0);
+                        }
+                    }
+                    if let Some(farr) = pr.get("failed").and_then(Value::as_array) {
+                        for f in farr {
+                            if f.get("reason").and_then(Value::as_str) == Some("missing_item") {
+                                if let Some(it) = f.get("item").and_then(Value::as_str) {
+                                    let req = f.get("required").and_then(Value::as_u64).unwrap_or(1);
+                                    *missing_items.entry(it.to_owned()).or_insert(0) += req;
+                                }
+                            } else if f.get("reason").and_then(Value::as_str) != Some("already_placed") && failed_samples.len() < 12 {
+                                failed_samples.push(f.clone());
+                            }
+                        }
+                    }
+                }
+
+                let already_total = plan.get("already_built").and_then(Value::as_u64).unwrap_or(0) + already_extra;
+                let ok_all = missing_items.is_empty() && failed_samples.is_empty();
+                json!({
+                    "ok": ok_all,
+                    "mode_used": "hand_tsp",
+                    "total_requested": plan.get("total_requested"),
+                    "already_built": already_total,
+                    "placed_count": placed_total,
+                    "obstacles_cleared": cleared_obs,
+                    "consumed": consumed_total,
+                    "missing_items": missing_items,
+                    "failed_count": failed_samples.len(),
+                    "failed_samples": failed_samples,
+                    "construction_coverage": plan.get("construction_coverage"),
+                    "hint": if !missing_items.is_empty() {
+                        Some("Missing items in backpack — call ai_fetch_items(items=missing_items) to pull from mall chests or ai_craft them, then re-run ai_build_blueprint (idempotent resume!).")
+                    } else {
+                        None
+                    },
+                })
+            }
+        }
+        "ai_fetch_items" => {
+            let hud_note = str_opt(&args, "hud").map(ToOwned::to_owned);
+            svc.ai_agent_active.store(true, Ordering::Relaxed);
+            let mut items_map: Map<String, Value> = args
+                .get("items")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            if items_map.is_empty() && (args.get("blueprint_string").is_some() || args.get("library_path").is_some()) {
+                let bp_str = svc.resolve_bp(
+                    str_opt(&args, "blueprint_string"),
+                    str_opt(&args, "library_path"),
+                )?;
+                let decoded = crate::blueprint::decode(&bp_str)?;
+                let upgrade_map: BTreeMap<String, String> = args
+                    .get("upgrade_map")
+                    .and_then(Value::as_object)
+                    .map(|m| {
+                        m.iter()
+                            .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut bom: BTreeMap<String, u64> = BTreeMap::new();
+                if let Some(ents) = decoded.pointer("/blueprint/entities").and_then(Value::as_array) {
+                    for e in ents {
+                        if let Some(nm) = e.get("name").and_then(Value::as_str) {
+                            let target = upgrade_map.get(nm).map(String::as_str).unwrap_or(nm);
+                            *bom.entry(target.to_owned()).or_insert(0) += 1;
+                        }
+                    }
+                }
+                for (k, v) in bom {
+                    items_map.insert(k, json!(v));
+                }
+            }
+            if items_map.is_empty() {
+                return Err(Error::Tool("ai_fetch_items requires `items: {name: count}` or `blueprint_string` / `library_path`".into()));
+            }
+            let mut plan_args = Map::new();
+            plan_args.insert("action".into(), json!("fetch_plan"));
+            plan_args.insert("agent_id".into(), json!(agent_id.clone()));
+            plan_args.insert("items".into(), Value::Object(items_map));
+            if let Some(r) = args.get("radius") {
+                plan_args.insert("radius".into(), r.clone());
+            }
+            let plan = svc.snip("ai_sweeps", plan_args, None).await?;
+            let stops = plan.get("stops").and_then(Value::as_array).cloned().unwrap_or_default();
+            let mut fetched: BTreeMap<String, i64> = BTreeMap::new();
+            let mut stops_walked = 0usize;
+            let mut backpack_full = false;
+            let mut last_inv = Value::Null;
+
+            for st in &stops {
+                let mut t_args = Map::new();
+                t_args.insert("agent_id".into(), json!(agent_id.clone()));
+                if let Some(u) = st.get("unit_number") {
+                    t_args.insert("unit_number".into(), u.clone());
+                }
+                if let Some(tk) = st.get("take") {
+                    t_args.insert("take".into(), tk.clone());
+                }
+                t_args.insert("auto_walk".into(), json!(true));
+                if let Some(ref h) = hud_note {
+                    t_args.insert("hud".into(), json!(h));
+                }
+                if let Ok(ToolOutput::Json(tr)) = Box::pin(dispatch(svc, "ai_transfer", t_args)).await {
+                    stops_walked += 1;
+                    if let Some(taken) = tr.get("taken").and_then(Value::as_object) {
+                        for (k, v) in taken {
+                            *fetched.entry(k.clone()).or_insert(0) += v.as_i64().unwrap_or(0);
+                        }
+                    }
+                    if tr.get("backpack_full").and_then(Value::as_bool) == Some(true) {
+                        backpack_full = true;
+                        if let Some(inv) = tr.get("inventory") {
+                            last_inv = inv.clone();
+                        }
+                        break;
+                    }
+                    if let Some(inv) = tr.get("inventory") {
+                        last_inv = inv.clone();
+                    }
+                }
+            }
+            if last_inv.is_null() {
+                let mut st_args = Map::new();
+                st_args.insert("agent_id".into(), json!(agent_id));
+                if let Ok(s_res) = svc.snip("ai_status", st_args, None).await {
+                    last_inv = s_res.get("inventory").cloned().unwrap_or(Value::Null);
+                }
+            }
+            json!({
+                "ok": true,
+                "already_satisfied": plan.get("already_satisfied"),
+                "already_had": plan.get("already_had"),
+                "fetched": fetched,
+                "still_missing": plan.get("still_missing"),
+                "stops_walked": stops_walked,
+                "backpack_full": backpack_full,
+                "inventory": last_inv,
+            })
+        }
+        "ai_maintenance_sweep" => {
+            let hud_note = str_opt(&args, "hud").map(ToOwned::to_owned);
+            svc.ai_agent_active.store(true, Ordering::Relaxed);
+            args.insert("action".into(), json!("maint_plan"));
+            args.insert("agent_id".into(), json!(agent_id.clone()));
+            let plan = svc.snip("ai_sweeps", args, None).await?;
+            let tasks = plan.get("tasks").and_then(Value::as_array).cloned().unwrap_or_default();
+
+            let mut boilers_refueled = 0usize;
+            let mut turrets_restocked = 0usize;
+            let mut entities_repaired = 0usize;
+            let mut inserters_unjammed = 0usize;
+            let mut belts_flushed = 0usize;
+            let mut executed = 0usize;
+
+            for tk in &tasks {
+                let kind = tk.get("kind").and_then(Value::as_str).unwrap_or("");
+                let Some(un) = tk.get("unit_number") else { continue };
+                match kind {
+                    "refuel_boiler" | "restock_turret" => {
+                        let mut t_args = Map::new();
+                        t_args.insert("agent_id".into(), json!(agent_id.clone()));
+                        t_args.insert("unit_number".into(), un.clone());
+                        if let Some(put) = tk.get("put") {
+                            t_args.insert("put".into(), put.clone());
+                        }
+                        t_args.insert("auto_walk".into(), json!(true));
+                        if let Some(ref h) = hud_note {
+                            t_args.insert("hud".into(), json!(h));
+                        }
+                        if let Ok(ToolOutput::Json(r)) = Box::pin(dispatch(svc, "ai_transfer", t_args)).await
+                            && r.get("ok").and_then(Value::as_bool) == Some(true)
+                        {
+                            executed += 1;
+                            if kind == "refuel_boiler" {
+                                boilers_refueled += 1;
+                            } else {
+                                turrets_restocked += 1;
+                            }
+                        }
+                    }
+                    "repair" => {
+                        let mut r_args = Map::new();
+                        r_args.insert("agent_id".into(), json!(agent_id.clone()));
+                        r_args.insert("unit_number".into(), un.clone());
+                        r_args.insert("auto_walk".into(), json!(true));
+                        if let Some(ref h) = hud_note {
+                            r_args.insert("hud".into(), json!(h));
+                        }
+                        if let Ok(ToolOutput::Json(r)) = Box::pin(dispatch(svc, "ai_repair", r_args)).await
+                            && r.get("ok").and_then(Value::as_bool) == Some(true)
+                        {
+                            executed += 1;
+                            entities_repaired += 1;
+                        }
+                    }
+                    "unjam_inserter" => {
+                        let mut t_args = Map::new();
+                        t_args.insert("agent_id".into(), json!(agent_id.clone()));
+                        t_args.insert("unit_number".into(), un.clone());
+                        t_args.insert("take_all".into(), json!(true));
+                        t_args.insert("auto_walk".into(), json!(true));
+                        if let Ok(ToolOutput::Json(r)) = Box::pin(dispatch(svc, "ai_transfer", t_args)).await
+                            && r.get("ok").and_then(Value::as_bool) == Some(true)
+                        {
+                            executed += 1;
+                            inserters_unjammed += 1;
+                        }
+                    }
+                    "flush_belt" => {
+                        let mut t_args = Map::new();
+                        t_args.insert("agent_id".into(), json!(agent_id.clone()));
+                        t_args.insert("unit_number".into(), un.clone());
+                        if let Some(items) = tk.get("items") {
+                            t_args.insert("items".into(), items.clone());
+                        }
+                        t_args.insert("auto_walk".into(), json!(true));
+                        if let Ok(ToolOutput::Json(r)) = Box::pin(dispatch(svc, "ai_transfer", t_args)).await
+                            && r.get("ok").and_then(Value::as_bool) == Some(true)
+                        {
+                            executed += 1;
+                            belts_flushed += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            json!({
+                "ok": true,
+                "total_issues_found": plan.get("total_found"),
+                "executed_count": executed,
+                "boilers_refueled": boilers_refueled,
+                "turrets_restocked": turrets_restocked,
+                "entities_repaired": entities_repaired,
+                "inserters_unjammed": inserters_unjammed,
+                "belts_flushed": belts_flushed,
+                "skipped_missing_supplies": plan.get("skipped_missing_supplies"),
+            })
         }
         _ => return Err(Error::Tool(format!("unknown agent tool '{name}'"))),
     };

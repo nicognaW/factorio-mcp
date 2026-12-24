@@ -472,6 +472,20 @@ fn narrate_start(tool: &str, args: &Map<String, Value>) -> (&'static str, String
             ("配方规划", format!("递归展开 {tgt} 原料树、背包缺口与前置科技链..."))
         }
         "ai_place_ghosts" => ("AI 虚影规划", format!("AI 工程师正在 {} 放置蓝图虚影（仅虚影，由机器人或真实物品建造）...", pos_label(args))),
+        "ai_order_deconstruct" => ("红图标记", "正在标记待工程机器人拆除的实体（公平 Alt+D，零瞬拆）...".into()),
+        "ai_order_upgrade" => ("绿图升级", "正在标记待工程机器人升级的实体（公平 Alt+U，零免费升阶）...".into()),
+        "ai_build_blueprint" => ("整图建造", "正在执行蓝图混合公平建造（机器人覆区下虚影 / 其余 TSP 背包实建）...".into()),
+        "ai_wire" => ("电路连线", "AI 工程师正在连接/断开红绿电路线或铜线...".into()),
+        "ai_fetch_items" => ("商城配货", "AI 工程师正在沿最短路径巡访商场箱子自动凑齐物料...".into()),
+        "ai_maintenance_sweep" => ("急救巡检", "AI 工程师正在执行全厂 P0/P1 一键急救巡检（锅炉/炮塔/维修/清卡/清混带）...".into()),
+        "plan_belt_route" => ("带路规划", "正在已探索区域计算 A* 传送带与地下带跳跃路线...".into()),
+        "plan_pipe_route" => ("管路规划", "正在已探索区域计算 A* 流体管道与地下管路线...".into()),
+        "plan_pole_route" => ("电网规划", "正在计算缺电设备最少电杆覆电与主网桥接方案...".into()),
+        "plan_mining_outpost" => ("矿区编译", "正在为已探索矿脉编译高密度双排采矿阵与汇聚传送带...".into()),
+        "diagnose_product" => {
+            let item = args.get("item").or_else(|| args.get("product")).and_then(Value::as_str).unwrap_or("产品");
+            ("断链溯源", format!("正在端到端逆向追溯 {item} 的供应链第一根因断点..."))
+        }
         "place_from_inventory" => {
             let cnt = args
                 .get("entities")

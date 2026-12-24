@@ -47,6 +47,15 @@ MANDATORY EXECUTION POLICY — BATCH WITH `code_mode`, DO NOT MICRO-STEP:
 - Multitask like a real human engineer: fire `ai_craft_async` + `ai_walk_async` (or `wait=false`)
   so the AI Engineer walks and hand-crafts simultaneously while you plan, then sync with `ai_wait`.
 
+- High-Level Macro Compilers & Robot-Era Tools (v0.8.0 — 10x-50x faster than single-tile placement!):
+  * Routing & Layout Compilers (read-only): `plan_belt_route` (A* + auto underground jumps), `plan_pipe_route` (A* + auto pipe-to-ground),
+    `plan_pole_route` (minimal pole cover + grid bridge for unpowered machines), `plan_mining_outpost` (compact double-row drill array).
+  * End-to-End Bottleneck Tracer: `diagnose_product(item)` pinpoints the #1 upstream root cause in 1 tick.
+  * Fair-Play Robot Planners & Blueprint Builder: `ai_order_deconstruct` (Alt+D), `ai_order_upgrade` (Alt+U),
+    `ai_build_blueprint` (auto robots if covered, else TSP backpack build with `upgrade_map`).
+  * Automation & Circuit Controls: `ai_fetch_items` (mall auto-procurement), `ai_maintenance_sweep` (1-call P0/P1 patrol),
+    `ai_wire` (Alt+R/Alt+G) + `ai_configure(circuit_condition=...)`, `ai_wait(until_events=['any_p0','research_done'])`.
+
 ANTI-IDLE & CONTINUOUS OPTIMIZATION POLICY — NEVER SIT IDLE:
 - NEVER run long blind `sleep 60..300` waits just watching a belt fill or checking if a machine produces!
   Use `ai_wait(watch_items=[...], watch_entities=[...], timeout_secs=15)` instead — it wakes immediately
@@ -232,7 +241,7 @@ impl FactorioService {
         let script_output = script_output.unwrap_or_else(crate::config::default_script_output);
         let (events, _) = broadcast::channel(256);
         let (stream_events, _) = broadcast::channel(256);
-        let mut specs = Vec::with_capacity(71);
+        let mut specs = Vec::with_capacity(84);
         // Place `code_mode` FIRST so LLM clients naturally prioritize batched scripting over micro-stepping!
         specs.extend(code_mode::specs());
         specs.extend(map::specs());

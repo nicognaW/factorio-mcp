@@ -165,11 +165,24 @@ local function serialize_entity(e, spec)
   end)
   try("trains_count", function() if e.type == "train-stop" then return e.trains_count end end)
   try("trains_limit", function() if e.type == "train-stop" then return e.trains_limit < 4294967295 and e.trains_limit or nil end end)
+  local function wire_connector_label(ent, id, wnames)
+    local is_comb = (ent.type == "arithmetic-combinator" or ent.type == "decider-combinator" or ent.type == "selector-combinator")
+    if id == defines.wire_connector_id.circuit_red then
+      return is_comb and "combinator_input_red" or "circuit_red"
+    elseif id == defines.wire_connector_id.circuit_green then
+      return is_comb and "combinator_input_green" or "circuit_green"
+    elseif id == defines.wire_connector_id.combinator_output_red then
+      return "combinator_output_red"
+    elseif id == defines.wire_connector_id.combinator_output_green then
+      return "combinator_output_green"
+    end
+    return wnames[id] or tostring(id)
+  end
   try("circuit_connected", function()
     local wnames = MCP.rev(defines.wire_connector_id)
     local w = {}
     for id, con in pairs(e.get_wire_connectors(false)) do
-      local cname = wnames[id] or tostring(id)
+      local cname = wire_connector_label(e, id, wnames)
       if con.connection_count > 0 and not cname:find("copper") then
         local targets = {}
         for _, c in pairs(con.connections) do
@@ -183,18 +196,22 @@ local function serialize_entity(e, spec)
   try("circuit_signals", function()
     local wnames = MCP.rev(defines.wire_connector_id)
     local sig = {}
-    local cids = {
-      defines.wire_connector_id.circuit_red,
-      defines.wire_connector_id.circuit_green,
-      defines.wire_connector_id.combinator_input_red,
-      defines.wire_connector_id.combinator_input_green,
-      defines.wire_connector_id.combinator_output_red,
-      defines.wire_connector_id.combinator_output_green,
-    }
+    local is_comb = (e.type == "arithmetic-combinator" or e.type == "decider-combinator" or e.type == "selector-combinator")
+    local cids = is_comb
+      and {
+        defines.wire_connector_id.combinator_input_red,
+        defines.wire_connector_id.combinator_input_green,
+        defines.wire_connector_id.combinator_output_red,
+        defines.wire_connector_id.combinator_output_green,
+      }
+      or {
+        defines.wire_connector_id.circuit_red,
+        defines.wire_connector_id.circuit_green,
+      }
     for _, wid in ipairs(cids) do
       local ok_n, net = pcall(function() return e.get_circuit_network(wid) end)
       if ok_n and net and net.signals then
-        local wlabel = wnames[wid] or tostring(wid)
+        local wlabel = wire_connector_label(e, wid, wnames)
         for _, s in pairs(net.signals) do
           local row = { signal = s.signal.name, type = s.signal.type or "item", count = s.count, wire = wlabel }
           if s.signal.quality and s.signal.quality ~= "normal" then row.quality = s.signal.quality end

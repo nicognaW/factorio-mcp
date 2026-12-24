@@ -1,0 +1,490 @@
+-- ai_robot_orders: Fair-play construction-robot planner orders (`ai_order_deconstruct`, `ai_order_upgrade`)
+-- and whole-blueprint pre-planner (`blueprint_plan` for `ai_build_blueprint`).
+-- Strictly zero-cheat: NEVER destroys or upgrades entities instantly! Only issues native Factorio
+-- Alt+D (`order_deconstruction`) and Alt+U (`order_upgrade`) planner orders executed by real bots.
+local action = args.action
+if type(action) ~= "string" or action == "" then MCP.err("ai_robot_orders action is required") end
+
+local surface = MCP.surface(args)
+local force = MCP.force(args)
+local fair = args._fair_play == true
+
+local function has_construction_coverage(pos)
+  local covered = false
+  local roboports = 0
+  local bots = 0
+  pcall(function()
+    local ln = surface.find_logistic_network_by_position(pos, force)
+    if ln and ln.valid then
+      covered = true
+      bots = ln.all_construction_robots or 0
+      roboports = #(ln.cells or {})
+    else
+      -- Also check construction-radius (larger than logistic-radius) across force logistic networks
+      for _, net in pairs(force.logistic_networks[surface.name] or {}) do
+        if net and net.valid then
+          for _, cell in ipairs(net.cells or {}) do
+            if cell and cell.valid and cell.is_in_construction_range(pos) then
+              covered = true
+              bots = math.max(bots, net.all_construction_robots or 0)
+              roboports = roboports + 1
+              break
+            end
+          end
+        end
+        if covered then break end
+      end
+    end
+  end)
+  return covered, bots, roboports
+end
+
+local function check_area_bounds(area)
+  local lt, rb = area[1], area[2]
+  local w = math.abs(rb[1] - lt[1])
+  local h = math.abs(rb[2] - lt[2])
+  if w > 128 or h > 128 then
+    MCP.err(string.format("area %.0fx%.0f too large (max 128x128 tiles per planner order)", w, h))
+  end
+  return { x = (lt[1] + rb[1]) * 0.5, y = (lt[2] + rb[2]) * 0.5 }, w, h
+end
+
+local function make_set(arr)
+  if type(arr) ~= "table" or #arr == 0 then return nil end
+  local s = {}
+  for _, v in ipairs(arr) do s[tostring(v)] = true end
+  return s
+end
+
+-- ==================== FAIR-PLAY DECONSTRUCTION PLANNER (ALT+D) ====================
+if action == "deconstruct" then
+  local cancel = (args.cancel == true)
+  local limit = math.max(1, math.min(500, math.floor(tonumber(args.limit) or 200)))
+  local name_set = make_set(args.names)
+  local type_set = make_set(args.types)
+  local exclude_set = make_set(args.exclude_names)
+  local only_depleted = (args.only_depleted_drills == true)
+  local only_dangling = (args.only_dangling_inserters == true)
+  local trees_rocks_only = (args.trees_and_rocks_only == true)
+
+  local candidates = {}
+  local center_pos = nil
+  local area = nil
+
+  if type(args.unit_numbers) == "table" and #args.unit_numbers > 0 then
+    local want = {}
+    for _, un in ipairs(args.unit_numbers) do
+      local n = tonumber(un)
+      if n then want[n] = true end
+    end
+    for _, e in ipairs(surface.find_entities_filtered({ force = force })) do
+      if e.valid and e.unit_number and want[e.unit_number] then
+        candidates[#candidates + 1] = e
+      end
+    end
+    if #candidates > 0 then center_pos = candidates[1].position end
+  else
+    area = MCP.area(args, args.radius or 24)
+    if not area then MCP.err("provide area, position+radius, or unit_numbers") end
+    center_pos = check_area_bounds(area)
+    if trees_rocks_only then
+      candidates = surface.find_entities_filtered({ area = area, type = { "tree", "simple-entity", "cliff" } })
+    elseif only_depleted then
+      candidates = surface.find_entities_filtered({ area = area, force = force, type = "mining-drill" })
+    elseif only_dangling then
+      candidates = surface.find_entities_filtered({ area = area, force = force, type = "inserter" })
+    else
+      local flt = { area = area }
+      if args.include_trees_and_rocks ~= true then
+        flt.force = force
+      end
+      candidates = surface.find_entities_filtered(flt)
+    end
+  end
+
+  local ordered = 0
+  local already = 0
+  local skipped = 0
+  local by_name = {}
+  local samples = {}
+
+  for _, e in ipairs(candidates) do
+    if ordered >= limit then break end
+    if e.valid and e.type ~= "character" and e.type ~= "resource" and e.type ~= "corpse" and e.type ~= "item-entity" then
+      local is_own = (e.force == force)
+      local is_natural = (e.type == "tree" or e.type == "simple-entity" or e.type == "cliff")
+      local allowed_force = is_own or (is_natural and (trees_rocks_only or args.include_trees_and_rocks == true))
+      if allowed_force and (not fair or MCP.can_see(surface, force, e)) then
+        local pass = true
+        if name_set and not name_set[e.name] then pass = false end
+        if pass and type_set and not type_set[e.type] then pass = false end
+        if pass and exclude_set and exclude_set[e.name] then pass = false end
+        if pass and only_depleted then
+          pass = (e.status == defines.entity_status.no_minable_resources)
+        end
+        if pass and only_dangling then
+          local info = MCP.inspect_inserter_targets(surface, force, e)
+          pass = (info ~= nil and info.issue ~= nil)
+        end
+        if pass then
+          local is_decon = false
+          pcall(function() is_decon = e.to_be_deconstructed() == true end)
+          if cancel then
+            if is_decon then
+              local ok_c = pcall(function() e.cancel_deconstruction(force) end)
+              if ok_c then
+                ordered = ordered + 1
+                by_name[e.name] = (by_name[e.name] or 0) + 1
+                if #samples < 12 then
+                  samples[#samples + 1] = { name = e.name, unit_number = e.unit_number, position = MCP.P(e.position) }
+                end
+              else
+                skipped = skipped + 1
+              end
+            else
+              already = already + 1
+            end
+          else
+            if is_decon then
+              already = already + 1
+            else
+              local ok_o, res_o = pcall(function() return e.order_deconstruction(force) end)
+              if ok_o and res_o ~= false then
+                ordered = ordered + 1
+                by_name[e.name] = (by_name[e.name] or 0) + 1
+                if #samples < 12 then
+                  samples[#samples + 1] = { name = e.name, unit_number = e.unit_number, position = MCP.P(e.position) }
+                end
+              else
+                skipped = skipped + 1
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+
+  local covered, bots, rports = false, 0, 0
+  if center_pos then covered, bots, rports = has_construction_coverage(center_pos) end
+
+  if args._stream_fx and area and ordered > 0 then
+    local label = cancel
+      and string.format("[AI] 取消拆除标记 (%d)", ordered)
+      or string.format("[AI] 红图标记拆除 (%d)", ordered)
+    MCP.fx_area(surface, force, area, label, { r = 1.0, g = 0.35, b = 0.30, a = 0.92 }, 300)
+  end
+
+  return {
+    ok = true,
+    action = cancel and "cancel_deconstruct" or "order_deconstruct",
+    ordered_count = ordered,
+    already_in_state = already,
+    skipped_count = skipped,
+    by_name = by_name,
+    samples = MCP.arr(samples),
+    construction_coverage = {
+      covered = covered,
+      construction_robots = bots,
+      roboport_cells = rports,
+    },
+    note = cancel
+      and "Cancelled deconstruction orders."
+      or (covered and "Marked for construction robots (fair-play Alt+D; zero instant removal)."
+        or "Marked for deconstruction (fair-play Alt+D). Note: area is currently outside construction roboport coverage; place a roboport + construction bots or mine manually with ai_mine."),
+  }
+end
+
+-- ==================== FAIR-PLAY UPGRADE PLANNER (ALT+U) ====================
+if action == "upgrade" then
+  local cancel = (args.cancel == true)
+  local limit = math.max(1, math.min(500, math.floor(tonumber(args.limit) or 200)))
+  local mapping = {}
+  if type(args.mapping) == "table" then
+    for k, v in pairs(args.mapping) do
+      if type(k) == "string" and type(v) == "string" and k ~= "" and v ~= "" then
+        mapping[k] = v
+      end
+    end
+  end
+  if type(args.from) == "string" and args.from ~= "" and type(args.to) == "string" and args.to ~= "" then
+    mapping[args.from] = args.to
+  end
+  if not cancel and next(mapping) == nil then
+    MCP.err("provide `from` + `to` or `mapping: {old_name: new_name}` (or cancel=true)")
+  end
+
+  -- Validate upgrade targets against live Factorio prototypes (strict fair play: real upgradeable prototypes only)
+  if not cancel then
+    for src, dst in pairs(mapping) do
+      local sp = prototypes.entity[src]
+      local dp = prototypes.entity[dst]
+      if not sp then return { ok = false, reason = "unknown_source_entity", entity = src } end
+      if not dp then return { ok = false, reason = "unknown_target_entity", entity = dst } end
+      if sp.fast_replaceable_group ~= dp.fast_replaceable_group or not sp.fast_replaceable_group then
+        return {
+          ok = false,
+          reason = "incompatible_upgrade_pair",
+          from = src,
+          to = dst,
+          from_group = sp.fast_replaceable_group,
+          to_group = dp.fast_replaceable_group,
+        }
+      end
+    end
+  end
+
+  local candidates = {}
+  local center_pos = nil
+  local area = nil
+  if type(args.unit_numbers) == "table" and #args.unit_numbers > 0 then
+    local want = {}
+    for _, un in ipairs(args.unit_numbers) do
+      local n = tonumber(un)
+      if n then want[n] = true end
+    end
+    for _, e in ipairs(surface.find_entities_filtered({ force = force })) do
+      if e.valid and e.unit_number and want[e.unit_number] then
+        candidates[#candidates + 1] = e
+      end
+    end
+    if #candidates > 0 then center_pos = candidates[1].position end
+  else
+    area = MCP.area(args, args.radius or 32)
+    if not area then MCP.err("provide area, position+radius, or unit_numbers") end
+    center_pos = check_area_bounds(area)
+    local names = {}
+    for src, _ in pairs(mapping) do names[#names + 1] = src end
+    local flt = { area = area, force = force }
+    if not cancel and #names > 0 then flt.name = names end
+    candidates = surface.find_entities_filtered(flt)
+  end
+
+  local ordered = 0
+  local already = 0
+  local skipped = 0
+  local by_pair = {}
+  local samples = {}
+
+  for _, e in ipairs(candidates) do
+    if ordered >= limit then break end
+    if e.valid and e.force == force and (not fair or MCP.can_see(surface, force, e)) then
+      local is_up = false
+      pcall(function() is_up = e.to_be_upgraded() == true end)
+      if cancel then
+        if is_up then
+          local ok_c = pcall(function() e.cancel_upgrade(force) end)
+          if ok_c then
+            ordered = ordered + 1
+            if #samples < 12 then
+              samples[#samples + 1] = { name = e.name, unit_number = e.unit_number, position = MCP.P(e.position) }
+            end
+          else
+            skipped = skipped + 1
+          end
+        else
+          already = already + 1
+        end
+      else
+        local dst = mapping[e.name]
+        if dst and dst ~= e.name then
+          local cur_tgt = nil
+          if is_up then
+            pcall(function() local t = e.get_upgrade_target() if t then cur_tgt = t.name end end)
+          end
+          if cur_tgt == dst then
+            already = already + 1
+          else
+            local ok_u, res_u = pcall(function() return e.order_upgrade({ force = force, target = dst }) end)
+            if ok_u and res_u ~= false then
+              ordered = ordered + 1
+              local pk = e.name .. " -> " .. dst
+              by_pair[pk] = (by_pair[pk] or 0) + 1
+              if #samples < 12 then
+                samples[#samples + 1] = {
+                  from = e.name,
+                  to = dst,
+                  unit_number = e.unit_number,
+                  position = MCP.P(e.position),
+                }
+              end
+            else
+              skipped = skipped + 1
+            end
+          end
+        end
+      end
+    end
+  end
+
+  local covered, bots, rports = false, 0, 0
+  if center_pos then covered, bots, rports = has_construction_coverage(center_pos) end
+
+  if args._stream_fx and area and ordered > 0 then
+    local label = cancel
+      and string.format("[AI] 取消升级标记 (%d)", ordered)
+      or string.format("[AI] 绿图标记升级 (%d)", ordered)
+    MCP.fx_area(surface, force, area, label, { r = 0.30, g = 0.96, b = 0.55, a = 0.92 }, 300)
+  end
+
+  return {
+    ok = true,
+    action = cancel and "cancel_upgrade" or "order_upgrade",
+    ordered_count = ordered,
+    already_in_state = already,
+    skipped_count = skipped,
+    by_upgrade = by_pair,
+    samples = MCP.arr(samples),
+    construction_coverage = {
+      covered = covered,
+      construction_robots = bots,
+      roboport_cells = rports,
+    },
+    note = cancel
+      and "Cancelled upgrade orders."
+      or (covered and "Marked for construction robot upgrade (fair-play Alt+U; requires real replacement items in logistic storage)."
+        or "Marked for upgrade (fair-play Alt+U). Note: area is outside construction roboport coverage; place a roboport + construction bots + items in storage chests, or upgrade in-place with ai_place(replace_existing=true)."),
+  }
+end
+
+-- ==================== BLUEPRINT PRE-PLANNER (FOR ai_build_blueprint) ====================
+if action == "blueprint_plan" then
+  local agent_id = args.agent_id or "ai"
+  local agents = storage and storage.__factorio_mcp_agents
+  local rec = agents and agents[agent_id]
+  local c = rec and rec.entity and rec.entity.valid and rec.entity or nil
+  local start_x = c and c.position.x or 0
+  local start_y = c and c.position.y or 0
+  local ents = args.entities
+  if type(ents) ~= "table" or #ents == 0 then MCP.err("blueprint_plan requires non-empty entities array") end
+
+  -- Bounding box & construction robot coverage check
+  local minx, miny, maxx, maxy = math.huge, math.huge, -math.huge, -math.huge
+  for _, e in ipairs(ents) do
+    local x, y = tonumber(e.x), tonumber(e.y)
+    if x and y then
+      if x < minx then minx = x end
+      if y < miny then miny = y end
+      if x > maxx then maxx = x end
+      if y > maxy then maxy = y end
+    end
+  end
+  local cx, cy = (minx + maxx) * 0.5, (miny + maxy) * 0.5
+  if fair and not MCP.is_charted(surface, force, cx, cy) then
+    return { ok = false, reason = "unexplored_fog_of_war", center = { x = MCP.round(cx, 2), y = MCP.round(cy, 2) } }
+  end
+  local covered, bots, rports = has_construction_coverage({ x = cx, y = cy })
+  local corners_covered = covered
+  if covered then
+    local c1 = has_construction_coverage({ x = minx, y = miny })
+    local c2 = has_construction_coverage({ x = maxx, y = maxy })
+    corners_covered = c1 and c2
+  end
+
+  -- Pre-filter already-built identical entities & detect blocking trees/rocks + required BOM
+  local pending = {}
+  local already_built = 0
+  local bom = {}
+  local obstacles = {}
+  local seen_obs = {}
+
+  for _, e in ipairs(ents) do
+    local name = e.name
+    local x, y = tonumber(e.x), tonumber(e.y)
+    local proto = name and prototypes.entity[name] or nil
+    if proto and x and y then
+      local dir = defines.direction.north
+      if type(e.direction) == "number" then dir = math.floor(e.direction) % 16
+      elseif type(e.direction) == "string" then
+        local d = defines.direction[string.lower(e.direction)]
+        if d ~= nil then dir = d end
+      end
+      local is_done = false
+      local hits = surface.find_entities_filtered({ position = { x, y }, radius = 1.6 })
+      for _, ex in ipairs(hits) do
+        if ex.valid then
+          if ex.force == force and ex.name == name and math.abs(ex.position.x - x) < 0.35 and math.abs(ex.position.y - y) < 0.35 then
+            if (not ex.supports_direction) or ex.direction == dir or proto.type == "assembling-machine" or proto.type == "furnace" or proto.type == "electric-pole" or proto.type == "container" then
+              is_done = true
+              break
+            end
+          elseif (ex.type == "tree" or ex.type == "simple-entity") and math.abs(ex.position.x - x) < 1.3 and math.abs(ex.position.y - y) < 1.3 then
+            local ok_m = ex.prototype and ex.prototype.mineable_properties and ex.prototype.mineable_properties.minable
+            if ok_m then
+              local okey = string.format("%.1f:%.1f", ex.position.x, ex.position.y)
+              if not seen_obs[okey] then
+                seen_obs[okey] = true
+                obstacles[#obstacles + 1] = { name = ex.name, x = MCP.round(ex.position.x, 2), y = MCP.round(ex.position.y, 2) }
+              end
+            end
+          end
+        end
+      end
+      if is_done then
+        already_built = already_built + 1
+      else
+        pending[#pending + 1] = e
+        local reqs = proto.items_to_place_this
+        if reqs and reqs[1] then
+          local iname = reqs[1].name
+          bom[iname] = (bom[iname] or 0) + (reqs[1].count or 1)
+        end
+      end
+    end
+  end
+
+  -- Nearest-neighbor TSP ordering from AI Engineer's position (drastically reduces walk zig-zag!)
+  local ordered = {}
+  local used = {}
+  local cur_x, cur_y = start_x, start_y
+  for _ = 1, #pending do
+    local best_i, best_d2 = nil, math.huge
+    for i = 1, #pending do
+      if not used[i] then
+        local dx = (tonumber(pending[i].x) or 0) - cur_x
+        local dy = (tonumber(pending[i].y) or 0) - cur_y
+        local d2 = dx * dx + dy * dy
+        if d2 < best_d2 then best_d2 = d2; best_i = i end
+      end
+    end
+    if not best_i then break end
+    used[best_i] = true
+    ordered[#ordered + 1] = pending[best_i]
+    cur_x = tonumber(pending[best_i].x) or cur_x
+    cur_y = tonumber(pending[best_i].y) or cur_y
+  end
+
+  -- Compare BOM against AI backpack
+  local missing = {}
+  if c then
+    local ainv = c.get_main_inventory()
+    if ainv and ainv.valid then
+      for iname, need in pairs(bom) do
+        local have = ainv.get_item_count(iname)
+        if have < need then
+          missing[iname] = need - have
+        end
+      end
+    end
+  end
+
+  return {
+    ok = true,
+    total_requested = #ents,
+    already_built = already_built,
+    pending_count = #ordered,
+    ordered_entities = MCP.arr(ordered),
+    obstacles = MCP.arr(obstacles),
+    bom = bom,
+    missing_from_backpack = missing,
+    construction_coverage = {
+      covered = corners_covered,
+      center_covered = covered,
+      construction_robots = bots,
+      roboport_cells = rports,
+    },
+    center = { x = MCP.round(cx, 2), y = MCP.round(cy, 2) },
+  }
+end
+
+MCP.err("unknown ai_robot_orders action: " .. tostring(action))

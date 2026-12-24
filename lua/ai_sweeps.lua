@@ -1,0 +1,426 @@
+-- ai_sweeps: Fair-play planners for `ai_fetch_items`, `ai_maintenance_sweep`, and `ai_wait(until_events=...)`.
+-- Strictly zero-cheat: reads only charted own-force entities/containers; Rust executes all physical walking,
+-- transfers, repairs, and item deductions through real AI Engineer character reach.
+local action = args.action
+if type(action) ~= "string" or action == "" then MCP.err("ai_sweeps action is required") end
+
+local surface = MCP.surface(args)
+local force = MCP.force(args)
+local fair = args._fair_play == true
+local agent_id = args.agent_id or "ai"
+local agents = storage and storage.__factorio_mcp_agents
+local rec = agents and agents[agent_id]
+local c = rec and rec.entity and rec.entity.valid and rec.entity or nil
+
+-- ==================== FETCH PLAN (FOR ai_fetch_items) ====================
+if action == "fetch_plan" then
+  if not c then MCP.err("AI Engineer '" .. tostring(agent_id) .. "' is not spawned yet. Call ai_spawn first.") end
+  surface = c.surface
+  force = c.force
+  local req_items = args.items
+  if type(req_items) ~= "table" or next(req_items) == nil then
+    MCP.err("ai_fetch_items requires `items: {item_name: count}` or blueprint_string")
+  end
+  local radius = math.max(8, math.min(512, tonumber(args.radius) or 256))
+  local ainv = c.get_main_inventory()
+
+  -- Calculate exact deficit after subtracting items already in AI Engineer's backpack
+  local needed = {}
+  local already_had = {}
+  local total_needed = 0
+  for iname, cnt in pairs(req_items) do
+    local want = math.max(0, math.floor(tonumber(cnt) or 0))
+    if want > 0 then
+      local have = (ainv and ainv.valid) and ainv.get_item_count(iname) or 0
+      already_had[iname] = math.min(have, want)
+      if have < want then
+        needed[iname] = want - have
+        total_needed = total_needed + (want - have)
+      end
+    end
+  end
+
+  if total_needed == 0 then
+    return {
+      ok = true,
+      already_satisfied = true,
+      already_had = already_had,
+      stops = MCP.arr({}),
+      still_missing = {},
+    }
+  end
+
+  -- Scan charted own-force storage/mall containers (NEVER steals from machines/boilers!)
+  local containers = surface.find_entities_filtered({
+    force = force,
+    type = { "container", "logistic-container" },
+    area = { { c.position.x - radius, c.position.y - radius }, { c.position.x + radius, c.position.y + radius } },
+  })
+
+  local chest_pool = {}
+  for _, ch in ipairs(containers) do
+    if ch.valid and ch.unit_number and (not fair or MCP.can_see(surface, force, ch)) then
+      local inv = ch.get_inventory(defines.inventory.chest)
+      if inv and inv.valid then
+        local avail = {}
+        local useful = false
+        for iname, rem in pairs(needed) do
+          if rem > 0 then
+            local cnt = inv.get_item_count(iname)
+            if cnt > 0 then
+              avail[iname] = cnt
+              useful = true
+            end
+          end
+        end
+        if useful then
+          chest_pool[#chest_pool + 1] = {
+            unit_number = ch.unit_number,
+            name = ch.name,
+            x = MCP.round(ch.position.x, 2),
+            y = MCP.round(ch.position.y, 2),
+            avail = avail,
+          }
+        end
+      end
+    end
+  end
+
+  -- Nearest-neighbor TSP greedily picking chests that fulfill remaining needed items
+  local stops = {}
+  local rem_need = {}
+  for k, v in pairs(needed) do rem_need[k] = v end
+  local used = {}
+  local cur_x, cur_y = c.position.x, c.position.y
+
+  for _ = 1, math.min(#chest_pool, 32) do
+    local best_i, best_d2 = nil, math.huge
+    for i = 1, #chest_pool do
+      if not used[i] then
+        local has_any = false
+        for k, r in pairs(rem_need) do
+          if r > 0 and (chest_pool[i].avail[k] or 0) > 0 then has_any = true break end
+        end
+        if has_any then
+          local d2 = (chest_pool[i].x - cur_x)^2 + (chest_pool[i].y - cur_y)^2
+          if d2 < best_d2 then best_d2 = d2; best_i = i end
+        end
+      end
+    end
+    if not best_i then break end
+    used[best_i] = true
+    local ch = chest_pool[best_i]
+    local take_map = {}
+    for k, r in pairs(rem_need) do
+      if r > 0 and (ch.avail[k] or 0) > 0 then
+        local take_n = math.min(r, ch.avail[k])
+        take_map[k] = take_n
+        rem_need[k] = r - take_n
+      end
+    end
+    stops[#stops + 1] = {
+      unit_number = ch.unit_number,
+      name = ch.name,
+      x = ch.x,
+      y = ch.y,
+      take = take_map,
+    }
+    cur_x, cur_y = ch.x, ch.y
+  end
+
+  local still_missing = {}
+  for k, r in pairs(rem_need) do
+    if r > 0 then still_missing[k] = r end
+  end
+
+  return {
+    ok = true,
+    already_satisfied = false,
+    already_had = already_had,
+    stops = MCP.arr(stops),
+    still_missing = still_missing,
+  }
+end
+
+-- ==================== MAINTENANCE SWEEP PLAN (FOR ai_maintenance_sweep) ====================
+if action == "maint_plan" then
+  if not c then MCP.err("AI Engineer '" .. tostring(agent_id) .. "' is not spawned yet. Call ai_spawn first.") end
+  surface = c.surface
+  force = c.force
+  local radius = math.max(8, math.min(300, tonumber(args.radius) or 160))
+  local max_actions = math.max(1, math.min(48, math.floor(tonumber(args.max_actions) or 24)))
+  local ainv = c.get_main_inventory()
+  local area = { { c.position.x - radius, c.position.y - radius }, { c.position.x + radius, c.position.y + radius } }
+
+  local fuel_item = args.fuel_item or "coal"
+  local ammo_item = args.ammo_item
+  if not ammo_item then
+    if ainv and ainv.get_item_count("piercing-rounds-magazine") > 0 then
+      ammo_item = "piercing-rounds-magazine"
+    else
+      ammo_item = "firearm-magazine"
+    end
+  end
+  local have_fuel = ainv and ainv.get_item_count(fuel_item) or 0
+  local have_ammo = ainv and ainv.get_item_count(ammo_item) or 0
+  local have_repair = ainv and ainv.get_item_count("repair-pack") or 0
+
+  local tasks = {}
+  local skipped = {}
+
+  -- 1. P0 Boilers out of fuel / low fuel
+  if args.refuel_boilers ~= false then
+    local boilers = surface.find_entities_filtered({ force = force, type = "boiler", area = area })
+    for _, b in ipairs(boilers) do
+      if b.valid and b.unit_number and (not fair or MCP.can_see(surface, force, b)) then
+        local cur_f = 0
+        pcall(function()
+          local fi = b.get_fuel_inventory()
+          if fi and fi.valid then
+            for _, it in pairs(fi.get_contents()) do cur_f = cur_f + (it.count or 0) end
+          end
+        end)
+        if cur_f < 5 then
+          if have_fuel >= 5 then
+            tasks[#tasks + 1] = {
+              kind = "refuel_boiler", priority = 1, unit_number = b.unit_number, name = b.name,
+              x = MCP.round(b.position.x, 2), y = MCP.round(b.position.y, 2),
+              put = { [fuel_item] = math.min(10, have_fuel) },
+            }
+          else
+            skipped[#skipped + 1] = { kind = "refuel_boiler", reason = "missing_" .. fuel_item, unit_number = b.unit_number, position = MCP.P(b.position) }
+          end
+        end
+      end
+    end
+  end
+
+  -- 2. P0 Empty ammo turrets
+  if args.restock_turrets ~= false then
+    local turrets = surface.find_entities_filtered({ force = force, type = "ammo-turret", area = area })
+    for _, t in ipairs(turrets) do
+      if t.valid and t.unit_number and (not fair or MCP.can_see(surface, force, t)) then
+        local cur_a = 0
+        pcall(function()
+          local ti = t.get_inventory(defines.inventory.turret_ammo)
+          if ti and ti.valid then
+            for _, it in pairs(ti.get_contents()) do cur_a = cur_a + (it.count or 0) end
+          end
+        end)
+        if cur_a == 0 then
+          if have_ammo >= 5 then
+            tasks[#tasks + 1] = {
+              kind = "restock_turret", priority = 1, unit_number = t.unit_number, name = t.name,
+              x = MCP.round(t.position.x, 2), y = MCP.round(t.position.y, 2),
+              put = { [ammo_item] = math.min(15, have_ammo) },
+            }
+          else
+            skipped[#skipped + 1] = { kind = "restock_turret", reason = "missing_" .. ammo_item, unit_number = t.unit_number, position = MCP.P(t.position) }
+          end
+        end
+      end
+    end
+  end
+
+  -- 3. P0 Damaged own-force buildings (< 85% HP)
+  if args.repair_damaged ~= false then
+    local all_e = surface.find_entities_filtered({ force = force, area = area })
+    for _, e in ipairs(all_e) do
+      if e.valid and e.unit_number and e.type ~= "character" and e.max_health and e.max_health > 0 and e.health < e.max_health * 0.85 then
+        if not fair or MCP.can_see(surface, force, e) then
+          if have_repair >= 1 then
+            tasks[#tasks + 1] = {
+              kind = "repair", priority = 2, unit_number = e.unit_number, name = e.name,
+              x = MCP.round(e.position.x, 2), y = MCP.round(e.position.y, 2),
+            }
+          else
+            skipped[#skipped + 1] = { kind = "repair", reason = "missing_repair_pack", unit_number = e.unit_number, position = MCP.P(e.position) }
+          end
+        end
+      end
+    end
+  end
+
+  -- 4. P1 Jammed inserters (clear held_stack)
+  if args.clear_jammed_inserters ~= false then
+    local ins_list = surface.find_entities_filtered({ force = force, type = "inserter", area = area })
+    for _, ins in ipairs(ins_list) do
+      if ins.valid and ins.unit_number and (not fair or MCP.can_see(surface, force, ins)) then
+        if MCP.inspect_inserter_jam(ins) then
+          tasks[#tasks + 1] = {
+            kind = "unjam_inserter", priority = 3, unit_number = ins.unit_number, name = ins.name,
+            x = MCP.round(ins.position.x, 2), y = MCP.round(ins.position.y, 2),
+          }
+        end
+      end
+    end
+  end
+
+  -- 5. P1 Contaminated belts feeding starved machines (selective in-place flush)
+  if args.flush_contaminated_belts ~= false then
+    local starved = surface.find_entities_filtered({
+      force = force,
+      type = { "assembling-machine", "furnace" },
+      area = area,
+    })
+    local seen_b = {}
+    for _, m in ipairs(starved) do
+      if m.valid and (m.status == defines.entity_status.item_ingredient_shortage or m.status == defines.entity_status.no_ingredients) then
+        local sd = MCP.diagnose_starved_machine(surface, force, m, false)
+        if sd and sd.contaminated_belts then
+          for _, cb in ipairs(sd.contaminated_belts) do
+            if cb.belt_unit_number and not seen_b[cb.belt_unit_number] and type(cb.unexpected_items) == "table" then
+              seen_b[cb.belt_unit_number] = true
+              local bad = {}
+              for k, _ in pairs(cb.unexpected_items) do bad[#bad + 1] = k end
+              if #bad > 0 then
+                tasks[#tasks + 1] = {
+                  kind = "flush_belt", priority = 4, unit_number = cb.belt_unit_number, name = cb.belt_name or "transport-belt",
+                  x = cb.belt_position.x, y = cb.belt_position.y,
+                  items = MCP.arr(bad),
+                }
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+
+  -- Order by priority tier, and nearest-neighbor within each priority tier
+  table.sort(tasks, function(a, b) return a.priority < b.priority end)
+  local ordered = {}
+  local used = {}
+  local cur_x, cur_y = c.position.x, c.position.y
+  for prio = 1, 4 do
+    while #ordered < max_actions do
+      local best_i, best_d2 = nil, math.huge
+      for i = 1, #tasks do
+        if not used[i] and tasks[i].priority == prio then
+          local d2 = (tasks[i].x - cur_x)^2 + (tasks[i].y - cur_y)^2
+          if d2 < best_d2 then best_d2 = d2; best_i = i end
+        end
+      end
+      if not best_i then break end
+      used[best_i] = true
+      ordered[#ordered + 1] = tasks[best_i]
+      cur_x, cur_y = tasks[best_i].x, tasks[best_i].y
+    end
+  end
+
+  return {
+    ok = true,
+    total_found = #tasks,
+    planned_count = #ordered,
+    tasks = MCP.arr(ordered),
+    skipped_missing_supplies = (#skipped > 0) and MCP.arr(skipped) or nil,
+    agent_position = MCP.P(c.position),
+  }
+end
+
+-- ==================== EVENT PROBE (FOR ai_wait until_events=[...]) ====================
+if action == "event_probe" then
+  if c then surface = c.surface; force = c.force end
+  local evs = {}
+  local want = {}
+  for _, nm in ipairs(args.events or {}) do
+    local low = string.lower(tostring(nm))
+    if low == "any_p0" then
+      want.turret_empty = true
+      want.entity_damaged = true
+      want.power_brownout = true
+      want.boiler_no_fuel = true
+      want.no_power = true
+    else
+      want[low] = true
+    end
+  end
+
+  local cr = force.current_research
+  local res_name = cr and cr.name or nil
+  local res_done_count = 0
+  if want.research_done then
+    for _, t in pairs(force.technologies) do if t.researched then res_done_count = res_done_count + 1 end end
+  end
+
+  if want.turret_empty then
+    local turrets = surface.find_entities_filtered({ force = force, type = "ammo-turret" })
+    local empty = {}
+    for _, t in ipairs(turrets) do
+      if t.valid and (not fair or MCP.can_see(surface, force, t)) then
+        local cnt = 0
+        pcall(function()
+          local ti = t.get_inventory(defines.inventory.turret_ammo)
+          if ti and ti.valid then for _, it in pairs(ti.get_contents()) do cnt = cnt + (it.count or 0) end end
+        end)
+        if cnt == 0 then
+          empty[#empty + 1] = { unit_number = t.unit_number, position = MCP.P(t.position) }
+          if #empty >= 4 then break end
+        end
+      end
+    end
+    if #empty > 0 then evs.turret_empty = { count = #empty, samples = MCP.arr(empty) } end
+  end
+
+  if want.entity_damaged then
+    local ents = surface.find_entities_filtered({ force = force })
+    local dmg = {}
+    for _, e in ipairs(ents) do
+      if e.valid and e.max_health and e.max_health > 0 and e.health < e.max_health * 0.85 and e.type ~= "character" then
+        if not fair or MCP.can_see(surface, force, e) then
+          dmg[#dmg + 1] = { unit_number = e.unit_number, name = e.name, position = MCP.P(e.position), health = MCP.round(e.health, 1) }
+          if #dmg >= 4 then break end
+        end
+      end
+    end
+    if #dmg > 0 then evs.entity_damaged = { count = #dmg, samples = MCP.arr(dmg) } end
+  end
+
+  if want.boiler_no_fuel then
+    local boilers = surface.find_entities_filtered({ force = force, type = "boiler" })
+    local nf = {}
+    for _, b in ipairs(boilers) do
+      if b.valid and b.status == defines.entity_status.no_fuel then
+        nf[#nf + 1] = { unit_number = b.unit_number, position = MCP.P(b.position) }
+        if #nf >= 4 then break end
+      end
+    end
+    if #nf > 0 then evs.boiler_no_fuel = { count = #nf, samples = MCP.arr(nf) } end
+  end
+
+  if want.no_power then
+    local ms = surface.find_entities_filtered({ force = force, type = { "assembling-machine", "mining-drill", "lab", "inserter" } })
+    local np = {}
+    for _, m in ipairs(ms) do
+      if m.valid and m.status == defines.entity_status.no_power then
+        np[#np + 1] = { unit_number = m.unit_number, name = m.name, position = MCP.P(m.position) }
+        if #np >= 4 then break end
+      end
+    end
+    if #np > 0 then evs.no_power = { count = #np, samples = MCP.arr(np) } end
+  end
+
+  if want.power_brownout then
+    pcall(function()
+      local poles = surface.find_entities_filtered({ force = force, type = "electric-pole", limit = 120 })
+      for _, p in ipairs(poles) do
+        local sub = p.electric_network
+        local pn = sub and sub.parent_network
+        local fl = pn and pn.flow_last_tick
+        if fl and fl.consumption_satisfaction and fl.consumption_satisfaction < 0.92 then
+          evs.power_brownout = { satisfaction_pct = MCP.round(fl.consumption_satisfaction * 100, 1), position = MCP.P(p.position) }
+          break
+        end
+      end
+    end)
+  end
+
+  return {
+    tick = game.tick,
+    current_research = res_name,
+    researched_count = res_done_count,
+    events = evs,
+  }
+end
+
+MCP.err("unknown ai_sweeps action: " .. tostring(action))

@@ -33,11 +33,12 @@ pub fn specs() -> Vec<ToolSpec> {
                       Runs a sandboxed Rhai script (up to 64 SDK calls, 120s timeout) obeying fog-of-war, real inventory, reach, and --read-only.\n\
                       Available SDK functions:\n\
                       - `snapshot()` (1-tick executive decision briefing), `find_build_site(opts)`, `craft_plan(item, count)`\n\
+                      - High-level Planners & Root-Cause Diagnostics (v0.8.0): `plan_belt_route(opts)`, `plan_pipe_route(opts)`, `plan_pole_route(opts)`, `plan_mining_outpost(opts)`, `diagnose_product(item)`\n\
                       - `status()`, `players()`, `surfaces()`, `health()`, `health_area(x, y, r)`\n\
                       - `render_map(x, y, r)`, `find_entities(opts)`, `verify_entities(expected)` / `verify_entities_opts(expected, opts)`, `find_resources(opts)`, `inspect(unit_number)`\n\
                       - `production(opts)`, `power()`, `logistics()`, `recipe(name)`, `recipes(name_list)`\n\
                       - `place(name, x, y)`, `place_opts(name, x, y, opts)`, `place_batch(entities)` (inserter direction = PICKUP side!)\n\
-                      - AI Engineer Companion: `ai_spawn(opts)`, `ai_status()`, `ai_hud(text)` / `ai_hud(state, text)`, `ai_walk_to(x, y)`, `ai_walk_async(x, y)`, `ai_mine(x, y, count)`, `ai_mine_async(x, y, count)`, `ai_craft(recipe, count)`, `ai_craft_async(recipe, count)`, `ai_wait(timeout_secs)` / `ai_wait_for(until, timeout_secs)` / `ai_verify(items, timeout_secs)` / `ai_verify_entities(unit_numbers, timeout_secs)`, `ai_cancel()`, `ai_place(name, x, y)`, `ai_place_opts(name, x, y, opts)`, `ai_place_batch(entities)`, `ai_rotate(unit_number)` / `ai_rotate(unit_number, opts)` / `ai_rotate_at(x, y, opts)`, `ai_configure(unit_number, opts)` / `ai_configure_at(x, y, opts)` (in-place chest bar, recipe, filters, splitter priority!), `ai_repair(unit_number)` / `ai_repair(unit_number, opts)` / `ai_repair_area(radius)` / `ai_repair_area(radius, opts)` (fair-play repair with repair-pack!), `ai_transfer(unit_number, opts)`, `ai_sweep(radius, opts)` (harvest outputs & refuel row in 1 call!), `ai_pickup(x, y)` (hold F on belt/ground), `ai_research(tech)`, `ai_place_ghosts(bp_str, x, y)`\n\
+                      - AI Engineer Companion: `ai_spawn(opts)`, `ai_status()`, `ai_hud(text)` / `ai_hud(state, text)`, `ai_walk_to(x, y)`, `ai_walk_async(x, y)`, `ai_mine(x, y, count)`, `ai_mine_async(x, y, count)`, `ai_craft(recipe, count)`, `ai_craft_async(recipe, count)`, `ai_wait(timeout_secs)` / `ai_wait_for(until, timeout_secs)` / `ai_verify(items, timeout_secs)` / `ai_verify_entities(unit_numbers, timeout_secs)` / `ai_wait_events(events, timeout_secs)`, `ai_cancel()`, `ai_place(name, x, y)`, `ai_place_opts(name, x, y, opts)`, `ai_place_batch(entities)`, `ai_rotate(unit_number)` / `ai_rotate(unit_number, opts)` / `ai_rotate_at(x, y, opts)`, `ai_configure(unit_number, opts)` / `ai_configure_at(x, y, opts)` (bar/recipe/filters/splitter/circuit_condition!), `ai_wire(from_unit, to_unit, wire)` / `ai_wire_opts(opts)`, `ai_repair(unit_number)` / `ai_repair(unit_number, opts)` / `ai_repair_area(radius)` / `ai_repair_area(radius, opts)`, `ai_transfer(unit_number, opts)`, `ai_sweep(radius, opts)`, `ai_fetch_items(items_map)` / `ai_fetch_blueprint(bp_str)`, `ai_maintenance_sweep(radius)`, `ai_order_deconstruct(opts)`, `ai_order_upgrade(opts)`, `ai_build_blueprint(opts)`, `ai_pickup(x, y)`, `ai_research(tech)`, `ai_place_ghosts(bp_str, x, y)`\n\
                       - `blueprint_create(entities, label)`, `blueprint_bom(bp_string)`\n\
                       - `helmod_list()`, `helmod_get(model_id)`\n\
                       - `tool(tool_name, args_map)` / `tool(tool_name)` (invoke any registered fair-play MCP tool)\n\
@@ -479,6 +480,97 @@ pub async fn dispatch(svc: &FactorioService, name: &str, args: Map<String, Value
             engine.register_fn("ai_verify_entities", move |units: rhai::Array, timeout_secs: i64| {
                 let arr: Vec<Value> = units.iter().map(dyn_to_json).collect();
                 inv("ai_wait", json!({ "watch_entities": arr, "timeout_secs": timeout_secs }))
+            });
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("ai_wait_events", move |events: rhai::Array, timeout_secs: i64| {
+                let arr: Vec<Value> = events.iter().map(dyn_to_json).collect();
+                inv("ai_wait", json!({ "until_events": arr, "timeout_secs": timeout_secs }))
+            });
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("plan_belt_route", move |opts: RhaiMap| {
+                inv("plan_belt_route", dyn_to_json(&Dynamic::from_map(opts)))
+            });
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("plan_pipe_route", move |opts: RhaiMap| {
+                inv("plan_pipe_route", dyn_to_json(&Dynamic::from_map(opts)))
+            });
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("plan_pole_route", move |opts: RhaiMap| {
+                inv("plan_pole_route", dyn_to_json(&Dynamic::from_map(opts)))
+            });
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("plan_mining_outpost", move |opts: RhaiMap| {
+                inv("plan_mining_outpost", dyn_to_json(&Dynamic::from_map(opts)))
+            });
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("diagnose_product", move |item: &str| {
+                inv("diagnose_product", json!({ "item": item }))
+            });
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("ai_order_deconstruct", move |opts: RhaiMap| {
+                inv("ai_order_deconstruct", dyn_to_json(&Dynamic::from_map(opts)))
+            });
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("ai_order_upgrade", move |opts: RhaiMap| {
+                inv("ai_order_upgrade", dyn_to_json(&Dynamic::from_map(opts)))
+            });
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("ai_build_blueprint", move |opts: RhaiMap| {
+                inv("ai_build_blueprint", dyn_to_json(&Dynamic::from_map(opts)))
+            });
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("ai_wire", move |from_unit: i64, to_unit: i64, wire: &str| {
+                inv("ai_wire", json!({ "from_unit": from_unit, "to_unit": to_unit, "wire": wire }))
+            });
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("ai_wire_opts", move |opts: RhaiMap| {
+                inv("ai_wire", dyn_to_json(&Dynamic::from_map(opts)))
+            });
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("ai_fetch_items", move |items: RhaiMap| {
+                inv("ai_fetch_items", json!({ "items": dyn_to_json(&Dynamic::from_map(items)) }))
+            });
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("ai_fetch_blueprint", move |bp_str: &str| {
+                inv("ai_fetch_items", json!({ "blueprint_string": bp_str }))
+            });
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("ai_maintenance_sweep", move |radius: i64| {
+                inv("ai_maintenance_sweep", json!({ "radius": radius }))
+            });
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("ai_maintenance_sweep", move || {
+                inv("ai_maintenance_sweep", json!({}))
             });
         }
         {

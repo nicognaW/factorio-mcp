@@ -129,14 +129,34 @@ placed
 
 ---
 
-## 4. Health & Recovery Loop
+## 4. High-Level Compilers, Construction Robots & Maintenance (`v0.8.0+`)
+
+Stop hand-calculating belt/pipe/pole coordinates or chasing symptoms across 20 tool calls:
+- **End-to-end root-cause tracer**: run `diagnose_product("chemical-science-pack")` (or `"iron-plate"`, `"automation-science-pack"`) to trace starved machines → missing ingredients → contaminated belts / unpowered machines / disconnected pipes / stacked entities in 1 tick.
+- **Auto-routing & outpost compilers** (read-only, charted tiles only):
+  - `plan_belt_route(from, to)` / `plan_pipe_route(from, to)` — A* routing with automatic `underground-belt` / `pipe-to-ground` obstacle jumps & straight-pipe compression, returning ready-to-build `entities` + `bom`.
+  - `plan_pole_route(only_unpowered=true)` — minimal electric pole coverage + main-grid bridge poles.
+  - `plan_mining_outpost(resource, position)` — compact double-row drill array + shared central belts + inline poles (never blocking drill drop tiles) + `bom` + `output_belt_ends`.
+- **Whole-blueprint & robot planners**:
+  - `ai_build_blueprint(blueprint_string/entities, upgrade_map={"assembling-machine-1": "assembling-machine-2"})` — stamps ghosts automatically inside construction-robot coverage, or executes idempotent TSP hand-building with obstacle clearing outside coverage.
+  - `ai_order_deconstruct` (`Alt+D`, supports `only_depleted_drills`, `only_dangling_inserters`) & `ai_order_upgrade` (`Alt+U`, supports `mapping`) for real construction bots.
+- **Circuit control for advanced oil cracking & mall caps**:
+  - `ai_wire(from_unit, to_unit, wire="red"|"green"|"copper")` + `ai_configure(unit_number, circuit_enable_disable=true, circuit_condition={first_signal: "heavy-oil", comparator: ">", constant: 15000})`.
+- **Single-call ops & event-driven waits**:
+  - `ai_fetch_items(items=bom)` — walks shortest TSP path across charted mall chests to pull exact missing BOM items.
+  - `ai_maintenance_sweep(radius=160)` — single-call P0/P1 sweep (refuel starving boilers → restock empty ammo turrets → repair damaged buildings → unjam inserters → flush contaminated belts).
+  - `ai_wait(until_events=["any_p0", "research_done"], timeout_secs=30)` — event-driven wakeup instead of blind `sleep`.
+
+---
+
+## 5. Health & Recovery Loop
 
 Run `factory_health_check` periodically (once every few minutes, NOT every second):
-- `no_fuel` → walk & refuel with `ai_transfer` (or route a coal belt).
-- `no_ingredients` → trace upstream with `production_stats` and expand smelting/mining.
+- `no_fuel` / `empty_turrets` / `damaged` → run `ai_maintenance_sweep()` in 1 call (or `ai_transfer` / `ai_repair`).
+- `no_ingredients` → run `diagnose_product("<item>")` to pinpoint the #1 root cause in 1 tick.
 - `output_full` → collect via `ai_transfer(unit, #{ take_all: true })` or expand downstream consumption.
-- `power_warnings` → check `power_networks` and expand boilers/steam/solar.
+- `power_warnings` / `no_power` → run `plan_pole_route(only_unpowered=true)` or check `power_networks` to expand boilers/steam/solar.
 - `out_of_reach` → `ai_mine` / `ai_place` / `ai_transfer` have `auto_walk: true` by default, or call `ai_walk_to(x, y)` directly.
-- `missing_item` → `ai_mine` raw resources and `ai_craft` (or `ai_transfer` from chests/furnaces).
+- `missing_item` → run `ai_fetch_items(items=...)` to pull from mall chests, or `ai_mine` + `ai_craft`.
 
 See `references/code-mode-sdk.md` (or MCP resource `factorio://guide/code-mode-sdk`) for the complete `code_mode` function reference.

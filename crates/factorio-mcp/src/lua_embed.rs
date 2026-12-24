@@ -49,6 +49,11 @@ fn raw_snippet(name: &str) -> Option<&'static str> {
         "ai_agent" => include_str!("../../../lua/ai_agent.lua"),
         "ai_status" => include_str!("../../../lua/ai_status.lua"),
         "ai_hud_ping" => include_str!("../../../lua/ai_hud_ping.lua"),
+        "ai_robot_orders" => include_str!("../../../lua/ai_robot_orders.lua"),
+        "ai_sweeps" => include_str!("../../../lua/ai_sweeps.lua"),
+        "plan_routes" => include_str!("../../../lua/plan_routes.lua"),
+        "plan_outpost" => include_str!("../../../lua/plan_outpost.lua"),
+        "diagnose_product" => include_str!("../../../lua/diagnose_product.lua"),
         _ => return None,
     })
 }
@@ -171,6 +176,11 @@ mod tests {
             "ai_agent",
             "ai_status",
             "ai_hud_ping",
+            "ai_robot_orders",
+            "ai_sweeps",
+            "plan_routes",
+            "plan_outpost",
+            "diagnose_product",
         ] {
             let s = load_snippet(name).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert!(!s.is_empty(), "{name} should not be empty");

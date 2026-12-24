@@ -576,6 +576,149 @@ pub fn specs() -> Vec<ToolSpec> {
             destructive_hint: false,
             example_args: r#"{"position": {"x": 0, "y": 0}, "radius": 24}"#,
         },
+        ToolSpec {
+            name: "plan_belt_route",
+            title: "A* belt route compiler (auto underground jumps)",
+            category: ToolCategory::Map,
+            description: "Read-only fair-play A* transport-belt route planner on charted tiles. Automatically inserts valid \
+                          `underground-belt` input/output pairs to jump over orthogonal belts, pipes, or buildings (respecting \
+                          exact max underground span), returning ready-to-build `entities`, `bom`, and `obstacles_to_clear` \
+                          that can be passed directly to `ai_place`, `ai_build_blueprint`, or `blueprint_create`.",
+            input_schema: obj_schema(
+                json!({
+                    "from": pos_prop(),
+                    "to": pos_prop(),
+                    "from_x": { "type": "number" },
+                    "from_y": { "type": "number" },
+                    "to_x": { "type": "number" },
+                    "to_y": { "type": "number" },
+                    "belt_name": { "type": "string", "default": "transport-belt", "description": "Belt prototype (transport-belt / fast-transport-belt / express-transport-belt / turbo-transport-belt)." },
+                    "underground_name": { "type": "string", "description": "Optional matching underground-belt prototype (auto-inferred from belt_name)." },
+                    "allow_underground": { "type": "boolean", "default": true },
+                    "avoid_trees": { "type": "boolean", "default": false, "description": "If false, may route through minable trees/rocks and report them in obstacles_to_clear." },
+                    "margin": { "type": "integer", "default": 14 },
+                    "max_nodes": { "type": "integer", "default": 6000 },
+                    "surface": surface_prop(),
+                    "force": force_prop()
+                }),
+                &[],
+            ),
+            write: false,
+            read_only_hint: true,
+            destructive_hint: false,
+            example_args: r#"{"from": {"x": 0, "y": 0}, "to": {"x": 20, "y": 8}}"#,
+        },
+        ToolSpec {
+            name: "plan_pipe_route",
+            title: "A* pipe route compiler (auto pipe-to-ground)",
+            category: ToolCategory::Map,
+            description: "Read-only fair-play A* fluid-pipe route planner on charted tiles. Automatically compresses straight runs \
+                          and jumps obstacles with properly oriented `pipe-to-ground` pairs (up to 9-tile underground span), \
+                          returning ready-to-build `entities`, `bom`, and `obstacles_to_clear`.",
+            input_schema: obj_schema(
+                json!({
+                    "from": pos_prop(),
+                    "to": pos_prop(),
+                    "from_x": { "type": "number" },
+                    "from_y": { "type": "number" },
+                    "to_x": { "type": "number" },
+                    "to_y": { "type": "number" },
+                    "pipe_name": { "type": "string", "default": "pipe" },
+                    "underground_name": { "type": "string", "default": "pipe-to-ground" },
+                    "allow_underground": { "type": "boolean", "default": true },
+                    "compress_straight_pipes": { "type": "boolean", "default": true, "description": "Compress straight runs >=3 tiles into pipe-to-ground pairs to keep factory walkable." },
+                    "avoid_trees": { "type": "boolean", "default": false },
+                    "margin": { "type": "integer", "default": 14 },
+                    "max_nodes": { "type": "integer", "default": 6000 },
+                    "surface": surface_prop(),
+                    "force": force_prop()
+                }),
+                &[],
+            ),
+            write: false,
+            read_only_hint: true,
+            destructive_hint: false,
+            example_args: r#"{"from": {"x": 0, "y": 0}, "to": {"x": 24, "y": 6}}"#,
+        },
+        ToolSpec {
+            name: "plan_pole_route",
+            title: "Electric pole coverage & grid-bridge planner",
+            category: ToolCategory::Map,
+            description: "Read-only fair-play electric-pole planner on charted tiles: computes near-minimal valid pole placements \
+                          covering explicit `targets` OR all auto-discovered unpowered own-force machines/inserters in an area, \
+                          and automatically chains bridge poles to the nearest powered main-grid pole (<5 copper connections).",
+            input_schema: obj_schema(
+                json!({
+                    "targets": { "type": "array", "items": pos_prop(), "description": "Optional explicit target coordinates to power; omit to auto-discover unpowered machines in area/radius." },
+                    "position": pos_prop(),
+                    "radius": { "type": "number", "default": 64 },
+                    "area": area_prop(),
+                    "only_unpowered": { "type": "boolean", "default": true },
+                    "pole_name": { "type": "string", "default": "small-electric-pole" },
+                    "connect_to_main_grid": { "type": "boolean", "default": true },
+                    "surface": surface_prop(),
+                    "force": force_prop()
+                }),
+                &[],
+            ),
+            write: false,
+            read_only_hint: true,
+            destructive_hint: false,
+            example_args: r#"{"only_unpowered": true, "radius": 64}"#,
+        },
+        ToolSpec {
+            name: "plan_mining_outpost",
+            title: "Compact mining outpost layout compiler",
+            category: ToolCategory::Map,
+            description: "Read-only fair-play mining outpost compiler: scans a charted ore patch and outputs a high-density \
+                          double-row electric-mining-drill layout feeding shared central belts with underground-belt pole gaps \
+                          for full electric coverage, plus exact `bom`, `estimated_ore_per_min`, and `output_belt_ends`.",
+            input_schema: obj_schema(
+                json!({
+                    "resource": { "type": "string", "default": "iron-ore", "description": "Ore prototype name (iron-ore / copper-ore / coal / stone / uranium-ore)." },
+                    "position": pos_prop(),
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "radius": { "type": "number", "default": 120 },
+                    "drill_name": { "type": "string", "default": "electric-mining-drill" },
+                    "belt_name": { "type": "string", "default": "transport-belt" },
+                    "pole_name": { "type": "string", "default": "small-electric-pole" },
+                    "output_direction": { "type": "string", "enum": ["north", "east", "south", "west"], "default": "south" },
+                    "max_drills": { "type": "integer", "default": 24 },
+                    "surface": surface_prop(),
+                    "force": force_prop(),
+                    "agent_id": { "type": "string" }
+                }),
+                &[],
+            ),
+            write: false,
+            read_only_hint: true,
+            destructive_hint: false,
+            example_args: r#"{"resource": "iron-ore", "output_direction": "south", "max_drills": 16}"#,
+        },
+        ToolSpec {
+            name: "diagnose_product",
+            title: "End-to-end supply chain bottleneck tracer",
+            category: ToolCategory::Map,
+            description: "Read-only fair-play recursive supply-chain diagnoser: given a target item or fluid (e.g. \
+                          'chemical-science-pack', 'automation-science-pack', 'processing-unit'), traces backwards across \
+                          live own-force producers, missing ingredients, fluid pipes, contaminated belts (+ upstream sources), \
+                          unpowered machines, and stacked entities to pinpoint the #1 `root_cause` in ONE call.",
+            input_schema: obj_schema(
+                json!({
+                    "item": { "type": "string", "description": "Target item or fluid prototype name to diagnose." },
+                    "product": { "type": "string", "description": "Alias for `item`." },
+                    "max_depth": { "type": "integer", "default": 4, "description": "Max recursive upstream layers (1..6)." },
+                    "surface": surface_prop(),
+                    "force": force_prop()
+                }),
+                &[],
+            ),
+            write: false,
+            read_only_hint: true,
+            destructive_hint: false,
+            example_args: r#"{"item": "chemical-science-pack", "max_depth": 4}"#,
+        },
     ]
 }
 
@@ -839,6 +982,24 @@ pub async fn dispatch(
             args.entry("limit").or_insert_with(|| json!(40));
             svc.snip("circuit_signals", args, None).await?
         }
+        "plan_belt_route" => {
+            args.insert("mode".into(), json!("belt"));
+            svc.snip("plan_routes", args, None).await?
+        }
+        "plan_pipe_route" => {
+            args.insert("mode".into(), json!("pipe"));
+            svc.snip("plan_routes", args, None).await?
+        }
+        "plan_pole_route" => {
+            args.insert("mode".into(), json!("pole"));
+            svc.snip("plan_routes", args, None).await?
+        }
+        "plan_mining_outpost" => {
+            args.entry("agent_id")
+                .or_insert_with(|| json!(svc.default_agent_id));
+            svc.snip("plan_outpost", args, None).await?
+        }
+        "diagnose_product" => svc.snip("diagnose_product", args, None).await?,
         _ => return Err(Error::Tool(format!("unknown map tool '{name}'"))),
     };
     Ok(ToolOutput::Json(val))

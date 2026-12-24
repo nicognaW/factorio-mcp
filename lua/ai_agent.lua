@@ -3943,6 +3943,10 @@ if action == "configure" then
   local has_sp_in = (args.input_priority ~= nil)
   local has_sp_out = (args.output_priority ~= nil)
   local has_sp_filter = (args.splitter_filter ~= nil) or (args.filter ~= nil)
+  local has_circuit_en = (args.circuit_enable_disable ~= nil)
+  local has_circuit_cond = (type(args.circuit_condition) == "table")
+  local has_read_contents = (args.read_contents ~= nil) or (args.read_hand_contents ~= nil) or (args.read_mode ~= nil)
+  local has_circuit = has_circuit_en or has_circuit_cond or has_read_contents
   local prefer_fn = nil
   if not args.name then
     if has_recipe then
@@ -3993,11 +3997,11 @@ if action == "configure" then
     }
   end
 
-  if not (has_bar or has_recipe or has_filters or has_filter_mode or has_stack or has_sp_in or has_sp_out or has_sp_filter) then
+  if not (has_bar or has_recipe or has_filters or has_filter_mode or has_stack or has_sp_in or has_sp_out or has_sp_filter or has_circuit) then
     return {
       ok = false,
       reason = "no_config_fields_specified",
-      hint = "Provide at least one of: bar, clear_bar, recipe, clear_recipe, filters, clear_filters, filter_mode, override_stack_size, input_priority, output_priority, splitter_filter.",
+      hint = "Provide at least one of: bar, clear_bar, recipe, clear_recipe, filters, clear_filters, filter_mode, override_stack_size, input_priority, output_priority, splitter_filter, circuit_enable_disable, circuit_condition, read_contents.",
     }
   end
 
@@ -4304,6 +4308,90 @@ if action == "configure" then
     end
   end
 
+  -- 5. Circuit network control behavior (enable/disable condition, pump/inserter thresholds, read contents)
+  if has_circuit then
+    local ok_cb, cb = pcall(function() return target.get_or_create_control_behavior() end)
+    if not ok_cb or not cb then
+      return {
+        ok = false,
+        reason = "no_circuit_control_behavior",
+        entity = { name = target.name, type = target.type, unit_number = target.unit_number },
+      }
+    end
+    local function norm_signal(sig)
+      if type(sig) == "string" and sig ~= "" then
+        if prototypes.fluid[sig] then return { type = "fluid", name = sig }
+        elseif prototypes.item[sig] then return { type = "item", name = sig }
+        else return { type = "virtual", name = sig } end
+      elseif type(sig) == "table" and type(sig.name) == "string" and sig.name ~= "" then
+        local st = sig.type
+        if not st or st == "" then
+          if prototypes.fluid[sig.name] then st = "fluid"
+          elseif prototypes.item[sig.name] then st = "item"
+          else st = "virtual" end
+        end
+        local out = { type = st, name = sig.name }
+        if sig.quality and sig.quality ~= "normal" then out.quality = sig.quality end
+        return out
+      end
+      return nil
+    end
+    if has_circuit_en then
+      local ok_e, err_e = pcall(function() cb.circuit_enable_disable = (args.circuit_enable_disable == true) end)
+      if not ok_e then
+        return { ok = false, reason = "circuit_enable_disable_failed", detail = tostring(err_e) }
+      end
+      changes[#changes + 1] = "circuit_enable=" .. tostring(args.circuit_enable_disable == true)
+    end
+    if has_circuit_cond then
+      local cc = args.circuit_condition
+      local fs = norm_signal(cc.first_signal or cc.signal)
+      if not fs then
+        return { ok = false, reason = "invalid_circuit_signal", hint = "circuit_condition requires first_signal (e.g. {type:'fluid', name:'heavy-oil'} or 'heavy-oil')" }
+      end
+      local comp = tostring(cc.comparator or "<")
+      local cond = { first_signal = fs, comparator = comp }
+      if cc.second_signal ~= nil then
+        cond.second_signal = norm_signal(cc.second_signal)
+      else
+        cond.constant = math.floor(tonumber(cc.constant) or 0)
+      end
+      local ok_c, err_c = pcall(function()
+        if not has_circuit_en then pcall(function() cb.circuit_enable_disable = true end) end
+        cb.circuit_condition = cond
+      end)
+      if not ok_c then
+        return { ok = false, reason = "circuit_condition_failed", detail = tostring(err_c) }
+      end
+      changes[#changes + 1] = string.format("circuit(%s %s %s)", fs.name, comp, tostring(cond.constant or (cond.second_signal and cond.second_signal.name) or ""))
+    end
+    if has_read_contents then
+      if args.read_hand_contents ~= nil then
+        pcall(function() cb.circuit_read_hand_contents = (args.read_hand_contents == true) end)
+        changes[#changes + 1] = "read_hand=" .. tostring(args.read_hand_contents == true)
+      end
+      if args.read_contents ~= nil then
+        local rc = (args.read_contents == true)
+        pcall(function() cb.read_contents = rc end)
+        pcall(function() cb.circuit_read_hand_contents = rc end)
+        changes[#changes + 1] = "read_contents=" .. tostring(rc)
+      end
+      if args.read_mode ~= nil then
+        local rm = string.lower(tostring(args.read_mode))
+        pcall(function()
+          if target.type == "inserter" and defines.control_behavior.inserter_hand_read_mode then
+            local m = defines.control_behavior.inserter_hand_read_mode[rm]
+            if m then cb.circuit_hand_read_mode = m end
+          elseif defines.control_behavior.transport_belt_content_read_mode then
+            local m = defines.control_behavior.transport_belt_content_read_mode[rm]
+            if m then cb.read_contents_mode = m end
+          end
+        end)
+        changes[#changes + 1] = "read_mode=" .. rm
+      end
+    end
+  end
+
   -- Read back final configured state cleanly
   local ent_out = {
     name = target.name,
@@ -4357,6 +4445,22 @@ if action == "configure" then
       if sf and sf.name then ent_out.splitter_filter = sf.name end
     end)
   end
+  if has_circuit then
+    pcall(function()
+      local cb = target.get_control_behavior()
+      if cb then
+        local cinfo = {}
+        pcall(function() cinfo.circuit_enable_disable = cb.circuit_enable_disable end)
+        pcall(function()
+          local cc = cb.circuit_condition
+          if cc then cinfo.circuit_condition = MCP.S(cc, 4) end
+        end)
+        pcall(function() cinfo.read_contents = cb.read_contents end)
+        pcall(function() cinfo.circuit_read_hand_contents = cb.circuit_read_hand_contents end)
+        if next(cinfo) then ent_out.circuit = cinfo end
+      end
+    end)
+  end
 
   ensure_tick_pilot()
   local cn = MCP.cn_name(target.name)
@@ -4379,6 +4483,142 @@ if action == "configure" then
     mismatched_held_stack = mismatched_held_stack,
     refunded_items = next(refunded) and refunded or nil,
     spilled_overflow = next(spilled_overflow) and spilled_overflow or nil,
+    agent_position = MCP.P(c.position),
+  }
+end
+
+-- ==================== CIRCUIT / COPPER WIRE CONNECT & DISCONNECT (FAIR-PLAY ALT+R / ALT+G) ====================
+if action == "wire" then
+  local rec, c = require_agent()
+  local s = c.surface
+  local force = c.force
+  local wire_kind = string.lower(tostring(args.wire or "red"))
+  if wire_kind ~= "red" and wire_kind ~= "green" and wire_kind ~= "copper" then
+    return { ok = false, reason = "invalid_wire_type", wire = wire_kind, expected = MCP.arr({ "red", "green", "copper" }) }
+  end
+  local op = string.lower(tostring(args.op or "connect"))
+  if op ~= "connect" and op ~= "disconnect" then
+    return { ok = false, reason = "invalid_wire_op", op = op, expected = MCP.arr({ "connect", "disconnect" }) }
+  end
+
+  local function resolve_end(un, pos, x_, y_, name_)
+    local tx, ty = tonumber(x_), tonumber(y_)
+    if (tx == nil or ty == nil) and type(pos) == "table" then
+      tx = tonumber(pos.x or pos[1])
+      ty = tonumber(pos.y or pos[2])
+    end
+    return find_friendly_entity(s, force, c.position, un, tx, ty, name_)
+  end
+
+  local e1 = resolve_end(args.from_unit or args.source_unit, args.from_position or args.from, args.from_x, args.from_y, args.from_name)
+  local e2 = resolve_end(args.to_unit or args.target_unit, args.to_position or args.to, args.to_x, args.to_y, args.to_name)
+  if not e1 or not e1.valid then return { ok = false, reason = "from_entity_not_found" } end
+  if not e2 or not e2.valid then return { ok = false, reason = "to_entity_not_found" } end
+  if e1.force ~= force or e2.force ~= force then return { ok = false, reason = "not_own_force" } end
+  if not MCP.can_see(s, force, e1) or not MCP.can_see(s, force, e2) then
+    return { ok = false, reason = "unexplored_fog_of_war" }
+  end
+
+  -- Enforce real character reach to the closer/midpoint of the two entities (with auto_walk support)
+  local rd = 10
+  pcall(function() rd = c.reach_distance end)
+  local d1 = math.sqrt((e1.position.x - c.position.x)^2 + (e1.position.y - c.position.y)^2)
+  local d2 = math.sqrt((e2.position.x - c.position.x)^2 + (e2.position.y - c.position.y)^2)
+  local far_ent = (d1 >= d2) and e1 or e2
+  local far_d = math.max(d1, d2)
+  if far_d > rd + 1.5 then
+    local mid_x = (e1.position.x + e2.position.x) * 0.5
+    local mid_y = (e1.position.y + e2.position.y) * 0.5
+    local target_p = (math.sqrt((e1.position.x - e2.position.x)^2 + (e1.position.y - e2.position.y)^2) <= rd * 1.6)
+      and { x = MCP.round(mid_x, 2), y = MCP.round(mid_y, 2) }
+      or MCP.P(far_ent.position)
+    return {
+      ok = false,
+      reason = "out_of_reach",
+      target_position = target_p,
+      agent_position = MCP.P(c.position),
+      distance = MCP.round(far_d, 2),
+      reach_distance = MCP.round(rd, 2),
+    }
+  end
+
+  local function get_connector(ent, side_hint)
+    local wid = nil
+    local side = side_hint and string.lower(tostring(side_hint)) or nil
+    if wire_kind == "copper" then
+      wid = defines.wire_connector_id.pole_copper
+    elseif ent.type == "arithmetic-combinator" or ent.type == "decider-combinator" or ent.type == "selector-combinator" then
+      if side == "output" then
+        wid = (wire_kind == "red") and defines.wire_connector_id.combinator_output_red or defines.wire_connector_id.combinator_output_green
+      else
+        wid = (wire_kind == "red") and defines.wire_connector_id.combinator_input_red or defines.wire_connector_id.combinator_input_green
+      end
+    else
+      wid = (wire_kind == "red") and defines.wire_connector_id.circuit_red or defines.wire_connector_id.circuit_green
+    end
+    local ok_g, conn = pcall(function() return ent.get_wire_connector(wid, op == "connect") end)
+    if ok_g and conn and conn.valid then return conn end
+    return nil
+  end
+
+  local c1 = get_connector(e1, args.from_connector)
+  local c2 = get_connector(e2, args.to_connector)
+  if not c1 or not c2 then
+    return {
+      ok = false,
+      reason = "wire_connector_unsupported",
+      wire = wire_kind,
+      from = { name = e1.name, unit_number = e1.unit_number },
+      to = { name = e2.name, unit_number = e2.unit_number },
+    }
+  end
+
+  local ok_op, res_op
+  if op == "connect" then
+    -- Respects Factorio's native max wire distance (origin = defines.wire_origin.player)
+    ok_op, res_op = pcall(function() return c1.connect_to(c2, false) end)
+  else
+    ok_op, res_op = pcall(function() return c1.disconnect_from(c2) end)
+  end
+
+  if not ok_op or res_op == false then
+    local span = math.sqrt((e1.position.x - e2.position.x)^2 + (e1.position.y - e2.position.y)^2)
+    return {
+      ok = false,
+      reason = (op == "connect") and "wire_connect_failed" or "wire_disconnect_failed",
+      wire = wire_kind,
+      distance_between_entities = MCP.round(span, 2),
+      hint = (op == "connect") and "Entities may exceed max wire reach (place an intermediate electric pole to bridge circuit wires) or are already connected." or nil,
+    }
+  end
+
+  ensure_tick_pilot()
+  set_hud(rec, {
+    state = "working",
+    text = args.hud,
+    auto_text = (op == "connect" and "连接" or "断开") .. (wire_kind == "red" and "红线" or (wire_kind == "green" and "绿线" or "铜线")),
+    icon = (wire_kind == "red" and "item/red-wire") or (wire_kind == "green" and "item/green-wire") or "item/copper-wire",
+    hold_secs = 2.0,
+  })
+  if args._stream_fx then
+    pcall(function()
+      local col = (wire_kind == "red" and { r = 1.0, g = 0.25, b = 0.25, a = 0.92 })
+        or (wire_kind == "green" and { r = 0.25, g = 1.0, b = 0.45, a = 0.92 })
+        or { r = 1.0, g = 0.72, b = 0.30, a = 0.92 }
+      rendering.draw_line({
+        color = col, width = 2.4,
+        from = e1, to = e2,
+        surface = s, forces = { force }, time_to_live = 180,
+      })
+    end)
+  end
+
+  return {
+    ok = true,
+    op = op,
+    wire = wire_kind,
+    from = { name = e1.name, unit_number = e1.unit_number, position = MCP.P(e1.position) },
+    to = { name = e2.name, unit_number = e2.unit_number, position = MCP.P(e2.position) },
     agent_position = MCP.P(c.position),
   }
 end

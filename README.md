@@ -12,7 +12,7 @@
 
 **English** · [简体中文](README.zh-CN.md)
 
-[Features](#highlights) · [Screenshots](#desktop-gui--livestream-stage) · [Quick Start](#quick-start) · [Tools (71)](#tool-reference-71-tools) · [Architecture](#architecture) · [Development](#development)
+[Features](#highlights) · [Screenshots](#desktop-gui--livestream-stage) · [Quick Start](#quick-start) · [Tools (82)](#tool-reference-82-tools) · [Architecture](#architecture) · [Development](#development)
 
 <br />
 
@@ -213,12 +213,12 @@ cp -r skills/factorio-autonomous-engineer ~/.claude/skills/
 
 ---
 
-## Tool Reference (71 Tools)
+## Tool Reference (82 Tools)
 
-Tools marked `✏️` perform fair-play writes (AI Engineer actions, player backpack placement, or Helmod sheets) and are omitted in `--read-only` (47 tools). Use `--offline` for 11 guaranteed zero-RCON achievement-safe tools (blueprints, local library, `lookup_locale`, offline `code_mode`).
+Tools marked `✏️` perform fair-play writes (AI Engineer actions, player backpack placement, or Helmod sheets) and are omitted in `--read-only` (52 tools). Use `--offline` for 11 guaranteed zero-RCON achievement-safe tools (blueprints, local library, `lookup_locale`, offline `code_mode`).
 
 <details open>
-<summary><b>AI Engineer Companion — Autonomous Spectator Mode (9 tools)</b></summary>
+<summary><b>AI Engineer Companion — Autonomous Spectator Mode (31 tools)</b></summary>
 
 | Tool | Description |
 | :--- | :--- |
@@ -226,7 +226,7 @@ Tools marked `✏️` perform fair-play writes (AI Engineer actions, player back
 | `ai_status` | Read AI Engineer position, health, walking/mining/crafting state, live HUD, reach & real backpack inventory |
 | `ai_hud` | Update the AI Engineer's compact overhead status icon (thinking/script/working/idle) and short next-step caption |
 | `ai_camera` | Toggle smooth Remote View overnight broadcast camera tracking of the AI Engineer (also `/follow-ai` in-game chat command) |
-| `ai_wait` / `ai_cancel` | Wait for (`mode="all"\|"any"`) or cancel non-blocking background `walk` / `mine` / `craft` jobs |
+| `ai_wait` / `ai_cancel` | Wait for background `walk`/`mine`/`craft` jobs, fail-fast verify production (`watch_items`/`watch_entities`), subscribe to instant factory alerts (`until_events`), or cancel jobs |
 | `ai_pickup` | Fair-play `F`-key pickup from belts & ground into the AI Engineer's real backpack |
 | `factory_snapshot` | 1-tick executive decision briefing (AI + jobs + stalled machines with fuel/output + economy + research triggers + nearest ores/water) |
 | `find_build_site` | Fair-play geometric build solver (`area` / `offshore_pump` / `mining_drill` with `drop_position` / `check` dry-run) |
@@ -236,11 +236,22 @@ Tools marked `✏️` perform fair-play writes (AI Engineer actions, player back
 | `✏️ ai_craft` | Hand-craft unlocked recipes in the AI Engineer's real crafting queue using its own backpack ingredients |
 | `✏️ ai_place` | Auto-walk into `build_distance` (with auto-sidestep if self-blocked) and place 1–64 buildings from the AI Engineer's real backpack, supporting underground-belt/loader `type` (`input`/`output`), ghost inheritance & fair `replace_existing` |
 | `✏️ ai_rotate` | Fair-play `R` / `Shift+R` rotation of own-force buildings within `reach_distance` (CW/CCW, target `direction`, or underground-belt `input`/`output` flip) |
-| `✏️ ai_configure` | Fair-play in-place GUI configuration of own-force buildings within `reach_distance` (chest/container `bar` slot limit, unlocked `recipe` with item refund, inserter `filters`/`filter_mode`/`override_stack_size`, splitter priority/filter — no mining required) |
+| `✏️ ai_configure` | Fair-play in-place GUI configuration of own-force buildings within `reach_distance` (chest/container `bar` slot limit, unlocked `recipe` with item refund, inserter `filters`/`filter_mode`/`override_stack_size`, splitter priority/filter, and circuit conditions/content reading — no mining required) |
+| `✏️ ai_wire` | Fair-play `Alt+R` / `Alt+G` / copper wire connect & disconnect between own-force entities within `reach_distance` (essential for advanced oil cracking & mall caps) |
 | `✏️ ai_repair` | Fair-play repair of damaged own-force entities within `reach_distance` consuming real `repair-pack` durability from the AI backpack (single target, batch, or nearest-neighbor area sweep) |
 | `✏️ ai_transfer` | Load fuel/ingredients into friendly machines or collect outputs/chest items within real `reach_distance` |
 | `✏️ ai_research` | Start, queue, insert right after active research (`op="insert_next"`), or clear technology research — supports `auto_prereqs=true` topological prerequisite chaining & batch `technologies` (strictly fair play; real labs & science packs still do all research) |
 | `✏️ ai_place_ghosts` | Stamp a blueprint as entity GHOSTS ONLY on charted terrain (zero instant build; bots or `ai_place` must supply real items) |
+| `✏️ ai_order_deconstruct` | Fair-play `Alt+D` deconstruction planner marking own-force buildings or charted trees/rocks/cliffs for real construction robots (supports `only_depleted_drills`, `only_dangling_inserters`, `cancel`) |
+| `✏️ ai_order_upgrade` | Fair-play `Alt+U` upgrade planner marking own-force buildings for real construction robot upgrades (`from`/`to` or multi-rule `mapping`) |
+| `✏️ ai_build_blueprint` | Hybrid whole-blueprint builder: stamps ghosts when covered by construction robots, or executes idempotent TSP hand-building with optional `upgrade_map` and obstacle clearing |
+| `✏️ ai_fetch_items` | Fair-play mall auto-procurement: scans charted chests for an item list or blueprint BOM and walks a shortest TSP route to pull real items into the AI backpack |
+| `✏️ ai_maintenance_sweep` | Single-call fair-play P0/P1 patrol: refuels starving boilers, restocks empty ammo turrets, repairs damaged buildings, unjams inserters, and flushes contaminated belts |
+| `plan_belt_route` | Read-only A* belt route compiler on charted tiles with automatic `underground-belt` obstacle jumps, returning ready-to-build `entities` & `bom` |
+| `plan_pipe_route` | Read-only A* pipe route compiler on charted tiles with automatic `pipe-to-ground` compression & obstacle jumps, returning ready-to-build `entities` & `bom` |
+| `plan_pole_route` | Read-only electric-pole coverage & main-grid bridge planner for explicit targets or auto-discovered unpowered machines |
+| `plan_mining_outpost` | Read-only compact double-row mining drill layout compiler for charted ore patches (drills + shared central belts + poles + `bom` + `output_belt_ends`) |
+| `diagnose_product` | Read-only end-to-end recursive supply-chain bottleneck tracer pinpointing the #1 root cause (contamination, power, fluid, fuel, stacking, or capacity) in 1 tick |
 
 </details>
 
@@ -255,7 +266,7 @@ Tools marked `✏️` perform fair-play writes (AI Engineer actions, player back
 </details>
 
 <details open>
-<summary><b>Map & Factory Intelligence (19 tools)</b></summary>
+<summary><b>Map & Factory Intelligence (20 tools)</b></summary>
 
 | Tool | Description |
 | :--- | :--- |

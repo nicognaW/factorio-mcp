@@ -90,12 +90,17 @@ async def test_zero_cheat_tool_surface_and_guards(tmp_path):
         tool_list = (await client.list_tools()).tools
         assert tool_list[0].name == "code_mode", f"expected code_mode first, got {tool_list[0].name}"
         tools = {t.name for t in tool_list}
-        assert len(tools) == 71, f"expected 71 fair-play tools, got {len(tools)}: {sorted(tools)}"
+        assert len(tools) == 82, f"expected 82 fair-play tools, got {len(tools)}: {sorted(tools)}"
         assert "verify_entities" in tools
         assert {
             "factory_snapshot",
             "find_build_site",
             "craft_plan",
+            "plan_belt_route",
+            "plan_pipe_route",
+            "plan_pole_route",
+            "plan_mining_outpost",
+            "diagnose_product",
             "ai_spawn",
             "ai_status",
             "ai_hud",
@@ -108,11 +113,17 @@ async def test_zero_cheat_tool_surface_and_guards(tmp_path):
             "ai_place",
             "ai_rotate",
             "ai_configure",
+            "ai_wire",
             "ai_repair",
             "ai_transfer",
             "ai_pickup",
             "ai_research",
             "ai_place_ghosts",
+            "ai_order_deconstruct",
+            "ai_order_upgrade",
+            "ai_build_blueprint",
+            "ai_fetch_items",
+            "ai_maintenance_sweep",
         } <= tools
         assert "place_from_inventory" in tools
         assert "code_mode" in tools
@@ -585,7 +596,18 @@ async def test_read_only_mode_drops_helmod_writes(tmp_path):
 
     async with Client(_params(tmp_path, read_only=True)) as client:
         tools = {t.name for t in (await client.list_tools()).tools}
-        assert len(tools) == 47
+        assert len(tools) == 52
+        assert "plan_belt_route" in tools
+        assert "plan_pipe_route" in tools
+        assert "plan_pole_route" in tools
+        assert "plan_mining_outpost" in tools
+        assert "diagnose_product" in tools
+        assert "ai_order_deconstruct" not in tools
+        assert "ai_order_upgrade" not in tools
+        assert "ai_build_blueprint" not in tools
+        assert "ai_wire" not in tools
+        assert "ai_fetch_items" not in tools
+        assert "ai_maintenance_sweep" not in tools
         assert "verify_entities" in tools
         assert "helmod_list_models" in tools
         assert "factory_snapshot" in tools
@@ -617,7 +639,7 @@ async def test_strict_code_mode_enforces_script_batching(tmp_path):
         tool_list = (await client.list_tools()).tools
         assert tool_list[0].name == "code_mode"
         tools = {t.name for t in tool_list}
-        assert len(tools) == 61, f"expected 61 tools in strict-code-mode, got {len(tools)}"
+        assert len(tools) == 72, f"expected 72 tools in strict-code-mode, got {len(tools)}"
         for hidden in ("ai_walk_to", "ai_mine", "ai_craft", "ai_place", "ai_rotate", "ai_configure", "ai_repair", "ai_transfer", "ai_pickup", "place_from_inventory"):
             assert hidden not in tools
         assert {"code_mode", "factory_snapshot", "find_build_site", "craft_plan", "ai_spawn", "ai_status", "ai_hud"} <= tools
@@ -3755,6 +3777,388 @@ async def test_v0715_verify_entities_batch_find_research_prereqs_and_power_diag(
                     'do if e.valid and e.unit_number and kill[e.unit_number] then e.destroy() end end'
                 )
             await s.call("ai_spawn", agent_id="test_v0715", dismiss=True)
+
+
+@pytest.mark.anyio
+async def test_v080_robot_orders_and_hybrid_blueprint_builder(tmp_path):
+    """Live E2E test for v0.8.0 Group A:
+    1) ai_order_deconstruct marks own entities (Alt+D, zero instant removal) & cancels cleanly.
+    2) ai_order_upgrade marks fast-replaceable upgrades (Alt+U, rejects incompatible pairs) & cancels cleanly.
+    3) ai_build_blueprint applies upgrade_map (AM1 -> AM2), builds via TSP hand mode, and is idempotent on re-run.
+    """
+    from mcp import Client
+
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        s = Session(client)
+        rcon_units: list[int] = []
+        try:
+            loc = json.loads(
+                _raw_rcon_exec(
+                    '/silent-command local s = game.surfaces[1] '
+                    'local base = s.find_non_colliding_position("rocket-silo", {185, 130}, 70, 1) '
+                    'local bx, by = math.floor(base.x) + 0.5, math.floor(base.y) + 0.5 '
+                    'for _, e in pairs(s.find_entities_filtered{area={{bx-6,by-6},{bx+12,by+8}}, type={"tree","simple-entity"}}) do if e.valid then e.destroy() end end '
+                    'local am1 = s.create_entity{name="assembling-machine-1", position={bx, by}, force="player"} '
+                    'rcon.print(helpers.table_to_json({bx=bx, by=by, am1_u=am1.unit_number}))'
+                )
+            )
+            bx, by, am1_u = loc["bx"], loc["by"], loc["am1_u"]
+            rcon_units.append(am1_u)
+
+            # 1) Fair-play Alt+D deconstruction order & cancel (entity MUST remain alive!)
+            d_ord = await s.call("ai_order_deconstruct", unit_numbers=[am1_u])
+            assert d_ord["ok"] is True and d_ord["ordered_count"] == 1
+            det = await s.call("inspect_entity", unit_number=am1_u)
+            assert det.get("to_be_deconstructed") is True, f"not marked for decon: {det}"
+            d_can = await s.call("ai_order_deconstruct", unit_numbers=[am1_u], cancel=True)
+            assert d_can["ok"] is True and d_can["ordered_count"] == 1
+            det2 = await s.call("inspect_entity", unit_number=am1_u)
+            assert not det2.get("to_be_deconstructed")
+
+            # 2) Fair-play Alt+U upgrade order, incompatible pair guard, & cancel
+            bad_up = await s.call("ai_order_upgrade", from_entity="stone-furnace", unit_numbers=[am1_u], **{"from": "assembling-machine-1", "to": "stone-furnace"})
+            assert bad_up["ok"] is False and bad_up["reason"] == "incompatible_upgrade_pair"
+            u_ord = await s.call("ai_order_upgrade", unit_numbers=[am1_u], **{"from": "assembling-machine-1", "to": "assembling-machine-2"})
+            assert u_ord["ok"] is True and u_ord["ordered_count"] == 1
+            det_u = await s.call("inspect_entity", unit_number=am1_u)
+            assert det_u.get("to_be_upgraded") is True
+            u_can = await s.call("ai_order_upgrade", unit_numbers=[am1_u], cancel=True)
+            assert u_can["ok"] is True and u_can["ordered_count"] == 1
+
+            # 3) ai_build_blueprint with upgrade_map (AM1 -> AM2) + idempotent re-run
+            await s.call("ai_spawn", agent_id="test_v080_bp", name="蓝图测试AI", position={"x": bx + 4.0, "y": by - 4.0})
+            _raw_rcon_exec(
+                '/silent-command local c = storage.__factorio_mcp_agents["test_v080_bp"].entity '
+                'local inv = c.get_main_inventory() '
+                'inv.insert{name="assembling-machine-2", count=2} '
+                'inv.insert{name="transport-belt", count=4}'
+            )
+            bp = await s.call(
+                "blueprint_create",
+                label="Test AM1 Upgrade",
+                entities=[
+                    {"name": "assembling-machine-1", "x": 0, "y": 0, "recipe": "iron-gear-wheel"},
+                    {"name": "transport-belt", "x": 3, "y": 0, "direction": "east"},
+                    {"name": "transport-belt", "x": 4, "y": 0, "direction": "east"},
+                ],
+            )
+            built = await s.call(
+                "ai_build_blueprint",
+                agent_id="test_v080_bp",
+                blueprint_string=bp["blueprint_string"],
+                x=bx + 5.0,
+                y=by,
+                upgrade_map={"assembling-machine-1": "assembling-machine-2"},
+                mode="hand",
+            )
+            assert built["ok"] is True and built["placed_count"] == 3, f"blueprint build failed: {built}"
+            assert built["consumed"].get("assembling-machine-2") == 1
+            assert built["consumed"].get("transport-belt") == 2
+
+            # Track placed entities for cleanup
+            fe = await s.call("find_entities", area={"left_top": {"x": bx + 2.0, "y": by - 3.0}, "right_bottom": {"x": bx + 11.0, "y": by + 3.0}})
+            for e in fe["entities"]:
+                if e.get("unit_number"):
+                    rcon_units.append(e["unit_number"])
+
+            # Idempotent re-run: MUST skip all 3 already-built entities without consuming items!
+            built2 = await s.call(
+                "ai_build_blueprint",
+                agent_id="test_v080_bp",
+                blueprint_string=bp["blueprint_string"],
+                x=bx + 5.0,
+                y=by,
+                upgrade_map={"assembling-machine-1": "assembling-machine-2"},
+                mode="hand",
+            )
+            assert built2["ok"] is True and built2["placed_count"] == 0 and built2["already_built"] == 3, f"not idempotent: {built2}"
+        finally:
+            if rcon_units:
+                id_set = ",".join(f"[{u}]=true" for u in rcon_units)
+                _raw_rcon_exec(
+                    f'/silent-command local s = game.surfaces[1] local kill = {{{id_set}}} '
+                    'for _, e in pairs(s.find_entities_filtered{force="player"}) '
+                    'do if e.valid and e.unit_number and kill[e.unit_number] then e.destroy() end end'
+                )
+            await s.call("ai_spawn", agent_id="test_v080_bp", dismiss=True)
+
+
+@pytest.mark.anyio
+async def test_v080_circuit_wire_and_control_behavior(tmp_path):
+    """Live E2E test for v0.8.0 Group B:
+    1) ai_wire connects & disconnects red/green circuit wires within reach (and works via code_mode).
+    2) ai_configure sets circuit_enable_disable + circuit_condition on pump (heavy-oil > 15000) with verified readback.
+    """
+    from mcp import Client
+
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        s = Session(client)
+        rcon_units: list[int] = []
+        try:
+            setup = json.loads(
+                _raw_rcon_exec(
+                    '/silent-command local s = game.surfaces[1] '
+                    'local base = s.find_non_colliding_position("rocket-silo", {195, 165}, 70, 1) '
+                    'local bx, by = math.floor(base.x) + 0.5, math.floor(base.y) + 0.5 '
+                    'for _, e in pairs(s.find_entities_filtered{area={{bx-5,by-5},{bx+8,by+8}}, type={"tree","simple-entity"}}) do if e.valid then e.destroy() end end '
+                    'local tank = s.create_entity{name="storage-tank", position={bx, by}, force="player"} '
+                    'local pump = s.create_entity{name="pump", position={bx+3, by}, direction=defines.direction.east, force="player"} '
+                    'rcon.print(helpers.table_to_json({bx=bx, by=by, tank_u=tank.unit_number, pump_u=pump.unit_number}))'
+                )
+            )
+            bx, by = setup["bx"], setup["by"]
+            tank_u, pump_u = setup["tank_u"], setup["pump_u"]
+            rcon_units.extend([tank_u, pump_u])
+
+            await s.call("ai_spawn", agent_id="test_v080_wire", name="电路测试AI", position={"x": bx + 1.5, "y": by - 3.0})
+
+            # 1) Connect red wire via ai_wire
+            w_conn = await s.call("ai_wire", agent_id="test_v080_wire", wire="red", from_unit=tank_u, to_unit=pump_u)
+            assert w_conn["ok"] is True and w_conn["wire"] == "red", f"wire connect failed: {w_conn}"
+            det = await s.call("inspect_entity", unit_number=pump_u)
+            assert "circuit_red" in (det.get("circuit_connected") or {}), f"wire not visible in inspect_entity: {det}"
+
+            # 2) Configure heavy-oil cracking threshold on pump via ai_configure
+            cfg = await s.call(
+                "ai_configure",
+                agent_id="test_v080_wire",
+                unit_number=pump_u,
+                circuit_enable_disable=True,
+                circuit_condition={"first_signal": {"type": "fluid", "name": "heavy-oil"}, "comparator": ">", "constant": 15000},
+            )
+            assert cfg["ok"] is True, f"circuit configure failed: {cfg}"
+            cc_back = (cfg.get("entity") or {}).get("circuit") or {}
+            assert cc_back.get("circuit_enable_disable") is True
+            assert (cc_back.get("circuit_condition") or {}).get("constant") == 15000
+
+            # 3) Disconnect red wire via ai_wire
+            w_disc = await s.call("ai_wire", agent_id="test_v080_wire", wire="red", op="disconnect", from_unit=tank_u, to_unit=pump_u)
+            assert w_disc["ok"] is True and w_disc["op"] == "disconnect"
+        finally:
+            if rcon_units:
+                id_set = ",".join(f"[{u}]=true" for u in rcon_units)
+                _raw_rcon_exec(
+                    f'/silent-command local s = game.surfaces[1] local kill = {{{id_set}}} '
+                    'for _, e in pairs(s.find_entities_filtered{force="player"}) '
+                    'do if e.valid and e.unit_number and kill[e.unit_number] then e.destroy() end end'
+                )
+            await s.call("ai_spawn", agent_id="test_v080_wire", dismiss=True)
+
+
+@pytest.mark.anyio
+async def test_v080_route_and_mining_outpost_compilers(tmp_path):
+    """Live E2E test for v0.8.0 Group C:
+    1) plan_belt_route jumps over an orthogonal obstacle belt with auto underground-belt pair & builds cleanly!
+    2) plan_pipe_route compresses straight runs with pipe-to-ground pairs & builds cleanly!
+    3) plan_pole_route auto-discovers an unpowered assembler and outputs valid pole coordinates.
+    4) plan_mining_outpost compiles a compact double-row drill array on a real charted iron-ore patch.
+    """
+    from mcp import Client
+
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        s = Session(client)
+        rcon_units: list[int] = []
+        try:
+            setup = json.loads(
+                _raw_rcon_exec(
+                    '/silent-command local s = game.surfaces[1] '
+                    'local bx, by = nil, nil '
+                    'for _, seed in ipairs({{40, -40}, {-40, -40}, {60, 60}, {-60, 60}, {120, 80}, {180, 120}}) do '
+                    '  local p = s.find_non_colliding_position("rocket-silo", seed, 60, 1) '
+                    '  if p then '
+                    '    local tx, ty = math.floor(p.x) + 0.5, math.floor(p.y) + 0.5 '
+                    '    local a = {{tx-2, ty-4}, {tx+14, ty+14}} '
+                    '    if s.count_tiles_filtered{area=a, name={"water","deepwater","water-green","deepwater-green","water-shallow","water-mud"}} == 0 '
+                    '       and s.count_entities_filtered{area=a, force="player"} == 0 '
+                    '       and s.count_entities_filtered{area=a, type={"cliff","unit-spawner","turret"}} == 0 then '
+                    '      bx, by = tx, ty break '
+                    '    end '
+                    '  end '
+                    'end '
+                    'assert(bx, "no clean 16x18 patch found") '
+                    'for _, e in pairs(s.find_entities_filtered{area={{bx-3,by-4},{bx+15,by+15}}, type={"tree","simple-entity"}}) do if e.valid then e.destroy() end end '
+                    'local units = {} '
+                    'for dy = -2, 2 do local w = s.create_entity{name="stone-wall", position={bx+5, by+dy}, force="player"} if w then units[#units+1] = w.unit_number end end '
+                    'local am = s.create_entity{name="assembling-machine-1", position={bx+2, by+11}, force="player", recipe="iron-gear-wheel"} '
+                    'if am then units[#units+1] = am.unit_number end '
+                    'rcon.print(helpers.table_to_json({bx=bx, by=by, units=units, am_u=am and am.unit_number or 0}))'
+                )
+            )
+            bx, by = setup["bx"], setup["by"]
+            rcon_units.extend(setup["units"])
+
+            # Spawn AI Engineer first so the local area is within real fair-play vision
+            await s.call("ai_spawn", agent_id="test_v080_rt", name="布线测试AI", position={"x": bx + 2.0, "y": by - 3.0})
+            _raw_rcon_exec(
+                '/silent-command local c = storage.__factorio_mcp_agents["test_v080_rt"].entity '
+                'local inv = c.get_main_inventory() '
+                'inv.insert{name="transport-belt", count=20} '
+                'inv.insert{name="underground-belt", count=6} '
+                'inv.insert{name="pipe", count=20} '
+                'inv.insert{name="pipe-to-ground", count=10}'
+            )
+
+            # 0) Zero-cheat fog-of-war guard: refuse routing across uncharted coordinates
+            fog_br = await s.call("plan_belt_route", from_x=5000, from_y=5000, to_x=5010, to_y=5000)
+            assert fog_br["ok"] is False and fog_br["reason"] == "unexplored_fog_of_war"
+
+            # 1) plan_belt_route jumps the stone-wall barrier with underground-belt pair!
+            br = await s.call("plan_belt_route", from_x=bx, from_y=by, to_x=bx + 10, to_y=by)
+            assert br["ok"] is True and br["underground_pairs"] >= 1, f"expected underground jump: {br}"
+            assert br["bom"].get("underground-belt", 0) >= 2
+
+            # Physically build the planned belt route to verify 100% live validity!
+            built_br = await s.call("ai_build_blueprint", agent_id="test_v080_rt", entities=br["entities"], mode="hand")
+            assert built_br["ok"] is True and built_br["placed_count"] == len(br["entities"]), f"belt route build failed: {built_br}"
+
+            # 2) plan_pipe_route compresses an L-shaped route (with 90-degree turn!) using pipe-to-ground pairs
+            #    and maintains 100% continuous Factorio fluid segment_id from start to end!
+            pr = await s.call("plan_pipe_route", from_x=bx, from_y=by + 3, to_x=bx + 10, to_y=by + 9)
+            assert pr["ok"] is True and pr["underground_pairs"] >= 2, f"expected pipe-to-ground on L-route: {pr}"
+            built_pr = await s.call("ai_build_blueprint", agent_id="test_v080_rt", entities=pr["entities"], mode="hand")
+            assert built_pr["ok"] is True and built_pr["placed_count"] == len(pr["entities"]), f"pipe route build failed: {built_pr}"
+            p_start = await s.call("inspect_entity", name="pipe", x=bx, y=by + 3)
+            p_end = await s.call("inspect_entity", name="pipe", x=bx + 10, y=by + 9)
+            seg_start = (p_start.get("fluids") or [{}])[0].get("segment_id")
+            seg_end = (p_end.get("fluids") or [{}])[0].get("segment_id")
+            assert seg_start is not None and seg_start == seg_end, f"L-shaped pipe route disconnected! start={p_start} end={p_end}"
+
+            # Collect all newly built entities in test box for cleanup
+            fe = await s.call("find_entities", area={"left_top": {"x": bx - 2.0, "y": by - 4.0}, "right_bottom": {"x": bx + 14.0, "y": by + 14.0}})
+            for e in fe["entities"]:
+                if e.get("unit_number") and e.get("type") != "character":
+                    rcon_units.append(e["unit_number"])
+
+            # 3) plan_pole_route auto-discovers the unpowered assembler at (bx+2, by+11)
+            pol = await s.call(
+                "plan_pole_route",
+                position={"x": bx + 2, "y": by + 11},
+                radius=6,
+                only_unpowered=True,
+                connect_to_main_grid=False,
+            )
+            assert pol["ok"] is True and pol["covered_count"] >= 1 and pol["entity_count"] >= 1, f"pole plan failed: {pol}"
+
+            # 4) plan_mining_outpost compiles a compact double-row layout on a real charted iron-ore patch
+            #    and guarantees ZERO electric poles block any drill's drop tile!
+            ore_loc = json.loads(
+                _raw_rcon_exec(
+                    '/silent-command local s = game.surfaces[1] '
+                    'local ores = s.find_entities_filtered{name="iron-ore", area={{-220,-220},{220,220}}, limit=1} '
+                    'assert(#ores > 0, "no iron-ore near spawn") '
+                    'rcon.print(helpers.table_to_json({x=ores[1].position.x, y=ores[1].position.y}))'
+                )
+            )
+            await s.call("ai_spawn", agent_id="test_v080_rt", dismiss=True)
+            await s.call("ai_spawn", agent_id="test_v080_rt", name="矿区测试AI", position={"x": ore_loc["x"], "y": ore_loc["y"]})
+            op = await s.call("plan_mining_outpost", resource="iron-ore", position={"x": ore_loc["x"], "y": ore_loc["y"]}, radius=40, max_drills=8)
+            assert op["ok"] is True and op["drills_planned"] >= 1, f"mining outpost failed: {op}"
+            assert op["bom"].get("electric-mining-drill", 0) == op["drills_planned"]
+            assert len(op["output_belt_ends"]) >= 1
+            pole_coords = {(e["x"], e["y"]) for e in op["entities"] if e["name"] == "small-electric-pole"}
+            for e in op["entities"]:
+                if e["name"] == "electric-mining-drill":
+                    dx, dy = {"east": (2, 0), "west": (-2, 0), "south": (0, 2), "north": (0, -2)}[e["direction"]]
+                    drop_xy = (e["x"] + dx, e["y"] + dy)
+                    assert drop_xy not in pole_coords, f"pole blocks drill output at {drop_xy}: {op['entities']}"
+        finally:
+            if rcon_units:
+                id_set = ",".join(f"[{u}]=true" for u in rcon_units)
+                _raw_rcon_exec(
+                    f'/silent-command local s = game.surfaces[1] local kill = {{{id_set}}} '
+                    'for _, e in pairs(s.find_entities_filtered{force="player"}) '
+                    'do if e.valid and e.unit_number and kill[e.unit_number] then e.destroy() end end'
+                )
+            await s.call("ai_spawn", agent_id="test_v080_rt", dismiss=True)
+
+
+@pytest.mark.anyio
+async def test_v080_diagnose_product_fetch_maintenance_and_events(tmp_path):
+    """Live E2E test for v0.8.0 Group D & E:
+    1) diagnose_product traces a starved product down to belt_contamination root cause in 1 tick.
+    2) ai_fetch_items walks to charted storage chests and pulls exact BOM deficit into backpack.
+    3) ai_wait(until_events=['turret_empty']) wakes immediately when an empty turret exists.
+    4) ai_maintenance_sweep refuels boiler, restocks empty turret, and repairs damaged building in 1 call!
+    """
+    from mcp import Client
+
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        s = Session(client)
+        rcon_units: list[int] = []
+        try:
+            setup = json.loads(
+                _raw_rcon_exec(
+                    '/silent-command local s = game.surfaces[1] '
+                    'local base = s.find_non_colliding_position("rocket-silo", {235, 145}, 80, 1) '
+                    'local bx, by = math.floor(base.x) + 0.5, math.floor(base.y) + 0.5 '
+                    'for _, e in pairs(s.find_entities_filtered{area={{bx-6,by-6},{bx+14,by+12}}, type={"tree","simple-entity"}}) do if e.valid then e.destroy() end end '
+                    '-- Storage chest for ai_fetch_items\n'
+                    'local ch = s.create_entity{name="wooden-chest", position={bx, by}, force="player"} '
+                    'ch.insert{name="transport-belt", count=15} '
+                    '-- Empty turret + damaged iron-chest + unpowered/no-fuel boiler for maintenance & event wakeup\n'
+                    'local tur = s.create_entity{name="gun-turret", position={bx+4, by}, force="player"} '
+                    'local dmg = s.create_entity{name="iron-chest", position={bx+6, by}, force="player"} '
+                    'dmg.health = dmg.max_health * 0.4 '
+                    'local boil = s.create_entity{name="boiler", position={bx+8, by+1}, force="player"} '
+                    '-- Starved copper-cable assembler with contaminated stone on its input belt for diagnose_product\n'
+                    'local am = s.create_entity{name="assembling-machine-1", position={bx+3, by+5}, force="player", recipe="copper-cable"} '
+                    'local ins = s.create_entity{name="inserter", position={bx+3, by+3}, direction=defines.direction.north, force="player"} '
+                    'local belt = s.create_entity{name="transport-belt", position={bx+3, by+2}, direction=defines.direction.east, force="player"} '
+                    'belt.get_transport_line(1).insert_at_back({name="stone", count=1}) '
+                    'local pole = s.create_entity{name="small-electric-pole", position={bx+5, by+4}, force="player"} '
+                    'local sol = s.create_entity{name="solar-panel", position={bx+7, by+5}, force="player"} '
+                    'local units = {ch.unit_number, tur.unit_number, dmg.unit_number, boil.unit_number, am.unit_number, ins.unit_number, belt.unit_number, pole.unit_number, sol.unit_number} '
+                    'rcon.print(helpers.table_to_json({bx=bx, by=by, units=units, tur_u=tur.unit_number, dmg_u=dmg.unit_number, boil_u=boil.unit_number}))'
+                )
+            )
+            bx, by = setup["bx"], setup["by"]
+            rcon_units.extend(setup["units"])
+
+            await s.call("ai_spawn", agent_id="test_v080_ops", name="运维测试AI", position={"x": bx + 2.0, "y": by - 3.0})
+            _raw_rcon_exec(
+                '/silent-command local c = storage.__factorio_mcp_agents["test_v080_ops"].entity '
+                'local inv = c.get_main_inventory() '
+                'inv.insert{name="coal", count=20} '
+                'inv.insert{name="firearm-magazine", count=20} '
+                'inv.insert{name="repair-pack", count=2}'
+            )
+
+            # 1) diagnose_product traces copper-cable directly to belt_contamination (or no_power at night)
+            dp = await s.call("diagnose_product", item="copper-cable")
+            assert dp["ok"] is True and dp["root_cause"]["kind"] in {"belt_contamination", "no_power"}, f"unexpected diagnosis: {dp}"
+
+            # 1b) Verify v0.8.0 code_mode Rhai SDK bindings end-to-end (diagnose_product + ai_wait_events)
+            cm = await s.call(
+                "code_mode",
+                script='let d = diagnose_product("copper-cable"); let e = ai_wait_events(["turret_empty"], 3); #{ diag_ok: d.ok, ev_trig: e.triggered }',
+            )
+            assert cm["result"]["diag_ok"] is True and cm["result"]["ev_trig"] is True, f"code_mode v0.8.0 bindings failed: {cm}"
+
+            # 2) ai_fetch_items pulls 10 transport-belts from wooden-chest into AI backpack
+            ft = await s.call("ai_fetch_items", agent_id="test_v080_ops", items={"transport-belt": 10, "radar": 2}, radius=30)
+            assert ft["ok"] is True and ft["fetched"].get("transport-belt") == 10, f"fetch failed: {ft}"
+            assert ft["still_missing"].get("radar") == 2
+
+            # 3) ai_wait(until_events=['turret_empty']) wakes immediately on the empty turret!
+            ev = await s.call("ai_wait", agent_id="test_v080_ops", until_events=["turret_empty"], timeout_secs=5)
+            assert ev["ok"] is True and ev["mode"] == "events" and ev["triggered"] is True
+            assert "turret_empty" in ev["events"] and ev["elapsed_secs"] < 2.5
+
+            # 4) ai_maintenance_sweep refuels boiler, restocks empty turret, and repairs damaged chest in ONE call!
+            sw = await s.call("ai_maintenance_sweep", agent_id="test_v080_ops", radius=24)
+            assert sw["ok"] is True
+            assert sw["boilers_refueled"] >= 1, f"boiler not refueled: {sw}"
+            assert sw["turrets_restocked"] >= 1, f"turret not restocked: {sw}"
+            assert sw["entities_repaired"] >= 1, f"damaged entity not repaired: {sw}"
+        finally:
+            if rcon_units:
+                id_set = ",".join(f"[{u}]=true" for u in rcon_units)
+                _raw_rcon_exec(
+                    f'/silent-command local s = game.surfaces[1] local kill = {{{id_set}}} '
+                    'for _, e in pairs(s.find_entities_filtered{force="player"}) '
+                    'do if e.valid and e.unit_number and kill[e.unit_number] then e.destroy() end end'
+                )
+            await s.call("ai_spawn", agent_id="test_v080_ops", dismiss=True)
 
 
 

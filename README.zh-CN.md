@@ -12,7 +12,7 @@
 
 [English](README.md) · **简体中文**
 
-[核心特性](#核心特性) · [界面预览](#桌面工作台与直播演出看板) · [快速上手](#快速上手) · [工具清单 (71)](#工具清单共-71-个公平模式工具) · [技术架构](#技术架构) · [开发与测试](#开发与测试)
+[核心特性](#核心特性) · [界面预览](#桌面工作台与直播演出看板) · [快速上手](#快速上手) · [工具清单 (82)](#工具清单共-82-个公平模式工具) · [技术架构](#技术架构) · [开发与测试](#开发与测试)
 
 <br />
 
@@ -215,12 +215,12 @@ cp -r skills/factorio-autonomous-engineer ~/.claude/skills/
 
 ---
 
-## 工具清单（共 71 个公平模式工具）
+## 工具清单（共 82 个公平模式工具）
 
-标注 `✏️` 的工具执行公平模式写入（AI 工程师行动、背包直出建造或 Helmod 产线表），开启 `--read-only` 时不会注册（剩余 47 个工具）；开启 `--offline` 时硬保证 0 RCON / 0 `/sc`（保留 11 个纯离线工具）。
+标注 `✏️` 的工具执行公平模式写入（AI 工程师行动、背包直出建造或 Helmod 产线表），开启 `--read-only` 时不会注册（剩余 52 个工具）；开启 `--offline` 时硬保证 0 RCON / 0 `/sc`（保留 11 个纯离线工具）。
 
 <details open>
-<summary><b>独立 AI 工程师分身 · 全自主纯观战模式（9 个）</b></summary>
+<summary><b>独立 AI 工程师分身 · 全自主纯观战模式（31 个）</b></summary>
 
 | 工具名 | 功能说明 |
 | :--- | :--- |
@@ -228,7 +228,7 @@ cp -r skills/factorio-autonomous-engineer ~/.claude/skills/
 | `ai_status` | 读取 AI 工程师实时坐标、血量、行走/采矿/手搓状态、头顶 HUD、触达距离与真实背包物品 |
 | `ai_hud` | 更新 AI 工程师头顶微 HUD 状态图标（思考/脚本/行动/待机）与简短下一步计划文案 |
 | `ai_camera` | 开启/关闭观战端远程视图镜头自动跟随 AI 工程师（通宵无人值守直播刚需，游戏内也支持 `/follow-ai` 切换） |
-| `ai_wait` / `ai_cancel` | 等待（`mode="all"\|"any"`）或取消后台并行执行的 `walk` / `mine` / `craft` 任务 |
+| `ai_wait` / `ai_cancel` | 等待后台 `walk`/`mine`/`craft` 任务、快速产线产出/卡机早退验证（`watch_items`/`watch_entities`）、事件告警即时唤醒（`until_events`）或取消任务 |
 | `ai_pickup` | 公平模拟按 `F` 键从传送带或地面拾取物品进 AI 工程师真实背包 |
 | `factory_snapshot` | 一帧全局决策简报（AI 状态/后台任务 + 含燃料/成品数的停工机器 + 产耗电网 + 含 2.1 trigger 的科研 + 最近矿脉/水源） |
 | `find_build_site` | 公平几何选址器（`area` 空地 / `offshore_pump` 水岸抽水泵 / `mining_drill` 采矿机与出料口 / `check` 批量放置预检） |
@@ -238,11 +238,22 @@ cp -r skills/factorio-autonomous-engineer ~/.claude/skills/
 | `✏️ ai_craft` | 消耗 AI 背包真实材料在真实手搓队列中制作已解锁配方 |
 | `✏️ ai_place` | 自动走到建造距离内（自挡时自动侧步避让），从 AI 背包扣件放置 1–64 个建筑，支持地下带/装载机 `type`（`input`/`output`）、同格蓝图虚影属性继承与公平 `replace_existing` |
 | `✏️ ai_rotate` | 公平模拟按 `R` / `Shift+R` 旋转触达范围内的己方建筑（支持顺/逆时针、目标朝向与地下带进出翻转） |
-| `✏️ ai_configure` | 公平原地配置触达范围内的己方建筑（箱子/车厢 `bar` 限格、已解锁配方切换并全额退还原料、机械臂过滤/堆叠上限、分流器优先级/过滤，无需拆建） |
+| `✏️ ai_configure` | 公平原地配置触达范围内的己方建筑（箱子/车厢 `bar` 限格、已解锁配方切换并全额退还原料、机械臂过滤/堆叠上限、分流器优先级/过滤，以及电路开关条件与内容读取，无需拆建） |
+| `✏️ ai_wire` | 公平模拟 `Alt+R` / `Alt+G` / 铜线在触达范围内连接或断开己方电路线/电线（支撑高级炼油裂解控制与商城限产） |
 | `✏️ ai_repair` | 公平修复触达范围内的受损己方设施，按实耗扣除 AI 背包内 `repair-pack` 耐久度（支持单目标、批量与区域就近巡修） |
 | `✏️ ai_transfer` | 在触达距离内往己方熔炉/矿机/箱子塞入燃料或原料，或取出成品进 AI 背包 |
 | `✏️ ai_research` | 开始、排队、紧接当前科研插队（`op="insert_next"`）或清空科技研发，支持 `auto_prereqs=true` 自动补齐前置科技链与批量 `technologies` 入队（仍由实验室消耗真实科技包研发） |
 | `✏️ ai_place_ghosts` | 在已探索区域仅放置蓝图虚影（等价于 `Ctrl+V`，绝不瞬建，由机器人或真实背包建造） |
+| `✏️ ai_order_deconstruct` | 公平模拟 `Alt+D` 红图拆除标记（仅打标记交由真实工程机器人拆除，零瞬拆；支持一键筛矿尽电钻、悬空臂、树石与取消标记） |
+| `✏️ ai_order_upgrade` | 公平模拟 `Alt+U` 绿图升级标记（仅打标记交由真实工程机器人消耗物流库存升级，支持单规则与多规则 `mapping`） |
+| `✏️ ai_build_blueprint` | 整块蓝图混合公平建造器：工程机器人覆盖区自动下虚影，其余按 TSP 最短路径幂等续建、自动清树石并支持全局 `upgrade_map` 升阶映射 |
+| `✏️ ai_fetch_items` | 公平商城一键配货：按目标物品清单或蓝图 BOM 扣除背包存量后，扫描已探索箱子并沿最短 TSP 路径步行取齐真实物资 |
+| `✏️ ai_maintenance_sweep` | 一键 P0/P1 全厂公平急救巡检：按优先级步行补煤缺燃料锅炉、补弹空炮塔、修战损建筑、清卡料机械臂、原地吸除混带杂物 |
+| `plan_belt_route` | 只读 A* 传送带布线编译器：自动避障并插入合法跨距的地下传送带跳跃，直接输出可建造的 `entities` 与 `bom` |
+| `plan_pipe_route` | 只读 A* 流体管道布线编译器：自动压缩直段并插入正确朝向的地下管道，直接输出可建造的 `entities` 与 `bom` |
+| `plan_pole_route` | 只读电线杆覆电与主网桥接规划器：为指定点位或自动发现的缺电机器计算最少电杆与主网连线 |
+| `plan_mining_outpost` | 只读高密度矿区布局编译器：扫描已探索矿脉一键生成双排采矿机 + 中央汇聚带 + 电杆全覆盖方案与预估产能 |
+| `diagnose_product` | 只读端到端供应链断链定位器：从目标产物递归逆向追溯机器、原料、流体、混带、供电与叠放，一帧锁定第一根因 |
 
 </details>
 
@@ -257,7 +268,7 @@ cp -r skills/factorio-autonomous-engineer ~/.claude/skills/
 </details>
 
 <details open>
-<summary><b>地图数据与工厂诊断（19 个）</b></summary>
+<summary><b>地图数据与工厂诊断（20 个）</b></summary>
 
 | 工具名 | 功能说明 |
 | :--- | :--- |
