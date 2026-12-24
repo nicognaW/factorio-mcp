@@ -2124,8 +2124,8 @@ async def test_v078_ai_repair_fair_play_and_safety_guards(tmp_path):
             )
             elapsed = time.monotonic() - t0
             assert elapsed < 15.0, f"stuck-on-pipe walk took too long ({elapsed:.1f}s): {wk_stuck}"
-            assert wk_stuck.get("ok") is False and wk_stuck.get("reason") == "stuck_blocked", (
-                f"expected stuck_blocked abort: {wk_stuck}"
+            assert wk_stuck.get("ok") is False and wk_stuck.get("reason") in {"stuck_blocked", "no_walkable_path_found"}, (
+                f"expected stuck_blocked or fail-fast no_walkable_path_found abort: {wk_stuck}"
             )
             assert any(b.get("name") == "pipe" for b in (wk_stuck.get("blocking_entities") or [])), (
                 f"expected pipe in blocking_entities: {wk_stuck}"
@@ -4698,6 +4698,97 @@ async def test_v091_unpowered_inserters_path_resilience_and_downstream_trace(tmp
                     f'end'
                 )
             await s.call("ai_spawn", agent_id="test_v091", dismiss=True)
+
+
+@pytest.mark.anyio
+async def test_v092_water_target_guard_and_steer_latch_fix(tmp_path):
+    """Real-server regression for v0.9.2 runaway-walk & water-target hotfix:
+    1) ai_walk_to targeting a deep-water tile (>stop_distance from shore) fails fast with
+       reason='target_in_water', path_visible=False (NO straight-line laser into the lake),
+       and returns a valid walkable nearest_walkable_position.
+    2) ai_walk_to(waypoints=[water_tile, land_goal]) snaps the intermediate water waypoint
+       to the shoreline and arrives smoothly on land.
+    """
+    import time
+    from mcp import Client
+
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        s = Session(client)
+        try:
+            sp = await s.call("ai_spawn", agent_id="test_v092", name="测试v092", handover_from_player=False)
+            assert sp.get("spawned") or sp.get("already_existed"), f"ai_spawn failed: {sp}"
+
+            # Locate a real charted water tile at least 5 tiles offshore (no walkable land within 2.5 tiles)
+            # and a safe walkable shoreline spot nearby.
+            water_info = json.loads(
+                _raw_rcon_exec(
+                    '/silent-command local s = game.surfaces[1] local f = game.forces["player"] '
+                    'local c = storage.__factorio_mcp_agents["test_v092"].entity '
+                    'local wtiles = s.find_tiles_filtered{area={{c.position.x - 160, c.position.y - 160}, {c.position.x + 160, c.position.y + 160}}, name={"water", "deepwater"}} '
+                    'local pick, shore = nil, nil '
+                    'for i = 1, #wtiles, 7 do '
+                    '  local t = wtiles[i] '
+                    '  local p = t.position '
+                    '  if not s.find_non_colliding_position("character", {p.x + 0.5, p.y + 0.5}, 3.0, 0.5) then '
+                    '    local sh = s.find_non_colliding_position("character", {p.x + 0.5, p.y + 0.5}, 18, 0.5) '
+                    '    if sh then pick = {x = p.x + 0.5, y = p.y + 0.5, tile = t.name} shore = sh break end '
+                    '  end '
+                    'end '
+                    'if pick then f.chart(s, {{pick.x - 32, pick.y - 32}, {pick.x + 32, pick.y + 32}}) end '
+                    'rcon.print(helpers.table_to_json({pick = pick, shore = shore and {x = shore.x, y = shore.y} or nil, agent = {x = c.position.x, y = c.position.y}}))'
+                )
+            )
+            pick = water_info.get("pick")
+            shore = water_info.get("shore")
+            assert pick is not None and shore is not None, f"no deep water tile found near spawn: {water_info}"
+
+            # 1) Direct walk to deep water tile fails fast (< 2s) with target_in_water + nearest_walkable_position + NO cyan laser
+            t0 = time.monotonic()
+            res_w = await s.call(
+                "ai_walk_to",
+                agent_id="test_v092",
+                x=float(pick["x"]),
+                y=float(pick["y"]),
+                stop_distance=1.5,
+                avoid_enemy_detour=False,
+                abort_on_damage=False,
+                timeout_secs=15.0,
+            )
+            elapsed = time.monotonic() - t0
+            assert res_w.get("ok") is False and res_w.get("reason") == "target_in_water", f"expected target_in_water: {res_w}"
+            assert res_w.get("path_visible") is False, f"fake water laser should not be visible: {res_w}"
+            assert res_w.get("nearest_walkable_position") is not None, f"missing nearest_walkable_position: {res_w}"
+            assert elapsed < 3.0, f"target_in_water should fail fast, took {elapsed:.2f}s"
+
+            # 2) Move agent near the shoreline, then verify multi-leg waypoints=[water_tile, shore_land] auto-snaps intermediate water point!
+            _raw_rcon_exec(
+                f'/silent-command local s = game.surfaces[1] '
+                f'local c = storage.__factorio_mcp_agents["test_v092"].entity '
+                f'for _, e in pairs(s.find_entities_filtered{{position={{{shore["x"]}, {shore["y"]}}}, radius=30, force="enemy"}}) do if e.valid then e.destroy() end end '
+                f'c.teleport({{{shore["x"]}, {shore["y"]}}})'
+            )
+            land_goal = json.loads(
+                _raw_rcon_exec(
+                    f'/silent-command local s = game.surfaces[1] '
+                    f'local lg = s.find_non_colliding_position("character", {{{shore["x"] + 5.0}, {shore["y"] + 5.0}}}, 10, 0.5) '
+                    f'rcon.print(helpers.table_to_json({{x = lg.x, y = lg.y}}))'
+                )
+            )
+            res_snap = await s.call(
+                "ai_walk_to",
+                agent_id="test_v092",
+                waypoints=[
+                    {"x": float(pick["x"]), "y": float(pick["y"])},
+                    {"x": float(land_goal["x"]), "y": float(land_goal["y"])},
+                ],
+                stop_distance=2.0,
+                avoid_enemy_detour=False,
+                abort_on_damage=False,
+                timeout_secs=20.0,
+            )
+            assert res_snap.get("arrived") is True, f"intermediate water waypoint snap failed: {res_snap}"
+        finally:
+            await s.call("ai_spawn", agent_id="test_v092", dismiss=True)
 
 
 

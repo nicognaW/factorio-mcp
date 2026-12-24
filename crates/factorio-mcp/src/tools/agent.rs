@@ -858,6 +858,12 @@ impl NativePath {
     }
 }
 
+enum PathProbe {
+    Found(NativePath),
+    UnwalkableTarget(Value),
+    NotFound,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn request_native_path_mode(
     svc: &FactorioService,
@@ -868,7 +874,7 @@ async fn request_native_path_mode(
     radius: f64,
     avoid_belts: bool,
     no_cache: bool,
-) -> Option<NativePath> {
+) -> PathProbe {
     // Retry up to 2 times when Factorio's pathfinder queue returns `try_again_later=true`.
     for attempt in 0..3 {
         let mut req_args = Map::new();
@@ -888,13 +894,20 @@ async fn request_native_path_mode(
             req_args.insert("no_cache".into(), json!(true));
         }
 
-        let req = svc.snip("ai_agent", req_args, None).await.ok()?;
-        if req.get("immediate_unfound").and_then(Value::as_bool) == Some(true) {
-            return None;
+        let Ok(req) = svc.snip("ai_agent", req_args, None).await else {
+            return PathProbe::NotFound;
+        };
+        if req.get("unwalkable_target").and_then(Value::as_bool) == Some(true) {
+            return PathProbe::UnwalkableTarget(req);
         }
-        let req_id = req.get("request_id").and_then(Value::as_u64)?;
+        if req.get("immediate_unfound").and_then(Value::as_bool) == Some(true) {
+            return PathProbe::NotFound;
+        }
+        let Some(req_id) = req.get("request_id").and_then(Value::as_u64) else {
+            return PathProbe::NotFound;
+        };
         if req_id == 0 {
-            return None;
+            return PathProbe::NotFound;
         }
 
         let mut try_again = false;
@@ -910,7 +923,9 @@ async fn request_native_path_mode(
             }
             poll_args.insert("x".into(), json!(tx));
             poll_args.insert("y".into(), json!(ty));
-            let poll = svc.snip("ai_agent", poll_args, None).await.ok()?;
+            let Ok(poll) = svc.snip("ai_agent", poll_args, None).await else {
+                return PathProbe::NotFound;
+            };
             if poll.get("done").and_then(Value::as_bool) == Some(true) {
                 if poll.get("found").and_then(Value::as_bool) == Some(true) {
                     let pts: Vec<(f64, f64)> = poll
@@ -923,7 +938,7 @@ async fn request_native_path_mode(
                         })
                         .unwrap_or_default();
                     if !pts.is_empty() {
-                        return Some(NativePath {
+                        return PathProbe::Found(NativePath {
                             waypoints: pts,
                             straight_distance: poll.get("straight_distance").and_then(Value::as_f64).unwrap_or(0.0),
                             path_length: poll.get("path_length").and_then(Value::as_f64).unwrap_or(0.0),
@@ -943,9 +958,9 @@ async fn request_native_path_mode(
             tokio::time::sleep(Duration::from_millis(120)).await;
             continue;
         }
-        return None;
+        return PathProbe::NotFound;
     }
-    None
+    PathProbe::NotFound
 }
 
 async fn request_native_path(
@@ -956,7 +971,10 @@ async fn request_native_path(
     radius: f64,
     avoid_belts: bool,
 ) -> Option<NativePath> {
-    request_native_path_from(svc, agent_id, None, tx, ty, radius, avoid_belts, false).await
+    match request_native_path_from(svc, agent_id, None, tx, ty, radius, avoid_belts, false).await {
+        PathProbe::Found(np) => Some(np),
+        _ => None,
+    }
 }
 
 async fn request_native_path_ex(
@@ -968,7 +986,10 @@ async fn request_native_path_ex(
     avoid_belts: bool,
     no_cache: bool,
 ) -> Option<NativePath> {
-    request_native_path_from(svc, agent_id, None, tx, ty, radius, avoid_belts, no_cache).await
+    match request_native_path_from(svc, agent_id, None, tx, ty, radius, avoid_belts, no_cache).await {
+        PathProbe::Found(np) => Some(np),
+        _ => None,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -981,26 +1002,32 @@ async fn request_native_path_from(
     radius: f64,
     avoid_belts: bool,
     no_cache: bool,
-) -> Option<NativePath> {
+) -> PathProbe {
     if avoid_belts {
         // Pass 1: try a 100% belt-free native C++ path first; accept when detour stays reasonable & safe
-        if let Some(np) = request_native_path_mode(svc, agent_id, start_override, tx, ty, radius, true, no_cache).await {
-            let max_belt_detour = (np.straight_distance * 1.85 + 24.0).max(28.0);
-            if np.enemy_warning.is_none() && np.path_length <= max_belt_detour {
-                return Some(np);
+        match request_native_path_mode(svc, agent_id, start_override, tx, ty, radius, true, no_cache).await {
+            PathProbe::Found(np) => {
+                let max_belt_detour = (np.straight_distance * 1.85 + 24.0).max(28.0);
+                if np.enemy_warning.is_none() && np.path_length <= max_belt_detour {
+                    return PathProbe::Found(np);
+                }
             }
+            PathProbe::UnwalkableTarget(info) => return PathProbe::UnwalkableTarget(info),
+            PathProbe::NotFound => {}
         }
     }
     // Pass 2 (or avoid_belts=false): standard native pathfinder (crosses belts cleanly with 60Hz drift comp)
-    if let Some(np) = request_native_path_mode(svc, agent_id, start_override, tx, ty, radius, false, no_cache).await {
-        return Some(np);
+    match request_native_path_mode(svc, agent_id, start_override, tx, ty, radius, false, no_cache).await {
+        PathProbe::Found(np) => return PathProbe::Found(np),
+        PathProbe::UnwalkableTarget(info) => return PathProbe::UnwalkableTarget(info),
+        PathProbe::NotFound => {}
     }
     // Pass 3: expanded-radius resilience if target sits inside a dense building/pipe footprint
     if radius < 4.5 {
         let expanded = (radius + 2.5).min(5.5);
         return request_native_path_mode(svc, agent_id, start_override, tx, ty, expanded, false, true).await;
     }
-    None
+    PathProbe::NotFound
 }
 
 struct PlannedRoute {
@@ -1029,14 +1056,22 @@ async fn plan_legs_native(
     for (idx, &(lx, ly)) in legs.iter().enumerate() {
         let is_last = idx + 1 == legs.len();
         let leg_rad = if is_last { stop_dist.max(1.2) } else { 2.0 };
-        let np = request_native_path_from(svc, agent_id, cur_start, lx, ly, leg_rad, avoid_belts, false).await;
-        if let Some(ref p) = np
-            && let Some(rej) = p.safety_rejection(max_detour_ratio, avoid_enemy_detour)
+        let mut probe = request_native_path_from(svc, agent_id, cur_start, lx, ly, leg_rad, avoid_belts, false).await;
+        // If an intermediate waypoint accidentally landed on water/impassable tile, snap it cleanly to the nearest shoreline!
+        if !is_last
+            && let PathProbe::UnwalkableTarget(ref info) = probe
+            && let (Some(nx), Some(ny)) = (
+                info.pointer("/nearest_walkable_position/x").and_then(Value::as_f64),
+                info.pointer("/nearest_walkable_position/y").and_then(Value::as_f64),
+            )
         {
-            return Err(rej);
+            probe = request_native_path_from(svc, agent_id, cur_start, nx, ny, 2.0, avoid_belts, false).await;
         }
-        match np {
-            Some(p) => {
+        match probe {
+            PathProbe::Found(p) => {
+                if let Some(rej) = p.safety_rejection(max_detour_ratio, avoid_enemy_detour) {
+                    return Err(rej);
+                }
                 total_len += p.path_length;
                 all_belt_free &= p.belt_free;
                 for &(wx, wy) in &p.waypoints {
@@ -1049,7 +1084,27 @@ async fn plan_legs_native(
                 }
                 cur_start = combined.last().copied().or(Some((lx, ly)));
             }
-            None => {
+            PathProbe::UnwalkableTarget(info) => {
+                let tile = info.get("tile").and_then(Value::as_str).unwrap_or("water");
+                let shore = info.get("nearest_walkable_position").cloned().unwrap_or(Value::Null);
+                let d_shore = info.get("distance_to_shore").cloned().unwrap_or(Value::Null);
+                return Err(json!({
+                    "ok": false,
+                    "arrived": false,
+                    "reason": "target_in_water",
+                    "tile": tile,
+                    "target": { "x": lx, "y": ly },
+                    "position": info.get("start").cloned().unwrap_or(Value::Null),
+                    "nearest_walkable_position": shore,
+                    "distance_to_shore": d_shore,
+                    "native_pathfinder": false,
+                    "path_visible": false,
+                    "hint": format!(
+                        "Destination ({lx:.1}, {ly:.1}) is on impassable tile '{tile}' (cannot arrive within stop_distance={stop_dist:.1}). Walk to `nearest_walkable_position` or pass land `waypoints` around the water."
+                    ),
+                }));
+            }
+            PathProbe::NotFound => {
                 all_native = false;
                 all_belt_free = false;
                 if let Some((sx, sy)) = cur_start {
@@ -1105,7 +1160,7 @@ fn walk_safety_abort(res: &Value) -> Option<Value> {
     let wreason = wf.get("reason").and_then(Value::as_str).unwrap_or("");
     if matches!(
         wreason,
-        "took_damage" | "enemy_proximity_brake" | "unsafe_enemy_detour" | "off_course_brake" | "no_walkable_path_found"
+        "took_damage" | "enemy_proximity_brake" | "unsafe_enemy_detour" | "off_course_brake" | "diverging_from_target" | "no_walkable_path_found" | "target_in_water"
     ) {
         Some(wf.clone())
     } else {
@@ -1307,9 +1362,9 @@ async fn walk_loop_legs(
         return Ok(res);
     }
 
-    // 3. Poll progress + one-sided wall-following / native replan if a dynamic obstacle blocks the route,
-    //    plus segment closest-approach, combat-damage abort, and stuck-on-obstacle watchdog.
-    let steer_pattern: [i64; 7] = [0, 2, 4, 6, -2, -4, -6];
+    // 3. Poll progress + bounded side-step wall-following (max ±90°, NEVER backwards!) / native replan
+    //    if a dynamic obstacle blocks the route, plus segment closest-approach, combat-damage abort, and stuck watchdog.
+    let steer_pattern: [i64; 5] = [0, 2, 4, -2, -4];
     let mut steer_idx: usize = 0;
     let mut steer_hold: usize = 0;
     let mut stuck_ticks: usize = 0;
@@ -1327,9 +1382,8 @@ async fn walk_loop_legs(
         let mut poll_args = Map::new();
         poll_args.insert("action".into(), json!("walk_poll"));
         poll_args.insert("agent_id".into(), json!(agent_id));
-        if steer_idx > 0 {
-            poll_args.insert("steer_offset".into(), json!(steer_pattern[steer_idx]));
-        }
+        // Always send steer_offset explicitly (including 0) so Lua can never keep a stale wall-slide angle latched!
+        poll_args.insert("steer_offset".into(), json!(steer_pattern[steer_idx]));
         let mut poll = svc.snip("ai_agent", poll_args, None).await?;
         let rcon_ms = t_poll.elapsed().as_millis() as f64;
 
@@ -1355,6 +1409,7 @@ async fn walk_loop_legs(
                     "took_damage" => "AI Engineer took combat damage while walking; aborted immediately to avoid walking deeper into enemies.".to_owned(),
                     "enemy_proximity_brake" => "AI Engineer approached within danger range of a charted enemy nest/worm/unit while walking; aborted immediately. Walk to `retreat_position` or safer base waypoints, or pass avoid_enemy_detour=false for intentional combat.".to_owned(),
                     "off_course_brake" => "AI Engineer drifted too far off the start-to-goal corridor; aborted by safety brake. Walk via shorter ~25-tile intermediate waypoints.".to_owned(),
+                    "diverging_from_target" => "AI Engineer was moving away from the destination; aborted immediately by divergence safety brake. Re-plan via clear land `waypoints` around obstacles/lakes.".to_owned(),
                     "stuck_blocked" => blocker_hint(poll.get("blocking_entities")),
                     _ => format!("Walk aborted: {ab_reason}"),
                 };
@@ -1486,7 +1541,7 @@ async fn walk_loop_legs(
                 }
                 if stuck_ticks >= 2 {
                     steer_idx = (steer_idx + 1) % steer_pattern.len();
-                    steer_hold = 6;
+                    steer_hold = 4;
                     stuck_ticks = 0;
                 }
             } else {

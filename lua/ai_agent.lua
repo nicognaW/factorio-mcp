@@ -1392,13 +1392,29 @@ __factorio_mcp_tick_fn = function(ev)
               update_hud_render(rec, ev.tick)
             end
           else
-            -- Off-course excursion brake (every 15 ticks): prevents wandering hundreds of tiles into nests
+            -- Off-course excursion & divergence brakes (every 15 ticks): prevents wandering into wilderness/nests
             local aborted = false
-            if ev.tick % 15 == 0 and job.max_excursion and job.max_excursion > 0 and job.sx and job.sy then
-              local exc = point_to_seg_dist(p.x, p.y, job.sx, job.sy, job.tx, job.ty)
-              if exc > job.max_excursion then
-                job.excursion = MCP.round(exc, 2)
-                abort_walk("off_course_brake")
+            if job.steer_offset and job.steer_offset ~= 0 and job.steer_offset_expire_tick and ev.tick >= job.steer_offset_expire_tick then
+              job.steer_offset = 0
+            end
+            if not job.best_dist or fdist < job.best_dist then
+              job.best_dist = fdist
+            end
+            if ev.tick % 15 == 0 then
+              if job.steer_offset and job.steer_offset ~= 0 and fdist > (job.best_dist + 10.0) then
+                job.steer_offset = 0
+              end
+              if job.max_excursion and job.max_excursion > 0 and job.sx and job.sy then
+                local exc = point_to_seg_dist(p.x, p.y, job.sx, job.sy, job.tx, job.ty)
+                if exc > job.max_excursion then
+                  job.excursion = MCP.round(exc, 2)
+                  abort_walk("off_course_brake")
+                  aborted = true
+                end
+              end
+              if not aborted and job.max_diverge and job.max_diverge > 0 and fdist > (job.best_dist + job.max_diverge) then
+                job.excursion = MCP.round(fdist - job.best_dist, 2)
+                abort_walk("diverging_from_target")
                 aborted = true
               end
             end
@@ -2042,6 +2058,34 @@ if action == "path_request" then
   local req_goal = { tx, ty }
   local prepend_start = nil
 
+  -- Fail fast if destination sits on an impassable tile (water/deepwater/lava/out-of-map) with no walkable tile inside `rad`
+  local gtile = nil
+  pcall(function() gtile = c.surface.get_tile(math.floor(tx), math.floor(ty)) end)
+  if gtile and gtile.valid and gtile.collides_with and gtile.collides_with("player") then
+    local in_rad = nil
+    pcall(function()
+      in_rad = c.surface.find_non_colliding_position("character", { tx, ty }, math.max(rad, 1.0), 0.5)
+    end)
+    if not in_rad then
+      local shore = nil
+      pcall(function()
+        shore = c.surface.find_non_colliding_position("character", { tx, ty }, 28, 0.5)
+      end)
+      local d_shore = shore and MCP.round(math.sqrt((shore.x - tx)^2 + (shore.y - ty)^2), 2) or nil
+      return {
+        ok = true,
+        request_id = 0,
+        immediate_unfound = true,
+        unwalkable_target = true,
+        tile = gtile.name,
+        nearest_walkable_position = shore and MCP.P(shore) or nil,
+        distance_to_shore = d_shore,
+        start = MCP.P(req_start),
+        goal = { x = tx, y = ty },
+      }
+    end
+  end
+
   if avoid_belts then
     local layers = {}
     if cm and cm.layers then
@@ -2227,11 +2271,15 @@ if action == "walk_start" then
   end
 
   local used_native = (args.used_native ~= false)
-  if not used_native and dist > 18.0 then
+  if not used_native and dist > 4.5 then
     c.walking_state = { walking = false }
     clear_path_fx(rec)
     if storage.__factorio_mcp_walks then storage.__factorio_mcp_walks[agent_id] = nil end
     local bl = scan_walk_blockers(c.surface, c, tx, ty)
+    local near_walk = nil
+    pcall(function()
+      near_walk = c.surface.find_non_colliding_position("character", { tx, ty }, 16, 0.5)
+    end)
     return {
       ok = false,
       active = false,
@@ -2239,9 +2287,10 @@ if action == "walk_start" then
       reason = "no_walkable_path_found",
       position = MCP.P(p),
       distance = MCP.round(dist, 2),
+      nearest_walkable_position = near_walk and MCP.P(near_walk) or nil,
       blocking_entities = (#bl > 0) and MCP.arr(bl) or nil,
       path_visible = false,
-      hint = "Native C++ pathfinder could not find a walkable path (target may be surrounded by water/pipes/buildings). Pass intermediate `waypoints: [{x, y}, ...]`, increase `stop_distance`, or replace blocking pipes with pipe-to-ground.",
+      hint = "Native C++ pathfinder could not find a walkable path (target may be in water or sealed behind pipes/buildings). Walk to `nearest_walkable_position`, pass land `waypoints: [{x, y}, ...]`, increase `stop_distance`, or replace blocking pipes with pipe-to-ground.",
     }
   end
 
@@ -2249,10 +2298,22 @@ if action == "walk_start" then
   if type(wps) ~= "table" or #wps == 0 then wps = { { x = tx, y = ty } } end
   local start_hp = nil
   pcall(function() start_hp = c.health end)
+  local planned_max_exc = 0.0
+  local planned_max_fdist = dist
+  for _, wp in ipairs(wps) do
+    local wx, wy = tonumber(wp.x), tonumber(wp.y)
+    if wx and wy then
+      local e_wp = point_to_seg_dist(wx, wy, p.x, p.y, tx, ty)
+      if e_wp > planned_max_exc then planned_max_exc = e_wp end
+      local fd_wp = math.sqrt((tx - wx)^2 + (ty - wy)^2)
+      if fd_wp > planned_max_fdist then planned_max_fdist = fd_wp end
+    end
+  end
   local max_exc = tonumber(args.max_excursion)
   if max_exc == nil then
-    max_exc = math.max(45.0, dist * 2.5 + 35.0)
+    max_exc = math.max(30.0, planned_max_exc + 20.0)
   end
+  local max_div = (max_exc == 0) and 0 or math.max(24.0, (planned_max_fdist - dist) + 22.0)
   local stuck_ticks = math.max(150, math.floor((tonumber(args.stuck_timeout_secs) or 5.5) * 60))
   local run_tps = MCP.agent_run_speed(c)
   local planned_len = tonumber(args.path_length) or dist
@@ -2273,6 +2334,7 @@ if action == "walk_start" then
     sy = p.y,
     tx = tx,
     ty = ty,
+    best_dist = dist,
     start_hp = start_hp,
     abort_on_damage = (args.abort_on_damage ~= false),
     avoid_enemy_detour = (args.avoid_enemy_detour ~= false),
@@ -2282,6 +2344,7 @@ if action == "walk_start" then
     step_off_ticks = 0,
     stepped_off_belt = (init_step_off ~= nil),
     max_excursion = max_exc,
+    max_diverge = max_div,
     anchor_x = p.x,
     anchor_y = p.y,
     anchor_tick = game.tick,
@@ -2290,9 +2353,10 @@ if action == "walk_start" then
     waypoints = wps,
     wp_idx = 1,
     steer_offset = tonumber(args.steer_offset) or 0,
+    steer_offset_expire_tick = game.tick + 90,
     expire_tick = game.tick + max_ticks,
   }
-  if args._stream_fx and (used_native or dist <= 16.0) then
+  if args._stream_fx and used_native then
     draw_path_fx(rec, wps, tx, ty, max_ticks)
   else
     clear_path_fx(rec)
@@ -2325,8 +2389,13 @@ if action == "walk_poll" then
     clear_path_fx(rec)
     return { active = false, arrived = false, position = MCP.P(p), path_visible = false }
   end
-  if args.steer_offset ~= nil then
-    job.steer_offset = tonumber(args.steer_offset) or 0
+  -- Always synchronize steer_offset (defaults to 0 when omitted so a stale detour angle can NEVER stay latched!)
+  local new_so = tonumber(args.steer_offset) or 0
+  job.steer_offset = new_so
+  if new_so ~= 0 then
+    job.steer_offset_expire_tick = game.tick + 90
+  else
+    job.steer_offset_expire_tick = nil
   end
   local dist = math.sqrt((job.tx - p.x)^2 + (job.ty - p.y)^2)
   local on_belt_now = (find_belt_under(c.surface, p.x, p.y, 0.36) ~= nil)
@@ -2738,8 +2807,8 @@ if action == "mine_bg" then
     expire_tick = game.tick + max_ticks,
   }
   if need_walk then
-    local wps = args.waypoints
-    if type(wps) ~= "table" or #wps == 0 then wps = { { x = target.position.x, y = target.position.y } } end
+    local has_native_wps = (type(args.waypoints) == "table" and #args.waypoints > 0)
+    local wps = has_native_wps and args.waypoints or { { x = target.position.x, y = target.position.y } }
     storage.__factorio_mcp_walks = storage.__factorio_mcp_walks or {}
     storage.__factorio_mcp_walks[agent_id] = {
       active = true,
@@ -2753,8 +2822,10 @@ if action == "mine_bg" then
       steer_offset = 0,
       expire_tick = game.tick + max_ticks,
     }
-    if args._stream_fx then
+    if args._stream_fx and has_native_wps then
       draw_path_fx(rec, wps, target.position.x, target.position.y, max_ticks)
+    else
+      clear_path_fx(rec)
     end
   else
     c.walking_state = { walking = false }
