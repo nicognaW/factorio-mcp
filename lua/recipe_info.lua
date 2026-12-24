@@ -52,6 +52,71 @@ local function get_unlock_index()
   return _unlock_index
 end
 
+local _belt_rates_cache = nil
+local function get_belt_rates_per_min()
+  if _belt_rates_cache then return _belt_rates_cache end
+  local out = {}
+  for _, bname in ipairs({ "transport-belt", "fast-transport-belt", "express-transport-belt", "turbo-transport-belt" }) do
+    local bp = prototypes.entity and prototypes.entity[bname]
+    if bp and bp.belt_speed and bp.belt_speed > 0 then
+      -- Factorio 2.x: belt_speed is tiles/tick; 8 items/tile across 2 lanes * 60 ticks/sec = 480 * belt_speed items/s
+      local per_sec = bp.belt_speed * 480.0
+      out[#out + 1] = {
+        belt = bname,
+        full_per_min = MCP.round(per_sec * 60.0, 1),
+        half_lane_per_min = MCP.round(per_sec * 30.0, 1),
+      }
+    end
+  end
+  _belt_rates_cache = out
+  return out
+end
+
+local function compute_machine_rates(p, speed)
+  if not p or not p.energy or p.energy <= 0 or not speed or speed <= 0 then return nil end
+  local cycles_per_min = (speed / p.energy) * 60.0
+  local in_rates = {}
+  local out_rates = {}
+  local max_item_flow = 0
+  for _, x in pairs(p.ingredients or {}) do
+    if x and x.name then
+      local amt = tonumber(x.amount) or 0
+      if amt > 0 then
+        local r = MCP.round(amt * cycles_per_min, 2)
+        in_rates[x.name] = r
+        if x.type ~= "fluid" and r > max_item_flow then max_item_flow = r end
+      end
+    end
+  end
+  for _, x in pairs(p.products or {}) do
+    if x and x.name then
+      local amt = tonumber(x.amount)
+      if not amt and x.amount_min and x.amount_max then amt = (x.amount_min + x.amount_max) * 0.5 end
+      amt = (amt or 0) * (tonumber(x.probability) or 1.0)
+      if amt > 0 then
+        local r = MCP.round(amt * cycles_per_min, 2)
+        out_rates[x.name] = r
+        if x.type ~= "fluid" and r > max_item_flow then max_item_flow = r end
+      end
+    end
+  end
+  local belt_limits = nil
+  if max_item_flow > 0 then
+    belt_limits = {}
+    for _, br in ipairs(get_belt_rates_per_min()) do
+      belt_limits[br.belt] = {
+        full_belt_max_machines = MCP.round(br.full_per_min / max_item_flow, 1),
+        half_lane_max_machines = MCP.round(br.half_lane_per_min / max_item_flow, 1),
+      }
+    end
+  end
+  return {
+    input_per_min = next(in_rates) and in_rates or nil,
+    output_per_min = next(out_rates) and out_rates or nil,
+    belt_limits = belt_limits,
+  }
+end
+
 local function inspect_recipe(rname)
   local p = prototypes.recipe[rname]
   if not p then return nil, "unknown recipe " .. tostring(rname) end
@@ -65,7 +130,16 @@ local function inspect_recipe(rname)
     for _, m in ipairs(machines_for_cat(c)) do
       if not seen_m[m.name] then
         seen_m[m.name] = true
-        machines[#machines + 1] = m
+        local mcopy = { name = m.name, type = m.type, crafting_speed = m.crafting_speed }
+        pcall(function()
+          local rates = compute_machine_rates(p, m.crafting_speed)
+          if rates then
+            mcopy.input_per_min = rates.input_per_min
+            mcopy.output_per_min = rates.output_per_min
+            mcopy.belt_limits = rates.belt_limits
+          end
+        end)
+        machines[#machines + 1] = mcopy
       end
     end
   end

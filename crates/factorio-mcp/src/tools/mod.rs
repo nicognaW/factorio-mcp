@@ -22,6 +22,7 @@ use tokio::sync::broadcast;
 use crate::config::AppConfig;
 use crate::error::{Error, Result};
 use crate::library::Library;
+use crate::progress_watchdog::ProgressWatchdog;
 use crate::rcon::RconClient;
 use crate::runtime::Factorio;
 use crate::stream_feed::{self, StreamEvent};
@@ -114,6 +115,13 @@ STRATEGIC PROGRESSION DISCIPLINE — LAUNCH THE ROCKET, DO NOT LOOP ON SIDE-QUES
   hours looping on cosmetic mall upgrades or minor belt cleanup while `silo_count == 0`!
 - Whenever labs go idle because all current-pack techs are finished, follow `research_status.next_science_pack_unlocks`
   immediately to automate the lowest-barrier next science pack tier.
+- AUTOMATIC PROGRESS WATCHDOG (`_progress_pressure`): the MCP server continuously tracks macro velocity
+  (research progress, rocket-silo/platform milestones, and unresolved P0 survival crises). Whenever any tool
+  response contains `_progress_pressure` with `level: \"ESCALATED\"` or `\"CRITICAL\"`, IMMEDIATELY suspend
+  mall/belt/cosmetic side-quests and execute `_progress_pressure.required_action` on your VERY NEXT turn!
+- BULK STACK RESTOCKING (ZERO PING-PONG): never walk back to the mall for 10-20 belts at a time! Pass
+  `round_to_stacks=true` to `ai_fetch_items` to top up building staples in full stacks in ONE trip, and check
+  `ai_status.backpack_audit` to dump hoarded raw ores/wood and bulk-refill low staples before big builds.
 
 Strict Zero-Cheat Rules:
 - Fog-of-war is strictly enforced: unexplored chunks and out-of-vision mobile
@@ -269,6 +277,7 @@ pub struct FactorioService {
     standalone_action_streak: Arc<AtomicUsize>,
     last_physical_action: Arc<Mutex<Instant>>,
     cached_pressure: Arc<RwLock<Option<(Instant, String)>>>,
+    progress_watchdog: Arc<Mutex<ProgressWatchdog>>,
     specs: Vec<ToolSpec>,
 }
 
@@ -329,6 +338,7 @@ impl FactorioService {
             standalone_action_streak: Arc::new(AtomicUsize::new(0)),
             last_physical_action: Arc::new(Mutex::new(Instant::now())),
             cached_pressure: Arc::new(RwLock::new(None)),
+            progress_watchdog: Arc::new(Mutex::new(ProgressWatchdog::default())),
             specs,
         }
     }
@@ -387,6 +397,7 @@ impl FactorioService {
             standalone_action_streak: self.standalone_action_streak.clone(),
             last_physical_action: self.last_physical_action.clone(),
             cached_pressure: self.cached_pressure.clone(),
+            progress_watchdog: self.progress_watchdog.clone(),
             specs: self.specs.clone(),
         }
     }
@@ -676,18 +687,40 @@ impl FactorioService {
             && !map.contains_key("radius")
             && !map.contains_key("position");
 
+        let is_coalesced_summary = matches!(
+            name,
+            "research_status" | "production_stats" | "power_networks"
+        ) && !map.contains_key("technology")
+            && !map.contains_key("technologies")
+            && !map.contains_key("area")
+            && !map.contains_key("position");
+
         // In-process cache for repeated queries (auto-invalidated on any MCP write tool):
         // - 30s TTL for static prototype/recipe lookups (`recipe_info`, `search_prototypes`)
-        // - 6s adaptive TTL for unbounded full-map scans on large bases (`ms >= 100` or large entity/belt counts,
-        //   or explicit `max_age_secs`) to prevent MP lockstep client stutter while keeping small bases instant & fresh
-        // - 2s TTL for high-frequency concurrent polling (`research_status`, `count_entities`, `production_stats`)
+        // - Adaptive TTL for unbounded full-map scans on large bases (`ms >= 100` or large entity/belt counts,
+        //   or explicit `max_age_secs`): 15s for `factory_health_check`, 12s for belt/pipe/pollution/rail audits,
+        //   8s for `factory_snapshot`/`trace_item_flow`/`diagnose_*` — eliminates MP lockstep frame hitches
+        //   while keeping small bases instant & fresh (bypass anytime with `fresh=true`)
+        // - 5s TTL + single-flight coalescing for high-frequency polling (`research_status`, `production_stats`,
+        //   `power_networks`, `count_entities`) so GUI + agent bursts never double-freeze Factorio ticks
+        let default_heavy_ttl = match name {
+            "factory_health_check" => 15,
+            "audit_belt_network"
+            | "scan_belt_lines"
+            | "audit_pollution"
+            | "audit_pipe_network"
+            | "inspect_rail_network" => 12,
+            _ => 8,
+        };
         let cache_ttl_secs: Option<u64> = if bypass_cache {
             None
         } else {
             match name {
                 "recipe_info" | "search_prototypes" => Some(30),
-                _ if is_heavy_full_scan => Some(explicit_max_age_secs.unwrap_or(6)),
-                "research_status" | "count_entities" | "production_stats" => Some(2),
+                _ if is_heavy_full_scan => Some(explicit_max_age_secs.unwrap_or(default_heavy_ttl)),
+                "research_status" | "count_entities" | "production_stats" | "power_networks" => {
+                    Some(explicit_max_age_secs.unwrap_or(5))
+                }
                 _ => explicit_max_age_secs,
             }
         };
@@ -706,9 +739,9 @@ impl FactorioService {
             return Ok(ToolOutput::Json(cached_val.clone()));
         }
 
-        // Coalesce & pace concurrent unbounded full-map scans so multiple agents never pile
-        // heavy Lua sweeps into the same or immediately consecutive 16.7ms Factorio game ticks.
-        let mut heavy_guard = if is_heavy_full_scan {
+        // Coalesce & pace concurrent unbounded full-map scans (and full summary scans) so multiple
+        // agents / GUI pollers never pile heavy Lua sweeps into the same 16.7ms Factorio game tick.
+        let mut heavy_guard = if is_heavy_full_scan || is_coalesced_summary {
             let g = self.heavy_scan_gate.lock().await;
             if let (Some(ck), Some(ttl)) = (cache_key.as_ref(), cache_ttl_secs)
                 && ttl > 0
@@ -719,7 +752,7 @@ impl FactorioService {
                 self.emit_log(source, name, 0, true, "[coalesced cache hit]".into());
                 return Ok(ToolOutput::Json(cached_val.clone()));
             }
-            if let Some(last_ts) = *g {
+            if is_heavy_full_scan && let Some(last_ts) = *g {
                 let min_gap = Duration::from_millis(100);
                 let elapsed = last_ts.elapsed();
                 if elapsed < min_gap {
@@ -852,6 +885,15 @@ impl FactorioService {
                         .unwrap_or(0);
                     ms >= 100 || machines_total >= 150 || belts_total >= 400 || entity_sum >= 500
                 }
+            } else if is_coalesced_summary {
+                if explicit_max_age_secs.is_some() {
+                    explicit_max_age_secs.unwrap_or(0) > 0
+                } else {
+                    // Populate the 5s summary cache on real factories where scans cost >= 55ms
+                    // (e.g. 8k+ entity saves where research_status ~165ms, production_stats ~100ms,
+                    // power_networks ~85ms) while keeping tiny test maps 100% real-time.
+                    ms >= 55
+                }
             } else {
                 true
             };
@@ -901,8 +943,22 @@ impl FactorioService {
                 self.emit_log(source, name, ms, false, e.to_string());
             }
         }
-        // Smart batch nudger + active anti-idle pressure across frequently-called read/poll tools
+        // Passive macro-progress observation (zero extra RCON)
+        if source != "gui-probe" && source != "cli"
+            && let Ok(ToolOutput::Json(ref val)) = res
+            && let Ok(mut wd) = self.progress_watchdog.lock()
+        {
+            wd.observe(name, val, Instant::now());
+        }
+
+        // Smart batch nudger + active anti-idle pressure + escalating macro-progress watchdog
         if source != "code-mode" && source != "gui-probe" && source != "cli" {
+            if let Ok(ToolOutput::Json(Value::Object(ref mut obj))) = res
+                && let Ok(mut wd) = self.progress_watchdog.lock()
+                && let Some(pressure) = wd.maybe_pressure(name, Instant::now())
+            {
+                obj.insert("_progress_pressure".into(), pressure);
+            }
             if name == "code_mode" {
                 self.standalone_action_streak.store(0, Ordering::Relaxed);
             } else if Self::is_single_step_action_tool(name) {

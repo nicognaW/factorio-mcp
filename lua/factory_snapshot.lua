@@ -6,6 +6,7 @@ local fair = args._fair_play == true
 local agent_id = args.agent_id or "ai"
 local sample_limit = math.max(1, math.min(20, tonumber(args.sample_limit) or 8))
 local res_radius = math.max(32, math.min(300, tonumber(args.resource_radius) or 160))
+local area = MCP.area(args, nil)
 
 -- Helper: 2.0 + 2.1 safe output/fuel/fluid reads + optional pipe-connection diagnosis
 local function read_fuel_and_output(e, diagnose_fluid)
@@ -118,7 +119,9 @@ local ok_statuses = {
   [defines.entity_status.working] = true,
   [defines.entity_status.normal] = true,
 }
-local machines = surface.find_entities_filtered({ force = force, type = prod_types })
+local mach_flt = { force = force, type = prod_types }
+if area then mach_flt.area = area end
+local machines = surface.find_entities_filtered(mach_flt)
 local working = 0
 local no_fuel_boilers = 0
 local issues_by_status = {}
@@ -407,7 +410,9 @@ local unpowered_inserter_list = {}
 local unpowered_aux_count = 0
 local unpowered_aux_list = {}
 pcall(function()
-  local inserters = surface.find_entities_filtered({ force = force, type = "inserter" })
+  local ins_flt = { force = force, type = "inserter" }
+  if area then ins_flt.area = area end
+  local inserters = surface.find_entities_filtered(ins_flt)
   for _, ins in ipairs(inserters) do
     if ins.status == defines.entity_status.no_power then
       unpowered_inserters_count = unpowered_inserters_count + 1
@@ -432,7 +437,9 @@ pcall(function()
         if info.missing_pickup then dangling_missing_pickup = dangling_missing_pickup + 1 end
       end
     end
-    if MCP.inspect_inserter_jam(ins) then
+    local hs_valid = false
+    pcall(function() hs_valid = ins.held_stack and ins.held_stack.valid_for_read == true end)
+    if hs_valid and MCP.inspect_inserter_jam(ins) then
       jammed_inserters_count = jammed_inserters_count + 1
     end
   end
@@ -441,7 +448,9 @@ pcall(function()
   end
   while #unpowered_inserter_list > sample_limit do table.remove(unpowered_inserter_list) end
 
-  local aux_ents = surface.find_entities_filtered({ force = force, type = { "pump", "radar", "roboport", "laser-turret", "beacon" } })
+  local aux_flt = { force = force, type = { "pump", "radar", "roboport", "laser-turret", "beacon" } }
+  if area then aux_flt.area = area end
+  local aux_ents = surface.find_entities_filtered(aux_flt)
   for _, ae in ipairs(aux_ents) do
     if ae.status == defines.entity_status.no_power then
       unpowered_aux_count = unpowered_aux_count + 1
@@ -468,7 +477,9 @@ local empty_turrets_count = 0
 local low_ammo_turrets_count = 0
 local low_ammo_turrets_list = {}
 pcall(function()
-  local turrets = surface.find_entities_filtered({ force = force, type = "ammo-turret" })
+  local t_flt = { force = force, type = "ammo-turret" }
+  if area then t_flt.area = area end
+  local turrets = surface.find_entities_filtered(t_flt)
   for _, t in ipairs(turrets) do
     local ammo_cnt = 0
     pcall(function()
@@ -948,7 +959,7 @@ return {
     entity_counts = entity_counts,
     issues_by_status = issues_by_status,
     actionable_stalled = MCP.arr(actionable),
-    ghosts = surface.count_entities_filtered({ force = force, type = "entity-ghost" }),
+    ghosts = surface.count_entities_filtered(area and { force = force, type = "entity-ghost", area = area } or { force = force, type = "entity-ghost" }),
   },
   economy = {
     top_items_1m = MCP.arr(top_items),

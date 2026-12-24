@@ -24,7 +24,15 @@ if action == "fetch_plan" then
   local radius = math.max(8, math.min(512, tonumber(args.radius) or 256))
   local ainv = c.get_main_inventory()
 
-  -- Calculate exact deficit after subtracting items already in AI Engineer's backpack
+  -- Calculate exact deficit after subtracting items already in AI Engineer's backpack.
+  -- Optional `round_to_stacks=true`: round requested totals up to full stack multiples
+  -- (at least `min_stacks` stacks, default 1) within available free backpack slots so
+  -- one mall trip restocks full stacks instead of ping-ponging for tiny batches!
+  local round_to_stacks = (args.round_to_stacks == true)
+  local min_stacks = math.max(1, math.min(6, math.floor(tonumber(args.min_stacks) or 1)))
+  local free_slots = (ainv and ainv.valid) and ainv.count_empty_stacks() or 0
+  local reserved_extra_slots = 0
+  local rounded_up = {}
   local needed = {}
   local already_had = {}
   local total_needed = 0
@@ -32,6 +40,22 @@ if action == "fetch_plan" then
     local want = math.max(0, math.floor(tonumber(cnt) or 0))
     if want > 0 then
       local have = (ainv and ainv.valid) and ainv.get_item_count(iname) or 0
+      if round_to_stacks then
+        local ip = prototypes.item and prototypes.item[iname]
+        local ss = (ip and ip.stack_size and ip.stack_size > 1) and ip.stack_size or nil
+        if ss then
+          local target_stacks = math.max(min_stacks, math.ceil(want / ss))
+          local target_want = target_stacks * ss
+          if target_want > want then
+            local extra_slots = math.max(0, math.ceil(target_want / ss) - math.ceil(math.max(have, want) / ss))
+            if extra_slots == 0 or (reserved_extra_slots + extra_slots) <= math.max(0, free_slots - 4) then
+              reserved_extra_slots = reserved_extra_slots + extra_slots
+              rounded_up[iname] = { requested = want, target_total = target_want, stack_size = ss }
+              want = target_want
+            end
+          end
+        end
+      end
       already_had[iname] = math.min(have, want)
       if have < want then
         needed[iname] = want - have
@@ -45,6 +69,7 @@ if action == "fetch_plan" then
       ok = true,
       already_satisfied = true,
       already_had = already_had,
+      rounded_up = next(rounded_up) and rounded_up or nil,
       stops = MCP.arr({}),
       still_missing = {},
     }
@@ -415,6 +440,7 @@ if action == "fetch_plan" then
     ok = true,
     already_satisfied = false,
     already_had = already_had,
+    rounded_up = next(rounded_up) and rounded_up or nil,
     stops = MCP.arr(stops),
     still_missing = still_missing,
     machine_output_stops = (machine_output_stops > 0) and machine_output_stops or nil,
@@ -534,19 +560,64 @@ if action == "maint_plan" then
     end
   end
 
-  -- 3. P0 Damaged own-force buildings (default < 99% HP so lightly damaged turrets aren't left unrepaired)
+  -- 3. P0 Damaged own-force buildings (default < 99% HP so lightly damaged turrets aren't left unrepaired).
+  --    Fair-play commute guards:
+  --    - `skip_bot_covered_repairs` (default true): skip non-critical (>=25% HP) repairs already covered by
+  --      a roboport network that has both construction bots and repair-packs (and report network gaps!).
+  --    - `skip_isolated_minor_far_repairs` (default true): avoid walking >45 tiles for a single lightly
+  --      damaged (>=65% HP) isolated building with no other nearby maintenance tasks within 25 tiles.
   local repair_ratio = tonumber(args.repair_health_ratio)
   if repair_ratio == nil then repair_ratio = 0.99 end
   repair_ratio = math.max(0.1, math.min(0.9999, repair_ratio))
+  local skip_bot_covered = (args.skip_bot_covered_repairs ~= false)
+  local skip_isolated_far = (args.skip_isolated_minor_far_repairs ~= false)
+  local far_repair_dist = math.max(15, tonumber(args.far_repair_distance) or 45)
+  local skipped_bot_covered = {}
+  local skipped_far_repairs = {}
+  local bot_repair_gaps_map = {}
   if args.repair_damaged ~= false then
     local all_e = surface.find_entities_filtered({ force = force, area = area })
     for _, e in ipairs(all_e) do
       if e.valid and e.unit_number and e.type ~= "character" and e.max_health and e.max_health > 0 and e.health < e.max_health * repair_ratio then
         if not fair or MCP.can_see(surface, force, e) then
-          if have_repair >= 1 then
+          local hp_ratio = e.health / e.max_health
+          local bot_covered = false
+          pcall(function()
+            local ln = surface.find_logistic_network_by_position(e.position, force)
+            if ln and ln.valid then
+              local bots = ln.all_construction_robots or 0
+              local rpacks = ln.get_item_count("repair-pack") or 0
+              if bots > 0 and rpacks > 0 then
+                bot_covered = true
+              else
+                local lid = tostring(ln.network_id or 0)
+                local gap = bot_repair_gaps_map[lid]
+                if not gap then
+                  gap = {
+                    network_id = ln.network_id,
+                    construction_robots = bots,
+                    repair_packs = rpacks,
+                    damaged_in_network = 0,
+                    sample_position = MCP.P(e.position),
+                  }
+                  bot_repair_gaps_map[lid] = gap
+                end
+                gap.damaged_in_network = gap.damaged_in_network + 1
+              end
+            end
+          end)
+          if skip_bot_covered and bot_covered and hp_ratio >= 0.25 then
+            skipped_bot_covered[#skipped_bot_covered + 1] = {
+              unit_number = e.unit_number,
+              name = e.name,
+              position = MCP.P(e.position),
+              hp_ratio = MCP.round(hp_ratio, 3),
+            }
+          elseif have_repair >= 1 then
             tasks[#tasks + 1] = {
               kind = "repair", priority = 2, unit_number = e.unit_number, name = e.name,
               x = MCP.round(e.position.x, 2), y = MCP.round(e.position.y, 2),
+              hp_ratio = MCP.round(hp_ratio, 3),
             }
           else
             skipped[#skipped + 1] = { kind = "repair", reason = "missing_repair_pack", unit_number = e.unit_number, position = MCP.P(e.position) }
@@ -602,6 +673,60 @@ if action == "maint_plan" then
     end
   end
 
+  -- Defer isolated lightly-damaged far-away repairs (dist > far_repair_dist, HP >= 65%, no other task within 25 tiles)
+  -- so the AI Engineer never walks 100+ tiles round-trip just to patch 1 lightly-scratched turret.
+  if skip_isolated_far and #tasks > 0 then
+    local filtered = {}
+    local cluster_r2 = 25 * 25
+    for i = 1, #tasks do
+      local tk = tasks[i]
+      local defer_far = false
+      if tk.kind == "repair" and (tk.hp_ratio or 0) >= 0.65 then
+        local d_agent = math.sqrt((tk.x - c.position.x)^2 + (tk.y - c.position.y)^2)
+        if d_agent > far_repair_dist then
+          local has_neighbor = false
+          for j = 1, #tasks do
+            if j ~= i then
+              local dx = tasks[j].x - tk.x
+              local dy = tasks[j].y - tk.y
+              if (dx * dx + dy * dy) <= cluster_r2 then
+                has_neighbor = true
+                break
+              end
+            end
+          end
+          if not has_neighbor then
+            defer_far = true
+            skipped_far_repairs[#skipped_far_repairs + 1] = {
+              unit_number = tk.unit_number,
+              name = tk.name,
+              position = { x = tk.x, y = tk.y },
+              hp_ratio = tk.hp_ratio,
+              distance = MCP.round(d_agent, 1),
+              reason = "isolated_minor_far_repair",
+            }
+          end
+        end
+      end
+      if not defer_far then
+        filtered[#filtered + 1] = tk
+      end
+    end
+    tasks = filtered
+  end
+
+  local bot_repair_gaps = {}
+  for _, gap in pairs(bot_repair_gaps_map) do
+    if gap.construction_robots == 0 and gap.repair_packs == 0 then
+      gap.hint = "Roboport network covers damaged building(s) but has 0 construction robots and 0 repair-packs — insert construction-robots into roboports and feed repair-packs into a passive-provider-chest."
+    elseif gap.repair_packs == 0 then
+      gap.hint = "Roboport network covers damaged building(s) but has 0 repair-packs in logistic chests — connect your repair-pack output to a passive-provider-chest so bots auto-repair!"
+    else
+      gap.hint = "Roboport network has repair-packs but 0 construction robots — add construction-robots to a roboport."
+    end
+    bot_repair_gaps[#bot_repair_gaps + 1] = gap
+  end
+
   -- Order by priority tier, and nearest-neighbor within each priority tier
   table.sort(tasks, function(a, b) return a.priority < b.priority end)
   local ordered = {}
@@ -639,6 +764,9 @@ if action == "maint_plan" then
     est_walk_secs = MCP.est_walk_secs(est_tiles, run_tps),
     tasks = MCP.arr(ordered),
     skipped_missing_supplies = (#skipped > 0) and MCP.arr(skipped) or nil,
+    skipped_bot_covered_repairs = (#skipped_bot_covered > 0) and MCP.arr(skipped_bot_covered) or nil,
+    skipped_low_value_far_repairs = (#skipped_far_repairs > 0) and MCP.arr(skipped_far_repairs) or nil,
+    bot_network_repair_gaps = (#bot_repair_gaps > 0) and MCP.arr(bot_repair_gaps) or nil,
     agent_position = MCP.P(c.position),
   }
 end

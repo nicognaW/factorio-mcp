@@ -7655,6 +7655,115 @@ async def test_v0102_scan_belt_lines_atomic_replace_belt_and_empty_inspect(tmp_p
             )
 
 
+@pytest.mark.anyio
+async def test_v0103_belt_throughput_ratios_and_progress_watchdog(tmp_path):
+    """Verify v0.10.3 dynamic belt-throughput/machine-ratio math & unambiguous research_status wording:
+    1) recipe_info(recipe='iron-plate') dynamically computes per-machine input/output rates and
+       belt_limits (steel-furnace: 37.5/m -> 24 per full yellow belt, 12 per half-lane).
+    2) diagnose_product(item='iron-plate') exposes throughput_budget with yellow/red belt counts
+       and electric_drills_needed when live furnaces exist.
+    3) research_status exposes explicit pack_ready_count.
+    """
+    from mcp import Client
+
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        s = Session(client)
+        # 1) recipe_info dynamic belt throughput math
+        ri = await s.call("recipe_info", recipe="iron-plate")
+        machines = {m["name"]: m for m in (ri.get("machines") or [])}
+        sf = machines.get("steel-furnace")
+        assert sf is not None, f"expected steel-furnace in iron-plate machines: {machines.keys()}"
+        assert abs((sf.get("input_per_min") or {}).get("iron-ore", 0) - 37.5) < 0.2, f"unexpected steel-furnace input_per_min: {sf}"
+        assert abs((sf.get("output_per_min") or {}).get("iron-plate", 0) - 37.5) < 0.2, f"unexpected steel-furnace output_per_min: {sf}"
+        yb_lim = (sf.get("belt_limits") or {}).get("transport-belt") or {}
+        assert abs(yb_lim.get("full_belt_max_machines", 0) - 24.0) < 0.5, f"expected 24 steel furnaces per yellow belt: {yb_lim}"
+        assert abs(yb_lim.get("half_lane_max_machines", 0) - 12.0) < 0.5, f"expected 12 steel furnaces per yellow half-lane: {yb_lim}"
+
+        # 2) diagnose_product runs cleanly and attaches throughput_budget when producers exist
+        dp = await s.call("diagnose_product", item="iron-plate", fresh=True)
+        assert dp.get("ok") is True and isinstance(dp.get("causal_chain"), list) and len(dp["causal_chain"]) >= 1
+        top_node = dp["causal_chain"][0]
+        if (top_node.get("machines_total") or 0) > 0:
+            tb = top_node.get("throughput_budget") or {}
+            assert tb.get("yellow_belt_capacity_per_min", 0) >= 890, f"missing yellow_belt_capacity_per_min: {tb}"
+            assert isinstance(tb.get("input_demand"), list) and len(tb["input_demand"]) >= 1
+
+        # 3) research_status returns explicit pack_ready_count alongside available_count,
+        #    and summary_only=True executes the ultra-fast cached summary path.
+        rs = await s.call("research_status", fresh=True)
+        assert "available_count" in rs
+        if rs.get("available_packs"):
+            assert "pack_ready_count" in rs, f"expected pack_ready_count in research_status: {rs}"
+        rs_fast = await s.call("research_status", summary_only=True, fresh=True)
+        assert rs_fast.get("summary_only") is True, f"expected summary_only=True: {rs_fast}"
+        assert rs_fast.get("researched_count") == rs.get("researched_count")
+        assert "available" not in rs_fast, "summary_only should skip full 200+ tech available list"
+
+        # 4) factory_snapshot accepts optional area/position+radius scoping
+        snap_scoped = await s.call("factory_snapshot", position={"x": 0, "y": 0}, radius=32, fresh=True)
+        assert isinstance(snap_scoped.get("factory"), dict) and "machines_total" in snap_scoped["factory"]
+
+        # 5) ai_fetch_items(round_to_stacks=True) rounds small requests up to full stack multiples
+        await s.call("ai_spawn")
+        fi = await s.call("ai_fetch_items", items={"transport-belt": 5}, round_to_stacks=True)
+        assert fi.get("ok") is True
+        ru = (fi.get("rounded_up") or {}).get("transport-belt") or {}
+        assert ru.get("requested") == 5 and ru.get("stack_size", 0) >= 100 and ru.get("target_total") == ru.get("stack_size"), (
+            f"expected transport-belt rounded up to 1 full stack: {fi}"
+        )
+
+        # 6) Head HUD sanitizes newly observed orchestrator tags ({M1,P1,SOUTH} Architect:, P0 (auditor ...):, RP cell:)
+        h_braced = await s.call("ai_hud", state="thinking", text="{M1,P1,SOUTH} Architect: the south line")
+        t_braced = ((h_braced.get("hud") or {}).get("text") or "")
+        assert "M1" not in t_braced and "Architect" not in t_braced, f"leaked braced Architect tag: {h_braced}"
+        h_aud = await s.call("ai_hud", state="thinking", text="P0 (auditor 09:0x): south row turret")
+        t_aud = ((h_aud.get("hud") or {}).get("text") or "")
+        assert "auditor" not in t_aud.lower() and "巡检" in t_aud, f"leaked auditor tag: {h_aud}"
+
+        # 7) ai_maintenance_sweep defers isolated lightly-damaged far-away building (>45 tiles, >=65% HP)
+        #    so the engineer never walks 100+ tiles round-trip for 1 lightly-scratched turret!
+        st_pos = (await s.call("ai_status")).get("position") or {"x": 0, "y": 0}
+        fx, fy = round(st_pos["x"] + 68.0) + 0.5, round(st_pos["y"]) + 0.5
+        far_u = None
+        try:
+            far_res = json.loads(
+                _raw_rcon_exec(
+                    f'/silent-command local s=game.surfaces[1] local f=game.forces["player"] '
+                    f'local p = s.find_non_colliding_position("stone-wall", {{{fx}, {fy}}}, 16, 1) '
+                    f'if not p then rcon.print("{{}}") else '
+                    f'local w = s.create_entity{{name="stone-wall", position=p, force=f}} '
+                    f'w.health = w.max_health * 0.85 '
+                    f'rcon.print(helpers.table_to_json({{u=w.unit_number, x=w.position.x, y=w.position.y}})) end'
+                )
+            )
+            far_u = far_res.get("u")
+            if far_u:
+                # Ensure engineer has at least 1 repair-pack so the only reason to skip is the far-isolated guard
+                _raw_rcon_exec(
+                    '/silent-command local a=storage.__factorio_mcp_agents and storage.__factorio_mcp_agents["ai"] '
+                    'if a and a.entity and a.entity.valid then a.entity.insert({name="repair-pack", count=1}) end'
+                )
+                ms = await s.call(
+                    "ai_maintenance_sweep",
+                    radius=120,
+                    refuel_boilers=False,
+                    restock_turrets=False,
+                    clear_jammed_inserters=False,
+                    flush_contaminated_belts=False,
+                )
+                far_skips = ms.get("skipped_low_value_far_repairs") or []
+                assert any(x.get("unit_number") == far_u for x in far_skips), (
+                    f"expected isolated far minor repair to be deferred: {ms}"
+                )
+        finally:
+            if far_u:
+                _raw_rcon_exec(
+                    f'/silent-command local s=game.surfaces[1] '
+                    f'for _, e in pairs(s.find_entities_filtered{{force="player", name="stone-wall"}}) do '
+                    f'if e.valid and e.unit_number == {far_u} then e.destroy() end end'
+                )
+
+
 
 
 

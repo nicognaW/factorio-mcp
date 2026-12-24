@@ -216,9 +216,10 @@ impl<S: 'static> Compositor<S> for DeckCompositor<S> {
         let dev_key = f.device_key();
         let need_init = self.fx.as_ref().is_none_or(|(k, _)| *k != dev_key);
         if need_init {
-            #[allow(unused_mut)]
             let mut renderer = FxRenderer::new(device, f.format, FxOptions::default());
-            #[cfg(not(target_arch = "wasm32"))]
+            // Always register Rgba16Float (including on WebGPU wasm32) because Rune's
+            // draw_with_backdrop intermediate target uses Rgba16Float; omitting this caused
+            // a frame-1 `FxRenderer::add_format first` panic when WebGPU was active in OBS/Chrome.
             renderer.add_format(device, wgpu::TextureFormat::Rgba16Float);
             self.fx = Some((dev_key, renderer));
         }

@@ -841,6 +841,8 @@ pub fn specs() -> Vec<ToolSpec> {
                     "allow_assembler_output_fallback": { "type": "boolean", "default": false, "description": "When mall chests cannot satisfy the full request, optionally fall back to charted own-force assembling-machine/furnace output inventories (strictly output slots only, preferring backed-up full_output machines first; default false)." },
                     "exclude_unit_numbers": { "type": "array", "items": { "type": "integer" }, "description": "Optional chest unit_numbers to never pull from." },
                     "exclude_positions": { "type": "array", "items": { "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" }, "radius": { "type": "number", "default": 1.5 } } }, "description": "Optional protected chest coordinates {x, y, radius?} to never pull from." },
+                    "round_to_stacks": { "type": "boolean", "default": false, "description": "Round requested item counts UP to full stack multiples (at least `min_stacks` stacks, bounded by free backpack slots) so ONE mall trip bulk-restocks staples instead of frequent tiny trips." },
+                    "min_stacks": { "type": "integer", "default": 1, "description": "Minimum full stacks per item when `round_to_stacks=true` (1..6, default 1)." },
                     "hud": { "type": "string" },
                     "agent_id": { "type": "string", "default": "ai" }
                 }
@@ -868,6 +870,9 @@ pub fn specs() -> Vec<ToolSpec> {
                     "min_turret_ammo": { "type": "integer", "default": 10, "description": "Restock ammo turrets holding fewer than this many magazines (default 10, aligned with factory_health_check low_ammo_turrets)." },
                     "repair_damaged": { "type": "boolean", "default": true },
                     "repair_health_ratio": { "type": "number", "default": 0.99, "description": "Repair buildings whose health/max_health is below this threshold (0.1..0.9999, default 0.99)." },
+                    "skip_bot_covered_repairs": { "type": "boolean", "default": true, "description": "Skip walking to non-critical (>=25% HP) damaged buildings already covered by a roboport network with construction bots and repair-packs (default true). Also reports roboport networks missing bots/repair-packs." },
+                    "skip_isolated_minor_far_repairs": { "type": "boolean", "default": true, "description": "Defer walking >far_repair_distance tiles solely for a single isolated lightly-damaged (>=65% HP) building with no other maintenance tasks nearby (default true; pass false to force repairing everything)." },
+                    "far_repair_distance": { "type": "number", "default": 45, "description": "Distance threshold in tiles for deferring isolated minor repairs (default 45)." },
                     "clear_jammed_inserters": { "type": "boolean", "default": true },
                     "flush_contaminated_belts": { "type": "boolean", "default": true },
                     "fuel_item": { "type": "string", "default": "coal" },
@@ -4256,7 +4261,7 @@ pub async fn dispatch(
             if let Some(r) = args.get("radius") {
                 plan_args.insert("radius".into(), r.clone());
             }
-            for k in ["skip_feeder_chests", "allow_assembler_output_fallback", "exclude_unit_numbers", "exclude_positions"] {
+            for k in ["skip_feeder_chests", "allow_assembler_output_fallback", "exclude_unit_numbers", "exclude_positions", "round_to_stacks", "min_stacks"] {
                 if let Some(v) = args.get(k) {
                     plan_args.insert(k.into(), v.clone());
                 }
@@ -4332,7 +4337,7 @@ pub async fn dispatch(
                 "inventory": last_inv,
             });
             if let Some(obj) = out.as_object_mut() {
-                for k in ["machine_output_stops", "skipped_unsafe_chests", "skipped_feeder_chests", "skipped_excluded_chests"] {
+                for k in ["rounded_up", "machine_output_stops", "skipped_unsafe_chests", "skipped_feeder_chests", "skipped_excluded_chests"] {
                     if let Some(skip) = plan.get(k).filter(|v| !v.is_null()) {
                         obj.insert(k.into(), skip.clone());
                     }
@@ -4466,6 +4471,19 @@ pub async fn dispatch(
                 "belts_flushed": belts_flushed,
                 "skipped_missing_supplies": plan.get("skipped_missing_supplies"),
             });
+            if let Some(obj) = out.as_object_mut() {
+                for key in [
+                    "skipped_bot_covered_repairs",
+                    "skipped_low_value_far_repairs",
+                    "bot_network_repair_gaps",
+                ] {
+                    if let Some(v) = plan.get(key)
+                        && !v.is_null()
+                    {
+                        obj.insert(key.into(), v.clone());
+                    }
+                }
+            }
             if let Some(wf) = aborted_walk
                 && let Some(obj) = out.as_object_mut()
             {

@@ -244,6 +244,85 @@ local function analyze(item_name, depth)
   end
   local node_output_blockage = (depth == 1 and backed_sample) and MCP.inspect_output_blockage(surface, force, backed_sample, item_name, 96) or nil
 
+  -- Dynamic belt-throughput & machine-ratio budget (depth == 1) so smelting/assembler rows never overshoot belt capacity!
+  local throughput_budget = nil
+  if depth == 1 and #list > 0 then
+    pcall(function()
+      local total_in = {}
+      local total_out = 0
+      local by_machine = {}
+      local sample_ing_per_m = {}
+      for _, e in ipairs(list) do
+        if e.valid and e.type ~= "mining-drill" and e.type ~= "offshore-pump" then
+          local rec = e.get_recipe() or (e.type == "furnace" and e.previous_recipe or nil)
+          local spd = e.crafting_speed or 0
+          if rec and rec.energy and rec.energy > 0 and spd > 0 then
+            local cpm = (spd / rec.energy) * 60.0
+            by_machine[e.name] = (by_machine[e.name] or 0) + 1
+            for _, ing in ipairs(rec.ingredients or {}) do
+              if ing and ing.name and ing.type ~= "fluid" then
+                local r = (tonumber(ing.amount) or 0) * cpm
+                total_in[ing.name] = (total_in[ing.name] or 0) + r
+                if not sample_ing_per_m[ing.name] then sample_ing_per_m[ing.name] = r end
+              end
+            end
+            for _, pr in ipairs(rec.products or {}) do
+              if pr and pr.name == item_name then
+                local amt = tonumber(pr.amount) or ((pr.amount_min and pr.amount_max) and (pr.amount_min + pr.amount_max) * 0.5 or 0)
+                total_out = total_out + amt * cpm
+              end
+            end
+          end
+        end
+      end
+      if total_out > 0 or next(total_in) then
+        local yb = (prototypes.entity["transport-belt"] and prototypes.entity["transport-belt"].belt_speed or 0.03125) * 480.0 * 60.0
+        local rb = (prototypes.entity["fast-transport-belt"] and prototypes.entity["fast-transport-belt"].belt_speed or 0.0625) * 480.0 * 60.0
+        local drill_rate = 30.0 * (1.0 + (force.mining_drill_productivity_bonus or 0))
+        local ing_budgets = {}
+        local belt_warn = nil
+        for iname, dem in pairs(total_in) do
+          local full_yb = MCP.round(dem / yb, 2)
+          local half_yb = MCP.round(dem / (yb * 0.5), 2)
+          local full_rb = MCP.round(dem / rb, 2)
+          local per_m = sample_ing_per_m[iname] or 0
+          local max_m_yb = (per_m > 0) and MCP.round(yb / per_m, 1) or nil
+          local max_m_yb_half = (per_m > 0) and MCP.round((yb * 0.5) / per_m, 1) or nil
+          local row = {
+            item = iname,
+            demand_per_min = MCP.round(dem, 1),
+            yellow_belts_needed = full_yb,
+            yellow_half_lanes_needed = half_yb,
+            red_belts_needed = full_rb,
+            max_machines_per_yellow_belt = max_m_yb,
+            max_machines_per_yellow_half_lane = max_m_yb_half,
+          }
+          if iname:find("-ore", 1, true) or iname == "coal" or iname == "stone" then
+            row.electric_drills_needed = math.ceil(dem / math.max(1, drill_rate))
+          end
+          if stalled > 0 and half_yb > 1.05 and not belt_warn then
+            belt_warn = string.format(
+              "BELT CAPACITY CHECK: %d machine(s) demand %.0f/m '%s' (needs %.2f full yellow belts / %.2f half-lanes; max ~%s machines per full yellow belt or %s per half-lane) — verify you are not overloading a single belt/lane!",
+              #list, dem, iname, full_yb, half_yb, tostring(max_m_yb or "?"), tostring(max_m_yb_half or "?")
+            )
+          end
+          ing_budgets[#ing_budgets + 1] = row
+        end
+        table.sort(ing_budgets, function(a, b) return a.demand_per_min > b.demand_per_min end)
+        throughput_budget = {
+          machines_by_type = by_machine,
+          max_output_per_min = MCP.round(total_out, 1),
+          actual_output_per_min = prod,
+          efficiency_pct = (total_out > 0) and MCP.round((prod / total_out) * 100.0, 1) or nil,
+          yellow_belt_capacity_per_min = MCP.round(yb, 1),
+          red_belt_capacity_per_min = MCP.round(rb, 1),
+          input_demand = MCP.arr(ing_budgets),
+          belt_capacity_warning = belt_warn,
+        }
+      end
+    end)
+  end
+
   local node = {
     depth = depth,
     item = item_name,
@@ -252,6 +331,7 @@ local function analyze(item_name, depth)
     machines_total = #list,
     machines_working = working,
     machines_stalled = stalled,
+    throughput_budget = throughput_budget,
     stalled_by_status = next(by_status) and by_status or nil,
     missing_ingredients = (#sorted_missing > 0) and MCP.arr(sorted_missing) or nil,
     contaminated_belts = (#contam_samples > 0) and MCP.arr(contam_samples) or nil,

@@ -277,11 +277,17 @@ local function sanitize_hud_text(raw)
   local s = raw:gsub("[%c\r\n]+", " "):gsub("[%[%]]", ""):gsub("^%s+", ""):gsub("%s+$", "")
   if s == "" then return "" end
   -- Fix common Chinese mall typo ("商场" -> "商城")
-  s = s:gsub("去商场", "去商城"):gsub("商场箱", "商城箱")
-  -- Strip internal orchestrator wrapper prefixes such as `Claude:` or `User Visual via supervisor:`
+  s = s:gsub("商场", "商城")
+  -- Strip leading orchestrator tag blocks & wrapper prefixes:
+  -- `{M1,P1,SOUTH} Architect: ...`, `P0 (auditor 09:0x): ...`, `USER TOP PRIORITY: ...`, `RP cell: ...`
+  s = s:gsub("^%{[^%}]+%}%s*", "")
+  s = s:gsub("^[Pp]%d+%s*%([Aa]uditor[^%)]*%)%s*:?%s*", "巡检修复：")
+  s = s:gsub("^[Aa]uditor%s*[^:]*:%s*", "巡检修复：")
+  s = s:gsub("^[Uu][Ss][Ee][Rr]%s+[Tt][Oo][Pp]%s+[Pp][Rr][Ii][Oo][Rr][Ii][Tt][Yy]%s*:%s*", "优先任务：")
+  s = s:gsub("^[A-Z][A-Z0-9]?[A-Z0-9]?[A-Z0-9]?%s+[Cc]ell%s*:%s*", "工位施工：")
   s = s:gsub("^[Cc]laude%s*:%s*", ""):gsub("^[Uu]ser%s+[Vv]isual%s+via%s+supervisor%s*:%s*", ""):gsub("^[Ss]upervisor%s*:%s*", "")
   -- Humanize leaked orchestrator prefixes such as `Architect fix_ac_tap.json: ...`,
-  -- `Architect CIRCUIT_SUPPLY ...`, and `Critic #44 item 3: repair (...)`
+  -- `Architect CIRCUIT_SUPPLY ...`, `Architect: ...`, and `Critic #44 item 3: repair (...)`
   local arch_file, arch_rest = s:match("^[Aa]rchitect%s+([%w_%-%.]+%.json)%s*:?%s*(.*)$")
   if arch_file then
     local topic = humanize_snake_words(arch_file) or "蓝图施工"
@@ -292,7 +298,10 @@ local function sanitize_hud_text(raw)
       s = "规划施工：" .. topic
     end
   else
-    local arch_tag, tag_rest = s:match("^[Aa]rchitect%s+([A-Z][A-Z0-9_]+)%s*:?%s*(.*)$")
+    local arch_tag, tag_rest = s:match("^[Aa]rchitect%s+%(([^%)]+)%)%s*:?%s*(.*)$")
+    if not arch_tag then
+      arch_tag, tag_rest = s:match("^[Aa]rchitect%s+([A-Z][A-Z0-9_]+)%s*:?%s*(.*)$")
+    end
     if arch_tag then
       local topic = humanize_snake_words(arch_tag) or "产线规划"
       tag_rest = (tag_rest or ""):gsub("^%s+", "")
@@ -301,10 +310,21 @@ local function sanitize_hud_text(raw)
       else
         s = "规划施工：" .. topic
       end
+    else
+      local bare_arch = s:match("^[Aa]rchitect%s*:%s*(.*)$")
+      if bare_arch then
+        bare_arch = bare_arch:gsub("^%s+", "")
+        if bare_arch ~= "" and bare_arch:find("[\128-\255]") then
+          s = "产线规划：" .. bare_arch
+        else
+          s = "产线规划施工"
+        end
+      end
     end
   end
   local critic_rest = s:match("^[Cc]ritic%s*#%d+%s*[Ii]tem%s*%d+%s*:?%s*(.*)$")
     or s:match("^[Cc]ritic%s*#%d+%s*:?%s*(.*)$")
+    or s:match("^[Cc]ritic%s*:%s*(.*)$")
   if critic_rest then
     critic_rest = critic_rest:gsub("^%s+", "")
     if critic_rest ~= "" then

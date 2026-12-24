@@ -498,7 +498,7 @@ fn narrate_start(tool: &str, args: &Map<String, Value>) -> (&'static str, String
         "ai_place_ghosts" => ("AI 虚影规划", format!("AI 工程师正在 {} 放置蓝图虚影（仅虚影，由机器人或真实物品建造）...", pos_label(args))),
         "ai_order_deconstruct" => ("红图标记", "正在标记待工程机器人拆除的实体（公平 Alt+D，零瞬拆）...".into()),
         "ai_order_upgrade" => ("绿图升级", "正在标记待工程机器人升级的实体（公平 Alt+U，零免费升阶）...".into()),
-        "ai_build_blueprint" => ("整图建造", "正在执行蓝图混合公平建造（机器人覆区下虚影 / 其余 TSP 背包实建）...".into()),
+        "ai_build_blueprint" => ("整图建造", "正在按蓝图施工（机器人覆盖区自动下虚影，其余背包实地建造）...".into()),
         "ai_wire" => ("电路连线", "AI 工程师正在连接/断开红绿电路线或铜线...".into()),
         "ai_fetch_items" => ("商城配货", "AI 工程师正在沿最短路径巡访商城箱子自动凑齐物料...".into()),
         "ai_maintenance_sweep" => ("急救巡检", "AI 工程师正在执行全厂 P0/P1 一键急救巡检（锅炉/炮塔/维修/清卡/清混带）...".into()),
@@ -941,7 +941,7 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
             )
         }
         "research_status" => {
-            let current = v["current_research"].as_str().map(ToOwned::to_owned);
+            let current = v["current_research"].as_str().map(localize_tech_name);
             let pct = v["progress_percent"]
                 .as_f64()
                 .unwrap_or_else(|| v["research_progress"].as_f64().unwrap_or(0.0) * 100.0);
@@ -955,7 +955,7 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
                     arr.iter()
                         .filter_map(Value::as_str)
                         .take(6)
-                        .map(ToOwned::to_owned)
+                        .map(localize_tech_name)
                         .collect()
                 })
                 .unwrap_or_default();
@@ -1137,13 +1137,22 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
                 .take(4)
                 .map(|r| format!("{} {:.0}/m", r.name, r.net_per_min))
                 .collect();
-            let res_name = v.pointer("/research/current").and_then(Value::as_str).map(ToOwned::to_owned);
+            let res_name = v
+                .pointer("/research/current")
+                .and_then(Value::as_str)
+                .map(localize_tech_name);
             let res_pct = v.pointer("/research/progress").and_then(Value::as_f64).map(|p| p * 100.0);
             let res_done = v.pointer("/research/researched_count").and_then(Value::as_i64);
             let res_q: Vec<String> = v
                 .pointer("/research/queue")
                 .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(Value::as_str).take(6).map(ToOwned::to_owned).collect())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .take(6)
+                        .map(localize_tech_name)
+                        .collect()
+                })
                 .unwrap_or_default();
             let pw_mw = v.pointer("/economy/power/gen_kw").and_then(Value::as_f64).map(|kw| kw / 1000.0)
                 .or_else(|| v.pointer("/economy/power/production_mw").and_then(Value::as_f64))
@@ -1324,17 +1333,31 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
                     || v.pointer("/active_jobs/walking").and_then(Value::as_bool).unwrap_or(false));
             let px = v.pointer("/position/x").and_then(Value::as_f64).unwrap_or(0.0);
             let py = v.pointer("/position/y").and_then(Value::as_f64).unwrap_or(0.0);
-            let dist = v["distance"].as_f64().unwrap_or(0.0);
-            metrics.push(("状态".into(), if arrived { "已到达".into() } else if still_walking { "后台行进".into() } else { "已暂停".into() }));
+            let dist = v["distance"]
+                .as_f64()
+                .or_else(|| v["distance_remaining"].as_f64())
+                .or_else(|| v["remaining_distance"].as_f64())
+                .or_else(|| v["distance_to_target"].as_f64())
+                .or_else(|| v["distance_to_shore"].as_f64())
+                .unwrap_or(0.0);
+            let has_reason = v.get("reason").and_then(Value::as_str).is_some_and(|r| !r.is_empty());
+            let effectively_arrived = arrived || (!still_walking && !has_reason && dist <= 0.15);
+            metrics.push(("状态".into(), if effectively_arrived { "已到达".into() } else if still_walking { "后台行进".into() } else { "已暂停".into() }));
             metrics.push(("当前位置".into(), format!("({px:.1}, {py:.1})")));
             metrics.push(("耗时".into(), format!("{duration_ms} ms")));
             (
-                if arrived {
+                if effectively_arrived {
                     format!("AI 工程师已步行抵达 ({px:.1}, {py:.1})（耗时 {duration_ms} ms）")
                 } else if still_walking {
-                    format!("AI 工程师正在奔向目标（当前 {px:.1}, {py:.1}，剩 {dist:.1} 格）")
-                } else {
+                    if dist > 0.15 {
+                        format!("AI 工程师正在奔向目标（当前 {px:.1}, {py:.1}，剩 {dist:.1} 格）")
+                    } else {
+                        format!("AI 工程师正在奔向目标（当前 {px:.1}, {py:.1}）")
+                    }
+                } else if dist > 0.15 {
                     format!("AI 工程师暂停在 ({px:.1}, {py:.1})，距目标还有 {dist:.1} 格")
+                } else {
+                    format!("AI 工程师停靠在 ({px:.1}, {py:.1})，等待下一步指令")
                 },
                 Some("summary".into()),
                 None,
@@ -1342,7 +1365,7 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
                     items: vec![
                         (
                             "到达状态".into(),
-                            if arrived {
+                            if effectively_arrived {
                                 "已抵达目标".into()
                             } else if still_walking {
                                 "后台寻路行进中".into()
@@ -1360,7 +1383,7 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
                 Some(LiveTelemetryPatch {
                     agent_x: Some(px),
                     agent_y: Some(py),
-                    agent_state: Some(if arrived { "idle" } else { "walking" }.into()),
+                    agent_state: Some(if effectively_arrived { "idle" } else { "walking" }.into()),
                     ..Default::default()
                 }),
             )
@@ -1439,30 +1462,43 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
             )
         }
         "ai_research" => {
-            let tech = v
-                .get("technology")
-                .or_else(|| v.get("current_research"))
-                .and_then(Value::as_str)
-                .unwrap_or("科技研发");
-            metrics.push(("科技".into(), tech.into()));
+            let raw_tech = v
+                .get("current_research")
+                .or_else(|| v.get("technology"))
+                .and_then(Value::as_str);
+            let tech = raw_tech.map(localize_tech_name).unwrap_or_else(|| "科技研发".into());
+            let op = args.get("op").and_then(Value::as_str).unwrap_or("start");
+            metrics.push(("科技".into(), tech.clone()));
             metrics.push(("耗时".into(), format!("{duration_ms} ms")));
+            let narration = if op == "queue" {
+                format!("已将科技加入队列：{tech}")
+            } else {
+                format!("已启动科技研发：{tech}")
+            };
+            // Only emit a mission board item on `start` (not on every queued tech) so queuing 8 techs
+            // never spawns duplicate rows in `主控任务板`.
+            let mission_update = if op == "start" {
+                Some(MissionUpdate {
+                    title: Some(format!("研发科技：{tech}")),
+                    category: Some("科技推进".into()),
+                    status: Some(MissionStatus::InProgress),
+                    detail: None,
+                    progress_pct: None,
+                    tasks: None,
+                })
+            } else {
+                None
+            };
             (
-                format!("已启动科技研发：{tech}"),
+                narration,
                 None,
                 None,
                 None,
                 None,
                 metrics,
                 Some(LiveTelemetryPatch {
-                    research_name: Some(tech.to_owned()),
-                    mission_update: Some(MissionUpdate {
-                        title: Some(format!("研发科技：{tech}")),
-                        category: Some("科技推进".into()),
-                        status: Some(MissionStatus::InProgress),
-                        detail: None,
-                        progress_pct: None,
-                        tasks: None,
-                    }),
+                    research_name: raw_tech.map(localize_tech_name),
+                    mission_update,
                     ..Default::default()
                 }),
             )
@@ -1981,6 +2017,116 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
     }
 }
 
+/// Map common Factorio 2.0 / Space Age technology slugs to clean Simplified Chinese display names
+/// for viewer-facing OBS Command Deck panels, preserving trailing numeric tiers (e.g. `-3` -> ` 3`).
+pub fn localize_tech_name(slug: &str) -> String {
+    let trimmed = slug.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)) {
+        return trimmed.to_owned();
+    }
+    let (base, tier) = match trimmed.rsplit_once('-') {
+        Some((b, t)) if !t.is_empty() && t.bytes().all(|c| c.is_ascii_digit()) => (b, Some(t)),
+        _ => (trimmed, None),
+    };
+    let cn = match base {
+        "physical-projectile-damage" => "动能武器伤害",
+        "weapon-shooting-speed" => "武器射速",
+        "stronger-explosives" => "高爆炸药",
+        "refined-flammables" => "精炼易燃物",
+        "laser-weapons-damage" => "激光武器伤害",
+        "laser-shooting-speed" => "激光射速",
+        "electric-weapons-damage" => "电磁武器伤害",
+        "artillery-shell-range" => "重炮射程",
+        "artillery-shell-speed" => "重炮射速",
+        "artillery-shell-damage" => "重炮伤害",
+        "rocketry" => "火箭弹",
+        "explosive-rocketry" => "高爆火箭弹",
+        "flamethrower" => "火焰喷射器",
+        "military" => "军事科技",
+        "military-science-pack" => "军事科技包",
+        "chemical-science-pack" => "化学科技包",
+        "production-science-pack" => "生产科技包",
+        "utility-science-pack" => "实用科技包",
+        "space-science-pack" => "太空科技包",
+        "automation" => "自动化",
+        "logistics" => "物流学",
+        "logistic-system" => "物流系统",
+        "construction-robotics" => "建造机器人",
+        "logistic-robotics" => "物流机器人",
+        "robotics" => "机器人技术",
+        "worker-robots-speed" => "作业机器人速度",
+        "worker-robots-storage" => "作业机器人载货量",
+        "follower-robot-count" => "战斗机器人数量",
+        "inserter-capacity-bonus" => "机械臂容量加成",
+        "bulk-inserter" => "大容量机械臂",
+        "research-speed" => "科研速度",
+        "mining-productivity" => "采矿产能",
+        "steel-axe" => "钢镐",
+        "toolbelt" => "工具腰带",
+        "rocket-silo" => "火箭发射井",
+        "rocket-fuel" => "火箭燃料",
+        "low-density-structure" => "低密度结构",
+        "processing-unit" => "处理器",
+        "rocket-part-productivity" => "火箭部件产能",
+        "space-platform" => "空间平台",
+        "space-platform-thruster" => "空间平台推进器",
+        "planet-discovery-vulcanus" => "发现火神星",
+        "planet-discovery-fulgora" => "发现雷神星",
+        "planet-discovery-gleba" => "发现句芒星",
+        "planet-discovery-aquilo" => "发现玄冥星",
+        "advanced-oil-processing" => "高级原油处理",
+        "coal-liquefaction" => "煤炭液化",
+        "nuclear-power" => "核能发电",
+        "kovarex-enrichment-process" => "浓缩铀工艺",
+        "solar-energy" => "太阳能",
+        "electric-energy-accumulators" => "蓄电池",
+        "electric-energy-distribution" => "输配电网络",
+        "railway" => "铁路运输",
+        "automated-rail-transportation" => "自动化铁路",
+        "elevated-rail" => "高架铁路",
+        "braking-force" => "列车制动力",
+        "fluid-wagon" => "液罐车厢",
+        "tank" => "坦克",
+        "power-armor" => "能量装甲",
+        "power-armor-mk2" => "能量装甲 MK2",
+        "mech-armor" => "机甲装甲",
+        "personal-roboport-equipment" => "便携式机器人港",
+        "personal-roboport-mk2-equipment" => "便携式机器人港 MK2",
+        "personal-laser-defense-equipment" => "便携激光防御",
+        "exoskeleton-equipment" => "外骨骼模块",
+        "battery-equipment" => "便携电池",
+        "battery-mk2-equipment" => "便携电池 MK2",
+        "fission-reactor-equipment" => "便携核裂变堆",
+        "energy-shield-equipment" => "能量护盾",
+        "energy-shield-mk2-equipment" => "能量护盾 MK2",
+        "speed-module" => "速度插件",
+        "efficiency-module" => "节能插件",
+        "productivity-module" => "产能插件",
+        "quality-module" => "品质插件",
+        "effect-transmission" => "效果分享塔",
+        "uranium-processing" => "铀矿处理",
+        "uranium-ammo" => "贫铀弹药",
+        "defender" => "防御无人机",
+        "distractor" => "掩护无人机",
+        "destroyer" => "毁灭无人机",
+        "gun-turret" => "机枪炮塔",
+        "laser-turret" => "激光炮塔",
+        "stone-wall" => "石墙",
+        "gate" => "闸门",
+        "land-mine" => "地雷",
+        "cliff-explosives" => "悬崖炸药",
+        "concrete" => "混凝土",
+        "landfill" => "填海材料",
+        "spidertron" => "蜘蛛机甲",
+        "atomic-bomb" => "原子弹",
+        _ => return trimmed.to_owned(),
+    };
+    match tier {
+        Some(t) => format!("{cn} {t}"),
+        None => cn.to_owned(),
+    }
+}
+
 /// Clean viewer-facing HUD / mission captions by fixing common typos and stripping
 /// leaked internal orchestrator filenames or ticket prefixes (`Architect *.json`, `Critic #44`).
 pub fn sanitize_obs_hud_text(raw: &str) -> String {
@@ -1988,25 +2134,68 @@ pub fn sanitize_obs_hud_text(raw: &str) -> String {
         .replace('\r', " ")
         .replace('\n', " ")
         .trim()
-        .replace("去商场", "去商城")
-        .replace("商场箱", "商城箱");
+        .replace("商场", "商城");
     if s.is_empty() {
         return s;
     }
-    // Strip internal orchestrator wrapper prefixes such as `Claude: ...` or `User [Visual] via supervisor: ...`
+    // Strip leading `{...}` orchestrator routing tag blocks such as `{M1,P1,SOUTH} Architect: ...`
+    if s.starts_with('{')
+        && let Some(end) = s.find('}')
+    {
+        s = s[end + 1..].trim().to_owned();
+    }
+    // Strip internal orchestrator wrapper prefixes such as `Claude: ...`, `USER TOP PRIORITY: ...`, `P0 (auditor ...): ...`
     for prefix in [
         "claude:",
         "user [visual] via supervisor:",
         "user visual via supervisor:",
         "supervisor:",
+        "user top priority:",
     ] {
         let low_now = s.to_ascii_lowercase();
         if low_now.starts_with(prefix) {
             s = s[prefix.len()..].trim().to_owned();
         }
     }
+    // Handle `P0 (auditor 09:0x): ...` / `P1 (auditor ...): ...`
+    {
+        let low_now = s.to_ascii_lowercase();
+        if (low_now.starts_with("p0 (auditor") || low_now.starts_with("p1 (auditor") || low_now.starts_with("auditor "))
+            && let Some((_, tail)) = s.split_once(':')
+        {
+            let tail = tail.trim();
+            let has_cjk_tail = tail.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
+            s = if has_cjk_tail {
+                format!("巡检修复：{tail}")
+            } else {
+                "巡检修复防线与设施".into()
+            };
+        }
+    }
+    // Handle `RP cell: gear->repair 电力机械臂` style cell code prefixes
+    if let Some((head, tail)) = s.split_once(':') {
+        let htrim = head.trim();
+        let hlow = htrim.to_ascii_lowercase();
+        if hlow.ends_with(" cell") && htrim.len() <= 10 {
+            let tail = tail.trim();
+            let has_cjk_tail = tail.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
+            s = if has_cjk_tail {
+                format!("工位施工：{tail}")
+            } else {
+                "工位产线施工".into()
+            };
+        }
+    }
     let low = s.to_ascii_lowercase();
-    if low.starts_with("architect ") {
+    if low.starts_with("architect:") {
+        let tail = s[10..].trim();
+        let has_cjk_tail = tail.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
+        s = if has_cjk_tail {
+            format!("规划施工：{tail}")
+        } else {
+            "规划产线施工".into()
+        };
+    } else if low.starts_with("architect ") {
         let rest = s[10..].trim();
         let (head, tail) = match rest.split_once(':') {
             Some((h, t)) => (h.trim(), t.trim()),
@@ -2016,6 +2205,7 @@ pub fn sanitize_obs_hud_text(raw: &str) -> String {
             },
         };
         let is_internal_head = head.ends_with(".json")
+            || (head.starts_with('(') && head.ends_with(')'))
             || (!head.is_empty()
                 && head.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'));
         if is_internal_head {
@@ -2026,7 +2216,7 @@ pub fn sanitize_obs_hud_text(raw: &str) -> String {
                 "规划产线施工".into()
             };
         }
-    } else if low.starts_with("critic #") || low.starts_with("critic#") {
+    } else if low.starts_with("critic #") || low.starts_with("critic#") || low.starts_with("critic:") {
         let tail = s.split_once(':').map(|(_, t)| t.trim()).unwrap_or("");
         let has_cjk_tail = tail.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
         s = if has_cjk_tail {
@@ -2035,14 +2225,15 @@ pub fn sanitize_obs_hud_text(raw: &str) -> String {
             "巡检修复异常项".into()
         };
     }
-    // Strip bare internal stage-script tokens like `P30f_chain_feed` or `MIL2C5_inserters`
+    // Strip bare internal stage-script tokens like `P30f_chain_feed`, `MIL2C5_inserters`, `layout_sd2`
     let cleaned_tokens: Vec<&str> = s
         .split_whitespace()
         .filter(|tok| {
             let trimmed = tok.trim_matches(|c: char| ",;:()[]".contains(c));
             let is_stage_id = trimmed.contains('_')
                 && trimmed.len() >= 5
-                && trimmed.bytes().next().is_some_and(|b| b.is_ascii_uppercase())
+                && (trimmed.bytes().next().is_some_and(|b| b.is_ascii_uppercase())
+                    || trimmed.starts_with("layout_"))
                 && trimmed.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
             !is_stage_id
         })
@@ -2187,9 +2378,23 @@ mod tests {
         assert!(!sanitize_obs_hud_text("Architect CIRCUIT_SUPPLY part 2").contains("CIRCUIT_SUPPLY"));
         assert!(!sanitize_obs_hud_text("Critic #44 item 3: repair (41, 74)").contains("Critic #44"));
         assert!(!sanitize_obs_hud_text("Claude: Critic #45 P0: far island lost (-270, -140)").contains("Critic #45"));
+        let braced = sanitize_obs_hud_text("{M1,P1,SOUTH} Architect: the south line");
+        assert!(!braced.contains("M1") && !braced.contains("Architect"));
+        let aud = sanitize_obs_hud_text("P0 (auditor 09:0x): south row turret lost");
+        assert!(!aud.contains("auditor") && aud.contains("巡检"));
+        let cell = sanitize_obs_hud_text("RP cell: gear->repair 电力机械臂");
+        assert!(!cell.contains("RP cell") && cell.contains("电力机械臂"));
         assert!(!sanitize_obs_hud_text("User [Visual] via supervisor: Critic #46 check").contains("supervisor"));
         assert!(!sanitize_obs_hud_text("军事科技包 MIL2C5_inserters").contains("MIL2C5_inserters"));
         assert_eq!(sanitize_obs_hud_text("P30f_chain_feed"), "阶段施工任务");
+        assert_eq!(sanitize_obs_hud_text("Architect (layout_am2s): permanent steel feed"), "规划产线施工");
+        assert_eq!(sanitize_obs_hud_text("Architect (layout_sd2): 补强南线防线"), "规划施工：补强南线防线");
+        assert_eq!(localize_tech_name("physical-projectile-damage-3"), "动能武器伤害 3");
+        assert_eq!(localize_tech_name("weapon-shooting-speed-3"), "武器射速 3");
+        assert_eq!(localize_tech_name("stronger-explosives-2"), "高爆炸药 2");
+        assert_eq!(localize_tech_name("rocketry"), "火箭弹");
+        assert_eq!(localize_tech_name("flamethrower"), "火焰喷射器");
+        assert_eq!(localize_tech_name("rocket-silo"), "火箭发射井");
         assert!(
             sanitize_obs_alert("CRITICAL: Electric power collapse (0%)")
                 .expect("should localize power collapse")

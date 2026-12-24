@@ -186,6 +186,42 @@ end
 local queue = {}
 for _, t in pairs(force.research_queue or {}) do queue[#queue + 1] = t.name end
 r.queue = MCP.arr(queue)
+
+-- Fast summary-only mode (< 5ms): skips iterating all 200+ tech prototypes, prerequisites,
+-- available science packs, and rocket progression. Uses a cached researched/total count
+-- refreshed whenever current_research changes or every 30s (1800 ticks).
+if args.summary_only == true then
+  local researched, total = nil, nil
+  local cur_name = cr and cr.name or ""
+  pcall(function()
+    if type(storage.__factorio_mcp_research_counts) ~= "table" then
+      storage.__factorio_mcp_research_counts = {}
+    end
+    local rc = storage.__factorio_mcp_research_counts[force.name]
+    if rc and rc.cur == cur_name and (game.tick - (rc.tick or 0)) < 1800 then
+      researched = rc.researched
+      total = rc.total
+    else
+      local r_cnt, t_cnt = 0, 0
+      for _, t in pairs(force.technologies) do
+        t_cnt = t_cnt + 1
+        if t.researched then r_cnt = r_cnt + 1 end
+      end
+      researched, total = r_cnt, t_cnt
+      storage.__factorio_mcp_research_counts[force.name] = {
+        cur = cur_name,
+        researched = r_cnt,
+        total = t_cnt,
+        tick = game.tick,
+      }
+    end
+  end)
+  r.researched_count = researched
+  r.technology_count = total
+  r.summary_only = true
+  return r
+end
+
 local researched, available, total = 0, {}, 0
 for name, t in pairs(force.technologies) do
   total = total + 1
@@ -212,6 +248,17 @@ if #available > limit then
 end
 r.researched_count = researched
 r.technology_count = total
+pcall(function()
+  if type(storage.__factorio_mcp_research_counts) ~= "table" then
+    storage.__factorio_mcp_research_counts = {}
+  end
+  storage.__factorio_mcp_research_counts[force.name] = {
+    cur = cr and cr.name or "",
+    researched = researched,
+    total = total,
+    tick = game.tick,
+  }
+end)
 r.available_count = #available
 r.available = MCP.arr(avail_out)
 local avail_pack_info = nil
@@ -223,6 +270,7 @@ pcall(function()
     if avail_pack_info and #avail_pack_info.names > 0 then
       r.available_packs = MCP.arr(avail_pack_info.names)
       pack_ready_techs = MCP.researchable_with_packs(force, avail_pack_info.present, cr and cr.name or nil, 8)
+      r.pack_ready_count = #pack_ready_techs
       if #pack_ready_techs > 0 then
         r.researchable_with_current_packs = MCP.arr(pack_ready_techs)
       end
@@ -275,7 +323,10 @@ end
 if cr == nil and #available > 0 then
   local rocket_tail = (rocket_prog and rocket_prog.action_nudge) and (" | " .. rocket_prog.action_nudge) or ""
   if ready_cmd then
-    r.action_nudge = string.format("IDLE LABS: No active research (%d technologies ready)! Queue pack-matched tech(s) now -> %s%s", #available, ready_cmd, rocket_tail)
+    r.action_nudge = string.format(
+      "IDLE LABS: %d CURRENT-PACK technology(ies) can start IMMEDIATELY using science packs ALREADY in your factory (NOT waiting for new science packs; %d total unlocked techs) -> %s%s",
+      #pack_ready_techs, #available, ready_cmd, rocket_tail
+    )
   elseif next_pack_unlocks and next_pack_unlocks[1] then
     local np = next_pack_unlocks[1]
     r.action_nudge = string.format(

@@ -176,6 +176,60 @@ pcall(function()
   end
 end)
 
+local inv_contents = MCP.contents(ainv) or {}
+-- Lightweight backpack audit: flag raw ore/wood hoarding (>= 3 stacks) and low building staples
+-- (< 25% of 1 stack) so the agent dumps raw clutter and bulk-restocks full stacks in ONE mall trip.
+local backpack_audit = nil
+pcall(function()
+  local raw_clutter = {}
+  local raw_names = { "iron-ore", "copper-ore", "stone", "wood" }
+  for i = 1, #raw_names do
+    local rn = raw_names[i]
+    local cnt = inv_contents[rn] or 0
+    if cnt > 0 then
+      local ip = prototypes.item and prototypes.item[rn]
+      local ss = (ip and ip.stack_size and ip.stack_size > 0) and ip.stack_size or 50
+      local stacks = cnt / ss
+      if stacks >= 3.0 then
+        raw_clutter[#raw_clutter + 1] = { name = rn, count = cnt, stacks = MCP.round(stacks, 1) }
+      end
+    end
+  end
+  local staple_names = {
+    "transport-belt", "fast-transport-belt", "underground-belt", "fast-underground-belt",
+    "splitter", "fast-splitter", "inserter", "fast-inserter", "long-handed-inserter",
+    "medium-electric-pole", "small-electric-pole", "pipe", "pipe-to-ground",
+  }
+  local low_staples = {}
+  local bulk_fetch = {}
+  for i = 1, #staple_names do
+    local sn = staple_names[i]
+    local cnt = inv_contents[sn] or 0
+    if cnt > 0 then
+      local ip = prototypes.item and prototypes.item[sn]
+      local ss = (ip and ip.stack_size and ip.stack_size > 0) and ip.stack_size or 50
+      local low_thresh = math.max(8, math.floor(ss * 0.25))
+      if cnt < low_thresh then
+        local target_cnt = (sn == "transport-belt" or sn == "fast-transport-belt") and (ss * 2) or ss
+        low_staples[#low_staples + 1] = { name = sn, count = cnt, stack_size = ss, suggested_total = target_cnt }
+        bulk_fetch[sn] = target_cnt
+      end
+    end
+  end
+  if #raw_clutter > 0 or #low_staples > 0 then
+    backpack_audit = {
+      raw_clutter = (#raw_clutter > 0) and MCP.arr(raw_clutter) or nil,
+      low_staples = (#low_staples > 0) and MCP.arr(low_staples) or nil,
+      suggested_bulk_fetch = next(bulk_fetch) and bulk_fetch or nil,
+      hint = (#raw_clutter > 0 and #low_staples > 0)
+        and "Dump hoarded raw ore/wood into furnaces or chests AND bulk-restock low building staples in full stacks via ai_fetch_items(items=suggested_bulk_fetch, round_to_stacks=true)."
+        or ((#raw_clutter > 0)
+          and "Dump hoarded raw ore/wood into furnaces or chests to free backpack slots."
+          or "Restock low building staples in full stacks in ONE mall trip via ai_fetch_items(items=suggested_bulk_fetch, round_to_stacks=true) instead of frequent tiny trips."),
+    }
+  end
+end)
+
 return {
   active = true,
   agent_id = agent_id,
@@ -194,9 +248,10 @@ return {
   mining_state = ms,
   crafting_queue_size = qsz,
   crafting_queue = MCP.arr(q),
-  inventory = MCP.contents(ainv) or {},
+  inventory = inv_contents,
   inventory_slots = inv_slots,
   backpack_warning = bp_warn,
+  backpack_audit = backpack_audit,
   equipment = MCP.read_agent_equipment(c),
   active_jobs = jobs,
   corpses = corpses_out,

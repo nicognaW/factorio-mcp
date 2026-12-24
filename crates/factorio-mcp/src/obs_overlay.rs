@@ -389,15 +389,27 @@ function fallbackToHtml(reason) {{
 }}
 
 let booted = false;
+const PANIC_OR_GPU_RE = /webgpu|webgl|adapter|surface|wgpu|canvas\.getContext|FxRenderer|add_format|panicked at|RuntimeError|unreachable/i;
 const onBootFailure = (ev) => {{
   if (booted) return;
   const msg = String((ev && (ev.message || (ev.reason && ev.reason.message) || ev.reason)) || '');
-  if (/webgpu|webgl|adapter|surface|wgpu|canvas\.getContext/i.test(msg)) {{
+  if (PANIC_OR_GPU_RE.test(msg)) {{
     fallbackToHtml(msg);
   }}
 }};
 window.addEventListener('error', onBootFailure);
 window.addEventListener('unhandledrejection', onBootFailure);
+// Catch console_error_panic_hook WASM panics during startup so OBS never sits on a blank screen.
+const _origConsoleError = console.error.bind(console);
+console.error = (...args) => {{
+  _origConsoleError(...args);
+  if (!booted) {{
+    const msg = args.map((a) => String(a || '')).join(' ');
+    if (PANIC_OR_GPU_RE.test(msg)) {{
+      fallbackToHtml(msg);
+    }}
+  }}
+}};
 
 async function probeGraphics() {{
   let hasWebGpu = false;
@@ -422,26 +434,58 @@ async function probeGraphics() {{
   return {{ hasWebGpu, hasWebGl2 }};
 }}
 
+// Prevent HTMLCanvasElement context-type lock when wgpu tries WebGPU first and falls back to WebGL2:
+// 1. If our pre-probe found no usable WebGPU adapter, short-circuit getContext('webgpu') -> null
+//    WITHOUT calling the native API so the <canvas> stays unlocked for getContext('webgl2').
+// 2. If a canvas already attempted WebGPU and a subsequent getContext('webgl2') returns null,
+//    transparently swap in a fresh <canvas> DOM node with identical attributes so WebGL2 can attach.
+function installCanvasFallbackGuard(hasWebGpu) {{
+  if (typeof HTMLCanvasElement === 'undefined' || !HTMLCanvasElement.prototype) return;
+  const origGetContext = HTMLCanvasElement.prototype.getContext;
+  const webgpuTouched = new WeakSet();
+  HTMLCanvasElement.prototype.getContext = function(type, opts) {{
+    if (type === 'webgpu') {{
+      if (!hasWebGpu) return null;
+      webgpuTouched.add(this);
+      return origGetContext.call(this, type, opts);
+    }}
+    const ctx = origGetContext.call(this, type, opts);
+    if (!ctx && (type === 'webgl2' || type === 'webgl') && webgpuTouched.has(this)) {{
+      try {{
+        const fresh = this.cloneNode(false);
+        fresh.width = this.width;
+        fresh.height = this.height;
+        if (this.parentNode) {{
+          this.parentNode.replaceChild(fresh, this);
+        }}
+        return origGetContext.call(fresh, type, opts);
+      }} catch (_) {{}}
+    }}
+    return ctx;
+  }};
+}}
+
 (async () => {{
   const {{ hasWebGpu, hasWebGl2 }} = await probeGraphics();
   if (!hasWebGpu && !hasWebGl2) {{
     fallbackToHtml('No usable WebGPU adapter or WebGL2 context (Linux/OBS CEF offscreen sandbox)');
     return;
   }}
+  installCanvasFallbackGuard(hasWebGpu);
   try {{
     const mod = await import('/obs/pkg/app.js');
     await mod.default({{ module_or_path: '/obs/pkg/app_bg.wasm' }});
-    // Keep failure listeners alive briefly to catch async wgpu adapter/surface panics on startup.
+    // Keep failure listeners alive long enough to catch async wgpu adapter/frame-1 panics.
     setTimeout(() => {{
       const hasCanvas = !!document.querySelector('canvas');
-      if (hasCanvas) {{
+      if (hasCanvas && !fellBack) {{
         booted = true;
       }} else if (!fellBack) {{
         fallbackToHtml('Rune canvas did not initialize within timeout');
       }}
-    }}, 3500);
+    }}, 5000);
   }} catch (err) {{
-    console.error('[factorio-mcp-obs-rune] init error:', err);
+    _origConsoleError('[factorio-mcp-obs-rune] init error:', err);
     fallbackToHtml(err);
   }}
 }})();

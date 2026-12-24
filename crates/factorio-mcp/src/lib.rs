@@ -10,6 +10,7 @@ pub mod lua_embed;
 pub mod mcp;
 pub mod obs_overlay;
 pub mod offline_data;
+pub mod progress_watchdog;
 pub mod rcon;
 pub mod runtime;
 pub mod stream_feed;

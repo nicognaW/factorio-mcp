@@ -322,6 +322,7 @@ pub fn specs() -> Vec<ToolSpec> {
                     "force": force_prop(),
                     "technology": { "type": "string", "description": "Give a technology name for its full details, transitive prerequisite_chain, required_science_packs, triggers, and effects." },
                     "technologies": { "type": "array", "items": { "type": "string" }, "description": "Optional batch list (up to 24) of technology names to inspect in one call." },
+                    "summary_only": { "type": "boolean", "default": false, "description": "Ultra-fast summary path (<5ms): returns current_research, progress, queue, and cached researched_count without iterating all 200+ tech prototypes & prerequisites." },
                     "list_researched": { "type": "boolean", "default": false },
                     "limit": { "type": "integer", "default": 100 }
                 }),
@@ -459,6 +460,9 @@ pub fn specs() -> Vec<ToolSpec> {
                     "surface": surface_prop(),
                     "force": force_prop(),
                     "agent_id": { "type": "string", "description": "AI Engineer agent_id (defaults to server default)." },
+                    "area": area_prop(),
+                    "position": pos_prop(),
+                    "radius": { "type": "number", "description": "Optional spatial scan radius around `position` to scope machine/inserter/turret scans." },
                     "sample_limit": { "type": "integer", "default": 8, "description": "Max stalled machine samples." },
                     "resource_radius": { "type": "number", "default": 160, "description": "Search radius for nearest charted ore & water." }
                 }),

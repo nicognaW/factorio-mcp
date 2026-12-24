@@ -296,21 +296,24 @@ local backlog = {
 }
 
 -- 3. Damaged entities (< 85% HP) & destroyed building remnants (charted tiles only)
+-- Fast path: single get_health_ratio() C++ call per entity instead of 2 (max_health + health).
 local damaged = {}
 local damaged_total = 0
 local dmg_flt = { force = f }
 if area then dmg_flt.area = area end
-for _, e in pairs(s.find_entities_filtered(dmg_flt)) do
-  local mh = e.max_health
-  if mh and mh > 0 and e.health and e.health < mh * 0.85 then
+local dmg_list = s.find_entities_filtered(dmg_flt)
+for i = 1, #dmg_list do
+  local e = dmg_list[i]
+  local ratio = e.get_health_ratio()
+  if ratio and ratio < 0.85 then
     damaged_total = damaged_total + 1
     if #damaged < max_samples then
       damaged[#damaged + 1] = {
         name = e.name,
         unit_number = e.unit_number,
         position = MCP.P(e.position),
-        health = MCP.round(e.health, 1),
-        max_health = mh,
+        health = MCP.round(e.health or 0, 1),
+        max_health = e.max_health or 0,
       }
     end
   end
@@ -701,7 +704,9 @@ pcall(function()
         fx_stalled[#fx_stalled + 1] = { e = ins, status = "dangling_inserter", cn = "悬空机械臂", x = p.x, y = p.y }
       end
     end
-    local jam = MCP.inspect_inserter_jam(ins)
+    local hs_valid = false
+    pcall(function() hs_valid = ins.held_stack and ins.held_stack.valid_for_read == true end)
+    local jam = hs_valid and MCP.inspect_inserter_jam(ins) or nil
     if jam then
       jammed_total = jammed_total + 1
       if #jammed_samples < max_samples then
