@@ -817,6 +817,67 @@ for i = 1, math.min(#low_ammo_all, max_samples) do
   }
 end
 
+-- 7b. Ammo supply gap: turrets are empty or unfed-low while base chests hold idle magazine stockpiles
+local ammo_supply_gap = nil
+if empty_turrets_total > 0 or low_ammo_unfed_total > 0 then
+  pcall(function()
+    local mag_names = { "uranium-rounds-magazine", "piercing-rounds-magazine", "firearm-magazine" }
+    local chests = s.find_entities_filtered({ force = f, type = { "container", "logistic-container" } })
+    local buffered_total = 0
+    local by_mag = {}
+    local ammo_chests = {}
+    for _, ch in ipairs(chests) do
+      if ch.valid and MCP.is_charted(s, f, ch.position.x, ch.position.y) then
+        local inv = ch.get_inventory(defines.inventory.chest)
+        if inv and inv.valid then
+          local c_sum = 0
+          local c_items = {}
+          for _, mname in ipairs(mag_names) do
+            local cnt = inv.get_item_count(mname)
+            if cnt > 0 then
+              c_sum = c_sum + cnt
+              c_items[mname] = cnt
+              by_mag[mname] = (by_mag[mname] or 0) + cnt
+            end
+          end
+          if c_sum >= 20 then
+            buffered_total = buffered_total + c_sum
+            ammo_chests[#ammo_chests + 1] = {
+              unit_number = ch.unit_number,
+              name = ch.name,
+              position = MCP.P(ch.position),
+              total_magazines = c_sum,
+              magazines = c_items,
+            }
+          end
+        end
+      end
+    end
+    if buffered_total >= 20 then
+      table.sort(ammo_chests, function(a, b) return a.total_magazines > b.total_magazines end)
+      local top_chests = {}
+      for i = 1, math.min(#ammo_chests, 5) do top_chests[i] = ammo_chests[i] end
+      local c0 = top_chests[1]
+      ammo_supply_gap = {
+        empty_turrets = empty_turrets_total,
+        low_ammo_unfed_turrets = low_ammo_unfed_total,
+        buffered_magazines_total = buffered_total,
+        buffered_by_item = by_mag,
+        source_chests = MCP.arr(top_chests),
+        hint = string.format(
+          "%d magazine(s) are sitting idle in base chest(s) (e.g. %s at (%.1f, %.1f)) while %d turret(s) are empty and %d unfed turret(s) are low — fetch via ai_fetch_items + ai_maintenance_sweep or belt/bot-feed the perimeter!",
+          buffered_total,
+          tostring(c0.name),
+          c0.position.x,
+          c0.position.y,
+          empty_turrets_total,
+          low_ammo_unfed_total
+        ),
+      }
+    end
+  end)
+end
+
 -- 8. Unpaired underground belts (orphan input dead-ends/leaks or orphan output dry belts)
 local unpaired_ug_total = 0
 local unpaired_ug_inputs = 0
@@ -1359,12 +1420,18 @@ if unpowered_aux_total > 0 then
 end
 if empty_turrets_total > 0 then
   local sample = empty_turrets_samples[1]
-  push_opt("P0", "empty_turrets", empty_turrets_total, "Restock magazines into empty turrets via ai_transfer", sample and sample.position or nil)
+  local act = ammo_supply_gap
+    and string.format("Restock magazines into empty turrets (fetch from ammo chest at (%.1f, %.1f) via ai_fetch_items + ai_maintenance_sweep)", ammo_supply_gap.source_chests[1].position.x, ammo_supply_gap.source_chests[1].position.y)
+    or "Restock magazines into empty turrets via ai_transfer"
+  push_opt("P0", "empty_turrets", empty_turrets_total, act, sample and sample.position or nil)
 end
 if low_ammo_total > 0 then
   local sample = low_ammo_samples[1]
   local prio = (low_ammo_unfed_total > 0 and sample and (sample.ammo_count or 99) <= 3) and "P0" or "P1"
-  push_opt(prio, "low_ammo_turrets", low_ammo_total, string.format("Proactively restock %d low-ammo turret(s) (<%d mags, %d unfed) via ai_maintenance_sweep(min_turret_ammo=%d) or ai_transfer before biter attacks drain them", low_ammo_total, low_ammo_threshold, low_ammo_unfed_total, low_ammo_threshold), sample and sample.position or nil)
+  local act = ammo_supply_gap
+    and string.format("Proactively restock %d low-ammo turret(s) (<%d mags, %d unfed) — %d idle mags buffered at (%.1f, %.1f); run ai_fetch_items + ai_maintenance_sweep(min_turret_ammo=%d) or belt-feed turrets", low_ammo_total, low_ammo_threshold, low_ammo_unfed_total, ammo_supply_gap.buffered_magazines_total, ammo_supply_gap.source_chests[1].position.x, ammo_supply_gap.source_chests[1].position.y, low_ammo_threshold)
+    or string.format("Proactively restock %d low-ammo turret(s) (<%d mags, %d unfed) via ai_maintenance_sweep(min_turret_ammo=%d) or ai_transfer before biter attacks drain them", low_ammo_total, low_ammo_threshold, low_ammo_unfed_total, low_ammo_threshold)
+  push_opt(prio, "low_ammo_turrets", low_ammo_total, act, sample and sample.position or nil)
 end
 if damaged_total > 0 then
   local sample = damaged[1]
@@ -1551,6 +1618,7 @@ return {
     threshold = low_ammo_threshold,
     samples = MCP.arr(low_ammo_samples),
   } or nil,
+  ammo_supply_gap = ammo_supply_gap,
   overlapping_entities = (overlapping_total > 0) and {
     total = overlapping_total,
     samples = MCP.arr(overlapping_samples),

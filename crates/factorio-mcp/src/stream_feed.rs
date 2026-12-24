@@ -239,6 +239,158 @@ pub fn append_event(ev: &StreamEvent) {
     }
 }
 
+/// Returns true for high-frequency internal polling tools that can be collapsed/hidden
+/// when the OBS overlay's viewer-friendly noise filter is enabled.
+pub fn is_polling_noise(tool: &str) -> bool {
+    matches!(
+        tool,
+        "ai_status"
+            | "find_entities"
+            | "factorio_status"
+            | "count_entities"
+            | "list_surfaces"
+            | "list_players"
+            | "alerts"
+    )
+}
+
+fn file_dev_ino(meta: &fs::Metadata) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        None
+    }
+}
+
+fn first_chunk_fingerprint(path: &std::path::Path) -> Option<u64> {
+    use std::io::Read;
+    let mut f = fs::File::open(path).ok()?;
+    let mut buf = [0u8; 256];
+    let n = f.read(&mut buf).ok()?;
+    if n == 0 {
+        return None;
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in &buf[..n] {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    Some(h)
+}
+
+/// Rotation- and partial-write-safe tailer for `live-events.jsonl`.
+///
+/// Handles file truncation, fast truncation+refill (via first-chunk fingerprint),
+/// inode replacement (atomic rename), and partial lines that do not end with `\n` yet.
+#[derive(Debug, Clone)]
+pub struct StreamFeedTailer {
+    path: PathBuf,
+    offset: u64,
+    dev_ino: Option<(u64, u64)>,
+    head_fp: Option<u64>,
+}
+
+impl StreamFeedTailer {
+    pub fn new(path: PathBuf, start_at_end: bool) -> Self {
+        let (offset, dev_ino, head_fp) = if let Ok(meta) = fs::metadata(&path) {
+            let off = if start_at_end { meta.len() } else { 0 };
+            (off, file_dev_ino(&meta), first_chunk_fingerprint(&path))
+        } else {
+            (0, None, None)
+        };
+        Self {
+            path,
+            offset,
+            dev_ino,
+            head_fp,
+        }
+    }
+
+    pub fn from_live_path(start_at_end: bool) -> Self {
+        Self::new(live_events_path(), start_at_end)
+    }
+
+    pub fn poll(&mut self) -> Vec<StreamEvent> {
+        let Ok(meta) = fs::metadata(&self.path) else {
+            self.offset = 0;
+            self.dev_ino = None;
+            self.head_fp = None;
+            return Vec::new();
+        };
+        let len = meta.len();
+        let cur_id = file_dev_ino(&meta);
+        let cur_fp = if len > 0 {
+            first_chunk_fingerprint(&self.path)
+        } else {
+            None
+        };
+
+        let rotated = (self.dev_ino.is_some() && cur_id != self.dev_ino)
+            || len < self.offset
+            || (self.head_fp.is_some() && cur_fp.is_some() && cur_fp != self.head_fp);
+        if rotated {
+            self.offset = 0;
+        }
+        self.dev_ino = cur_id;
+        self.head_fp = cur_fp;
+
+        if len <= self.offset {
+            return Vec::new();
+        }
+        let Ok(mut f) = fs::File::open(&self.path) else {
+            return Vec::new();
+        };
+        if f.seek(SeekFrom::Start(self.offset)).is_err() {
+            return Vec::new();
+        }
+        let mut reader = BufReader::new(f);
+        let mut out = Vec::new();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(n) => {
+                    // Only advance past complete newline-terminated lines so concurrent partial writes
+                    // are never skipped or corrupted.
+                    if !line.ends_with('\n') {
+                        break;
+                    }
+                    self.offset += n as u64;
+                    if let Ok(ev) = serde_json::from_str::<StreamEvent>(line.trim()) {
+                        out.push(ev);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        out
+    }
+}
+
+/// Read up to `max_events` most recent events from a `live-events.jsonl` file.
+pub fn read_recent_events(path: &std::path::Path, max_events: usize) -> Vec<StreamEvent> {
+    let Ok(f) = fs::File::open(path) else {
+        return Vec::new();
+    };
+    let reader = BufReader::new(f);
+    let mut ring = std::collections::VecDeque::with_capacity(max_events.min(512));
+    for line in reader.lines().map_while(std::result::Result::ok) {
+        if let Ok(ev) = serde_json::from_str::<StreamEvent>(line.trim()) {
+            if ring.len() >= max_events {
+                ring.pop_front();
+            }
+            ring.push_back(ev);
+        }
+    }
+    ring.into_iter().collect()
+}
+
 /// Read any newly appended events from `live-events.jsonl` starting at `*offset`.
 pub fn read_events_since(offset: &mut u64) -> Vec<StreamEvent> {
     let path = live_events_path();
@@ -267,6 +419,9 @@ pub fn read_events_since(offset: &mut u64) -> Vec<StreamEvent> {
         match reader.read_line(&mut line) {
             Ok(0) => break,
             Ok(n) => {
+                if !line.ends_with('\n') {
+                    break;
+                }
                 *offset += n as u64;
                 if let Ok(ev) = serde_json::from_str::<StreamEvent>(line.trim()) {
                     out.push(ev);
@@ -502,6 +657,8 @@ fn narrate_start(tool: &str, args: &Map<String, Value>) -> (&'static str, String
             ("使用道具", format!("AI 工程师正在公平使用/投掷背包中的「{item}」..."))
         }
         "ai_shoot" => ("开火交战", "AI 工程师正在使用已装备武器与射程内敌对目标交战（含低血安全撤停）...".into()),
+        "scan_area_obstacles" => ("障碍勘察", "正在单次扫描扩大边界内的树木、岩石、悬崖与水域并按最短路径排序...".into()),
+        "ai_clear_area" => ("批量清障", "AI 工程师正在执行单程无中断清障（机器人红图拆除 / 区域外 TSP 连续砍挖）...".into()),
         "prepare_mp_rejoin" => ("多人重连准备", "正在安全卸载动态事件钩子以便无头多人服观战/渲染客户端无阻重连...".into()),
         "blueprint_catalog" => ("黑盒目录", "正在查阅内置已验证标准化黑盒蓝图库...".into()),
         "blueprint_instantiate" => {

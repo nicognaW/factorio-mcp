@@ -94,5 +94,7 @@ let tags = tool("map_tags", #{});
 | `ai_equip(#{auto_equip, armor, weapon, ammo, grid_add, grid_remove})` | Fair-play armor/weapon/ammo/equipment-grid manager using backpack items |
 | `ai_use_item(item)` / `ai_use_item(item, x, y)` / `ai_use_item(opts)` | Fair-play consumable (`raw-fish`) or thrown combat capsule (`grenade`, `defender-capsule`, etc.) |
 | `ai_shoot()` / `ai_shoot(#{target_unit_number, duration_secs, retreat_hp})` | Fair-play native `shooting_state` weapon engagement with low-HP retreat guard |
+| `scan_area_obstacles(#{area, padding, include})` | Read-only widened single-pass obstacle scan returning TSP-ordered charted trees/rocks, `cliff_count`, water tiles & construction robot coverage |
+| `ai_clear_area(#{area, padding, include, use_robots})` | Fair-play single-pass obstacle clearing (native `Alt+D` robot deconstruction in coverage + continuous TSP walk+mine outside) |
 | `prepare_mp_rejoin()` | Cleanly detach runtime `/sc` event hooks (`on_tick`, `on_script_path_request_finished`) on headless MP servers so spectator/rendering clients can rejoin without `script-event-mismatch` |
 | `log(val)` / `sleep_ms(ms)` | Append debug log / bounded pacing pause (max 2000ms) |

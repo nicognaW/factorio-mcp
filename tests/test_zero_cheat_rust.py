@@ -90,7 +90,7 @@ async def test_zero_cheat_tool_surface_and_guards(tmp_path):
         tool_list = (await client.list_tools()).tools
         assert tool_list[0].name == "code_mode", f"expected code_mode first, got {tool_list[0].name}"
         tools = {t.name for t in tool_list}
-        assert len(tools) == 95, f"expected 95 fair-play tools, got {len(tools)}: {sorted(tools)}"
+        assert len(tools) == 97, f"expected 97 fair-play tools, got {len(tools)}: {sorted(tools)}"
         assert "verify_entities" in tools
         assert {
             "factory_snapshot",
@@ -100,6 +100,7 @@ async def test_zero_cheat_tool_surface_and_guards(tmp_path):
             "plan_pipe_route",
             "plan_pole_route",
             "plan_mining_outpost",
+            "scan_area_obstacles",
             "diagnose_product",
             "diagnose_stalled_machines",
             "ai_spawn",
@@ -121,6 +122,7 @@ async def test_zero_cheat_tool_surface_and_guards(tmp_path):
             "ai_equip",
             "ai_use_item",
             "ai_shoot",
+            "ai_clear_area",
             "ai_research",
             "ai_place_ghosts",
             "ai_order_deconstruct",
@@ -601,7 +603,7 @@ async def test_read_only_mode_drops_helmod_writes(tmp_path):
 
     async with Client(_params(tmp_path, read_only=True)) as client:
         tools = {t.name for t in (await client.list_tools()).tools}
-        assert len(tools) == 60
+        assert len(tools) == 61
         assert "trace_item_flow" in tools
         assert "plan_belt_route" in tools
         assert "plan_pipe_route" in tools
@@ -646,7 +648,7 @@ async def test_strict_code_mode_enforces_script_batching(tmp_path):
         tool_list = (await client.list_tools()).tools
         assert tool_list[0].name == "code_mode"
         tools = {t.name for t in tool_list}
-        assert len(tools) == 85, f"expected 85 tools in strict-code-mode, got {len(tools)}"
+        assert len(tools) == 87, f"expected 87 tools in strict-code-mode, got {len(tools)}"
         for hidden in ("ai_walk_to", "ai_mine", "ai_craft", "ai_place", "ai_rotate", "ai_configure", "ai_repair", "ai_transfer", "ai_pickup", "place_from_inventory"):
             assert hidden not in tools
         assert {"code_mode", "factory_snapshot", "find_build_site", "craft_plan", "ai_spawn", "ai_status", "ai_hud"} <= tools
@@ -6886,6 +6888,146 @@ async def test_v0912_fuel_trace_combat_equip_and_outpost_upgrades(tmp_path):
                     f'  if e.valid and e.type ~= "character" then e.destroy() end '
                     f'end'
                 )
+
+
+@pytest.mark.anyio
+async def test_v0913_obstacles_clear_preflight_transfer_and_ammo_gap(tmp_path):
+    """Real-server regression for v0.9.13:
+    1) scan_area_obstacles returns padded TSP-ordered charted trees/rocks, cliff_count, water_tiles,
+       construction coverage, and enforces fog-of-war on uncharted chunks.
+    2) ai_clear_area clears trees in a single uninterrupted fair-play TSP walk+mine pass with real wood yield.
+    3) ai_transfer (single & batch/sweep) fails fast with `missing_items_in_backpack` + `nearest_sources`
+       BEFORE walking when backpack has 0 of requested put/refuel items (stops_walked == 0).
+    4) factory_health_check surfaces `ammo_supply_gap` when turrets are empty/low while base chests hold idle magazines.
+    """
+    from mcp import Client
+
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        s = Session(client)
+        sp = await s.call("ai_spawn", agent_id="test_v0913", name="测试v0913", handover_from_player=False)
+        assert sp.get("spawned") or sp.get("already_existed"), f"ai_spawn failed: {sp}"
+        cleanup_boxes: list[tuple[int, int, int, int]] = []
+        try:
+            # Find a clean land pocket near spawn, chart it, clear enemies
+            raw_base = _raw_rcon_exec(
+                '/silent-command local s=game.surfaces[1]; local f=game.forces.player; '
+                'local c=storage.__factorio_mcp_agents["test_v0913"].entity; '
+                'local p=s.find_non_colliding_position("rocket-silo", {c.position.x + 10, c.position.y - 10}, 50, 1) or {x=c.position.x, y=c.position.y}; '
+                'local bx, by = math.floor(p.x), math.floor(p.y); '
+                'f.chart(s, {{bx-32, by-32}, {bx+32, by+32}}); '
+                'for _, e in pairs(s.find_entities_filtered{area={{bx-20, by-20},{bx+20, by+20}}}) do '
+                '  if e.valid and e.type ~= "character" and e.type ~= "resource" then e.destroy() end '
+                'end; '
+                'c.teleport({bx, by}); '
+                'c.get_main_inventory().clear(); '
+                's.create_entity{name="tree-01", position={bx + 3.5, by + 0.5}}; '
+                's.create_entity{name="tree-01", position={bx + 5.5, by + 0.5}}; '
+                's.create_entity{name="tree-01", position={bx + 7.5, by + 0.5}}; '
+                'local fur1 = s.create_entity{name="stone-furnace", position={bx - 16, by}, force=f}; '
+                'local fur2 = s.create_entity{name="stone-furnace", position={bx - 16, by + 3}, force=f}; '
+                'local coal_ch = s.create_entity{name="iron-chest", position={bx - 3.5, by - 2.5}, force=f}; '
+                'coal_ch.get_inventory(defines.inventory.chest).insert{name="coal", count=40}; '
+                'local tur = s.create_entity{name="gun-turret", position={bx - 4.5, by + 3.5}, force=f}; '
+                'local ammo_ch = s.create_entity{name="iron-chest", position={bx - 2.5, by + 3.5}, force=f}; '
+                'ammo_ch.get_inventory(defines.inventory.chest).insert{name="firearm-magazine", count=50}; '
+                'rcon.print(helpers.table_to_json({bx=bx, by=by, fur1=fur1.unit_number, fur2=fur2.unit_number, coal_ch=coal_ch.unit_number, tur=tur.unit_number, ammo_ch=ammo_ch.unit_number}))'
+            )
+            assert raw_base.strip().startswith("{"), f"RCON setup failed: {raw_base!r}"
+            info = json.loads(raw_base)
+            bx, by = int(info["bx"]), int(info["by"])
+            cleanup_boxes.append((bx - 22, by - 12, bx + 16, by + 12))
+
+            # 1a) scan_area_obstacles with padding=4 finds all 3 trees in TSP order from (bx, by)
+            scan = await s.call(
+                "scan_area_obstacles",
+                agent_id="test_v0913",
+                area={"left_top": {"x": bx + 4, "y": by - 1}, "right_bottom": {"x": bx + 6, "y": by + 1}},
+                padding=4,
+            )
+            assert scan.get("ok") is True, f"scan_area_obstacles failed: {scan}"
+            assert scan["counts"]["tree"] == 3, f"expected 3 trees inside padded area: {scan}"
+            obs = scan.get("obstacles") or []
+            assert len(obs) == 3 and obs[0]["x"] < obs[1]["x"] < obs[2]["x"], f"expected nearest-neighbor TSP order: {obs}"
+
+            # 1b) Fog-of-war enforcement on uncharted (5000, 5000)
+            fog_scan = await s.call(
+                "scan_area_obstacles",
+                agent_id="test_v0913",
+                position={"x": 5000, "y": 5000},
+                radius=12,
+                padding=0,
+            )
+            assert fog_scan.get("ok") is True and fog_scan["counts"]["total_minable"] == 0, f"fog leaked obstacles: {fog_scan}"
+
+            # 1c) code_mode Rhai SDK binding for scan_area_obstacles
+            cm_scan = await s.call(
+                "code_mode",
+                script=f'let r = scan_area_obstacles(#{{position: #{{x: {bx + 5}, y: {by}}}, radius: 4, padding: 2}}); r["counts"]["tree"]',
+            )
+            assert cm_scan.get("ok") is True and cm_scan.get("result") == 3, f"code_mode scan_area_obstacles failed: {cm_scan}"
+
+            # 2) ai_clear_area clears all 3 trees in ONE uninterrupted fair-play pass and yields real wood
+            clr = await s.call(
+                "ai_clear_area",
+                agent_id="test_v0913",
+                area={"left_top": {"x": bx + 4, "y": by - 1}, "right_bottom": {"x": bx + 6, "y": by + 1}},
+                padding=4,
+                use_robots=False,
+                timeout_secs=35,
+            )
+            assert clr.get("ok") is True, f"ai_clear_area failed: {clr}"
+            assert clr.get("mined_count") == 3 and clr.get("remaining_count") == 0, f"expected 3 cleared trees: {clr}"
+            assert clr.get("wood_gained", 0) >= 6, f"expected real wood yield from 3 trees: {clr}"
+
+            # 3) Empty-handed ai_transfer batch/sweep fails fast BEFORE walking (stops_walked == 0) + nearest_sources
+            tr_batch = await s.call(
+                "ai_transfer",
+                agent_id="test_v0913",
+                targets=[
+                    {"unit_number": info["fur1"], "refuel": {"item": "coal", "min_fuel": 5, "put_each": 10}},
+                    {"unit_number": info["fur2"], "refuel": {"item": "coal", "min_fuel": 5, "put_each": 10}},
+                ],
+                auto_walk=True,
+            )
+            assert tr_batch.get("ok") is False, f"expected empty-handed sweep to fail fast: {tr_batch}"
+            assert tr_batch.get("reason") == "not_in_backpack", f"expected not_in_backpack: {tr_batch}"
+            assert tr_batch.get("stops_walked") == 0, f"should NOT have walked empty-handed: {tr_batch}"
+            assert (tr_batch.get("missing_items") or {}).get("coal", 0) >= 20, f"expected coal missing_items: {tr_batch}"
+            assert "coal" in (tr_batch.get("nearest_sources") or {}), f"expected coal nearest_sources chest: {tr_batch}"
+
+            # Single-target empty-handed put also fails fast before walking
+            tr_single = await s.call(
+                "ai_transfer",
+                agent_id="test_v0913",
+                unit_number=info["fur1"],
+                put={"coal": 5},
+                auto_walk=True,
+            )
+            assert tr_single.get("ok") is False and tr_single.get("reason") == "not_in_backpack", (
+                f"single put should fail fast when backpack has 0 coal: {tr_single}"
+            )
+
+            # 4) factory_health_check detects `ammo_supply_gap` (empty turret + 50 idle mags in chest)
+            fh = await s.call(
+                "factory_health_check",
+                position={"x": bx - 3, "y": by + 3},
+                radius=10,
+                fresh=True,
+            )
+            gap = fh.get("ammo_supply_gap") or {}
+            assert gap.get("buffered_magazines_total", 0) >= 50, f"expected ammo_supply_gap with >=50 mags: {fh}"
+            assert gap.get("empty_turrets", 0) >= 1, f"expected empty_turrets >= 1 in ammo_supply_gap: {gap}"
+            assert len(gap.get("source_chests") or []) >= 1, f"expected source_chests populated: {gap}"
+        finally:
+            for (x0, y0, x1, y1) in cleanup_boxes:
+                _raw_rcon_exec(
+                    f'/silent-command local s = game.surfaces[1]; '
+                    f'for _, e in pairs(s.find_entities_filtered{{area={{{{{x0},{y0}}},{{{x1},{y1}}}}}}}) do '
+                    f'  if e.valid and e.type ~= "character" then e.destroy() end '
+                    f'end'
+                )
+            await s.call("ai_spawn", agent_id="test_v0913", dismiss=True)
+
 
 
 

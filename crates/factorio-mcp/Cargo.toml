@@ -20,6 +20,7 @@ regex = "1"
 uuid = { version = "1", features = ["v4"] }
 clap = { version = "4", features = ["derive", "env"] }
 axum = { version = "0.8", default-features = false, features = ["tokio", "http1", "json"] }
+futures-core = "0.3"
 directories = "6"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 tempfile = "3"

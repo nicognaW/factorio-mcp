@@ -267,20 +267,94 @@ const SCENES: &[(&str, fn(&mut AppState))] = &[
     }),
 ];
 
+fn parse_cli_arg(flag: &str) -> Option<String> {
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        if a == flag {
+            return args.next();
+        }
+        if let Some(rest) = a.strip_prefix(&format!("{flag}=")) {
+            return Some(rest.to_owned());
+        }
+    }
+    None
+}
+
+fn parse_window_size(cfg: &AppConfig) -> (f32, f32) {
+    if let Some(raw) = parse_cli_arg("--size")
+        && let Some((w, h)) = raw.split_once('x').or_else(|| raw.split_once('X'))
+        && let (Ok(wf), Ok(hf)) = (w.trim().parse::<f32>(), h.trim().parse::<f32>())
+        && wf >= 480.0
+        && hf >= 320.0
+    {
+        return (wf, hf);
+    }
+    if let Some([w, h]) = cfg.window_size
+        && w >= 480
+        && h >= 320
+    {
+        return (w as f32, h as f32);
+    }
+    (1240.0, 820.0)
+}
+
+fn parse_start_page(name: &str) -> Option<NavPage> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "onboarding" => Some(NavPage::Onboarding),
+        "stream" | "obs" => Some(NavPage::Stream),
+        "config" => Some(NavPage::Config),
+        "debugger" => Some(NavPage::Debugger),
+        "blueprint" => Some(NavPage::Blueprint),
+        "logs" => Some(NavPage::Logs),
+        _ => None,
+    }
+}
+
 fn init_state() -> AppState {
     let is_scene = std::env::args().any(|a| a == "--scene" || a.starts_with("--scene="));
-    let cfg = if is_scene {
+    let mut cfg = if is_scene {
         AppConfig::default()
     } else {
         AppConfig::load()
     };
-    AppState::new(cfg, None)
+    if !is_scene {
+        if let Some(raw_port) = parse_cli_arg("--obs-port")
+            && let Ok(p) = raw_port.trim().parse::<u16>()
+        {
+            cfg.obs_port = (p > 0).then_some(p);
+        }
+        if let Some(sp) = parse_cli_arg("--start-page") {
+            cfg.start_page = Some(sp);
+        }
+        if let Some(raw) = parse_cli_arg("--size")
+            && let Some((w, h)) = raw.split_once('x').or_else(|| raw.split_once('X'))
+            && let (Ok(wu), Ok(hu)) = (w.trim().parse::<u32>(), h.trim().parse::<u32>())
+            && wu >= 480
+            && hu >= 320
+        {
+            cfg.window_size = Some([wu, hu]);
+        }
+    }
+    let mut st = AppState::new(cfg.clone(), None);
+    if !is_scene
+        && let Some(ref sp) = cfg.start_page
+        && let Some(page) = parse_start_page(sp)
+    {
+        st.page = page;
+    }
+    st
 }
 
 fn main() {
+    let is_scene = std::env::args().any(|a| a == "--scene" || a.starts_with("--scene="));
+    let initial_size = if is_scene {
+        (1240.0, 820.0)
+    } else {
+        parse_window_size(&AppConfig::load())
+    };
     let spec = AppSpec {
         scenes: SCENES,
-        ..AppSpec::new("Factorio MCP", (1240.0, 820.0), init_state, views::view)
+        ..AppSpec::new("Factorio MCP", initial_size, init_state, views::view)
     };
     let app = rune::App::new(spec)
         .font_smoothing(rune::FontSmoothing::Off)

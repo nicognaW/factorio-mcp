@@ -31,7 +31,7 @@
 - **Fair-Play Backpack Placement (`place_from_inventory`)** — Take 1–64 buildings directly from your own inventory and place them one by one in a single call, strictly deducting real items, respecting real `build_distance` reach, manual collisions, and unlocked recipes (with `-1` flying text, build sound & highlight rings).
 - **Sandboxed Code Mode (`code_mode`)** — Built-in pure-Rust Rhai SDK script engine so AI can scout, compute layouts with loops/math, narrate live (`say(...)`), generate blueprints, and call `place_batch(...)` in **one LLM turn** with zero raw Lua or cheat escapes.
 - **Native Rust + Rune Desktop Studio** — Ships with a 5-step beginner onboarding wizard, automatic `config.ini` patching, one-click Claude Desktop / Cursor configuration, an interactive 49-tool debugger, and an embedded Streamable HTTP MCP server.
-- **Broadcast-Ready Livestream Stage (OBS)** — Live cross-process narration from external `stdio` AI clients, human-like pacing (`0ms` / `600ms` / `1200ms`), pure-cosmetic in-game `LuaRendering` scan boxes, and **GPU-rendered 2D Blueprint CAD & Tactical Minimap canvases** (no raw ASCII clutter).
+- **Broadcast-Ready Livestream Stage & Native OBS Browser Source (`--obs-port`)** — Live cross-process narration from external `stdio` AI clients, rotation-safe feed tailing, built-in auto-reconnecting HTTP/SSE Browser Source URLs (`http://127.0.0.1:<port>/obs` & transparent `/obs/widget` with polling-noise filter, immune to Wayland window-capture drops), pure-cosmetic in-game `LuaRendering` scan boxes, and **2D Blueprint CAD & Tactical Minimap canvases**.
 - **Deep Helmod Integration** — Read, plan, balance, and optimize Helmod production sheets directly from your AI assistant (or disable Helmod writes completely with `--read-only`).
 
 ---
@@ -213,12 +213,12 @@ cp -r skills/factorio-autonomous-engineer ~/.claude/skills/
 
 ---
 
-## Tool Reference (95 Tools)
+## Tool Reference (97 Tools)
 
-Tools marked `✏️` perform fair-play writes (AI Engineer actions, player backpack placement, or Helmod sheets) and are omitted in `--read-only` (60 tools). Use `--offline` for 13 guaranteed zero-RCON achievement-safe tools (blueprints, built-in black-box catalog, local library, `lookup_locale`, offline `code_mode`).
+Tools marked `✏️` perform fair-play writes (AI Engineer actions, player backpack placement, or Helmod sheets) and are omitted in `--read-only` (61 tools). Use `--offline` for 13 guaranteed zero-RCON achievement-safe tools (blueprints, built-in black-box catalog, local library, `lookup_locale`, offline `code_mode`).
 
 <details open>
-<summary><b>AI Engineer Companion — Autonomous Spectator Mode (36 tools)</b></summary>
+<summary><b>AI Engineer Companion — Autonomous Spectator Mode (38 tools)</b></summary>
 
 | Tool | Description |
 | :--- | :--- |
@@ -251,6 +251,8 @@ Tools marked `✏️` perform fair-play writes (AI Engineer actions, player back
 | `✏️ ai_equip` | Fair-play character equipment manager: equips/unequips armor, weapons, ammo (`auto_equip=true`), selects weapon slots, and inserts/removes armor equipment-grid modules strictly from the AI backpack |
 | `✏️ ai_use_item` | Fair-play consumable & capsule use: eats `raw-fish` or throws `grenade`/`poison-capsule`/`slowdown-capsule`/`defender-capsule`/`cliff-explosives` from the AI backpack obeying real range, cooldown, and fog-of-war |
 | `✏️ ai_shoot` | Fair-play native combat: fires the AI Engineer's equipped weapon via `character.shooting_state` at visible enemies in range with auto-reload and `retreat_hp` safety stop |
+| `scan_area_obstacles` | Read-only widened single-pass obstacle survey (`padding=6` default) returning TSP-ordered charted trees & rocks, `cliff_count` / `cliff_explosives_needed`, water tiles, and construction robot coverage |
+| `✏️ ai_clear_area` | Fair-play single-pass area obstacle clearing: issues native `Alt+D` robot deconstruction inside construction coverage and runs one uninterrupted TSP walk+mine sweep outside (with backpack-full & enemy safety guards) |
 | `plan_belt_route` | Read-only A* belt route compiler on charted tiles with automatic `underground-belt` obstacle jumps & optional `walkway_gap_every` pedestrian tunnels, returning ready-to-build `entities` & `bom` |
 | `plan_pipe_route` | Read-only A* pipe route compiler on charted tiles with automatic `pipe-to-ground` compression & obstacle jumps, returning ready-to-build `entities` & `bom` |
 | `plan_pole_route` | Read-only electric-pole coverage & main-grid bridge planner for explicit targets or auto-discovered unpowered machines |

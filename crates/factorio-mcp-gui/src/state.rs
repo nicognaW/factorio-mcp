@@ -726,15 +726,15 @@ pub fn spawn_worker(handle: AppHandle<AppState>) -> mpsc::UnboundedSender<Worker
             rt.block_on(async move {
                 let mut http_handle: Option<HttpServerHandle> = None;
 
-                // Watch live-events.jsonl so external stdio clients (Claude Desktop / Cursor)
-                // automatically drive the Rune GUI Stream Stage in real time!
+                // Watch live-events.jsonl safely across truncations/rotations so external stdio clients
+                // (Claude Desktop / Cursor / Claude Code) drive the Rune GUI Stream Stage without ever freezing!
                 let h_feed = handle.clone();
                 tokio::spawn(async move {
-                    let mut offset = stream_feed::current_feed_end_offset();
+                    let mut tailer = stream_feed::StreamFeedTailer::from_live_path(true);
                     let mut tick = tokio::time::interval(std::time::Duration::from_millis(180));
                     loop {
                         tick.tick().await;
-                        let new_events = stream_feed::read_events_since(&mut offset);
+                        let new_events = tailer.poll();
                         if !new_events.is_empty() {
                             h_feed.update(move |s, _| {
                                 for ev in new_events {
@@ -744,6 +744,35 @@ pub fn spawn_worker(handle: AppHandle<AppState>) -> mpsc::UnboundedSender<Worker
                         }
                     }
                 });
+
+                // Optional auto-reconnecting OBS Browser Source HTTP/SSE endpoint (`--obs-port` or config.obs_port)
+                let _obs_handle = {
+                    let mut cfg = AppConfig::load();
+                    let mut args = std::env::args().skip(1);
+                    while let Some(a) = args.next() {
+                        if a == "--obs-port" {
+                            if let Some(p) = args.next().and_then(|s| s.parse::<u16>().ok()) {
+                                cfg.obs_port = (p > 0).then_some(p);
+                            }
+                        } else if let Some(rest) = a.strip_prefix("--obs-port=")
+                            && let Ok(p) = rest.parse::<u16>()
+                        {
+                            cfg.obs_port = (p > 0).then_some(p);
+                        }
+                    }
+                    if let Some(port) = cfg.obs_port.filter(|&p| p > 0) {
+                        factorio_mcp::obs_overlay::spawn_obs_server(
+                            "127.0.0.1",
+                            port,
+                            None,
+                            cfg.obs_filter_noise,
+                        )
+                        .await
+                        .ok()
+                    } else {
+                        None
+                    }
+                };
 
                 while let Some(cmd) = rx.recv().await {
                     match cmd {

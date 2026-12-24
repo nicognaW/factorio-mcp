@@ -33,6 +33,25 @@ pub struct AppConfig {
     pub stream_in_game_fx: bool,
     /// Human-like visual pacing delay per AI step in milliseconds (0 = instant, 600 = stream smooth, 1200 = slow narration).
     pub stream_pacing_ms: u64,
+    /// Optional local port for the built-in auto-reconnecting OBS Browser Source overlay (`127.0.0.1:<port>/obs`, `/obs/widget`).
+    #[serde(default)]
+    pub obs_port: Option<u16>,
+    /// Hide high-frequency polling calls (`ai_status`, `find_entities`, `factorio_status`, ...) in the OBS overlay by default.
+    #[serde(default = "default_true")]
+    pub obs_filter_noise: bool,
+    /// Optional persisted GUI start page ("onboarding"|"stream"|"config"|"debugger"|"blueprint"|"logs").
+    #[serde(default)]
+    pub start_page: Option<String>,
+    /// Optional persisted GUI window position [x, y].
+    #[serde(default)]
+    pub window_pos: Option<[i32; 2]>,
+    /// Optional persisted GUI window size [width, height].
+    #[serde(default)]
+    pub window_size: Option<[u32; 2]>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for AppConfig {
@@ -74,6 +93,14 @@ impl Default for AppConfig {
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(0),
+            obs_port: std::env::var("FACTORIO_MCP_OBS_PORT")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .filter(|&p| p > 0),
+            obs_filter_noise: true,
+            start_page: None,
+            window_pos: None,
+            window_size: None,
         }
     }
 }

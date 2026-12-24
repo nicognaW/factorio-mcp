@@ -974,6 +974,52 @@ pub fn specs() -> Vec<ToolSpec> {
             destructive_hint: false,
             example_args: r#"{"duration_secs": 3.0, "retreat_hp": 160, "auto_retarget": true}"#,
         },
+        ToolSpec {
+            name: "ai_clear_area",
+            title: "Fair-play single-pass area obstacle clearing (robots + TSP mine)",
+            category: ToolCategory::Agent,
+            description: "Clear natural trees and rocks across an `area` (expanded outward by `padding` tiles, default 6) \
+                          in ONE uninterrupted fair-play pass — eliminating slow pause-think-mine loops through forests! \
+                          Hybrid zero-cheat execution: (1) inside construction roboport coverage (when `use_robots=true` and bots exist), \
+                          marks all matching obstacles via native `order_deconstruction` (Alt+D) in 1 tick; \
+                          (2) outside robot coverage, runs ONE continuous TSP walk+mine sweep using real walking and real pickaxe \
+                          mining (`ai_mine`), automatically stopping cleanly if the backpack fills (`stop_on_inventory_full=true`), \
+                          combat danger triggers (`enemy_guard=true`), or `timeout_secs` is reached.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "area": {
+                        "type": "object",
+                        "properties": {
+                            "left_top": { "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" } } },
+                            "right_bottom": { "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" } } }
+                        }
+                    },
+                    "position": { "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" } } },
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "radius": { "type": "number", "default": 16, "description": "Radius when using position instead of area." },
+                    "padding": { "type": "number", "default": 6, "description": "Extra clearance margin added to all 4 sides (0..24, default 6)." },
+                    "include": {
+                        "type": "array",
+                        "items": { "type": "string", "enum": ["tree", "rock"] },
+                        "description": "Minable natural obstacles to clear (default ['tree', 'rock'])."
+                    },
+                    "use_robots": { "type": "boolean", "default": true, "description": "Issue native Alt+D deconstruction orders for obstacles covered by construction roboports with available bots." },
+                    "order_even_without_bots": { "type": "boolean", "default": false, "description": "If true, still mark roboport-covered obstacles with Alt+D even when construction_robots == 0." },
+                    "max_entities": { "type": "integer", "default": 120, "description": "Max manual obstacles to clear in this sweep (1..300)." },
+                    "stop_on_inventory_full": { "type": "boolean", "default": true, "description": "Stop cleanly when AI Engineer backpack has 0 empty slots." },
+                    "enemy_guard": { "type": "boolean", "default": true, "description": "Abort immediately if walking encounters enemy proximity brake or combat damage." },
+                    "timeout_secs": { "type": "number", "default": 90.0, "description": "Overall sweep time budget in seconds (5..180)." },
+                    "hud": { "type": "string", "description": "Optional short overhead HUD caption." },
+                    "agent_id": { "type": "string", "default": "ai" }
+                }
+            }),
+            write: true,
+            read_only_hint: false,
+            destructive_hint: false,
+            example_args: r#"{"area": {"left_top": {"x": -40, "y": -20}, "right_bottom": {"x": 0, "y": 10}}, "padding": 6, "include": ["tree", "rock"]}"#,
+        },
     ]
 }
 
@@ -3433,12 +3479,14 @@ pub async fn dispatch(
                 let mut total_put: BTreeMap<String, i64> = BTreeMap::new();
                 let mut total_taken: BTreeMap<String, i64> = BTreeMap::new();
                 let mut all_results: Vec<Value> = Vec::new();
+                let mut all_shortfalls: Vec<Value> = Vec::new();
                 let mut stops_walked: usize = 0;
                 let mut backpack_full = false;
                 let mut player_free_slots = Value::Null;
                 let mut last_pos = Value::Null;
                 let mut last_inv = Value::Null;
                 let mut remaining_oor: Vec<Value> = Vec::new();
+                let mut missing_preflight: Option<Value> = None;
 
                 for _ in 0..24 {
                     if pending.is_empty() {
@@ -3452,6 +3500,19 @@ pub async fn dispatch(
                         b_args.insert("hud".into(), json!(h));
                     }
                     let res = svc.snip("ai_agent", b_args, None).await?;
+                    if res.get("ok").and_then(Value::as_bool) == Some(false)
+                        && res.get("reason").and_then(Value::as_str) == Some("not_in_backpack")
+                    {
+                        if let Some(pos) = res.get("agent_position") {
+                            last_pos = pos.clone();
+                        }
+                        if let Some(inv) = res.get("inventory") {
+                            last_inv = inv.clone();
+                        }
+                        missing_preflight = Some(res);
+                        remaining_oor = pending.clone();
+                        break;
+                    }
                     if let Some(p) = res.get("put").and_then(Value::as_object) {
                         for (k, v) in p {
                             *total_put.entry(k.clone()).or_insert(0) += v.as_i64().unwrap_or(0);
@@ -3469,6 +3530,15 @@ pub async fn dispatch(
                         player_free_slots = fs.clone();
                     }
                     if let Some(arr) = res.get("results").and_then(Value::as_array) {
+                        for item in arr {
+                            if let Some(sfs) = item.get("put_shortfalls").and_then(Value::as_array) {
+                                for sf in sfs {
+                                    if all_shortfalls.len() < 16 {
+                                        all_shortfalls.push(sf.clone());
+                                    }
+                                }
+                            }
+                        }
                         all_results.extend(arr.iter().cloned());
                     }
                     if let Some(pos) = res.get("agent_position") {
@@ -3493,7 +3563,9 @@ pub async fn dispatch(
                     if let (Some(tx), Some(ty)) = (next_x, next_y) {
                         stops_walked += 1;
                         let wk = walk_loop(svc, &agent_id, tx, ty, 7.0, 18.0, hud_note.as_deref()).await?;
-                        if wk.get("timed_out").and_then(Value::as_bool) == Some(true) {
+                        if wk.get("timed_out").and_then(Value::as_bool) == Some(true)
+                            || wk.get("ok").and_then(Value::as_bool) == Some(false)
+                        {
                             remaining_oor = oor;
                             break;
                         }
@@ -3507,8 +3579,11 @@ pub async fn dispatch(
                     }
                 }
 
-                json!({
-                    "ok": true,
+                let put_zero_failed = total_put.is_empty()
+                    && total_taken.is_empty()
+                    && (missing_preflight.is_some() || !all_shortfalls.is_empty());
+                let mut out = json!({
+                    "ok": !put_zero_failed,
                     "mode": "sweep",
                     "processed": all_results.len(),
                     "stops_walked": stops_walked,
@@ -3520,7 +3595,27 @@ pub async fn dispatch(
                     "remaining_out_of_reach": remaining_oor.len(),
                     "agent_position": last_pos,
                     "inventory": last_inv,
-                })
+                });
+                if let Some(obj) = out.as_object_mut() {
+                    if !all_shortfalls.is_empty() {
+                        obj.insert("put_shortfalls".into(), Value::Array(all_shortfalls));
+                    }
+                    if let Some(mp) = missing_preflight {
+                        obj.insert("reason".into(), json!("not_in_backpack"));
+                        for k in ["missing_items", "put_shortfalls", "nearest_sources", "hint"] {
+                            if let Some(v) = mp.get(k).filter(|v| !v.is_null()) {
+                                obj.insert(k.into(), v.clone());
+                            }
+                        }
+                    } else if put_zero_failed {
+                        obj.insert("reason".into(), json!("transfer_put_failed"));
+                        obj.insert(
+                            "hint".into(),
+                            json!("0 requested items were inserted across sweep targets; inspect `put_shortfalls` (backpack empty or target inventories full)."),
+                        );
+                    }
+                }
+                out
             } else {
                 args.insert("action".into(), json!("transfer"));
                 args.insert("agent_id".into(), json!(agent_id.clone()));
@@ -4338,6 +4433,183 @@ pub async fn dispatch(
                 }
             }
             final_res
+        }
+        "ai_clear_area" => {
+            svc.ai_agent_active.store(true, Ordering::Relaxed);
+            let hud_note = str_opt(&args, "hud").map(ToOwned::to_owned);
+            let stop_on_full = bool_or(&args, "stop_on_inventory_full", true);
+            let enemy_guard = bool_or(&args, "enemy_guard", true);
+            let overall_timeout = f64_or(&args, "timeout_secs", 90.0).clamp(5.0, 180.0);
+            let t0 = Instant::now();
+            let deadline = t0 + Duration::from_secs_f64(overall_timeout);
+
+            let mut plan_args = args.clone();
+            plan_args.insert("action".into(), json!("clear_plan"));
+            plan_args.insert("agent_id".into(), json!(agent_id.clone()));
+            let plan = svc.snip("obstacles", plan_args, None).await?;
+            if plan.get("ok").and_then(Value::as_bool) != Some(true) {
+                return Ok(ToolOutput::Json(plan));
+            }
+
+            let manual_targets = plan
+                .get("manual_targets")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let robot_marked = plan.get("robot_marked_count").and_then(Value::as_u64).unwrap_or(0);
+            let already_marked = plan.get("already_marked_count").and_then(Value::as_u64).unwrap_or(0);
+            let agent_active = plan.get("agent_active").and_then(Value::as_bool).unwrap_or(false);
+
+            if !manual_targets.is_empty() && !agent_active {
+                return Ok(ToolOutput::Json(json!({
+                    "ok": false,
+                    "reason": "ai_engineer_not_spawned",
+                    "robot_marked_count": robot_marked,
+                    "already_marked_count": already_marked,
+                    "remaining_count": manual_targets.len(),
+                    "hint": "Call ai_spawn first before manually clearing obstacles outside construction roboport coverage.",
+                })));
+            }
+
+            if stop_on_full
+                && !manual_targets.is_empty()
+                && plan.get("player_free_slots").and_then(Value::as_u64) == Some(0)
+            {
+                return Ok(ToolOutput::Json(json!({
+                    "ok": false,
+                    "reason": "backpack_full",
+                    "padded_area": plan.get("padded_area"),
+                    "scanned_total": plan.get("scanned_total"),
+                    "robot_marked_count": robot_marked,
+                    "already_marked_count": already_marked,
+                    "mined_count": 0,
+                    "remaining_count": manual_targets.len(),
+                    "backpack_full": true,
+                    "stopped_reason": "backpack_full",
+                    "hint": "AI Engineer backpack has 0 empty slots; deposit wood/stone into a chest before clearing obstacles.",
+                })));
+            }
+
+            let mut mined_count = 0usize;
+            let mut failed_count = 0usize;
+            let mut gained: BTreeMap<String, i64> = BTreeMap::new();
+            let mut backpack_full = false;
+            let mut stopped_reason: Option<String> = None;
+            let mut walk_failure: Option<Value> = None;
+            let mut processed_idx = 0usize;
+
+            for (idx, tgt) in manual_targets.iter().enumerate() {
+                if Instant::now() >= deadline {
+                    stopped_reason = Some("timeout_reached".into());
+                    break;
+                }
+                processed_idx = idx + 1;
+                let Some(tx) = tgt.get("x").and_then(Value::as_f64) else { continue };
+                let Some(ty) = tgt.get("y").and_then(Value::as_f64) else { continue };
+                let rem_secs = deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_secs_f64()
+                    .clamp(3.0, 20.0);
+                let mut m_args = Map::new();
+                m_args.insert("agent_id".into(), json!(agent_id.clone()));
+                m_args.insert("x".into(), json!(tx));
+                m_args.insert("y".into(), json!(ty));
+                if let Some(nm) = tgt.get("name").and_then(Value::as_str) {
+                    m_args.insert("name".into(), json!(nm));
+                }
+                m_args.insert("exact".into(), json!(true));
+                m_args.insert("count".into(), json!(1));
+                m_args.insert("auto_walk".into(), json!(true));
+                m_args.insert("timeout_secs".into(), json!(rem_secs));
+                if let Some(ref h) = hud_note {
+                    m_args.insert("hud".into(), json!(h));
+                }
+
+                match Box::pin(dispatch(svc, "ai_mine", m_args)).await {
+                    Ok(ToolOutput::Json(mr)) => {
+                        if enemy_guard
+                            && let Some(wf) = walk_safety_abort(&mr)
+                        {
+                            stopped_reason = wf
+                                .get("reason")
+                                .and_then(Value::as_str)
+                                .map(ToOwned::to_owned)
+                                .or_else(|| Some("enemy_guard_abort".into()));
+                            walk_failure = Some(wf);
+                            break;
+                        }
+                        if mr.get("ok").and_then(Value::as_bool) == Some(true) {
+                            mined_count += 1;
+                            if let Some(gm) = mr.get("gained").and_then(Value::as_object) {
+                                for (k, v) in gm {
+                                    *gained.entry(k.clone()).or_insert(0) += v.as_i64().unwrap_or(0);
+                                }
+                            }
+                        } else {
+                            failed_count += 1;
+                            let r = mr.get("reason").and_then(Value::as_str).unwrap_or("");
+                            if r == "backpack_full" {
+                                backpack_full = true;
+                                if stop_on_full {
+                                    stopped_reason = Some("backpack_full".into());
+                                    break;
+                                }
+                            }
+                        }
+                        if stop_on_full
+                            && mr.get("player_free_slots").and_then(Value::as_u64) == Some(0)
+                        {
+                            backpack_full = true;
+                            stopped_reason = Some("backpack_full".into());
+                            break;
+                        }
+                    }
+                    _ => {
+                        failed_count += 1;
+                    }
+                }
+            }
+
+            let manual_total = plan
+                .get("manual_total")
+                .and_then(Value::as_u64)
+                .unwrap_or(manual_targets.len() as u64) as usize;
+            let remaining_manual = manual_targets.len().saturating_sub(processed_idx)
+                + manual_total.saturating_sub(manual_targets.len());
+            let elapsed_secs = (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0;
+            let wood_gained = gained.get("wood").copied().unwrap_or(0);
+            let stone_gained = gained.get("stone").copied().unwrap_or(0);
+            let ok = walk_failure.is_none() && (!backpack_full || mined_count > 0);
+            let mut out = json!({
+                "ok": ok,
+                "padded_area": plan.get("padded_area"),
+                "padding": plan.get("padding"),
+                "scanned_total": plan.get("scanned_total"),
+                "robot_marked_count": robot_marked,
+                "already_marked_count": already_marked,
+                "mined_count": mined_count,
+                "failed_count": failed_count,
+                "remaining_count": remaining_manual,
+                "gained": gained,
+                "wood_gained": wood_gained,
+                "stone_gained": stone_gained,
+                "cliff_count": plan.get("cliff_count"),
+                "cliff_explosives_needed": plan.get("cliff_explosives_needed"),
+                "backpack_full": backpack_full,
+                "stopped_reason": stopped_reason.unwrap_or_else(|| "completed".into()),
+                "elapsed_secs": elapsed_secs,
+                "est_walk_secs": plan.get("est_walk_secs"),
+            });
+            if let Some(wf) = walk_failure
+                && let Some(obj) = out.as_object_mut()
+            {
+                obj.insert("walk_failure".into(), wf);
+                obj.insert(
+                    "hint".into(),
+                    json!("ai_clear_area aborted immediately by enemy_guard; clear nearby nests or re-run with safe corridor bounds."),
+                );
+            }
+            out
         }
         _ => return Err(Error::Tool(format!("unknown agent tool '{name}'"))),
     };

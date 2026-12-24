@@ -912,6 +912,41 @@ pub fn specs() -> Vec<ToolSpec> {
             destructive_hint: false,
             example_args: r#"{"item": "inserter", "target_pos": {"x": 20.5, "y": 14.5}}"#,
         },
+        ToolSpec {
+            name: "scan_area_obstacles",
+            title: "Single-pass widened obstacle scan (TSP-sorted)",
+            category: ToolCategory::Map,
+            description: "Scan a blueprint or belt/rail corridor `area` (expanded outward by `padding` tiles, default 6) \
+                          in ONE read-only call and return ALL charted `tree`, `rock` (`simple-entity`), `cliff`, and `water` blockers \
+                          pre-sorted in nearest-neighbor TSP sweep order from the AI Engineer's position (plus `cliff_count`, \
+                          `cliff_explosives_needed`, `construction_coverage`, and `est_walk_secs`). Zero-cheat fog-of-war enforced. \
+                          Follow up with `ai_clear_area` to clear trees/rocks in a single uninterrupted pass.",
+            input_schema: obj_schema(
+                json!({
+                    "area": area_prop(),
+                    "position": pos_prop(),
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "radius": { "type": "number", "default": 16, "description": "Radius when using position instead of area." },
+                    "padding": { "type": "number", "default": 6, "description": "Extra clearance margin in tiles added to all 4 sides (0..24, default 6)." },
+                    "include": {
+                        "type": "array",
+                        "items": { "type": "string", "enum": ["tree", "rock", "cliff", "water"] },
+                        "description": "Obstacle categories to include (default ['tree', 'rock', 'cliff', 'water'])."
+                    },
+                    "start_pos": pos_prop(),
+                    "limit": { "type": "integer", "default": 200, "description": "Max minable obstacles returned (1..500)." },
+                    "agent_id": { "type": "string", "default": "ai" },
+                    "surface": surface_prop(),
+                    "force": force_prop()
+                }),
+                &[],
+            ),
+            write: false,
+            read_only_hint: true,
+            destructive_hint: false,
+            example_args: r#"{"area": {"left_top": {"x": -40, "y": -20}, "right_bottom": {"x": 0, "y": 10}}, "padding": 6}"#,
+        },
     ]
 }
 
@@ -1204,6 +1239,12 @@ pub async fn dispatch(
         "audit_pollution" => svc.snip("audit_pollution", args, None).await?,
         "inspect_rail_network" => svc.snip("inspect_rails", args, None).await?,
         "trace_item_flow" => svc.snip("trace_item_flow", args, None).await?,
+        "scan_area_obstacles" => {
+            args.insert("action".into(), json!("scan"));
+            args.entry("agent_id")
+                .or_insert_with(|| json!(svc.default_agent_id));
+            svc.snip("obstacles", args, None).await?
+        }
         _ => return Err(Error::Tool(format!("unknown map tool '{name}'"))),
     };
     Ok(ToolOutput::Json(val))

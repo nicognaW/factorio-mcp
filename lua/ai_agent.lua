@@ -6539,6 +6539,98 @@ if action == "transfer_plan" then
   return { ok = true, count = #ordered, targets = MCP.arr(ordered), agent_position = MCP.P(c.position) }
 end
 
+local function preflight_put_only_shortage(s, c, ainv, specs)
+  if type(specs) ~= "table" or #specs == 0 or not ainv or not ainv.valid then return nil end
+  local req_items = {}
+  local has_put_req = false
+  for _, spec in ipairs(specs) do
+    if type(spec) == "table" then
+      if spec.take_all == true or type(spec.take) == "table" or (type(spec.items) == "table" and #spec.items > 0) then
+        return nil
+      end
+      if type(spec.put) == "table" then
+        for iname, cnt in pairs(spec.put) do
+          local n = math.floor(tonumber(cnt) or 0)
+          if type(iname) == "string" and iname ~= "" and n > 0 then
+            has_put_req = true
+            req_items[iname] = (req_items[iname] or 0) + n
+          end
+        end
+      end
+      if type(spec.refuel) == "table" then
+        local iname = spec.refuel.item or "coal"
+        local n = math.max(1, math.floor(tonumber(spec.refuel.put_each) or 10))
+        if type(iname) == "string" and iname ~= "" then
+          has_put_req = true
+          req_items[iname] = (req_items[iname] or 0) + n
+        end
+      end
+      if type(spec.restock) == "table" then
+        for _, rules in pairs(spec.restock) do
+          if type(rules) == "table" then
+            for iname, amt in pairs(rules) do
+              local n = math.max(1, math.floor(tonumber(amt) or 0))
+              if type(iname) == "string" and iname ~= "" then
+                has_put_req = true
+                req_items[iname] = (req_items[iname] or 0) + n
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+  if not has_put_req then return nil end
+
+  local any_in_backpack = false
+  local missing = {}
+  for iname, need in pairs(req_items) do
+    local have = 0
+    pcall(function() have = ainv.get_item_count(iname) end)
+    if have > 0 then
+      any_in_backpack = true
+    else
+      missing[iname] = need
+    end
+  end
+  if any_in_backpack then return nil end
+
+  local sources = {}
+  local scnt = 0
+  for iname, _ in pairs(missing) do
+    if scnt < 4 and MCP.find_nearest_item_source then
+      local ok_src, src = pcall(function() return MCP.find_nearest_item_source(s, c.force, c.position, iname, 160) end)
+      if ok_src and src then
+        sources[iname] = src
+        scnt = scnt + 1
+      end
+    end
+  end
+  local parts = {}
+  local shortfalls = {}
+  for iname, need in pairs(missing) do
+    parts[#parts + 1] = string.format("%s×%d", iname, need)
+    shortfalls[#shortfalls + 1] = {
+      item = iname,
+      requested = need,
+      available = 0,
+      inserted = 0,
+      reason = "not_in_backpack",
+    }
+  end
+  table.sort(parts)
+  return {
+    ok = false,
+    reason = "not_in_backpack",
+    missing_items = missing,
+    put_shortfalls = MCP.arr(shortfalls),
+    nearest_sources = (scnt > 0) and sources or nil,
+    agent_position = MCP.P(c.position),
+    inventory = inv_snapshot(c),
+    hint = "AI Engineer backpack has 0 of requested transfer item(s) (" .. table.concat(parts, ", ") .. "). Fetch them via ai_fetch_items or craft first before walking to target machines!",
+  }
+end
+
 if action == "transfer_batch" then
   local rec, c = require_agent()
   local s = c.surface
@@ -6547,6 +6639,9 @@ if action == "transfer_batch" then
   pcall(function() rd = c.reach_distance end)
   local list = args.targets
   if type(list) ~= "table" or #list == 0 then MCP.err("transfer_batch requires targets array") end
+
+  local pre_err = preflight_put_only_shortage(s, c, ainv, list)
+  if pre_err then return pre_err end
 
   local total_put, total_taken = {}, {}
   local done_list, out_of_reach_list, missing_list, fx_targets = {}, {}, {}, {}
@@ -6700,6 +6795,13 @@ if action == "transfer" then
       ent_r = math.sqrt(ew * ew + eh * eh) * 0.5
     end
   end)
+  local ainv = c.get_main_inventory()
+  local pre_err = preflight_put_only_shortage(s, c, ainv, { args })
+  if pre_err then
+    pre_err.target_position = MCP.P(target.position)
+    return pre_err
+  end
+
   local dx, dy = target.position.x - c.position.x, target.position.y - c.position.y
   local dist = math.sqrt(dx * dx + dy * dy)
   if dist > rd + ent_r + 1.0 then
@@ -6713,7 +6815,6 @@ if action == "transfer" then
     }
   end
 
-  local ainv = c.get_main_inventory()
   local put_done, take_done, remaining, backpack_full, put_shortfalls, put_req_total, put_ins_total = do_single_transfer(c, ainv, target, args)
   local free_slots = nil
   pcall(function() free_slots = ainv.count_empty_stacks() end)

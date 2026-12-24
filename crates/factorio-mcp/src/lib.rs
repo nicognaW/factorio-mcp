@@ -8,6 +8,7 @@ pub mod error;
 pub mod library;
 pub mod lua_embed;
 pub mod mcp;
+pub mod obs_overlay;
 pub mod offline_data;
 pub mod rcon;
 pub mod runtime;

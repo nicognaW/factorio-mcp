@@ -77,6 +77,14 @@ struct Cli {
     #[arg(long, default_value_t = 8765)]
     http_port: u16,
 
+    /// Optional local port for the built-in auto-reconnecting OBS Browser Source overlay (127.0.0.1:<port>/obs & /obs/widget; 0 disables)
+    #[arg(long, env = "FACTORIO_MCP_OBS_PORT")]
+    obs_port: Option<u16>,
+
+    /// Run ONLY the standalone OBS Browser Source overlay server (tails live-events.jsonl with zero RCON load)
+    #[arg(long)]
+    obs_only: bool,
+
     /// Test RCON connection and print server status JSON, then exit
     #[arg(long)]
     test_rcon: bool,
@@ -160,6 +168,42 @@ async fn main() {
                 std::process::exit(1);
             }
         }
+    }
+
+    let obs_port = cli.obs_port.or(saved.obs_port).filter(|&p| p > 0);
+    let _obs_guard = if let Some(op) = obs_port {
+        match factorio_mcp::obs_overlay::spawn_obs_server(
+            "127.0.0.1",
+            op,
+            None,
+            saved.obs_filter_noise,
+        )
+        .await
+        {
+            Ok(h) => {
+                eprintln!(
+                    "OBS Browser Source overlay listening at {} (transparent widget: {})",
+                    h.stage_url(),
+                    h.widget_url()
+                );
+                Some(h)
+            }
+            Err(e) => {
+                eprintln!("warning: failed to start OBS overlay on port {op}: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    if cli.obs_only {
+        if _obs_guard.is_none() {
+            eprintln!("--obs-only requires --obs-port <PORT> (or FACTORIO_MCP_OBS_PORT)");
+            std::process::exit(1);
+        }
+        let _ = tokio::signal::ctrl_c().await;
+        return;
     }
 
     let res = match cli.transport {
