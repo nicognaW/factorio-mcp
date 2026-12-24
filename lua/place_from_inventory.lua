@@ -146,7 +146,33 @@ if recipe ~= nil and recipe ~= "" then
   end
 end
 
--- Strict manual collision check (does not silently overwrite existing player buildings)
+-- Strict manual collision check (does not silently overwrite or stack on existing player buildings,
+-- including same fast_replaceable_group entities like AM1 over AM2 where Factorio 2.1 can_place_entity returns true!)
+local same_group_blocker = nil
+pcall(function()
+  local my_frg = proto.fast_replaceable_group
+  local hits = surface.find_entities_filtered({ force = force, position = { x, y }, radius = 0.35 })
+  for _, e in ipairs(hits) do
+    if e.valid and e.type ~= "entity-ghost" and e.type ~= "character" and e.type ~= "resource" and e.type ~= "item-entity" then
+      local e_frg = e.prototype and e.prototype.fast_replaceable_group
+      if e.name == name or (my_frg and my_frg ~= "" and e_frg == my_frg) then
+        same_group_blocker = { unit_number = e.unit_number, name = e.name, position = MCP.P(e.position) }
+        break
+      end
+    end
+  end
+end)
+if same_group_blocker then
+  return {
+    ok = false,
+    reason = "placement_blocked",
+    same_group_conflict = true,
+    existing_entity = same_group_blocker,
+    name = name,
+    position = { x = x, y = y },
+  }
+end
+
 local can_manual = surface.can_place_entity({
   name = name,
   position = { x = x, y = y },

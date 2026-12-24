@@ -32,6 +32,9 @@ local samples_by_status = {}
 local unpowered_by_net = {}
 local contaminated_belts = {}
 local seen_contam_belt = {}
+local starved_scanned = 0
+local starved_ing_counts = {}
+local starved_ing_recipes = {}
 local fx_stalled = {}
 local fx_x1, fx_y1, fx_x2, fx_y2 = nil, nil, nil, nil
 
@@ -104,10 +107,53 @@ for _, e in pairs(ents) do
       local p = e.position
       fx_stalled[#fx_stalled + 1] = { e = e, status = fx_status, cn = cn, x = p.x, y = p.y }
     end
-    if need_sample then
-      local rec = nil
+    local is_starved_status = (sname == "item_ingredient_shortage" or sname == "no_ingredients")
+    local starved_diag = nil
+    local rec = nil
+    if need_sample or (is_starved_status and starved_scanned < 48) then
       local rok, r = pcall(function() return e.get_recipe() end)
       if rok and r then rec = r.name end
+    end
+    if is_starved_status and starved_scanned < 48 then
+      starved_scanned = starved_scanned + 1
+      local do_trace = (#contaminated_belts < 4)
+      starved_diag = MCP.diagnose_starved_machine(s, f, e, do_trace)
+      if starved_diag then
+        if not rec and starved_diag.recipe then rec = starved_diag.recipe end
+        if starved_diag.missing_ingredients then
+          for _, mi in ipairs(starved_diag.missing_ingredients) do
+            starved_ing_counts[mi] = (starved_ing_counts[mi] or 0) + 1
+            if rec then
+              starved_ing_recipes[mi] = starved_ing_recipes[mi] or {}
+              starved_ing_recipes[mi][rec] = true
+            end
+          end
+        end
+        if starved_diag.contaminated_belts then
+          for _, cb in ipairs(starved_diag.contaminated_belts) do
+            local key = cb.belt_unit_number or (tostring(cb.belt_position.x) .. "," .. tostring(cb.belt_position.y))
+            if not seen_contam_belt[key] and #contaminated_belts < max_samples then
+              seen_contam_belt[key] = true
+              contaminated_belts[#contaminated_belts + 1] = {
+                machine = e.name,
+                machine_unit_number = e.unit_number,
+                machine_position = MCP.P(e.position),
+                recipe = rec,
+                missing_ingredients = starved_diag.missing_ingredients,
+                belt_name = cb.belt_name,
+                belt_unit_number = cb.belt_unit_number,
+                belt_position = cb.belt_position,
+                unexpected_items = cb.unexpected_items,
+                mixed_lanes = cb.mixed_lanes,
+                fuel_flooded_both_lanes = cb.fuel_flooded_both_lanes,
+                upstream_sources = cb.upstream_sources,
+              }
+            end
+          end
+        end
+      end
+    end
+    if need_sample then
       local fuel_n, out_items = nil, nil
       pcall(function()
         local finv = e.get_fuel_inventory()
@@ -124,29 +170,6 @@ for _, e in pairs(ents) do
           if c and next(c) then out_items = c end
         end
       end)
-      local starved_diag = nil
-      if sname == "item_ingredient_shortage" or sname == "no_ingredients" then
-        starved_diag = MCP.diagnose_starved_machine(s, f, e)
-        if starved_diag and starved_diag.contaminated_belts then
-          for _, cb in ipairs(starved_diag.contaminated_belts) do
-            local key = cb.belt_unit_number or (tostring(cb.belt_position.x) .. "," .. tostring(cb.belt_position.y))
-            if not seen_contam_belt[key] and #contaminated_belts < max_samples then
-              seen_contam_belt[key] = true
-              contaminated_belts[#contaminated_belts + 1] = {
-                machine = e.name,
-                machine_unit_number = e.unit_number,
-                machine_position = MCP.P(e.position),
-                recipe = rec,
-                missing_ingredients = starved_diag.missing_ingredients,
-                belt_name = cb.belt_name,
-                belt_unit_number = cb.belt_unit_number,
-                belt_position = cb.belt_position,
-                unexpected_items = cb.unexpected_items,
-              }
-            end
-          end
-        end
-      end
       local sample_entry = {
         name = e.name,
         unit_number = e.unit_number,
@@ -336,6 +359,82 @@ for _, pole in pairs(poles) do
   end
 end
 
+-- 5b. Installed vs working generator capacity collapse check (catches stalled boilers/steam-engines even when demand is low)
+pcall(function()
+  local ok_st = { [defines.entity_status.working] = true, [defines.entity_status.normal] = true }
+  local gens = s.find_entities_filtered({ force = f, type = { "generator", "fusion-generator" } })
+  local total_g, stalled_g, rated_w, working_w = 0, 0, 0, 0
+  local sample_g = nil
+  for _, g in ipairs(gens) do
+    if g.valid then
+      total_g = total_g + 1
+      local cap = 0
+      pcall(function()
+        local pr = g.prototype
+        local wt = pr.get_max_energy_production and pr.get_max_energy_production(g.quality) or pr.max_energy_production
+        if type(wt) == "number" and wt > 0 then cap = wt * 60 end
+      end)
+      rated_w = rated_w + cap
+      if g.status == nil or ok_st[g.status] then
+        working_w = working_w + cap
+      else
+        stalled_g = stalled_g + 1
+        if not sample_g then sample_g = g end
+      end
+    end
+  end
+  if stalled_g > 0 and rated_w > 0 and (working_w / rated_w) < 0.80 then
+    power_warnings[#power_warnings + 1] = {
+      reason = "capacity_drop",
+      stalled_generators = stalled_g,
+      total_generators = total_g,
+      rated_capacity_kw = MCP.round(rated_w / 1000, 1),
+      working_capacity_kw = MCP.round(working_w / 1000, 1),
+      position = sample_g and MCP.P(sample_g.position) or nil,
+      hint = string.format(
+        "Power capacity dropped: only %.1f kW of %.1f kW rated generator capacity is online (%d/%d generators stalled) — restore boiler coal/water or connect pipes immediately!",
+        working_w / 1000, rated_w / 1000, stalled_g, total_g
+      ),
+    }
+  end
+end)
+
+-- 5c. Overlapping / stacked own-force entity check (catches duplicate machines stacked on the exact same tile)
+local overlapping_total = 0
+local overlapping_samples = {}
+pcall(function()
+  local by_tile = {}
+  for _, e in ipairs(ents) do
+    if e.valid and e.unit_number and e.position then
+      local key = string.format("%d:%d", math.floor(e.position.x * 2 + 0.5), math.floor(e.position.y * 2 + 0.5))
+      local grp = by_tile[key]
+      if not grp then
+        by_tile[key] = { e }
+      else
+        grp[#grp + 1] = e
+      end
+    end
+  end
+  for _, grp in pairs(by_tile) do
+    if #grp >= 2 then
+      overlapping_total = overlapping_total + 1
+      if #overlapping_samples < max_samples then
+        local list = {}
+        for _, oe in ipairs(grp) do
+          local rec = nil
+          pcall(function() local rr = oe.get_recipe() if rr then rec = rr.name end end)
+          list[#list + 1] = { unit_number = oe.unit_number, name = oe.name, recipe = rec }
+        end
+        overlapping_samples[#overlapping_samples + 1] = {
+          position = MCP.P(grp[1].position),
+          count = #grp,
+          entities = MCP.arr(list),
+        }
+      end
+    end
+  end
+end)
+
 -- 6. Dangling / misaligned inserters & jammed inserters (held_stack rejected by drop_target recipe/lab)
 local dangling_total = 0
 local dangling_missing_pickup = 0
@@ -523,13 +622,13 @@ if args._stream_fx then
     if n == 1 then
       if reticle_budget > 0 then
         reticle_budget = reticle_budget - 1
-        MCP.fx_entity(s, f, cl.members[1], "[AI] " .. cl.cn, fx_col, 360, avoid_pts)
+        MCP.fx_entity(s, f, cl.members[1], "[AI] " .. cl.cn, fx_col, 360, avoid_pts, "health_clusters")
       end
     else
       local draw_n = math.min(n, 4, reticle_budget)
       for k = 1, draw_n do
         reticle_budget = reticle_budget - 1
-        MCP.fx_entity(s, f, cl.members[k], "", fx_col, 360)
+        MCP.fx_entity(s, f, cl.members[k], "", fx_col, 360, nil, "health_clusters")
       end
       local cx = cl.sum_x / n
       local cy = cl.min_y - 1.55
@@ -565,6 +664,9 @@ if args._stream_fx then
   elseif worst_load_pct ~= nil then
     extra_tail = extra_tail .. string.format(" / 电力负载 %.0f%%", worst_load_pct)
   end
+  if overlapping_total > 0 then
+    extra_tail = extra_tail .. string.format(" / 重叠实体 %d", overlapping_total)
+  end
   if no_fuel_boilers > 0 then
     extra_tail = extra_tail .. string.format(" / 锅炉缺煤 %d", no_fuel_boilers)
   end
@@ -589,38 +691,48 @@ if args._stream_fx then
       top_rows[#top_rows + 1] = status_summary[i]
     end
     if #status_summary > max_buckets then
-      local best_crit = nil
-      local best_prio = 0
+      -- Replace up to 2 passive backpressure slots (full_output / waiting_for_space_in_destination)
+      -- with higher-priority actionable outages (power/fluid/science/fuel/depleted drills) so they are never buried in "其它 N".
+      local crits = {}
       for i = max_buckets + 1, #status_summary do
         local row = status_summary[i]
         local p = STATUS_PRIORITY[row.status] or 0
-        if p >= 65 and p > best_prio then
-          best_prio = p
-          best_crit = row
+        if p >= 65 then
+          crits[#crits + 1] = { row = row, prio = p }
         end
       end
-      if best_crit then
-        -- Replace the lowest-priority slot among top_rows (preferring passive full_output/waiting)
-        local rep_idx = max_buckets
-        local rep_prio = STATUS_PRIORITY[top_rows[max_buckets].status] or 50
+      table.sort(crits, function(a, b)
+        if a.prio ~= b.prio then return a.prio > b.prio end
+        return a.row.count > b.row.count
+      end)
+      for ci = 1, math.min(#crits, 2) do
+        local best = crits[ci]
+        local rep_idx = nil
+        local rep_prio = best.prio
         for i = 1, max_buckets do
           local p = STATUS_PRIORITY[top_rows[i].status] or 50
-          if p < rep_prio then
+          if p < rep_prio and (ci == 1 or p <= 25) then
             rep_prio = p
             rep_idx = i
           end
         end
-        if rep_prio < best_prio then
-          top_rows[rep_idx] = best_crit
+        if rep_idx then
+          top_rows[rep_idx] = best.row
         end
       end
     end
+    local shown_status = {}
     local parts = {}
     local shown_sum = 0
     for i = 1, #top_rows do
       local row = top_rows[i]
+      shown_status[row.status] = true
       shown_sum = shown_sum + row.count
       parts[#parts + 1] = (STATUS_CN[row.status] or row.status) .. " " .. tostring(row.count)
+    end
+    local depleted_n = issues_by_status["no_minable_resources"] or 0
+    if depleted_n > 0 and not shown_status["no_minable_resources"] then
+      extra_tail = extra_tail .. string.format(" / 矿尽 %d", depleted_n)
     end
     local rest = stalled_total - shown_sum
     if rest > 0 then
@@ -631,6 +743,29 @@ if args._stream_fx then
     banner_txt = string.format("[AI] 体检：运行 %d / 停机 0%s", working, extra_tail)
   end
   MCP.fx_banner(f, banner_txt, { r = 1.0, g = 0.78, b = 0.22, a = 0.96 }, 150)
+end
+
+local starved_ingredients = {}
+for item_name, cnt in pairs(starved_ing_counts) do
+  local recs = {}
+  if starved_ing_recipes[item_name] then
+    for rn, _ in pairs(starved_ing_recipes[item_name]) do recs[#recs + 1] = rn end
+    table.sort(recs)
+  end
+  starved_ingredients[#starved_ingredients + 1] = {
+    item = item_name,
+    machines = cnt,
+    recipes = (#recs > 0) and MCP.arr(recs) or nil,
+  }
+end
+table.sort(starved_ingredients, function(a, b)
+  if a.machines ~= b.machines then return a.machines > b.machines end
+  return a.item < b.item
+end)
+if #starved_ingredients > 12 then
+  local trimmed = {}
+  for i = 1, 12 do trimmed[i] = starved_ingredients[i] end
+  starved_ingredients = trimmed
 end
 
 local opt_queue = {}
@@ -645,6 +780,10 @@ local function push_opt(prio, cat, cnt, action, target)
   }
 end
 
+if overlapping_total > 0 then
+  local sample = overlapping_samples[1]
+  push_opt("P0", "overlapping_entities", overlapping_total, "Remove duplicate stacked entities sharing the same tile via ai_mine(unit_number=...) — stacked entities steal inserter targets!", sample and sample.position or nil)
+end
 if no_fuel_boilers > 0 then
   local sample = (samples_by_status["no_fuel"] and samples_by_status["no_fuel"][1]) or nil
   push_opt("P0", "boiler_no_fuel", no_fuel_boilers, "Restore coal feed or run ai_transfer(types=['boiler'], refuel={item:'coal', min_fuel:5, put_each:10}) immediately", sample and sample.position or nil)
@@ -694,7 +833,15 @@ end
 if (issues_by_status["item_ingredient_shortage"] or 0) > 0 or (issues_by_status["no_ingredients"] or 0) > 0 then
   local n_ing = (issues_by_status["item_ingredient_shortage"] or 0) + (issues_by_status["no_ingredients"] or 0)
   local sample = (samples_by_status["item_ingredient_shortage"] and samples_by_status["item_ingredient_shortage"][1]) or (samples_by_status["no_ingredients"] and samples_by_status["no_ingredients"][1]) or nil
-  push_opt("P2", "ingredient_shortage", n_ing, "Scale upstream smelting/supply for starved assemblers", sample and sample.position or nil)
+  local ing_action = "Scale upstream smelting/supply for starved assemblers"
+  if #starved_ingredients > 0 then
+    local top_parts = {}
+    for i = 1, math.min(#starved_ingredients, 4) do
+      top_parts[#top_parts + 1] = string.format("%s (%d)", starved_ingredients[i].item, starved_ingredients[i].machines)
+    end
+    ing_action = "Scale upstream supply for top starved ingredients: " .. table.concat(top_parts, ", ")
+  end
+  push_opt("P2", "ingredient_shortage", n_ing, ing_action, sample and sample.position or nil)
 end
 if dangling_total > 0 then
   local ds = dangling_samples[1]
@@ -764,9 +911,14 @@ return {
     total = #contaminated_belts,
     samples = MCP.arr(contaminated_belts),
   },
+  starved_ingredients = (#starved_ingredients > 0) and MCP.arr(starved_ingredients) or nil,
   empty_turrets = {
     total = empty_turrets_total,
     samples = MCP.arr(empty_turrets_samples),
   },
+  overlapping_entities = (overlapping_total > 0) and {
+    total = overlapping_total,
+    samples = MCP.arr(overlapping_samples),
+  } or nil,
   research_diagnosis = research_diag,
 }

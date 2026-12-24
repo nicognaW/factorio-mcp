@@ -11,7 +11,7 @@ pub mod mods_control;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use chrono::Local;
@@ -48,10 +48,14 @@ MANDATORY EXECUTION POLICY — BATCH WITH `code_mode`, DO NOT MICRO-STEP:
   so the AI Engineer walks and hand-crafts simultaneously while you plan, then sync with `ai_wait`.
 
 ANTI-IDLE & CONTINUOUS OPTIMIZATION POLICY — NEVER SIT IDLE:
-- NEVER run long blind `sleep 60..300` waits just watching a belt fill or a background build finish.
-  While one line ramps up, IMMEDIATELY work through the highest-priority item in `optimization_queue` /
-  `action_nudge` / `optimization_signals` returned by `factory_snapshot`, `factory_health_check`,
-  `ai_status`, `production_stats`, `research_status`, and `power_networks`!
+- NEVER run long blind `sleep 60..300` waits just watching a belt fill or checking if a machine produces!
+  Use `ai_wait(watch_items=[...], watch_entities=[...], timeout_secs=15)` instead — it wakes immediately
+  on +1 output and FAILS FAST in 3s with full stall diagnosis if a machine is starved/jammed/stacked.
+- For tier upgrades (AM1->AM2, stone->steel furnace, yellow->red belt), ALWAYS use `ai_place(..., replace_existing=true)`
+  for atomic in-place fast-replace (preserves recipe & internal items with ZERO gap so adjacent inserters never jam!).
+- While one line ramps up, IMMEDIATELY work through the highest-priority item in `optimization_queue` /
+  `action_nudge` / `_idle_alert` / `optimization_signals` returned by `factory_snapshot`, `factory_health_check`,
+  `ai_status`, `production_stats`, `research_status`, `power_networks`, `find_entities`, and `inspect_entity`!
 - Continuous work priority loop (keep the AI Engineer productively busy every minute):
   P0 (CRITICAL): Refuel/belt coal to `no_fuel` boilers, expand power whenever generator load >= 80% or
                  brownout occurs, connect `no_power` machines, restock `empty_turrets`, repair `damaged`.
@@ -200,6 +204,8 @@ pub struct FactorioService {
     pub default_agent_id: String,
     pub strict_code_mode: bool,
     standalone_action_streak: Arc<AtomicUsize>,
+    last_physical_action: Arc<Mutex<Instant>>,
+    cached_pressure: Arc<RwLock<Option<(Instant, String)>>>,
     specs: Vec<ToolSpec>,
 }
 
@@ -257,6 +263,8 @@ impl FactorioService {
             default_agent_id: "ai".to_owned(),
             strict_code_mode: false,
             standalone_action_streak: Arc::new(AtomicUsize::new(0)),
+            last_physical_action: Arc::new(Mutex::new(Instant::now())),
+            cached_pressure: Arc::new(RwLock::new(None)),
             specs,
         }
     }
@@ -312,6 +320,8 @@ impl FactorioService {
             default_agent_id: self.default_agent_id.clone(),
             strict_code_mode: self.strict_code_mode,
             standalone_action_streak: self.standalone_action_streak.clone(),
+            last_physical_action: self.last_physical_action.clone(),
+            cached_pressure: self.cached_pressure.clone(),
             specs: self.specs.clone(),
         }
     }
@@ -651,6 +661,21 @@ impl FactorioService {
         // Update cached_mods, cached_game_version, and static_cache on success
         if let Ok(ToolOutput::Json(ref val)) = res {
             if spec.write
+                && !matches!(name, "ai_hud" | "ai_camera" | "ai_wait" | "ai_cancel")
+                && let Ok(mut guard) = self.last_physical_action.lock()
+            {
+                *guard = Instant::now();
+            }
+            if let Some(directive) = val
+                .get("anti_idle_directive")
+                .or_else(|| val.get("action_nudge"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                && let Ok(mut g) = self.cached_pressure.write()
+            {
+                *g = Some((Instant::now(), directive.to_owned()));
+            }
+            if spec.write
                 && let Ok(mut guard) = self.static_cache.write()
             {
                 // Invalidate short-lived state caches whenever a write tool mutates world/research
@@ -697,8 +722,7 @@ impl FactorioService {
                 self.emit_log(source, name, ms, false, e.to_string());
             }
         }
-        // Smart batch nudger: when an external LLM chains >=2 standalone single-step physical actions
-        // without using `code_mode`, attach a compact `_batch_hint` nudging it to script the workflow!
+        // Smart batch nudger + active anti-idle pressure across frequently-called read/poll tools
         if source != "code-mode" && source != "gui-probe" && source != "cli" {
             if name == "code_mode" {
                 self.standalone_action_streak.store(0, Ordering::Relaxed);
@@ -711,6 +735,47 @@ impl FactorioService {
                         "_batch_hint".into(),
                         json!(format!(
                             "You called {streak} single-step action tools in a row. Stop stepping 1 action per turn — combine survey, walk/craft multitasking, building, and sweeping into ONE `code_mode` Rhai script!"
+                        )),
+                    );
+                }
+            } else if !spec.write
+                && self.ai_agent_active.load(Ordering::Relaxed)
+                && matches!(
+                    name,
+                    "find_entities"
+                        | "inspect_entity"
+                        | "production_stats"
+                        | "research_status"
+                        | "power_networks"
+                        | "ai_status"
+                        | "count_entities"
+                        | "factorio_status"
+                        | "alerts"
+                        | "factory_health_check"
+                        | "factory_snapshot"
+                )
+                && let Ok(guard) = self.last_physical_action.lock()
+            {
+                let idle_s = guard.elapsed().as_secs();
+                if idle_s >= 30
+                    && let Ok(ToolOutput::Json(Value::Object(ref mut obj))) = res
+                {
+                    let top_task = self
+                        .cached_pressure
+                        .read()
+                        .ok()
+                        .and_then(|g| {
+                            g.as_ref()
+                                .filter(|(ts, _)| ts.elapsed() < Duration::from_secs(600))
+                                .map(|(_, s)| s.clone())
+                        })
+                        .unwrap_or_else(|| {
+                            "Call factory_health_check() or factory_snapshot() and execute the top P0/P1 optimization now.".to_owned()
+                        });
+                    obj.insert(
+                        "_idle_alert".into(),
+                        json!(format!(
+                            "AI Engineer has had ZERO physical actions for {idle_s}s! Stop polling/sleeping (use ai_wait(watch_items=[...], timeout_secs=15) for fail-fast checks, never bash sleep) -> {top_task}"
                         )),
                     );
                 }

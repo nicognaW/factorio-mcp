@@ -22,9 +22,11 @@ Use this skill whenever you are connected to `factorio-mcp` to diagnose a factor
 3. **Multitask like a real human engineer (`wait: false` + `ai_wait`)**:
    - Fire **`ai_craft(recipe, count, wait=false)`** AND **`ai_walk_to(x, y, wait=false)`** together so the AI Engineer physically walks along its glowing cyan A* route **while hand-crafting simultaneously**, and while in transit run `factory_snapshot`, `find_build_site`, `blueprint_create`, `helmod_*`, or `ai_research` in parallel! Then synchronize with **`ai_wait(until=["walk", "craft"])`** right before placing.
 4. **Batch work with `code_mode` instead of 15 separate turns.** Combine `snapshot()`, `find_build_site(...)`, coordinate math, loops, live livestream narration (`say("...")`), non-blocking `ai_craft_async` + `ai_walk_async` + `ai_wait`, placing, and refueling into ONE sandboxed Rhai script call.
-5. **Never spam polling tools.** Do not call `research_status`, `recipe_info`, `list_players`, or `count_entities` in tight loops:
+5. **Never sleep blindly or spam polling tools.**
+   - **NEVER run `sleep 60..300`** to check if a production line started producing! Use **`ai_wait(watch_items=["..."], watch_entities=[...], timeout_secs=15)`** (or `ai_verify` / `ai_verify_entities` in `code_mode`) — it wakes immediately on `+1` output and **fails fast in 3s** with full stall diagnosis if a machine is starved, jammed, or stacked.
+   - For in-place machine/belt/inserter upgrades (e.g. `assembling-machine-1` → `assembling-machine-2`), ALWAYS use **`ai_place(..., replace_existing=true)`** so Factorio performs an atomic `fast_replace` (preserving recipe & internal items with ZERO gap so adjacent inserters never jam).
+   - While one line ramps up, immediately execute the top item in `optimization_queue` / `_idle_alert` / `action_nudge`.
    - Use `recipe_info(recipes=[...])` to fetch up to 32 recipes in one call, or `craft_plan` for recursive trees.
-   - Read state once per phase (`factory_snapshot`), execute a concrete build/mine/craft step, then re-check.
 6. **Respect Strict Fair-Play Constraints:**
    - Zero free items: `ai_place` and `place_from_inventory` deduct real items from real backpacks.
    - Zero teleporting: `ai_walk_to` physically walks using Factorio's `walking_state`.

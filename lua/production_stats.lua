@@ -105,7 +105,7 @@ pcall(function()
       local row = rows[i]
       local p = tonumber(row.produced_per_min) or 0
       local c = tonumber(row.consumed_per_min) or 0
-      if c >= 5 and c > p * 1.05 then
+      if (c >= 5 and c > p * 1.05) or (c >= 2 and c > p * 1.15) then
         deficits[#deficits + 1] = {
           name = row.name,
           produced_per_min = p,

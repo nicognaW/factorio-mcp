@@ -3240,6 +3240,315 @@ async def test_v0713_filter_held_stack_belt_cleanup_and_boiler_no_fuel(tmp_path)
             await s.call("ai_spawn", agent_id="test_v0713", dismiss=True)
 
 
+@pytest.mark.anyio
+async def test_v0714_belt_contamination_tracer_starved_ingredients_and_already_placed(tmp_path):
+    """Verify v0.7.14 live fixes:
+    1) ai_place distinguishes exact same-tile/direction `already_placed` (0 items consumed) vs `same_entity_wrong_direction` (`ai_rotate` hint).
+    2) read_transport_lines `mixed_lanes` + inspect_entity(trace_upstream=True) upstream splitter/inserter tracer.
+    3) factory_health_check catches same-lane contamination even when needed items exist on another lane,
+       catches fuel-flooded both-lane furnace belts, and aggregates `starved_ingredients` into `optimization_queue`.
+    """
+    from mcp import Client
+
+    rcon_units: list[int] = []
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        s = Session(client)
+        loc = json.loads(
+            _raw_rcon_exec(
+                '/silent-command local s = game.surfaces[1] '
+                'local base = s.find_non_colliding_position("rocket-silo", {-60, -60}, 64, 1) '
+                'local bx, by = math.floor(base.x) + 0.5, math.floor(base.y) + 0.5 '
+                'rcon.print(helpers.table_to_json({bx=bx, by=by}))'
+            )
+        )
+        bx, by = float(loc["bx"]), float(loc["by"])
+
+        sp = await s.call("ai_spawn", agent_id="test_v0714", x=bx - 2.0, y=by)
+        assert sp.get("spawned") is True, f"ai_spawn failed: {sp}"
+
+        try:
+            # Give agent exactly 2 transport-belts for fair-play placement test
+            _raw_rcon_exec(
+                '/silent-command local rec = storage.__factorio_mcp_agents["test_v0714"] '
+                'local inv = rec.entity.get_main_inventory() inv.clear() '
+                'inv.insert({name="transport-belt", count=2}) rcon.print("ok")'
+            )
+
+            # 1) ai_place exact duplicate -> reason == "already_placed" (0 items consumed)
+            p1 = await s.call(
+                "ai_place",
+                agent_id="test_v0714",
+                name="transport-belt",
+                x=bx,
+                y=by,
+                direction="east",
+                auto_walk=True,
+            )
+            assert p1["placed_count"] == 1, f"initial belt place failed: {p1}"
+            b0_u = p1["placed"][0]["entity"]["unit_number"]
+            rcon_units.append(b0_u)
+
+            p_dup = await s.call(
+                "ai_place",
+                agent_id="test_v0714",
+                name="transport-belt",
+                x=bx,
+                y=by,
+                direction="east",
+                auto_walk=False,
+            )
+            assert p_dup["ok"] is False and p_dup["placed_count"] == 0, f"expected skip on dup: {p_dup}"
+            assert p_dup.get("already_placed_count") == 1, f"missing already_placed_count: {p_dup}"
+            assert p_dup["failed"][0]["reason"] == "already_placed", f"expected already_placed: {p_dup}"
+            assert p_dup["failed"][0].get("already_placed") is True
+            assert (p_dup["failed"][0].get("existing_entity") or {}).get("unit_number") == b0_u
+            st_inv = await s.call("ai_status", agent_id="test_v0714")
+            assert st_inv["inventory"].get("transport-belt", 0) == 1, f"dup place consumed item: {st_inv}"
+
+            # 1b) Same entity wrong direction -> placement_blocked + same_entity_wrong_direction + ai_rotate hint
+            p_rot = await s.call(
+                "ai_place",
+                agent_id="test_v0714",
+                name="transport-belt",
+                x=bx,
+                y=by,
+                direction="south",
+                auto_walk=False,
+            )
+            assert p_rot["failed"][0]["reason"] == "placement_blocked"
+            assert p_rot["failed"][0].get("same_entity_wrong_direction") is True, f"missing wrong_dir flag: {p_rot}"
+            assert "ai_rotate" in (p_rot["failed"][0].get("hint") or ""), f"missing ai_rotate hint: {p_rot}"
+
+            # 2) Build same-lane contamination + upstream splitter/inserter + fuel-flooded furnace setup
+            setup = json.loads(
+                _raw_rcon_exec(
+                    f'/silent-command local s = game.surfaces[1] local f = game.forces["player"] '
+                    f'local ox, oy = {bx + 3.0}, {by + 2.0} '
+                    # Power supply covering am (3x3 at ox+4, oy+2) and feed_ins (at ox+4, oy)
+                    f'local pole = s.create_entity{{name="small-electric-pole", position={{ox + 2.0, oy + 1.0}}, force=f}} '
+                    f'local eei = s.create_entity{{name="electric-energy-interface", position={{ox + 0.5, oy + 1.5}}, force=f}} '
+                    # Assembler needing iron-plate + copper-cable (give iron-plate, starve copper-cable)
+                    f'local am = s.create_entity{{name="assembling-machine-1", position={{ox + 4.0, oy + 2.0}}, force=f, recipe="electronic-circuit"}} '
+                    f'am.get_inventory(defines.inventory.crafter_input).insert({{name="iron-plate", count=1}}) '
+                    # Upstream belt chain eastbound at y = oy - 1: splitter -> b1 -> b2 -> b3 (fed into am by feed_ins)
+                    f'local sp_ent = s.create_entity{{name="splitter", position={{ox + 1.0, oy - 0.5}}, direction=defines.direction.east, force=f}} '
+                    f'local b1 = s.create_entity{{name="transport-belt", position={{ox + 2.0, oy - 1.0}}, direction=defines.direction.east, force=f}} '
+                    f'local b2 = s.create_entity{{name="transport-belt", position={{ox + 3.0, oy - 1.0}}, direction=defines.direction.east, force=f}} '
+                    f'local b3 = s.create_entity{{name="transport-belt", position={{ox + 4.0, oy - 1.0}}, direction=defines.direction.east, force=f}} '
+                    # Upstream chest + inserter dropping onto b1
+                    f'local ch = s.create_entity{{name="wooden-chest", position={{ox + 2.0, oy - 3.0}}, force=f}} '
+                    f'local src_ins = s.create_entity{{name="inserter", position={{ox + 2.0, oy - 2.0}}, direction=defines.direction.north, force=f}} '
+                    # Input inserter picking from b3 (north) and dropping into am (south)
+                    f'local feed_ins = s.create_entity{{name="inserter", position={{ox + 4.0, oy}}, direction=defines.direction.north, force=f}} '
+                    # Contaminate b1/b2/b3: lane 1 has iron-plate (needed!), lane 2 mixes stone + wood (same-lane contamination!)
+                    f'for _, bb in ipairs({{b1, b2, b3}}) do '
+                    f'  bb.get_transport_line(1).insert_at(0.25, {{name="iron-plate", count=1}}) '
+                    f'  bb.get_transport_line(2).insert_at(0.2, {{name="stone", count=1}}) '
+                    f'  bb.get_transport_line(2).insert_at(0.7, {{name="wood", count=1}}) '
+                    f'end '
+                    # Starved burner stone-furnace (2x2 at fx+0.5, fy+1.5) with coal flooding BOTH lanes of its input belt
+                    f'local fx, fy = {bx + 10.0}, {by + 2.0} '
+                    f'local furn = s.create_entity{{name="stone-furnace", position={{fx + 0.5, fy + 1.5}}, force=f}} '
+                    f'furn.get_fuel_inventory().insert({{name="coal", count=5}}) '
+                    f'local fb = s.create_entity{{name="transport-belt", position={{fx, fy - 1.0}}, direction=defines.direction.east, force=f}} '
+                    f'local fins = s.create_entity{{name="inserter", position={{fx, fy}}, direction=defines.direction.north, force=f}} '
+                    f'fb.get_transport_line(1).insert_at(0.3, {{name="coal", count=1}}) '
+                    f'fb.get_transport_line(2).insert_at(0.3, {{name="coal", count=1}}) '
+                    f'rcon.print(helpers.table_to_json({{'
+                    f'  units={{pole.unit_number, eei.unit_number, am.unit_number, sp_ent.unit_number, b1.unit_number, b2.unit_number, b3.unit_number, ch.unit_number, src_ins.unit_number, feed_ins.unit_number, furn.unit_number, fb.unit_number, fins.unit_number}}, '
+                    f'  b3=b3.unit_number, b1=b1.unit_number, sp=sp_ent.unit_number, src_ins=src_ins.unit_number, am=am.unit_number, fb=fb.unit_number, furn=furn.unit_number'
+                    f'}}))'
+                )
+            )
+            rcon_units.extend(setup["units"])
+            await asyncio.sleep(0.25)
+
+            # 2a) inspect_entity with trace_upstream=True detects mixed_lanes and walks back to upstream splitter/inserter!
+            det = await s.call(
+                "inspect_entity",
+                unit_number=setup["b3"],
+                trace_upstream=True,
+                trace_items=["stone"],
+            )
+            tl = det.get("transport_lines") or {}
+            assert 2 in (tl.get("mixed_lanes") or []), f"expected lane 2 in mixed_lanes: {det}"
+            ut = det.get("upstream_trace") or {}
+            assert ut.get("scanned_belts", 0) >= 3, f"expected >=3 scanned belts: {ut}"
+            src_kinds = {src.get("kind") for src in (ut.get("suspected_sources") or [])}
+            assert "inserter" in src_kinds, f"expected upstream inserter source: {ut}"
+
+            # 2b) factory_health_check catches BOTH same-lane contamination (despite iron-plate on lane 1)
+            #     AND fuel-flooded furnace belt, AND aggregates starved_ingredients into optimization_queue!
+            test_area = {
+                "left_top": {"x": bx + 1.0, "y": by - 2.0},
+                "right_bottom": {"x": bx + 13.0, "y": by + 6.0},
+            }
+            hc = await s.call("factory_health_check", area=test_area, sample_limit=10)
+            starved_ings = hc.get("starved_ingredients") or []
+            assert any(si.get("item") == "copper-cable" for si in starved_ings), (
+                f"expected copper-cable in starved_ingredients: {starved_ings}"
+            )
+            contam = (hc.get("contaminated_belts") or {}).get("samples") or []
+            cb_am = next((c for c in contam if c.get("belt_unit_number") == setup["b3"]), None)
+            assert cb_am is not None, f"missed same-lane contaminated belt b3: {contam}"
+            assert 2 in (cb_am.get("mixed_lanes") or []), f"missing mixed_lanes on b3: {cb_am}"
+            assert cb_am.get("upstream_sources"), f"missing upstream_sources on b3: {cb_am}"
+
+            cb_furn = next((c for c in contam if c.get("belt_unit_number") == setup["fb"]), None)
+            assert cb_furn is not None and cb_furn.get("fuel_flooded_both_lanes") is True, (
+                f"missed fuel-flooded furnace belt fb: {contam}"
+            )
+        finally:
+            if rcon_units:
+                id_set = ",".join(f"[{u}]=true" for u in rcon_units)
+                _raw_rcon_exec(
+                    f'/silent-command local s = game.surfaces[1] '
+                    f'local kill = {{{id_set}}} '
+                    'for _, e in pairs(s.find_entities_filtered{force="player"}) '
+                    'do if e.valid and e.unit_number and kill[e.unit_number] then e.destroy() end end'
+                )
+            await s.call("ai_spawn", agent_id="test_v0714", dismiss=True)
+
+
+@pytest.mark.anyio
+async def test_v0714_no_stacking_atomic_fast_replace_verify_and_inserter_details(tmp_path):
+    """Regression test for v0.7.14 P0 live-stream fixes:
+    1) ai_place NEVER stacks fast-replaceable entities (e.g. AM1 on AM2) when replace_existing=False.
+    2) ai_place with replace_existing=True atomically fast-replaces AM1 -> AM2 preserving recipe & conserving items.
+    3) factory_health_check detects manually stacked overlapping entities as a P0 issue.
+    4) ai_wait(watch_entities=...) fails fast with stall diagnosis instead of hanging on a blind sleep.
+    5) find_entities(type='inserter', details=True) includes pickup_position and drop_position.
+    """
+    from mcp import Client
+
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        s = Session(client)
+        rcon_units: list[int] = []
+        try:
+            loc = json.loads(
+                _raw_rcon_exec(
+                    '/silent-command local s = game.surfaces[1] '
+                    'local base = s.find_non_colliding_position("rocket-silo", {155, 115}, 64, 1) '
+                    'local bx, by = math.floor(base.x) + 0.5, math.floor(base.y) + 0.5 '
+                    'rcon.print(helpers.table_to_json({bx=bx, by=by}))'
+                )
+            )
+            bx, by = loc["bx"], loc["by"]
+            await s.call("ai_spawn", agent_id="test_v0714_fr", name="测试AI", position={"x": bx, "y": by - 4.0})
+            _raw_rcon_exec(
+                '/silent-command local c = storage.__factorio_mcp_agents["test_v0714_fr"].entity '
+                'local inv = c.get_main_inventory() '
+                'inv.insert{name="assembling-machine-1", count=2} '
+                'inv.insert{name="assembling-machine-2", count=1} '
+                'inv.insert{name="inserter", count=1}'
+            )
+
+            # 1) Place AM1 with recipe iron-gear-wheel
+            p1 = await s.call(
+                "ai_place",
+                agent_id="test_v0714_fr",
+                name="assembling-machine-1",
+                x=bx,
+                y=by,
+                recipe="iron-gear-wheel",
+                auto_walk=True,
+            )
+            assert p1["placed_count"] == 1, f"AM1 place failed: {p1}"
+            am1_u = p1["placed"][0]["entity"]["unit_number"]
+            rcon_units.append(am1_u)
+
+            # 2) Atomic fast_replace upgrade AM1 -> AM2 with replace_existing=True (no recipe gap, returns AM1 to backpack!)
+            p_up = await s.call(
+                "ai_place",
+                agent_id="test_v0714_fr",
+                name="assembling-machine-2",
+                x=bx,
+                y=by,
+                replace_existing=True,
+                auto_walk=True,
+            )
+            assert p_up["placed_count"] == 1, f"AM1->AM2 fast_replace failed: {p_up}"
+            assert p_up["placed"][0].get("fast_replaced") is True
+            assert p_up["placed"][0].get("applied_recipe") == "iron-gear-wheel", f"recipe lost during fast_replace: {p_up}"
+            am2_u = p_up["placed"][0]["entity"]["unit_number"]
+            rcon_units.append(am2_u)
+            st_inv = (await s.call("ai_status", agent_id="test_v0714_fr"))["inventory"]
+            assert st_inv.get("assembling-machine-1", 0) == 2, f"AM1 not returned to backpack: {st_inv}"
+            assert st_inv.get("assembling-machine-2", 0) == 0
+
+            # 3) CRITICAL ANTI-STACKING: placing AM1 on top of existing AM2 with replace_existing=False MUST BE REJECTED!
+            p_stack = await s.call(
+                "ai_place",
+                agent_id="test_v0714_fr",
+                name="assembling-machine-1",
+                x=bx,
+                y=by,
+                auto_walk=False,
+            )
+            assert p_stack["placed_count"] == 0 and p_stack["failed_count"] == 1, f"AM1 stacked on AM2!: {p_stack}"
+            assert p_stack["failed"][0].get("same_group_conflict") is True
+            assert p_stack["failed"][0]["existing_entity"]["name"] == "assembling-machine-2"
+            # Verify physically only 1 entity exists at (bx, by) and AM1 count in backpack is untouched
+            fe_at = await s.call("find_entities", position={"x": bx, "y": by}, radius=0.8)
+            assert len(fe_at["entities"]) == 1 and fe_at["entities"][0]["name"] == "assembling-machine-2"
+
+            # 4) Place an inserter and verify find_entities(details=True) includes pickup_position & drop_position
+            p_ins = await s.call(
+                "ai_place",
+                agent_id="test_v0714_fr",
+                name="inserter",
+                x=bx + 2.0,
+                y=by,
+                direction="east",
+                auto_walk=True,
+            )
+            assert p_ins["placed_count"] == 1
+            ins_u = p_ins["placed"][0]["entity"]["unit_number"]
+            rcon_units.append(ins_u)
+            fe_ins = await s.call("find_entities", name="inserter", position={"x": bx + 2.0, "y": by}, radius=1.0, details=True)
+            ins_row = next((e for e in fe_ins["entities"] if e.get("unit_number") == ins_u), None)
+            assert ins_row is not None and "pickup_position" in ins_row and "drop_position" in ins_row, f"missing inserter positions: {fe_ins}"
+
+            # 5) ai_wait(watch_entities=...) fails fast on stalled AM2 instead of sleeping
+            wv = await s.call(
+                "ai_wait",
+                agent_id="test_v0714_fr",
+                watch_entities=[am2_u],
+                fail_fast_secs=1.0,
+                timeout_secs=6.0,
+            )
+            assert wv["ok"] is True and wv["mode"] == "verify"
+            assert wv["verified"] is False and wv["stalled_immediately"] is True
+            assert wv["elapsed_secs"] < 4.5
+
+            # 6) factory_health_check detects manually stacked entities as P0 overlapping_entities
+            dup_u = json.loads(
+                _raw_rcon_exec(
+                    f'/silent-command local e = game.surfaces[1].create_entity{{name="assembling-machine-1", position={{{bx}, {by}}}, force="player"}} '
+                    'rcon.print(helpers.table_to_json({u=e.unit_number}))'
+                )
+            )["u"]
+            rcon_units.append(dup_u)
+            hc = await s.call(
+                "factory_health_check",
+                area={"left_top": {"x": bx - 3.0, "y": by - 3.0}, "right_bottom": {"x": bx + 4.0, "y": by + 3.0}},
+            )
+            ov = hc.get("overlapping_entities") or {}
+            assert ov.get("total", 0) >= 1, f"missed overlapping_entities: {hc}"
+            assert any(o.get("category") == "overlapping_entities" and o.get("priority") == "P0" for o in hc.get("optimization_queue", []))
+        finally:
+            if rcon_units:
+                id_set = ",".join(f"[{u}]=true" for u in rcon_units)
+                _raw_rcon_exec(
+                    f'/silent-command local s = game.surfaces[1] '
+                    f'local kill = {{{id_set}}} '
+                    'for _, e in pairs(s.find_entities_filtered{force="player"}) '
+                    'do if e.valid and e.unit_number and kill[e.unit_number] then e.destroy() end end'
+                )
+            await s.call("ai_spawn", agent_id="test_v0714_fr", dismiss=True)
+
+
+
 
 
 

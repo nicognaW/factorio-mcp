@@ -2050,6 +2050,102 @@ if action == "walk_stop" then
   return { ok = true, position = MCP.P(c.position), path_visible = false, blocking_entities = blockers }
 end
 
+-- ==================== VERIFY PROBE (FAST FAIL-FAST PRODUCTION / MACHINE CHECK FOR ai_wait) ====================
+if action == "verify_probe" then
+  local force = MCP.force(args)
+  local surface = MCP.surface(args)
+  local rec = get_record()
+  if rec and rec.entity and rec.entity.valid then
+    surface = rec.entity.surface
+    force = rec.entity.force
+  end
+  local item_totals = {}
+  if type(args.watch_items) == "table" and #args.watch_items > 0 then
+    local istats = force.get_item_production_statistics(surface)
+    local fstats = force.get_fluid_production_statistics(surface)
+    local iq = istats and istats.input_quality_counts or {}
+    local fc = fstats and fstats.input_counts or {}
+    for _, nm in ipairs(args.watch_items) do
+      local key = tostring(nm)
+      local tot = 0
+      for _, tbl in pairs(iq) do
+        if tbl[key] then tot = tot + tbl[key] end
+      end
+      if fc[key] then tot = tot + fc[key] end
+      item_totals[key] = MCP.round(tot, 2)
+    end
+  end
+  local ent_states = {}
+  if type(args.watch_entities) == "table" and #args.watch_entities > 0 then
+    local want_set = {}
+    for _, un in ipairs(args.watch_entities) do
+      local n = tonumber(un)
+      if n then want_set[n] = true end
+    end
+    local found_map = {}
+    local all = surface.find_entities_filtered({ force = force })
+    for _, e in ipairs(all) do
+      if e.valid and e.unit_number and want_set[e.unit_number] then
+        found_map[e.unit_number] = e
+      end
+    end
+    for _, un in ipairs(args.watch_entities) do
+      local n = tonumber(un)
+      local e = n and found_map[n] or nil
+      if not e or not e.valid then
+        ent_states[#ent_states + 1] = { unit_number = n, found = false, stalled = true, status = "not_found" }
+      elseif not MCP.can_see(surface, force, e) then
+        ent_states[#ent_states + 1] = { unit_number = n, found = false, stalled = true, status = "fog_of_war" }
+      else
+        local sname = MCP.status_name(e) or "unknown"
+        local is_work = (e.status == defines.entity_status.working or e.status == defines.entity_status.normal)
+        local pf, cp, rname = 0, 0, nil
+        pcall(function() pf = e.products_finished or 0 end)
+        pcall(function() cp = MCP.round(e.crafting_progress or 0, 4) end)
+        pcall(function() local rr = e.get_recipe() if rr then rname = rr.name end end)
+        local row = {
+          unit_number = e.unit_number,
+          found = true,
+          name = e.name,
+          position = MCP.P(e.position),
+          recipe = rname,
+          status = sname,
+          working = is_work,
+          stalled = not is_work,
+          products_finished = pf,
+          crafting_progress = cp,
+        }
+        -- Check for stacked/overlapping entities on the exact same tile
+        pcall(function()
+          local co = surface.find_entities_filtered({ force = force, position = e.position, radius = 0.25 })
+          local dups = {}
+          for _, oe in ipairs(co) do
+            if oe.valid and oe ~= e and oe.type ~= "entity-ghost" and oe.type ~= "character" and oe.unit_number then
+              dups[#dups + 1] = { unit_number = oe.unit_number, name = oe.name }
+            end
+          end
+          if #dups > 0 then row.overlapping_entities = MCP.arr(dups) end
+        end)
+        if not is_work and args.include_diagnosis == true then
+          if sname == "item_ingredient_shortage" or sname == "no_ingredients" then
+            local sd = MCP.diagnose_starved_machine(surface, force, e, true)
+            if sd then row.diagnosis = sd end
+          elseif sname == "no_input_fluid" or sname == "fluid_ingredient_shortage" then
+            local _, fd = MCP.read_fluids(surface, force, e, true)
+            if fd then row.fluid_diagnosis = fd end
+          end
+        end
+        ent_states[#ent_states + 1] = row
+      end
+    end
+  end
+  return {
+    tick = game.tick,
+    item_totals = item_totals,
+    entities = MCP.arr(ent_states),
+  }
+end
+
 -- ==================== JOB STATUS / CANCEL (MULTITASKING) ====================
 if action == "job_status" then
   local rec = get_record()
@@ -2656,36 +2752,104 @@ if action == "place" then
   local replaced_list = {}
   local mine_failed = false
   local foreign_blocker_name = nil
+  local fast_replace_target = nil
+  local fast_replace_blocked = nil
+  local use_fast_replace = false
+  local fast_replace_return_item = nil
+  local fast_replace_return_count = 1
+  local fast_replace_return_quality = "normal"
+
+  -- Compute Factorio build-grid snapped center & rotated collision box up front so we NEVER silently stack
+  -- fast-replaceable entities (e.g. AM1 on top of AM2, stone-furnace on steel-furnace, belt on fast-belt),
+  -- because Factorio 2.1 `can_place_entity(manual/script)` returns `true` for fast-replaceable pairs!
+  local p_bb = proto.collision_box
+  local p_ltx = p_bb and p_bb.left_top.x or -0.45
+  local p_lty = p_bb and p_bb.left_top.y or -0.45
+  local p_rbx = p_bb and p_bb.right_bottom.x or 0.45
+  local p_rby = p_bb and p_bb.right_bottom.y or 0.45
+  if dir == defines.direction.east then
+    p_ltx, p_lty, p_rbx, p_rby = -p_rby, p_ltx, -p_lty, p_rbx
+  elseif dir == defines.direction.south then
+    p_ltx, p_lty, p_rbx, p_rby = -p_rbx, -p_rby, -p_ltx, -p_lty
+  elseif dir == defines.direction.west then
+    p_ltx, p_lty, p_rbx, p_rby = p_lty, -p_rbx, p_rby, -p_ltx
+  end
+  local p_tw = proto.tile_width or math.max(1, math.ceil(p_rbx - p_ltx))
+  local p_th = proto.tile_height or math.max(1, math.ceil(p_rby - p_lty))
+  if dir == defines.direction.east or dir == defines.direction.west then
+    p_tw, p_th = p_th, p_tw
+  end
+  local snap_x = (p_tw % 2 == 1) and (math.floor(x) + 0.5) or math.floor(x + 0.5)
+  local snap_y = (p_th % 2 == 1) and (math.floor(y) + 0.5) or math.floor(y + 0.5)
+  local p_tx1, p_ty1, p_tx2, p_ty2 = snap_x + p_ltx + 0.02, snap_y + p_lty + 0.02, snap_x + p_rbx - 0.02, snap_y + p_rby - 0.02
+  if p_tx1 >= p_tx2 then p_tx1, p_tx2 = snap_x - 0.15, snap_x + 0.15 end
+  if p_ty1 >= p_ty2 then p_ty1, p_ty2 = snap_y - 0.15, snap_y + 0.15 end
+
+  local my_frg = proto.fast_replaceable_group
+  pcall(function()
+    local existing_hits = surface.find_entities_filtered({ force = force, area = { { p_tx1, p_ty1 }, { p_tx2, p_ty2 } } })
+    for _, e in ipairs(existing_hits) do
+      if e.valid and e ~= c and e.type ~= "entity-ghost" and e.type ~= "character" and e.type ~= "resource" and e.type ~= "item-entity" and e.type ~= "corpse" then
+        local same_center = (math.abs(e.position.x - snap_x) < 0.2 and math.abs(e.position.y - snap_y) < 0.2)
+        local e_frg = e.prototype and e.prototype.fast_replaceable_group
+        if same_center and (e.name == name or (my_frg and my_frg ~= "" and e_frg == my_frg)) then
+          fast_replace_target = e
+          break
+        end
+      end
+    end
+  end)
 
   local can_m = surface.can_place_entity({ name = name, position = { x, y }, direction = dir, force = force, build_check_type = defines.build_check_type.manual })
   local can_s = surface.can_place_entity({ name = name, position = { x, y }, direction = dir, force = force, build_check_type = defines.build_check_type.script })
-  if not (can_m and can_s) and replace_existing and have >= chosen_count then
-    -- Fair-play own-force replacement (e.g. transport-belt -> splitter / underground-belt / fast-belt):
+
+  -- CRITICAL ANTI-STACKING GUARD:
+  -- Factorio 2.1 `can_place_entity` returns true for fast-replaceable pairs (e.g. AM1 over AM2).
+  -- Without `replace_existing=true`, refuse placement rather than stacking two buildings on the same tile!
+  if fast_replace_target and fast_replace_target.valid then
+    if not replace_existing then
+      can_m = false
+      can_s = false
+      if fast_replace_target.name ~= name then
+        local e_dir, e_rec = nil, nil
+        pcall(function() if fast_replace_target.supports_direction then e_dir = MCP.dir(fast_replace_target.direction) end end)
+        pcall(function() local er = fast_replace_target.get_recipe() if er then e_rec = er.name end end)
+        fast_replace_blocked = {
+          unit_number = fast_replace_target.unit_number,
+          name = fast_replace_target.name,
+          position = MCP.P(fast_replace_target.position),
+          direction = e_dir,
+          recipe = e_rec,
+        }
+      end
+    elseif fast_replace_target.name ~= name and have >= chosen_count then
+      -- Atomic fair-play fast_replace upgrade/downgrade (preserves recipe, internal items & modules with ZERO gap!):
+      local old_reqs = fast_replace_target.prototype and fast_replace_target.prototype.items_to_place_this
+      local old_item = old_reqs and old_reqs[1] and old_reqs[1].name or nil
+      local old_cnt = (old_reqs and old_reqs[1] and old_reqs[1].count) or 1
+      local old_qual = "normal"
+      pcall(function() if fast_replace_target.quality and fast_replace_target.quality.name then old_qual = fast_replace_target.quality.name end end)
+      if old_item and can_m and can_s then
+        if ainv.can_insert({ name = old_item, count = old_cnt, quality = old_qual }) then
+          use_fast_replace = true
+          fast_replace_return_item = old_item
+          fast_replace_return_count = old_cnt
+          fast_replace_return_quality = old_qual
+        else
+          mine_failed = true
+          can_m = false
+          can_s = false
+        end
+      end
+    end
+  end
+
+  if (not (can_m and can_s) or (fast_replace_target and fast_replace_target.valid and replace_existing and not use_fast_replace)) and replace_existing and have >= chosen_count and not mine_failed then
+    -- Fair-play own-force replacement (e.g. transport-belt -> splitter / underground-belt / same-tier replace):
     -- Uses Factorio's exact build-grid snapped footprint so 2x1 splitters over live belts never miss or clip neighbors.
     -- ONLY picks up minable own-force entities within footprint via native character.mine_entity (100% item conservation).
     -- Never touches neutral rocks/trees or enemy entities.
-    local bb = proto.collision_box
-    local ltx = bb and bb.left_top.x or -0.45
-    local lty = bb and bb.left_top.y or -0.45
-    local rbx = bb and bb.right_bottom.x or 0.45
-    local rby = bb and bb.right_bottom.y or 0.45
-    if dir == defines.direction.east then
-      ltx, lty, rbx, rby = -rby, ltx, -lty, rbx
-    elseif dir == defines.direction.south then
-      ltx, lty, rbx, rby = -rbx, -rby, -ltx, -lty
-    elseif dir == defines.direction.west then
-      ltx, lty, rbx, rby = lty, -rbx, rby, -ltx
-    end
-    local tw = proto.tile_width or math.max(1, math.ceil(rbx - ltx))
-    local th = proto.tile_height or math.max(1, math.ceil(rby - lty))
-    if dir == defines.direction.east or dir == defines.direction.west then
-      tw, th = th, tw
-    end
-    local sx = (tw % 2 == 1) and (math.floor(x) + 0.5) or math.floor(x + 0.5)
-    local sy = (th % 2 == 1) and (math.floor(y) + 0.5) or math.floor(y + 0.5)
-    local tx1, ty1, tx2, ty2 = sx + ltx + 0.02, sy + lty + 0.02, sx + rbx - 0.02, sy + rby - 0.02
-    if tx1 >= tx2 then tx1, tx2 = sx - 0.15, sx + 0.15 end
-    if ty1 >= ty2 then ty1, ty2 = sy - 0.15, sy + 0.15 end
+    local tx1, ty1, tx2, ty2 = p_tx1, p_ty1, p_tx2, p_ty2
 
     local skip_types = {
       resource = true, corpse = true, ["character-corpse"] = true, ["item-entity"] = true,
@@ -2741,6 +2905,8 @@ if action == "place" then
     local only_self = false
     local self_seen = false
     local other_seen = false
+    local exact_existing = nil
+    local wrong_dir_existing = nil
     pcall(function()
       local bb = proto.collision_box
       local ltx = bb and bb.left_top.x or -0.45
@@ -2834,6 +3000,57 @@ if action == "place" then
 
       for _, e in pairs(hits) do
         if is_potential_blocker(e) then
+          if e ~= c and e.force == force and e.name == name and e.position then
+            local ep = e.position
+            if math.abs(ep.x - sx) < 0.15 and math.abs(ep.y - sy) < 0.15 then
+              local e_dir = nil
+              local e_supports_dir = false
+              pcall(function()
+                e_supports_dir = (e.supports_direction == true)
+                if e_supports_dir then e_dir = e.direction end
+              end)
+              local dir_ok = true
+              if e_supports_dir then
+                local ignore_default_dir = (not has_explicit_dir) and (
+                  proto.type == "assembling-machine" or proto.type == "furnace" or proto.type == "lab"
+                  or proto.type == "container" or proto.type == "logistic-container" or proto.type == "electric-pole"
+                  or proto.type == "ammo-turret" or proto.type == "solar-panel" or proto.type == "accumulator"
+                  or proto.type == "radar" or proto.type == "beacon" or proto.type == "rocket-silo"
+                )
+                if not ignore_default_dir then
+                  dir_ok = (e_dir == dir)
+                end
+              end
+              local e_btype = nil
+              local btype_ok = true
+              if is_typed_belt then
+                pcall(function()
+                  e_btype = (proto.type == "underground-belt") and e.belt_to_ground_type or e.loader_type
+                end)
+                if belt_type ~= nil and e_btype ~= nil then
+                  btype_ok = (e_btype == belt_type)
+                end
+              end
+              local e_rec = nil
+              pcall(function()
+                local er = e.get_recipe()
+                if er and er.name then e_rec = er.name end
+              end)
+              local ex_info = {
+                unit_number = e.unit_number,
+                name = e.name,
+                position = MCP.P(ep),
+                direction = (e_dir ~= nil) and MCP.dir(e_dir) or nil,
+                belt_to_ground_type = e_btype,
+                recipe = e_rec,
+              }
+              if dir_ok and btype_ok then
+                exact_existing = ex_info
+              else
+                wrong_dir_existing = ex_info
+              end
+            end
+          end
           local overlaps = false
           local ebb = e.bounding_box
           if ebb then
@@ -2914,10 +3131,22 @@ if action == "place" then
       near_free = tile_diag.valid_shore_candidates[1].position
     end
     local place_hint = nil
+    local fail_reason = "placement_blocked"
     if mine_failed then
       place_hint = "Existing entity could not be mined (backpack full?); use ai_configure to change chest bar, recipe, filters, or splitter priority in-place without mining."
     elseif foreign_blocker_name then
       place_hint = "replace_existing skipped because footprint contains non-own-force blocker '" .. tostring(foreign_blocker_name) .. "'; clear it first with ai_mine."
+    elseif fast_replace_blocked then
+      place_hint = string.format("Own-force '%s' already occupies (%.1f, %.1f) (unit_number=%s) in the same fast-replaceable group — refused to stack '%s' on top! Pass replace_existing=true for atomic fast-replace (preserves recipe & contents), or keep the existing entity.", tostring(fast_replace_blocked.name), fast_replace_blocked.position.x, fast_replace_blocked.position.y, tostring(fast_replace_blocked.unit_number or ""), tostring(name))
+    elseif exact_existing then
+      fail_reason = "already_placed"
+      if recipe ~= nil and recipe ~= "" and exact_existing.recipe ~= recipe then
+        place_hint = string.format("Identical entity already exists at (%.1f, %.1f) (unit_number=%s) with recipe '%s'; call ai_configure(unit_number=%s, recipe='%s') in-place without mining.", exact_existing.position.x, exact_existing.position.y, tostring(exact_existing.unit_number or ""), tostring(exact_existing.recipe or "none"), tostring(exact_existing.unit_number or ""), tostring(recipe))
+      else
+        place_hint = string.format("Identical own-force entity already exists at (%.1f, %.1f) (unit_number=%s, direction=%s); skipped without consuming items. Use ai_configure to change recipe/filters/splitter settings in-place.", exact_existing.position.x, exact_existing.position.y, tostring(exact_existing.unit_number or ""), tostring(exact_existing.direction or "none"))
+      end
+    elseif wrong_dir_existing then
+      place_hint = string.format("Same entity already exists at (%.1f, %.1f) (unit_number=%s) facing '%s' instead of '%s'; call ai_rotate(unit_number=%s, direction='%s') in-place instead of mining.", wrong_dir_existing.position.x, wrong_dir_existing.position.y, tostring(wrong_dir_existing.unit_number or ""), tostring(wrong_dir_existing.direction or "unknown"), tostring(MCP.dir(dir)), tostring(wrong_dir_existing.unit_number or ""), tostring(MCP.dir(dir)))
     elseif same_name_blocker then
       place_hint = "Same-name entity already exists here; use ai_configure to change chest bar, recipe, filters, or splitter priority in-place without mining, or ai_rotate to turn it."
     elseif minable_blocker then
@@ -2930,7 +3159,11 @@ if action == "place" then
     end
     return {
       ok = false,
-      reason = "placement_blocked",
+      reason = fail_reason,
+      already_placed = (exact_existing ~= nil) or nil,
+      same_entity_wrong_direction = (wrong_dir_existing ~= nil) or nil,
+      same_group_conflict = (fast_replace_blocked ~= nil) or nil,
+      existing_entity = exact_existing or wrong_dir_existing or fast_replace_blocked or nil,
       failure_detail = tile_diag and tile_diag.failure_detail or nil,
       tile = tile_diag and tile_diag.tile or nil,
       name = name,
@@ -2979,12 +3212,27 @@ if action == "place" then
     raise_built = true,
     create_build_effect_smoke = true,
   }
+  if use_fast_replace then
+    spec.fast_replace = true
+    spec.spill = false
+  end
   if belt_type ~= nil then spec.type = belt_type end
   if quality ~= "normal" then spec.quality = quality end
+  local fr_old_name = (use_fast_replace and fast_replace_target and fast_replace_target.valid) and fast_replace_target.name or nil
+  local fr_old_pos = (use_fast_replace and fast_replace_target and fast_replace_target.valid) and MCP.P(fast_replace_target.position) or nil
   local created = surface.create_entity(spec)
   if not created or not created.valid then
     ainv.insert({ name = chosen_item, count = chosen_count, quality = quality })
     return { ok = false, reason = "create_failed", name = name }
+  end
+  if use_fast_replace and fast_replace_return_item then
+    -- Fair-play item conservation: return the replaced lower/other-tier entity item to AI backpack
+    ainv.insert({ name = fast_replace_return_item, count = fast_replace_return_count, quality = fast_replace_return_quality })
+    replaced_list[#replaced_list + 1] = {
+      name = fr_old_name or fast_replace_return_item,
+      position = fr_old_pos or MCP.P(created.position),
+      fast_replaced = true,
+    }
   end
 
   local applied_recipe = nil
@@ -3334,6 +3582,7 @@ if action == "place" then
     applied_recipe = applied_recipe,
     recipe_warning = recipe_warning,
     consumed = { item = chosen_item, count = chosen_count, quality = quality },
+    fast_replaced = use_fast_replace or nil,
     inherited_from_ghost = inherited_from_ghost or nil,
     replaced = (#replaced_list > 0) and MCP.arr(replaced_list) or nil,
     remaining_in_inventory = ainv.get_item_count({ name = chosen_item, quality = quality }),

@@ -1,5 +1,5 @@
 -- entity_detail: deep inspection of one entity (by unit_number or name+position) or batch `targets` (up to 32)
-local function serialize_entity(e)
+local function serialize_entity(e, spec)
   local r = { name = e.name, type = e.type, position = MCP.P(e.position), surface = e.surface.name }
   local function try(k, f) local ok, v = pcall(f) if ok and v ~= nil then r[k] = v end end
   try("unit_number", function() return e.unit_number end)
@@ -53,6 +53,14 @@ local function serialize_entity(e)
   end)
   try("transport_lines", function()
     return MCP.read_transport_lines(e)
+  end)
+  try("upstream_trace", function()
+    local do_trace = (spec and spec.trace_upstream == true) or (args.trace_upstream == true)
+    if do_trace and (e.type == "transport-belt" or e.type == "underground-belt" or e.type == "splitter" or e.type == "loader" or e.type == "loader-1x1") then
+      local t_items = (spec and spec.trace_items) or args.trace_items
+      local m_steps = (spec and spec.max_steps) or args.max_steps or 32
+      return MCP.trace_belt_upstream(e.surface, e.force, e, t_items, m_steps)
+    end
   end)
   try("splitter", function()
     if e.type == "splitter" then
@@ -309,10 +317,11 @@ local function inspect_one(spec, default_allow_missing, is_batch, draw_fx)
   end
 
   if draw_fx then
-    MCP.fx_entity(e.surface, MCP.force(eff_args), e, "[AI] 检查: " .. MCP.cn_name(e.name), { r = 0.35, g = 0.9, b = 1.0, a = 0.96 }, 150)
+    MCP.fx_clear_group("inspect_entity")
+    MCP.fx_entity(e.surface, MCP.force(eff_args), e, "[AI] 检查: " .. MCP.cn_name(e.name), { r = 0.35, g = 0.9, b = 1.0, a = 0.96 }, 120, nil, "inspect_entity")
   end
 
-  local r = serialize_entity(e)
+  local r = serialize_entity(e, spec)
   if is_batch then
     r.found = true
   end

@@ -474,19 +474,31 @@ pub fn specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "ai_wait",
-            title: "Wait for AI Engineer background jobs",
+            title: "Wait for AI jobs or fail-fast verify production",
             category: ToolCategory::Agent,
-            description: "Wait for one or more non-blocking AI Engineer background jobs (`walk`, `mine`, `craft`) started with `wait=false` to finish. \
-                          Supports `mode='all'` (wait until all listed jobs finish) or `mode='any'` (wake up as soon as any listed job finishes), \
-                          returning the updated position, active_jobs, inventory, and any newly unlocked research_trigger technologies.",
+            description: "Wait for non-blocking AI Engineer background jobs (`walk`, `mine`, `craft`) OR perform fast fail-fast \
+                          production/machine verification (`watch_items` / `watch_entities`) — NEVER use long bash `sleep 60..300` to check if a line is producing! \
+                          When `watch_items` or `watch_entities` is provided: wakes up IMMEDIATELY as soon as any watched item produces +1 or any watched machine advances `crafting_progress`/`products_finished`, \
+                          and FAILS FAST after `fail_fast_secs` (default 3s) with full stall diagnosis if all watched machines are stalled (starved, no_power, jammed, or stacked).",
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "until": {
                         "type": "array",
                         "items": { "type": "string", "enum": ["walk", "mine", "craft"] },
-                        "description": "Which background jobs to wait on (defaults to all currently active jobs)."
+                        "description": "Which background jobs to wait on (defaults to all currently active jobs when watch_* is omitted)."
                     },
+                    "watch_items": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Item/fluid names to verify production delta on (wakes immediately on +1 produced; replaces long bash sleep!)."
+                    },
+                    "watch_entities": {
+                        "type": "array",
+                        "items": { "type": "integer" },
+                        "description": "Own-force machine unit_numbers to verify crafting progress/output on (fails fast after fail_fast_secs with diagnosis if all are stalled)."
+                    },
+                    "fail_fast_secs": { "type": "number", "default": 3.0, "description": "Early-exit stall check delay in seconds when using watch_entities (1..15s)." },
                     "mode": { "type": "string", "enum": ["all", "any"], "default": "all" },
                     "timeout_secs": { "type": "number", "default": 25.0 },
                     "agent_id": { "type": "string" }
@@ -495,7 +507,7 @@ pub fn specs() -> Vec<ToolSpec> {
             write: true,
             read_only_hint: false,
             destructive_hint: false,
-            example_args: r#"{"until": ["walk", "craft"], "mode": "all", "timeout_secs": 20}"#,
+            example_args: r#"{"watch_items": ["chemical-science-pack", "engine-unit"], "timeout_secs": 15}"#,
         },
         ToolSpec {
             name: "ai_cancel",
@@ -1318,50 +1330,191 @@ pub async fn dispatch(
             }
         }
         "ai_wait" => {
-            let timeout = f64_or(&args, "timeout_secs", 25.0).clamp(0.5, 60.0);
-            let mode = str_opt(&args, "mode").unwrap_or("all");
-            let wanted: Vec<String> = args
-                .get("until")
+            let watch_items: Vec<String> = args
+                .get("watch_items")
                 .and_then(Value::as_array)
                 .map(|arr| {
                     arr.iter()
                         .filter_map(|v| v.as_str().map(ToOwned::to_owned))
                         .collect()
                 })
-                .filter(|v: &Vec<String>| !v.is_empty())
-                .unwrap_or_else(|| vec!["walk".into(), "mine".into(), "craft".into()]);
+                .unwrap_or_default();
+            let watch_entities: Vec<u64> = args
+                .get("watch_entities")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(Value::as_u64).collect())
+                .unwrap_or_default();
 
-            let deadline = Instant::now() + Duration::from_secs_f64(timeout);
-            let mut last_status;
-            loop {
-                let mut js_args = Map::new();
-                js_args.insert("action".into(), json!("job_status"));
-                js_args.insert("agent_id".into(), json!(agent_id.clone()));
-                let st = svc.snip("ai_agent", js_args, None).await?;
-                let is_active = |k: &str| -> bool {
-                    match k {
-                        "walk" => st.pointer("/active_jobs/walking").and_then(Value::as_bool).unwrap_or(false),
-                        "mine" => st.pointer("/active_jobs/mining").and_then(Value::as_bool).unwrap_or(false),
-                        "craft" => st.pointer("/active_jobs/crafting").and_then(Value::as_bool).unwrap_or(false),
-                        _ => false,
+            if !watch_items.is_empty() || !watch_entities.is_empty() {
+                let default_t = if args.get("timeout_secs").is_some() { 25.0 } else { 15.0 };
+                let timeout = f64_or(&args, "timeout_secs", default_t).clamp(1.0, 60.0);
+                let fail_fast = f64_or(&args, "fail_fast_secs", 3.0).clamp(1.0, 15.0);
+                let t0 = Instant::now();
+                let deadline = t0 + Duration::from_secs_f64(timeout);
+
+                let make_probe = |include_diag: bool| -> Map<String, Value> {
+                    let mut p = Map::new();
+                    p.insert("action".into(), json!("verify_probe"));
+                    p.insert("agent_id".into(), json!(agent_id.clone()));
+                    if !watch_items.is_empty() {
+                        p.insert("watch_items".into(), json!(watch_items));
                     }
-                };
-                let done = if mode == "any" {
-                    wanted.iter().any(|k| !is_active(k))
-                } else {
-                    wanted.iter().all(|k| !is_active(k))
-                };
-                last_status = st;
-                if done || Instant::now() >= deadline {
-                    if let Some(obj) = last_status.as_object_mut() {
-                        obj.insert("completed".into(), json!(done));
-                        obj.insert("timed_out".into(), json!(!done));
+                    if !watch_entities.is_empty() {
+                        p.insert("watch_entities".into(), json!(watch_entities));
                     }
-                    break;
+                    if include_diag {
+                        p.insert("include_diagnosis".into(), json!(true));
+                    }
+                    p
+                };
+
+                let base = svc.snip("ai_agent", make_probe(false), None).await?;
+                let base_items: BTreeMap<String, f64> = base
+                    .get("item_totals")
+                    .and_then(Value::as_object)
+                    .map(|m| {
+                        m.iter()
+                            .filter_map(|(k, v)| Some((k.clone(), v.as_f64()?)))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let base_ents: BTreeMap<u64, (i64, f64)> = base
+                    .get("entities")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|e| {
+                                let u = e.get("unit_number")?.as_u64()?;
+                                let pf = e.get("products_finished").and_then(Value::as_i64).unwrap_or(0);
+                                let cp = e.get("crafting_progress").and_then(Value::as_f64).unwrap_or(0.0);
+                                Some((u, (pf, cp)))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                let mut last_probe;
+                let mut verified = false;
+                let mut stalled_immediately = false;
+                let mut produced_delta: BTreeMap<String, f64> = BTreeMap::new();
+
+                loop {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    let elapsed = t0.elapsed().as_secs_f64();
+                    let need_diag = elapsed >= fail_fast || Instant::now() >= deadline;
+                    let cur = svc.snip("ai_agent", make_probe(need_diag), None).await?;
+
+                    produced_delta.clear();
+                    if let Some(m) = cur.get("item_totals").and_then(Value::as_object) {
+                        for (k, v) in m {
+                            if let Some(now_v) = v.as_f64() {
+                                let prev_v = base_items.get(k).copied().unwrap_or(0.0);
+                                let d = ((now_v - prev_v) * 100.0).round() / 100.0;
+                                if d > 0.0 {
+                                    produced_delta.insert(k.clone(), d);
+                                }
+                            }
+                        }
+                    }
+
+                    let mut any_ent_progressed = false;
+                    let mut all_ents_stalled = !watch_entities.is_empty();
+                    if let Some(arr) = cur.get("entities").and_then(Value::as_array) {
+                        for e in arr {
+                            let u = e.get("unit_number").and_then(Value::as_u64).unwrap_or(0);
+                            let pf = e.get("products_finished").and_then(Value::as_i64).unwrap_or(0);
+                            let cp = e.get("crafting_progress").and_then(Value::as_f64).unwrap_or(0.0);
+                            let working = e.get("working").and_then(Value::as_bool).unwrap_or(false);
+                            let (b_pf, b_cp) = base_ents.get(&u).copied().unwrap_or((0, 0.0));
+                            if pf > b_pf || (working && cp > b_cp + 0.001) {
+                                any_ent_progressed = true;
+                            }
+                            if working {
+                                all_ents_stalled = false;
+                            }
+                        }
+                    }
+
+                    last_probe = cur;
+                    if !produced_delta.is_empty() || any_ent_progressed {
+                        verified = true;
+                        break;
+                    }
+                    if elapsed >= fail_fast && all_ents_stalled {
+                        stalled_immediately = true;
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        break;
+                    }
                 }
-                tokio::time::sleep(Duration::from_millis(120)).await;
+
+                let elapsed_round = (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0;
+                let hint = if verified {
+                    "Production verified immediately — move on to the next optimization task without sleeping."
+                } else if stalled_immediately {
+                    "Watched machine(s) are stalled (early-exited instead of sleeping) — inspect entities[*].status / diagnosis / overlapping_entities and fix the root cause now!"
+                } else {
+                    "No watched output produced within timeout_secs — inspect upstream belts/inserters with inspect_entity(trace_upstream=true) or factory_health_check instead of sleeping."
+                };
+                json!({
+                    "ok": true,
+                    "mode": "verify",
+                    "verified": verified,
+                    "stalled_immediately": stalled_immediately,
+                    "timed_out": !verified && !stalled_immediately,
+                    "elapsed_secs": elapsed_round,
+                    "produced_delta": produced_delta,
+                    "item_totals": last_probe.get("item_totals"),
+                    "entities": last_probe.get("entities"),
+                    "hint": hint,
+                })
+            } else {
+                let timeout = f64_or(&args, "timeout_secs", 25.0).clamp(0.5, 60.0);
+                let mode = str_opt(&args, "mode").unwrap_or("all");
+                let wanted: Vec<String> = args
+                    .get("until")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                            .collect()
+                    })
+                    .filter(|v: &Vec<String>| !v.is_empty())
+                    .unwrap_or_else(|| vec!["walk".into(), "mine".into(), "craft".into()]);
+
+                let deadline = Instant::now() + Duration::from_secs_f64(timeout);
+                let mut last_status;
+                loop {
+                    let mut js_args = Map::new();
+                    js_args.insert("action".into(), json!("job_status"));
+                    js_args.insert("agent_id".into(), json!(agent_id.clone()));
+                    let st = svc.snip("ai_agent", js_args, None).await?;
+                    let is_active = |k: &str| -> bool {
+                        match k {
+                            "walk" => st.pointer("/active_jobs/walking").and_then(Value::as_bool).unwrap_or(false),
+                            "mine" => st.pointer("/active_jobs/mining").and_then(Value::as_bool).unwrap_or(false),
+                            "craft" => st.pointer("/active_jobs/crafting").and_then(Value::as_bool).unwrap_or(false),
+                            _ => false,
+                        }
+                    };
+                    let done = if mode == "any" {
+                        wanted.iter().any(|k| !is_active(k))
+                    } else {
+                        wanted.iter().all(|k| !is_active(k))
+                    };
+                    last_status = st;
+                    if done || Instant::now() >= deadline {
+                        if let Some(obj) = last_status.as_object_mut() {
+                            obj.insert("completed".into(), json!(done));
+                            obj.insert("timed_out".into(), json!(!done));
+                        }
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                }
+                last_status
             }
-            last_status
         }
         "ai_cancel" => {
             args.insert("action".into(), json!("cancel"));
@@ -1507,6 +1660,7 @@ pub async fn dispatch(
             let mut dangling_inserter_count: usize = 0;
             let mut no_recipe_count: usize = 0;
             let mut recipe_mismatch_count: usize = 0;
+            let mut already_placed_count: usize = 0;
             let mut unpaired_ug_pipes: BTreeMap<u64, Option<String>> = BTreeMap::new();
 
             let hud_note = str_opt(&args, "hud").map(ToOwned::to_owned);
@@ -1592,6 +1746,9 @@ pub async fn dispatch(
                         tokio::time::sleep(Duration::from_millis(step_delay_ms)).await;
                     }
                 } else {
+                    if res.get("reason").and_then(Value::as_str) == Some("already_placed") {
+                        already_placed_count += 1;
+                    }
                     if res.get("reason").and_then(Value::as_str) == Some("missing_item")
                         && let Some(item) = res.get("item").and_then(Value::as_str)
                     {
@@ -1622,6 +1779,17 @@ pub async fn dispatch(
                 "placed": placed,
                 "failed": failed,
             });
+            if already_placed_count > 0
+                && let Some(obj) = summary.as_object_mut()
+            {
+                obj.insert("already_placed_count".into(), json!(already_placed_count));
+                obj.insert(
+                    "already_placed_hint".into(),
+                    json!(format!(
+                        "{already_placed_count} entity/entities already existed at the exact target position & direction (skipped without consuming items); use ai_configure to update recipe/filters in-place."
+                    )),
+                );
+            }
             if !missing_req.is_empty()
                 && let Some(obj) = summary.as_object_mut()
             {

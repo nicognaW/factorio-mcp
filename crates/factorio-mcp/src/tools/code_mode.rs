@@ -37,7 +37,7 @@ pub fn specs() -> Vec<ToolSpec> {
                       - `render_map(x, y, r)`, `find_entities(opts)`, `find_resources(opts)`, `inspect(unit_number)`\n\
                       - `production(opts)`, `power()`, `logistics()`, `recipe(name)`, `recipes(name_list)`\n\
                       - `place(name, x, y)`, `place_opts(name, x, y, opts)`, `place_batch(entities)` (inserter direction = PICKUP side!)\n\
-                      - AI Engineer Companion: `ai_spawn(opts)`, `ai_status()`, `ai_hud(text)` / `ai_hud(state, text)`, `ai_walk_to(x, y)`, `ai_walk_async(x, y)`, `ai_mine(x, y, count)`, `ai_mine_async(x, y, count)`, `ai_craft(recipe, count)`, `ai_craft_async(recipe, count)`, `ai_wait(timeout_secs)` / `ai_wait_for(until, timeout_secs)`, `ai_cancel()`, `ai_place(name, x, y)`, `ai_place_opts(name, x, y, opts)`, `ai_place_batch(entities)`, `ai_rotate(unit_number)` / `ai_rotate(unit_number, opts)` / `ai_rotate_at(x, y, opts)`, `ai_configure(unit_number, opts)` / `ai_configure_at(x, y, opts)` (in-place chest bar, recipe, filters, splitter priority!), `ai_repair(unit_number)` / `ai_repair(unit_number, opts)` / `ai_repair_area(radius)` / `ai_repair_area(radius, opts)` (fair-play repair with repair-pack!), `ai_transfer(unit_number, opts)`, `ai_sweep(radius, opts)` (harvest outputs & refuel row in 1 call!), `ai_pickup(x, y)` (hold F on belt/ground), `ai_research(tech)`, `ai_place_ghosts(bp_str, x, y)`\n\
+                      - AI Engineer Companion: `ai_spawn(opts)`, `ai_status()`, `ai_hud(text)` / `ai_hud(state, text)`, `ai_walk_to(x, y)`, `ai_walk_async(x, y)`, `ai_mine(x, y, count)`, `ai_mine_async(x, y, count)`, `ai_craft(recipe, count)`, `ai_craft_async(recipe, count)`, `ai_wait(timeout_secs)` / `ai_wait_for(until, timeout_secs)` / `ai_verify(items, timeout_secs)` / `ai_verify_entities(unit_numbers, timeout_secs)`, `ai_cancel()`, `ai_place(name, x, y)`, `ai_place_opts(name, x, y, opts)`, `ai_place_batch(entities)`, `ai_rotate(unit_number)` / `ai_rotate(unit_number, opts)` / `ai_rotate_at(x, y, opts)`, `ai_configure(unit_number, opts)` / `ai_configure_at(x, y, opts)` (in-place chest bar, recipe, filters, splitter priority!), `ai_repair(unit_number)` / `ai_repair(unit_number, opts)` / `ai_repair_area(radius)` / `ai_repair_area(radius, opts)` (fair-play repair with repair-pack!), `ai_transfer(unit_number, opts)`, `ai_sweep(radius, opts)` (harvest outputs & refuel row in 1 call!), `ai_pickup(x, y)` (hold F on belt/ground), `ai_research(tech)`, `ai_place_ghosts(bp_str, x, y)`\n\
                       - `blueprint_create(entities, label)`, `blueprint_bom(bp_string)`\n\
                       - `helmod_list()`, `helmod_get(model_id)`\n\
                       - `tool(tool_name, args_map)` / `tool(tool_name)` (invoke any registered fair-play MCP tool)\n\
@@ -446,6 +446,20 @@ pub async fn dispatch(svc: &FactorioService, name: &str, args: Map<String, Value
             engine.register_fn("ai_wait_for", move |until: rhai::Array, timeout_secs: i64| {
                 let arr: Vec<Value> = until.iter().map(dyn_to_json).collect();
                 inv("ai_wait", json!({ "until": arr, "timeout_secs": timeout_secs }))
+            });
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("ai_verify", move |items: rhai::Array, timeout_secs: i64| {
+                let arr: Vec<Value> = items.iter().map(dyn_to_json).collect();
+                inv("ai_wait", json!({ "watch_items": arr, "timeout_secs": timeout_secs }))
+            });
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("ai_verify_entities", move |units: rhai::Array, timeout_secs: i64| {
+                let arr: Vec<Value> = units.iter().map(dyn_to_json).collect();
+                inv("ai_wait", json!({ "watch_entities": arr, "timeout_secs": timeout_secs }))
             });
         }
         {

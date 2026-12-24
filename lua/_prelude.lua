@@ -529,7 +529,7 @@ function MCP.fx_area(surface, force, area, label, color, ttl)
   end)
 end
 
-function MCP.fx_entity(surface, force, e, label, color, ttl, avoid_pts)
+function MCP.fx_entity(surface, force, e, label, color, ttl, avoid_pts, group_key)
   if not e or not e.valid or not surface or not rendering then return end
   pcall(function()
     local col = _premul(color, 1.0, 0.72, 0.18, 0.96)
@@ -647,6 +647,12 @@ function MCP.fx_entity(surface, force, e, label, color, ttl, avoid_pts)
         avoid_pts[#avoid_pts + 1] = { epos.x, epos.y + label_off_y }
       end
       _fx_label(surface, forces, nil, { entity = e, offset = { 0, label_off_y } }, label, col, 1.05, life, "center", label_valign, objs)
+    end
+    if storage and group_key then
+      storage.__factorio_mcp_fx_groups = storage.__factorio_mcp_fx_groups or {}
+      local g = storage.__factorio_mcp_fx_groups[group_key]
+      if not g then g = {}; storage.__factorio_mcp_fx_groups[group_key] = g end
+      for i = 1, #objs do g[#g + 1] = objs[i] end
     end
   end)
 end
@@ -1167,14 +1173,20 @@ function MCP.read_transport_lines(e)
     if max_tl and max_tl > 0 then
       local lines = {}
       local summary = {}
+      local mixed_lanes = {}
       for i = 1, max_tl do
         local tl = e.get_transport_line(i)
         if tl and tl.valid then
           local c = MCP.contents(tl)
           if c and next(c) then
             lines[tostring(i)] = c
+            local distinct = 0
             for k, v in pairs(c) do
               summary[k] = (summary[k] or 0) + v
+              distinct = distinct + 1
+            end
+            if distinct >= 2 then
+              mixed_lanes[#mixed_lanes + 1] = i
             end
           end
         end
@@ -1183,10 +1195,197 @@ function MCP.read_transport_lines(e)
         line_count = max_tl,
         total_items = summary,
         lines = lines,
+        mixed_lanes = (#mixed_lanes > 0) and MCP.arr(mixed_lanes) or nil,
       }
     end
   end)
   return res
+end
+
+-- Fair-play bounded upstream belt tracer: walks own-force charted belt_neighbours.inputs
+-- (and paired underground-belt inputs) to pinpoint inserters, mining drills, or splitters
+-- injecting unexpected/target items onto a belt line.
+function MCP.trace_belt_upstream(surface, force, start_belt, target_items, max_steps)
+  if not surface or not force or not start_belt or not start_belt.valid then return nil end
+  if not _INSERTER_BELT_TYPES[start_belt.type] then return nil end
+  local cap = tonumber(max_steps) or 32
+  if cap < 1 then cap = 1 elseif cap > 64 then cap = 64 end
+  local filter_set = nil
+  if type(target_items) == "table" then
+    local fs = {}
+    if #target_items > 0 then
+      for i = 1, #target_items do
+        if type(target_items[i]) == "string" then fs[target_items[i]] = true end
+      end
+    else
+      for k, v in pairs(target_items) do
+        if type(k) == "string" and v then fs[k] = true end
+      end
+    end
+    if next(fs) then filter_set = fs end
+  end
+
+  local out = nil
+  pcall(function()
+    local visited = {}
+    local queue = { { ent = start_belt, depth = 0 } }
+    local qhead = 1
+    local scanned = 0
+    local carrying = 0
+    local mixed_belts = {}
+    local sources = {}
+    local seen_src = {}
+
+    local function belt_key(ent)
+      return ent.unit_number or (tostring(ent.position.x) .. "," .. tostring(ent.position.y) .. ":" .. ent.name)
+    end
+    local function matches_items(tl)
+      if not tl or not tl.total_items then return nil end
+      if not filter_set then
+        return next(tl.total_items) and tl.total_items or nil
+      end
+      local matched = {}
+      for k, v in pairs(tl.total_items) do
+        if filter_set[k] then matched[k] = v end
+      end
+      return next(matched) and matched or nil
+    end
+
+    visited[belt_key(start_belt)] = true
+    while qhead <= #queue and scanned < cap do
+      local node = queue[qhead]
+      qhead = qhead + 1
+      local b = node.ent
+      if b and b.valid and b.force == force and MCP.is_charted(surface, force, b.position.x, b.position.y) then
+        scanned = scanned + 1
+        local tl = MCP.read_transport_lines(b)
+        local matched = matches_items(tl)
+        if matched then carrying = carrying + 1 end
+        if tl and tl.mixed_lanes and #mixed_belts < 8 then
+          mixed_belts[#mixed_belts + 1] = {
+            name = b.name,
+            unit_number = b.unit_number,
+            position = P(b.position),
+            mixed_lanes = tl.mixed_lanes,
+            items = tl.total_items,
+            depth = node.depth,
+          }
+        end
+
+        -- Always trace upstream along the connected belt line (up to `cap`) so empty gap tiles
+        -- on a moving belt between an upstream injector/splitter and a downstream jam are never missed.
+        if b.type == "splitter" and #sources < 8 then
+          local sk = "sp:" .. tostring(belt_key(b))
+          if not seen_src[sk] then
+            seen_src[sk] = true
+            local sf, ip, op = nil, nil, nil
+            pcall(function()
+              local fobj = b.splitter_filter
+              if fobj and fobj.name then sf = fobj.name end
+              ip = b.splitter_input_priority
+              op = b.splitter_output_priority
+            end)
+            sources[#sources + 1] = {
+              kind = "splitter",
+              name = b.name,
+              unit_number = b.unit_number,
+              position = P(b.position),
+              direction = MCP.dir(b.direction),
+              filter = sf,
+              input_priority = ip,
+              output_priority = op,
+              items_seen = matched,
+              depth = node.depth,
+            }
+          end
+        end
+
+        -- Nearby inserters / mining drills dropping directly onto this belt tile
+        if #sources < 8 then
+          local bp = b.position
+          local drops = surface.find_entities_filtered({
+            force = force,
+            type = { "inserter", "mining-drill" },
+            area = { { bp.x - 2.6, bp.y - 2.6 }, { bp.x + 2.6, bp.y + 2.6 } },
+          })
+          for _, src in ipairs(drops) do
+            if src.valid and #sources < 8 then
+              local dt = nil
+              pcall(function() dt = src.drop_target end)
+              if dt == b then
+                local sk = tostring(src.type) .. ":" .. tostring(belt_key(src))
+                if not seen_src[sk] then
+                  seen_src[sk] = true
+                  local entry = {
+                    kind = src.type,
+                    name = src.name,
+                    unit_number = src.unit_number,
+                    position = P(src.position),
+                    belt_position = P(bp),
+                    depth = node.depth,
+                  }
+                  if src.type == "inserter" then
+                    pcall(function()
+                      local pt = src.pickup_target
+                      if pt and pt.valid then
+                        entry.pickup_target = { name = pt.name, type = pt.type, unit_number = pt.unit_number, position = P(pt.position) }
+                        local rok, prec = pcall(function() return pt.get_recipe() end)
+                        if rok and prec and prec.name then entry.pickup_recipe = prec.name end
+                      end
+                    end)
+                    pcall(function()
+                      local hs = src.held_stack
+                      if hs and hs.valid_for_read then entry.held_item = hs.name end
+                    end)
+                  elseif src.type == "mining-drill" then
+                    pcall(function()
+                      local mt = src.mining_target
+                      if mt and mt.valid then entry.mining_resource = mt.name end
+                    end)
+                  end
+                  sources[#sources + 1] = entry
+                end
+              end
+            end
+          end
+        end
+
+        -- Enqueue upstream belt neighbours
+        local next_ents = {}
+        pcall(function()
+          local bn = b.belt_neighbours
+          if bn and bn.inputs then
+            for _, inp in ipairs(bn.inputs) do
+              if inp and inp.valid then next_ents[#next_ents + 1] = inp end
+            end
+          end
+        end)
+        if b.type == "underground-belt" then
+          pcall(function()
+            if b.belt_to_ground_type == "output" then
+              local nb = b.underground_belt_neighbour
+              if nb and nb.valid then next_ents[#next_ents + 1] = nb end
+            end
+          end)
+        end
+        for _, ne in ipairs(next_ents) do
+          local nk = belt_key(ne)
+          if not visited[nk] then
+            visited[nk] = true
+            queue[#queue + 1] = { ent = ne, depth = node.depth + 1 }
+          end
+        end
+      end
+    end
+
+    out = {
+      scanned_belts = scanned,
+      carrying_belts = carrying,
+      mixed_lane_belts = (#mixed_belts > 0) and MCP.arr(mixed_belts) or nil,
+      suspected_sources = (#sources > 0) and MCP.arr(sources) or nil,
+    }
+  end)
+  return out
 end
 
 -- Detect an inserter jammed holding an item rejected by its drop_target's active recipe or lab inputs.
@@ -1304,40 +1503,68 @@ function MCP.inspect_inserter_jam(ins)
   return out
 end
 
--- Diagnose a starved assembling-machine: list missing item ingredients and inspect belts feeding its input inserters
--- to catch belt contamination (e.g. raw copper-ore clogging a copper-plate input belt).
-function MCP.diagnose_starved_machine(surface, force, e)
+-- Diagnose a starved assembling-machine / rocket-silo / furnace: list missing item ingredients
+-- and inspect belts feeding its input inserters to catch:
+--   1) Dedicated belt carrying only unexpected items (zero needed items),
+--   2) Single-lane contamination (a lane mixing >= 2 distinct item types incl. an unexpected item),
+--   3) Fuel-flooded furnace belts (both lanes filled only with fuel, crowding out ore/plates).
+function MCP.diagnose_starved_machine(surface, force, e, trace_upstream)
   if not surface or not force or not e or not e.valid then return nil end
-  if e.type ~= "assembling-machine" and e.type ~= "rocket-silo" then return nil end
+  if e.type ~= "assembling-machine" and e.type ~= "rocket-silo" and e.type ~= "furnace" then return nil end
   local out = nil
   pcall(function()
-    local rec = e.get_recipe()
-    if not rec or not rec.ingredients then return end
+    local rec = nil
+    pcall(function() rec = e.get_recipe() end)
+    if not rec and e.type == "furnace" then
+      pcall(function()
+        local pr = e.previous_recipe
+        if pr then
+          if type(pr) == "table" and pr.name then
+            rec = (type(pr.name) == "table") and pr.name or prototypes.recipe[pr.name]
+          else
+            rec = pr
+          end
+        end
+      end)
+    end
     local accepted = {}
     local missing = {}
     local in_inv = nil
     pcall(function()
-      if defines.inventory.crafter_input then
+      if e.type == "furnace" and defines.inventory.furnace_source then
+        in_inv = e.get_inventory(defines.inventory.furnace_source)
+      elseif defines.inventory.crafter_input then
         in_inv = e.get_inventory(defines.inventory.crafter_input)
       elseif defines.inventory.assembling_machine_input then
         in_inv = e.get_inventory(defines.inventory.assembling_machine_input)
       end
     end)
-    for _, ing in pairs(rec.ingredients) do
-      if (ing.type or "item") == "item" and ing.name then
-        accepted[ing.name] = true
-        local cur = 0
-        if in_inv and in_inv.valid then cur = in_inv.get_item_count(ing.name) end
-        if cur < (ing.amount or 1) then
-          missing[#missing + 1] = ing.name
+    if rec and rec.ingredients then
+      for _, ing in pairs(rec.ingredients) do
+        if (ing.type or "item") == "item" and ing.name then
+          accepted[ing.name] = true
+          local cur = 0
+          if in_inv and in_inv.valid then cur = in_inv.get_item_count(ing.name) end
+          if cur < (ing.amount or 1) then
+            missing[#missing + 1] = ing.name
+          end
         end
       end
+      if #missing == 0 and e.type ~= "furnace" then return end
+    elseif e.type ~= "furnace" then
+      return
     end
-    if #missing == 0 then return end
+
+    local function is_fuel_item(iname)
+      if not e.burner then return false end
+      local ip = prototypes.item[iname]
+      return (ip and (ip.fuel_value or 0) > 0) and true or false
+    end
 
     local bb = e.bounding_box
     local belt_items = {}
     local contam = {}
+    local has_recipe_known = next(accepted) ~= nil
     if bb then
       local ins_list = surface.find_entities_filtered({
         force = force,
@@ -1355,28 +1582,85 @@ function MCP.diagnose_starved_machine(surface, force, e)
             if tl and tl.total_items and next(tl.total_items) then
               local unexpected = {}
               local has_needed = false
+              local has_non_fuel = false
               for iname, cnt in pairs(tl.total_items) do
                 belt_items[iname] = (belt_items[iname] or 0) + cnt
-                if accepted[iname] then
-                  has_needed = true
-                else
-                  local is_fuel = false
-                  if e.burner then
-                    local ip = prototypes.item[iname]
-                    if ip and (ip.fuel_value or 0) > 0 then is_fuel = true end
-                  end
-                  if not is_fuel then
+                local fuel = is_fuel_item(iname)
+                if not fuel then has_non_fuel = true end
+                if has_recipe_known then
+                  if accepted[iname] then
+                    has_needed = true
+                  elseif not fuel then
                     unexpected[iname] = cnt
                   end
                 end
               end
-              if not has_needed and next(unexpected) then
-                contam[#contam + 1] = {
+
+              -- Case 2: single-lane contamination (a lane has >= 2 distinct item types incl. unexpected item)
+              local mixed_bad_lanes = {}
+              if tl.mixed_lanes and tl.lines then
+                for _, lidx in ipairs(tl.mixed_lanes) do
+                  local lmap = tl.lines[tostring(lidx)]
+                  if lmap then
+                    local has_unexp_on_lane = false
+                    for iname, cnt in pairs(lmap) do
+                      if has_recipe_known then
+                        if not accepted[iname] and not is_fuel_item(iname) then
+                          has_unexp_on_lane = true
+                          unexpected[iname] = unexpected[iname] or cnt
+                        end
+                      else
+                        has_unexp_on_lane = true
+                        if not is_fuel_item(iname) then unexpected[iname] = unexpected[iname] or cnt end
+                      end
+                    end
+                    if has_unexp_on_lane then
+                      mixed_bad_lanes[#mixed_bad_lanes + 1] = lidx
+                    end
+                  end
+                end
+              end
+
+              -- Case 3: starved burner furnace whose input belt has fuel flooding BOTH lanes (0 ore/plates)
+              local fuel_flooded = false
+              if e.type == "furnace" and e.burner and not has_non_fuel and tl.lines then
+                local fuel_lanes = 0
+                for _, lmap in pairs(tl.lines) do
+                  if lmap and next(lmap) then
+                    local lane_has_fuel = false
+                    for iname, _ in pairs(lmap) do
+                      if is_fuel_item(iname) then lane_has_fuel = true break end
+                    end
+                    if lane_has_fuel then fuel_lanes = fuel_lanes + 1 end
+                  end
+                end
+                if fuel_lanes >= 2 then
+                  fuel_flooded = true
+                  for iname, cnt in pairs(tl.total_items) do
+                    unexpected[iname] = cnt
+                  end
+                end
+              end
+
+              local is_contam = (has_recipe_known and (not has_needed) and next(unexpected) ~= nil)
+                or (#mixed_bad_lanes > 0)
+                or fuel_flooded
+              if is_contam then
+                local c_entry = {
                   belt_name = pt.name,
                   belt_unit_number = pt.unit_number,
                   belt_position = P(pt.position),
                   unexpected_items = unexpected,
+                  mixed_lanes = (#mixed_bad_lanes > 0) and MCP.arr(mixed_bad_lanes) or nil,
+                  fuel_flooded_both_lanes = fuel_flooded or nil,
                 }
+                if trace_upstream then
+                  local tr = MCP.trace_belt_upstream(surface, force, pt, unexpected, 28)
+                  if tr and tr.suspected_sources then
+                    c_entry.upstream_sources = tr.suspected_sources
+                  end
+                end
+                contam[#contam + 1] = c_entry
               end
             end
           end
@@ -1384,8 +1668,10 @@ function MCP.diagnose_starved_machine(surface, force, e)
       end
     end
 
+    if #missing == 0 and not next(belt_items) and #contam == 0 then return end
     out = {
-      missing_ingredients = MCP.arr(missing),
+      recipe = rec and rec.name or nil,
+      missing_ingredients = (#missing > 0) and MCP.arr(missing) or nil,
       input_belt_items = next(belt_items) and belt_items or nil,
       contaminated_belts = (#contam > 0) and MCP.arr(contam) or nil,
     }

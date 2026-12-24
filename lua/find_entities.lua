@@ -165,6 +165,16 @@ for i = 1, n do
           r.held_stack = { name = hs.name, count = hs.count }
         end
       end)
+      pcall(function() r.pickup_position = MCP.P(e.pickup_position) end)
+      pcall(function() r.drop_position = MCP.P(e.drop_position) end)
+      pcall(function()
+        local pt = e.pickup_target
+        if pt and pt.valid then r.pickup_target = { name = pt.name, unit_number = pt.unit_number } end
+      end)
+      pcall(function()
+        local dt = e.drop_target
+        if dt and dt.valid then r.drop_target = { name = dt.name, unit_number = dt.unit_number } end
+      end)
     end
     if e.type == "transport-belt" or e.type == "underground-belt" or e.type == "splitter" or e.type == "loader" or e.type == "loader-1x1" then
       local tl = MCP.read_transport_lines(e)
