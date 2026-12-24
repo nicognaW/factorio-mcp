@@ -1371,8 +1371,11 @@ pub async fn dispatch(
             let mut placed = Vec::new();
             let mut failed = Vec::new();
             let mut consumed: BTreeMap<String, u64> = BTreeMap::new();
+            let mut missing_req: BTreeMap<String, u64> = BTreeMap::new();
+            let mut missing_avail: BTreeMap<String, u64> = BTreeMap::new();
             let mut unpowered_count: usize = 0;
             let mut unpowered_island_nets: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+            let mut bridge_hints: Vec<String> = Vec::new();
             let mut dangling_inserter_count: usize = 0;
 
             let hud_note = str_opt(&args, "hud").map(ToOwned::to_owned);
@@ -1423,6 +1426,11 @@ pub async fn dispatch(
                         && let Some(nid) = res.pointer("/entity/electric_network_id").and_then(Value::as_u64)
                     {
                         unpowered_island_nets.insert(nid);
+                        if let Some(gh) = res.pointer("/entity/grid_hint").and_then(Value::as_str)
+                            && bridge_hints.len() < 3
+                        {
+                            bridge_hints.push(gh.to_owned());
+                        }
                     }
                     if res.pointer("/entity/inserter_warning").and_then(Value::as_str).is_some() {
                         dangling_inserter_count += 1;
@@ -1432,6 +1440,17 @@ pub async fn dispatch(
                         tokio::time::sleep(Duration::from_millis(step_delay_ms)).await;
                     }
                 } else {
+                    if res.get("reason").and_then(Value::as_str) == Some("missing_item")
+                        && let Some(item) = res.get("item").and_then(Value::as_str)
+                    {
+                        let req = res.get("required").and_then(Value::as_u64).unwrap_or(1);
+                        let avail = res.get("available").and_then(Value::as_u64).unwrap_or(0);
+                        *missing_req.entry(item.to_owned()).or_insert(0) += req;
+                        let entry = missing_avail.entry(item.to_owned()).or_insert(0);
+                        if avail > *entry {
+                            *entry = avail;
+                        }
+                    }
                     if let Some(obj) = res.as_object_mut() {
                         obj.insert("index".into(), json!(idx));
                     }
@@ -1442,6 +1461,7 @@ pub async fn dispatch(
                 }
             }
             let mut summary = json!({
+                "ok": failed.is_empty(),
                 "agent_id": agent_id,
                 "requested": entities.len(),
                 "placed_count": placed.len(),
@@ -1450,6 +1470,26 @@ pub async fn dispatch(
                 "placed": placed,
                 "failed": failed,
             });
+            if !missing_req.is_empty()
+                && let Some(obj) = summary.as_object_mut()
+            {
+                let mut missing_items: BTreeMap<String, u64> = BTreeMap::new();
+                let mut parts: Vec<String> = Vec::new();
+                for (item, req) in missing_req {
+                    let avail = missing_avail.get(&item).copied().unwrap_or(0);
+                    let shortfall = req.saturating_sub(avail).max(1);
+                    parts.push(format!("{item}×{shortfall}"));
+                    missing_items.insert(item, shortfall);
+                }
+                obj.insert("missing_items".into(), json!(missing_items));
+                obj.insert(
+                    "missing_items_hint".into(),
+                    json!(format!(
+                        "Missing items in inventory: {}; craft with ai_craft or fetch from chests before retrying.",
+                        parts.join(", ")
+                    )),
+                );
+            }
             if unpowered_count > 0
                 && let Some(obj) = summary.as_object_mut()
             {
@@ -1466,12 +1506,17 @@ pub async fn dispatch(
             {
                 let nets: Vec<u64> = unpowered_island_nets.into_iter().collect();
                 obj.insert("unpowered_island_networks".into(), json!(nets));
-                obj.insert(
-                    "grid_hint".into(),
-                    json!(format!(
+                let hint_msg = if bridge_hints.is_empty() {
+                    format!(
                         "Placed entity/entities sit on unpowered island grid(s) {nets:?} with no generators/power; connect poles to your main power grid."
-                    )),
-                );
+                    )
+                } else {
+                    format!(
+                        "Placed entity/entities sit on unpowered island grid(s) {nets:?}: {}",
+                        bridge_hints.join(" | ")
+                    )
+                };
+                obj.insert("grid_hint".into(), json!(hint_msg));
             }
             if dangling_inserter_count > 0
                 && let Some(obj) = summary.as_object_mut()

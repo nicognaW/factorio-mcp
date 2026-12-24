@@ -7,28 +7,36 @@ local x0, y0 = math.floor(area[1][1]), math.floor(area[1][2])
 local x1, y1 = math.ceil(area[2][1]), math.ceil(area[2][2])
 local w, h = x1 - x0, y1 - y0
 local maxc = args.max_cells or 10000
+local step = math.max(1, math.min(16, math.floor(tonumber(args.step) or 1)))
 if w <= 0 or h <= 0 then MCP.err("empty area") end
-if w * h > maxc then
+local gw, gh = math.ceil(w / step), math.ceil(h / step)
+if gw * gh > maxc then
   local max_r = math.floor(math.sqrt(maxc) / 2)
-  MCP.err(string.format("area %dx%d too large (max %d cells); use radius <= %d (or smaller area)", w, h, maxc, max_r))
+  local min_step = math.max(step + 1, math.ceil(math.sqrt((w * h) / maxc)))
+  if min_step <= 16 then
+    MCP.err(string.format("area %dx%d at step=%d (%d cells) too large (max %d cells); use radius <= %d, smaller area, or pass step=%d for a downsampled overview", w, h, step, gw * gh, maxc, max_r, min_step))
+  else
+    MCP.err(string.format("area %dx%d at step=%d (%d cells) too large (max %d cells); use radius <= %d (or smaller area)", w, h, step, gw * gh, maxc, max_r))
+  end
 end
 if args._stream_fx and w <= 64 and h <= 64 then
   MCP.fx_area(surface, force, area, "[AI] 地图侦察", { r = 1.0, g = 0.72, b = 0.18, a = 0.92 }, 240)
 end
 local grid = {}
 local any_fog = false
-for y = 1, h do
+for gy = 1, gh do
   local row = {}
-  local wy = y0 + y - 1
-  for x = 1, w do
-    if fair and not MCP.is_charted(surface, force, x0 + x - 1, wy) then
-      row[x] = "?"
+  local wy = y0 + (gy - 1) * step + math.floor(step * 0.5)
+  for gx = 1, gw do
+    local wx = x0 + (gx - 1) * step + math.floor(step * 0.5)
+    if fair and not MCP.is_charted(surface, force, wx, wy) then
+      row[gx] = "?"
       any_fog = true
     else
-      row[x] = "."
+      row[gx] = "."
     end
   end
-  grid[y] = row
+  grid[gy] = row
 end
 local legend = {}
 if any_fog then legend["unexplored (fog of war)"] = "?" end
@@ -60,7 +68,8 @@ for i = 1, #tiles do
   elseif args.show_floor and (n:find("concrete") or n:find("stone%-path") or n:find("refined") or n:find("foundation") or n:find("platform")) then c = "_"
   end
   if c then
-    local gx, gy = t.position.x - x0 + 1, t.position.y - y0 + 1
+    local gx = math.floor((t.position.x - x0) / step) + 1
+    local gy = math.floor((t.position.y - y0) / step) + 1
     if grid[gy] and grid[gy][gx] and grid[gy][gx] ~= "?" then grid[gy][gx] = c legend["tile:" .. n] = c end
   end
 end
@@ -90,13 +99,15 @@ for i = 1, #resources do
   local e = resources[i]
   local c = rletters[e.name] or sym_for("resource:" .. e.name, "abdefghjlmnpqwxyz")
   legend["resource:" .. e.name] = c
-  local gx, gy = math.floor(e.position.x) - x0 + 1, math.floor(e.position.y) - y0 + 1
-  if grid[gy] and grid[gy][gx] then grid[gy][gx] = c end
+  local gx = math.floor((math.floor(e.position.x) - x0) / step) + 1
+  local gy = math.floor((math.floor(e.position.y) - y0) / step) + 1
+  if grid[gy] and grid[gy][gx] and grid[gy][gx] ~= "?" then grid[gy][gx] = c end
 end
 
 for i = 1, #obstacles do
   local e = obstacles[i]
-  local gx, gy = math.floor(e.position.x) - x0 + 1, math.floor(e.position.y) - y0 + 1
+  local gx = math.floor((math.floor(e.position.x) - x0) / step) + 1
+  local gy = math.floor((math.floor(e.position.y) - y0) / step) + 1
   local c = e.type == "tree" and "t" or (e.type == "cliff" and "|" or "r")
   if grid[gy] and grid[gy][gx] and grid[gy][gx] == "." then grid[gy][gx] = c end
   legend[e.type == "tree" and "tree" or (e.type == "cliff" and "cliff" or "rock")] = c
@@ -138,26 +149,34 @@ for i = 1, #buildings do
   local ex1, ey1 = math.ceil(bb.right_bottom.x - 0.01) - 1, math.ceil(bb.right_bottom.y - 0.01) - 1
   if ex1 < ex0 then ex1 = ex0 end
   if ey1 < ey0 then ey1 = ey0 end
-  for yy = ey0, ey1 do
-    for xx = ex0, ex1 do
-      local gx, gy = xx - x0 + 1, yy - y0 + 1
-      if grid[gy] and grid[gy][gx] then grid[gy][gx] = c end
+  local gx0 = math.floor((ex0 - x0) / step) + 1
+  local gx1 = math.floor((ex1 - x0) / step) + 1
+  local gy0 = math.floor((ey0 - y0) / step) + 1
+  local gy1 = math.floor((ey1 - y0) / step) + 1
+  for gy = gy0, gy1 do
+    for gx = gx0, gx1 do
+      if grid[gy] and grid[gy][gx] and grid[gy][gx] ~= "?" then grid[gy][gx] = c end
     end
   end
 end
 
 local lines = {}
-for y = 1, h do lines[y] = table.concat(grid[y]) end
+for gy = 1, gh do lines[gy] = table.concat(grid[gy]) end
 local leg = {}
 for name, c in pairs(legend) do leg[#leg + 1] = c .. " = " .. name end
 table.sort(leg)
 leg[#leg + 1] = ". = empty ground"
+local note = (step > 1)
+  and string.format("row 1 = y %d, column 1 = x %d; each char is %dx%d tiles (step=%d)", y0, x0, step, step, step)
+  or ("row 1 = y " .. y0 .. ", column 1 = x " .. x0 .. "; each char is one tile")
 return {
   surface = surface.name,
   origin = { x = x0, y = y0 },
-  width = w,
-  height = h,
-  note = "row 1 = y " .. y0 .. ", column 1 = x " .. x0 .. "; each char is one tile",
+  width = gw,
+  height = gh,
+  step = (step > 1) and step or nil,
+  area_tiles = (step > 1) and { width = w, height = h } or nil,
+  note = note,
   map = table.concat(lines, "\n"),
   legend = leg,
   underground_belts = (#ug_belts > 0) and MCP.arr(ug_belts) or nil,

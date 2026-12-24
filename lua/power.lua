@@ -63,9 +63,12 @@ local function summarize_stats(st, net_obj, id, sample_pole, is_global)
     pcall(function()
       local fl = net_obj.flow_last_tick
       if fl then
+        local gload = (fl.production_satisfaction ~= nil) and MCP.round(fl.production_satisfaction * 100, 1) or nil
+        entry.generator_load_pct = gload
         entry.last_tick = {
           consumption_satisfaction = MCP.round(fl.consumption_satisfaction, 3),
           production_satisfaction = MCP.round(fl.production_satisfaction, 3),
+          generator_load_pct = gload,
           accumulator_energy_j = MCP.round(fl.accumulator_energy, 0),
           accumulator_capacity_j = MCP.round(fl.accumulator_capacity, 0),
         }
@@ -136,6 +139,8 @@ local total_nets = #nets
 local active_nets = 0
 local unlinked_islands = 0
 local active_min_sat = nil
+local active_max_load_pct = nil
+local high_load_nets = {}
 for i = 1, total_nets do
   local n = nets[i]
   if n.is_unlinked_island then
@@ -149,6 +154,20 @@ for i = 1, total_nets do
       end
       if active_min_sat == nil or sat < active_min_sat then
         active_min_sat = MCP.round(sat, 3)
+      end
+      local gload = n.generator_load_pct
+      if gload ~= nil then
+        if active_max_load_pct == nil or gload > active_max_load_pct then
+          active_max_load_pct = gload
+        end
+        if gload >= 85 then
+          high_load_nets[#high_load_nets + 1] = {
+            network_id = n.network_id,
+            generator_load_pct = gload,
+            consumption_satisfaction = MCP.round(sat, 3),
+            sample_pole = n.sample_pole,
+          }
+        end
       end
     end
   end
@@ -165,6 +184,8 @@ return {
   network_count = total_nets,
   active_network_count = active_nets,
   active_min_satisfaction = active_min_sat,
+  active_max_load_pct = active_max_load_pct,
+  high_load_networks = (#high_load_nets > 0) and MCP.arr(high_load_nets) or nil,
   unlinked_island_count = (unlinked_islands > 0) and unlinked_islands or nil,
   truncated = total_nets > #out or nil,
   networks = MCP.arr(out),

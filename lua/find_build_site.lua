@@ -52,6 +52,24 @@ if mode == "check" then
   if type(ents) ~= "table" or #ents == 0 then MCP.err("mode='check' requires entities array") end
   local results = {}
   local ok_count = 0
+  local natural_obstacle_conflicts = 0
+  local own_building_conflicts = 0
+  local pole_checks = {}
+  local function classify_blocker(e)
+    local et = e.type
+    if et == "tree" or et == "simple-entity" or et == "cliff" then
+      return "natural_obstacle"
+    elseif et == "entity-ghost" or et == "tile-ghost" then
+      return "ghost"
+    elseif e.force == force then
+      return "own_building"
+    else
+      local is_en = false
+      pcall(function() is_en = (e.force ~= nil and e.force.is_enemy(force)) end)
+      if is_en then return "enemy" end
+      return "other"
+    end
+  end
   for idx, ent in ipairs(ents) do
     local name = ent.name
     local x, y = tonumber(ent.x), tonumber(ent.y)
@@ -97,20 +115,43 @@ if mode == "check" then
           elseif ore_types > 1 then
             entry.warning = "mixed_ore_under_drill"
           end
+        elseif proto.type == "electric-pole" then
+          local reach = 7.5
+          pcall(function()
+            local r = proto.get_max_wire_distance(ent.quality)
+            if type(r) == "number" and r > 0 then reach = r end
+          end)
+          entry.max_wire_distance = MCP.round(reach, 2)
+          pole_checks[#pole_checks + 1] = { entry = entry, name = name, x = x, y = y, reach = reach }
         end
         results[#results + 1] = entry
       else
         local blocked_by = {}
+        local saw_natural, saw_own = false, false
         pcall(function()
           local bb = proto.collision_box
           local rx = bb and math.max(1.0, (bb.right_bottom.x - bb.left_top.x) * 0.6) or 1.0
           local ry = bb and math.max(1.0, (bb.right_bottom.y - bb.left_top.y) * 0.6) or 1.0
           for _, e in pairs(surface.find_entities_filtered({ area = { { x - rx, y - ry }, { x + rx, y + ry } } })) do
-            if e.valid and e.type ~= "resource" and #blocked_by < 5 then
-              blocked_by[#blocked_by + 1] = { name = e.name, type = e.type, unit_number = e.unit_number, position = MCP.P(e.position) }
+            if e.valid and e.type ~= "resource" and (not fair or MCP.can_see(surface, force, e)) then
+              local kind = classify_blocker(e)
+              if kind == "natural_obstacle" then saw_natural = true
+              elseif kind == "own_building" then saw_own = true end
+              if #blocked_by < 5 then
+                blocked_by[#blocked_by + 1] = {
+                  name = e.name,
+                  type = e.type,
+                  force = e.force and e.force.name or nil,
+                  blocker_kind = kind,
+                  unit_number = e.unit_number,
+                  position = MCP.P(e.position),
+                }
+              end
             end
           end
         end)
+        if saw_natural then natural_obstacle_conflicts = natural_obstacle_conflicts + 1 end
+        if saw_own then own_building_conflicts = own_building_conflicts + 1 end
         local nf = nil
         pcall(function()
           local p = surface.find_non_colliding_position(name, { x, y }, 10, 0.5)
@@ -136,7 +177,210 @@ if mode == "check" then
       end
     end
   end
-  return { mode = "check", total = #ents, ok_count = ok_count, failed_count = #ents - ok_count, results = MCP.arr(results) }
+  -- Validate electric-pole wire connectivity across existing charted poles & batch chains
+  local isolated_pole_warnings = 0
+  if #pole_checks > 0 then
+    pcall(function()
+      local gen_nets = {}
+      local gens = surface.find_entities_filtered({
+        force = force,
+        type = { "generator", "solar-panel", "accumulator", "fusion-generator", "electric-energy-interface" },
+      })
+      for _, g in ipairs(gens) do
+        if g.valid and g.electric_network_id then
+          gen_nets[g.electric_network_id] = true
+          pcall(function()
+            local sub = g.electric_network
+            if sub and sub.parent_network then
+              for _, sn in pairs(sub.parent_network.sub_networks or {}) do
+                if sn.id ~= nil then gen_nets[sn.id] = true end
+              end
+            end
+          end)
+        end
+      end
+      local net_powered_cache = {}
+      local function pole_is_powered(pe)
+        local nid = pe.electric_network_id
+        if nid == nil then return false end
+        if net_powered_cache[nid] ~= nil then return net_powered_cache[nid] end
+        local powered = gen_nets[nid] == true
+        if not powered then
+          pcall(function()
+            local sub = pe.electric_network
+            local pnet = sub and sub.parent_network
+            if pnet then
+              if pnet.flow_last_tick and (pnet.flow_last_tick.consumption_satisfaction or 0) > 0 then
+                powered = true
+              end
+              if not powered and pnet.sub_networks then
+                for _, sn in pairs(pnet.sub_networks) do
+                  if sn.id ~= nil and gen_nets[sn.id] then powered = true; break end
+                end
+              end
+            end
+            if not powered then
+              local st = (pnet and pnet.statistics) or pe.electric_network_statistics
+              if st then
+                for pname in pairs(st.output_counts or {}) do
+                  if (st.get_flow_count({ name = pname, category = "output", precision_index = defines.flow_precision_index.five_seconds }) or 0) > 0 then
+                    powered = true; break
+                  end
+                end
+              end
+            end
+          end)
+        end
+        net_powered_cache[nid] = powered
+        return powered
+      end
+      local existing_poles = {}
+      local any_powered_existing = false
+      local copper_cid = defines.wire_connector_id and defines.wire_connector_id.pole_copper
+      for _, pe in ipairs(surface.find_entities_filtered({ force = force, type = "electric-pole" })) do
+        if pe.valid and (not fair or MCP.is_charted(surface, force, pe.position.x, pe.position.y)) then
+          local pre = 7.5
+          pcall(function()
+            local r = pe.prototype.get_max_wire_distance(pe.quality)
+            if type(r) == "number" and r > 0 then pre = r end
+          end)
+          local cc = 0
+          if copper_cid then
+            pcall(function()
+              local wc = pe.get_wire_connector(copper_cid, false)
+              if wc and wc.connection_count then cc = wc.connection_count end
+            end)
+          end
+          local hp = pole_is_powered(pe)
+          if hp then any_powered_existing = true end
+          existing_poles[#existing_poles + 1] = {
+            name = pe.name,
+            x = pe.position.x,
+            y = pe.position.y,
+            reach = pre,
+            network_id = pe.electric_network_id,
+            has_power = hp,
+            conn_count = cc,
+            can_connect = cc < 5,
+          }
+        end
+      end
+      local queue = {}
+      for i, pc in ipairs(pole_checks) do
+        local ex_conn = 0
+        local ex_powered = false
+        local ex_full_conn = 0
+        for _, ep in ipairs(existing_poles) do
+          local dx, dy = pc.x - ep.x, pc.y - ep.y
+          local eff = math.min(pc.reach, ep.reach)
+          if (dx * dx + dy * dy) <= (eff * eff + 1e-4) then
+            if ep.can_connect then
+              ex_conn = ex_conn + 1
+              if ep.has_power then ex_powered = true end
+            elseif ep.has_power then
+              ex_full_conn = ex_full_conn + 1
+            end
+          end
+        end
+        pc.ex_conn = ex_conn
+        pc.ex_full_conn = ex_full_conn
+        pc.powered = ex_powered
+        if ex_powered then queue[#queue + 1] = i end
+      end
+      -- Propagate power through chained poles inside the same check batch
+      local head = 1
+      while head <= #queue do
+        local ci = queue[head]; head = head + 1
+        local a = pole_checks[ci]
+        for j, b in ipairs(pole_checks) do
+          if not b.powered then
+            local dx, dy = a.x - b.x, a.y - b.y
+            local eff = math.min(a.reach, b.reach)
+            if (dx * dx + dy * dy) <= (eff * eff + 1e-4) then
+              b.powered = true
+              queue[#queue + 1] = j
+            end
+          end
+        end
+      end
+      for _, pc in ipairs(pole_checks) do
+        local e = pc.entry
+        e.connects_to_existing_poles = pc.ex_conn
+        e.connects_to_powered_grid = pc.powered
+        if not pc.powered and any_powered_existing then
+          isolated_pole_warnings = isolated_pole_warnings + 1
+          e.warning = "isolated_pole_island"
+          local best, best_d2 = nil, 1e18
+          for _, ep in ipairs(existing_poles) do
+            if ep.has_power then
+              local dx, dy = pc.x - ep.x, pc.y - ep.y
+              local d2 = dx * dx + dy * dy
+              local better = false
+              if not best then
+                better = true
+              elseif ep.can_connect and not best.can_connect and d2 <= (best_d2 * 1.5 + 16) then
+                better = true
+              elseif (ep.can_connect == best.can_connect) and d2 < best_d2 then
+                better = true
+              end
+              if better then best = ep; best_d2 = d2 end
+            end
+          end
+          if best then
+            local dist = math.sqrt(best_d2)
+            local eff = math.min(pc.reach, best.reach)
+            e.nearest_powered_pole = {
+              name = best.name,
+              position = { x = MCP.round(best.x, 2), y = MCP.round(best.y, 2) },
+              distance = MCP.round(dist, 2),
+              effective_wire_reach = MCP.round(eff, 2),
+              copper_connections = best.conn_count,
+              at_max_connections = (not best.can_connect) or nil,
+              network_id = best.network_id,
+            }
+            if dist <= eff * 2.0 and best.can_connect then
+              local mx = math.floor((pc.x + best.x) * 0.5) + 0.5
+              local my = math.floor((pc.y + best.y) * 0.5) + 0.5
+              local bpos = { x = mx, y = my }
+              pcall(function()
+                if not surface.can_place_entity({ name = pc.name, position = { mx, my }, force = force }) then
+                  local alt = surface.find_non_colliding_position(pc.name, { mx, my }, 2.5, 0.5)
+                  if alt and (not fair or MCP.is_charted(surface, force, alt.x, alt.y)) then
+                    bpos = MCP.P(alt)
+                  end
+                end
+              end)
+              e.suggested_bridge_position = bpos
+              e.hint = string.format(
+                "Pole at (%.1f, %.1f) will NOT auto-connect to powered grid: nearest powered %s at (%.1f, %.1f) is %.2f tiles away (max wire reach %.1f). Add a bridge pole near (%.1f, %.1f).",
+                pc.x, pc.y, best.name, best.x, best.y, dist, eff, bpos.x, bpos.y
+              )
+            elseif pc.ex_full_conn > 0 then
+              e.hint = string.format(
+                "Pole at (%.1f, %.1f) is within wire reach of a powered pole that already has 5/5 copper connections; connect to another powered pole or add a relay pole.",
+                pc.x, pc.y
+              )
+            else
+              e.hint = string.format(
+                "Pole at (%.1f, %.1f) will form an isolated unpowered island: nearest powered %s at (%.1f, %.1f) is %.2f tiles away (max wire reach %.1f, needs %d bridge pole(s)).",
+                pc.x, pc.y, best.name, best.x, best.y, dist, eff, math.max(1, math.ceil(dist / eff) - 1)
+              )
+            end
+          end
+        end
+      end
+    end)
+  end
+  return {
+    mode = "check",
+    total = #ents,
+    ok_count = ok_count,
+    failed_count = #ents - ok_count,
+    natural_obstacle_conflicts = (natural_obstacle_conflicts > 0) and natural_obstacle_conflicts or nil,
+    own_building_conflicts = (own_building_conflicts > 0) and own_building_conflicts or nil,
+    isolated_pole_warnings = (isolated_pole_warnings > 0) and isolated_pole_warnings or nil,
+    results = MCP.arr(results),
+  }
 end
 
 -- ==================== MODE: OFFSHORE PUMP (SHORELINE + BOILER SPACE) ====================

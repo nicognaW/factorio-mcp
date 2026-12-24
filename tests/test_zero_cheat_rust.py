@@ -2335,6 +2335,279 @@ async def test_v079_repair_locked_hud_cleanup_and_mine_removal(tmp_path):
             await s.call("ai_spawn", agent_id="test_v079", dismiss=True)
 
 
+@pytest.mark.anyio
+async def test_v0710_batch_inspect_place_summary_and_output_lane_blocked(tmp_path):
+    """Real-server regression for v0.7.10:
+    1) ai_place returns top-level ok=False + aggregated missing_items & hint on inventory shortfall.
+    2) inspect_entity supports batch `targets` / `positions` (mixed found + missing in one call, fog-gated).
+    3) factory_health_check & inspect_entity detect mixed-belt `output_lane_blocked` deadlock when a
+       full_output furnace's output inserter holds iron-plate blocked by copper-plate on its drop belt.
+    4) HUD stage ID localization covers oil/pole/drain terms (e.g. O1_pole_line).
+    """
+    from mcp import Client
+
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        s = Session(client)
+        rcon_units: list[int] = []
+        try:
+            sp = await s.call("ai_spawn", agent_id="test_v0710", name="测试v0710", handover_from_player=False)
+            assert sp.get("spawned") or sp.get("already_existed"), f"ai_spawn failed: {sp}"
+            pos = sp["position"]
+            px, py = float(pos["x"]), float(pos["y"])
+
+            # 1) ai_place top-level ok=False + missing_items aggregation
+            pl_miss = await s.call(
+                "ai_place",
+                agent_id="test_v0710",
+                entities=[
+                    {"name": "small-electric-pole", "x": px + 3.5, "y": py + 0.5},
+                    {"name": "small-electric-pole", "x": px + 5.5, "y": py + 0.5},
+                ],
+                auto_walk=False,
+            )
+            assert pl_miss.get("ok") is False, f"expected ok=False on missing_item batch: {pl_miss}"
+            assert pl_miss.get("failed_count") == 2, f"expected 2 failures: {pl_miss}"
+            mi = pl_miss.get("missing_items") or {}
+            assert mi.get("small-electric-pole") == 2, f"expected aggregated missing_items shortfall=2: {pl_miss}"
+            assert "small-electric-pole" in (pl_miss.get("missing_items_hint") or ""), f"expected hint: {pl_miss}"
+
+            # 2) Build a minimal mixed-belt output deadlock:
+            #    stone-furnace -> burner-inserter (holding iron-plate, fueled) -> belt full of copper-plate
+            raw_setup = _raw_rcon_exec(
+                '/silent-command '
+                'local s = game.surfaces[1] '
+                'local c = storage.__factorio_mcp_agents["test_v0710"].entity '
+                'local base = s.find_non_colliding_position("rocket-silo", {c.position.x + 12, c.position.y + 6}, 40, 1) '
+                'local bx, by = math.floor(base.x), math.floor(base.y) '
+                'local fur = s.create_entity{name="stone-furnace", position={bx, by}, force="player"} '
+                'fur.get_output_inventory().insert{name="iron-plate", count=100} '
+                'fur.get_fuel_inventory().insert{name="coal", count=10} '
+                'local ins = s.create_entity{name="burner-inserter", position={bx + 1.5, by + 0.5}, direction=defines.direction.west, force="player"} '
+                'ins.get_fuel_inventory().insert{name="coal", count=5} '
+                'local belt = s.create_entity{name="transport-belt", position={bx + 2.5, by + 0.5}, direction=defines.direction.south, force="player"} '
+                'for i=1,2 do local tl = belt.get_transport_line(i) for p=0,0.9,0.25 do tl.insert_at(p, {name="copper-plate", count=1}) end end '
+                'ins.held_stack.set_stack{name="iron-plate", count=1} '
+                'rcon.print(helpers.table_to_json({ '
+                '  fur={u=fur.unit_number, x=fur.position.x, y=fur.position.y, st=fur.status}, '
+                '  ins={u=ins.unit_number, x=ins.position.x, y=ins.position.y}, '
+                '  belt={u=belt.unit_number, x=belt.position.x, y=belt.position.y}, '
+                '  empty={x=bx - 3, y=by - 3} '
+                '}))'
+            )
+            assert raw_setup.strip().startswith("{"), f"RCON setup error: {raw_setup!r}"
+            setup = json.loads(raw_setup)
+            for k in ("fur", "ins", "belt"):
+                rcon_units.append(setup[k]["u"])
+
+            # Wait for burner-inserter arm to swing over the blocked belt and enter waiting_for_space_in_destination
+            await asyncio.sleep(1.5)
+
+            # 3) Batch inspect_entity via `targets` (found + missing in ONE call)
+            batch = await s.call(
+                "inspect_entity",
+                targets=[
+                    {"position": {"x": setup["fur"]["x"], "y": setup["fur"]["y"]}, "name": "stone-furnace"},
+                    {"x": setup["ins"]["x"], "y": setup["ins"]["y"], "name": "burner-inserter"},
+                    {"unit_number": setup["belt"]["u"]},
+                    {"x": setup["empty"]["x"], "y": setup["empty"]["y"], "name": "stone-furnace"},
+                ],
+            )
+            assert batch.get("count") == 4, f"expected 4 batch results: {batch}"
+            assert batch.get("found_count") == 3, f"expected 3 found: {batch}"
+            assert batch.get("missing_count") == 1, f"expected 1 missing: {batch}"
+            res_list = batch["results"]
+            assert res_list[0].get("found") is True and res_list[0].get("name") == "stone-furnace"
+            assert res_list[1].get("found") is True and res_list[1].get("name") == "burner-inserter"
+            ins_jam = res_list[1].get("inserter_jam") or {}
+            assert ins_jam.get("reason") == "output_lane_blocked", f"expected output_lane_blocked on inserter: {res_list[1]}"
+            assert ins_jam.get("held_item") == "iron-plate", f"expected held_item=iron-plate: {ins_jam}"
+            assert "copper-plate" in (ins_jam.get("blocking_belt_items") or {}), f"expected copper-plate blocker: {ins_jam}"
+            assert res_list[2].get("found") is True and res_list[2].get("name") == "transport-belt"
+            assert res_list[3].get("found") is False and res_list[3].get("reason") == "not_found"
+
+            # Also verify `positions` alias with [x, y] pairs
+            batch_pos = await s.call(
+                "inspect_entity",
+                positions=[
+                    [setup["belt"]["x"], setup["belt"]["y"]],
+                    [setup["empty"]["x"], setup["empty"]["y"]],
+                ],
+            )
+            assert batch_pos.get("found_count") == 1 and batch_pos.get("missing_count") == 1, f"positions alias failed: {batch_pos}"
+
+            # 4) factory_health_check surfaces the output_lane_blocked jam in jammed_inserters
+            fh = await s.call(
+                "factory_health_check",
+                position={"x": setup["ins"]["x"], "y": setup["ins"]["y"]},
+                radius=6,
+            )
+            jams = (fh.get("jammed_inserters") or {}).get("samples") or []
+            assert any(
+                j.get("unit_number") == setup["ins"]["u"]
+                and j.get("reason") == "output_lane_blocked"
+                and "copper-plate" in (j.get("blocking_belt_items") or {})
+                for j in jams
+            ), f"expected output_lane_blocked in factory_health_check jammed_inserters: {fh.get('jammed_inserters')}"
+
+            # 5) Stage ID localization for oil/pole stages
+            hud_res = await s.call("ai_hud", agent_id="test_v0710", state="working", text="O1_pole_line")
+            hud_text = (hud_res.get("hud") or {}).get("text") or ""
+            assert "O1_pole_line" not in hud_text and "电线杆" in hud_text and "产线" in hud_text, f"stage ID not localized: {hud_res.get('hud')}"
+        finally:
+            if rcon_units:
+                id_set = ",".join(f"[{u}]=true" for u in rcon_units)
+                _raw_rcon_exec(
+                    f'/silent-command local kill = {{{id_set}}} '
+                    'for _, e in pairs(game.surfaces[1].find_entities_filtered{force="player"}) '
+                    'do if e.valid and e.unit_number and kill[e.unit_number] then e.destroy() end end'
+                )
+            await s.call("ai_spawn", agent_id="test_v0710", dismiss=True)
+
+
+@pytest.mark.anyio
+async def test_v0710_pole_connectivity_power_headroom_and_map_step(tmp_path):
+    """Real-server regression for v0.7.10 live-stream fixes:
+    1) Power generator headroom warning (>=85% load before brownout) in power_networks,
+       factory_health_check, and factory_snapshot.
+    2) find_build_site(mode='check') detects isolated electric-pole islands (with bridge suggestion),
+       propagates connectivity across multi-pole chains, and classifies own_building vs natural_obstacle blockers.
+    3) ai_place surfaces nearest_powered_pole + suggested_bridge_position + grid_hint on isolated pole placement.
+    4) render_map supports downsampled `step` for wide-area overviews and hints min step on oversized areas.
+    """
+    from mcp import Client
+
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        s = Session(client)
+        rcon_units: list[int] = []
+        placed_units: list[int] = []
+        try:
+            sp = await s.call("ai_spawn", agent_id="test_v0710b", name="测试v0710b", handover_from_player=False)
+            assert sp.get("spawned") or sp.get("already_existed"), f"ai_spawn failed: {sp}"
+
+            # 1) Build a 97.2% loaded solar grid (6 solar panels = 360 kW; 1 radar 300 kW + 1 pre-charged roboport 50 kW = 350 kW)
+            #    plus a powered small-electric-pole edge node for pole-connectivity checks.
+            raw_setup = _raw_rcon_exec(
+                '/silent-command '
+                'local s = game.surfaces[1] local f = game.forces["player"] '
+                's.daytime = 0.0 s.freeze_daytime = true '
+                'local c = storage.__factorio_mcp_agents["test_v0710b"].entity '
+                'local base = s.find_non_colliding_position("rocket-silo", {c.position.x + 25, c.position.y + 15}, 80, 1) '
+                'local bx, by = math.floor(base.x) + 0.5, math.floor(base.y) + 0.5 '
+                'f.chart(s, {{bx - 32, by - 32}, {bx + 32, by + 32}}) '
+                'for _, e in pairs(s.find_entities_filtered{area={{bx - 12, by - 12}, {bx + 24, by + 18}}, type={"tree","simple-entity","cliff"}}) do '
+                '  if e.valid then e.destroy() end '
+                'end '
+                'local units = {} '
+                'local sub = s.create_entity{name="substation", position={bx, by}, force=f} '
+                'units[#units+1] = sub.unit_number '
+                'local sol_pos = {{bx-5,by-5},{bx-2,by-5},{bx+1,by-5},{bx+4,by-5},{bx-5,by+4},{bx-2,by+4}} '
+                'for _, pt in ipairs(sol_pos) do '
+                '  local sp = s.create_entity{name="solar-panel", position=pt, force=f} '
+                '  units[#units+1] = sp.unit_number '
+                'end '
+                'local rad = s.create_entity{name="radar", position={bx+4, by+4}, force=f} '
+                'units[#units+1] = rad.unit_number '
+                'local rp = s.create_entity{name="roboport", position={bx-5, by}, force=f} '
+                'rp.energy = rp.electric_buffer_size '
+                'units[#units+1] = rp.unit_number '
+                'local pole = s.create_entity{name="small-electric-pole", position={bx+7, by}, force=f} '
+                'units[#units+1] = pole.unit_number '
+                'c.get_main_inventory().insert{name="small-electric-pole", count=2} '
+                'rcon.print(helpers.table_to_json({units=units, px=pole.position.x, py=pole.position.y, net=pole.electric_network_id}))'
+            )
+            assert raw_setup.strip().startswith("{"), f"RCON setup failed: {raw_setup!r}"
+            setup = json.loads(raw_setup)
+            rcon_units.extend(setup["units"])
+            px, py = float(setup["px"]), float(setup["py"])
+            net_id = setup["net"]
+
+            # Wait briefly so electric network stats & flow_last_tick settle
+            await asyncio.sleep(0.8)
+
+            # 1a) power_networks exposes generator_load_pct & high_load_networks
+            pn = await s.call("power_networks")
+            assert (pn.get("active_max_load_pct") or 0) >= 85.0, f"expected active_max_load_pct >= 85: {pn}"
+            assert any(h.get("network_id") == net_id and h.get("generator_load_pct", 0) >= 85.0 for h in (pn.get("high_load_networks") or [])), (
+                f"expected high_load_networks entry for net {net_id}: {pn}"
+            )
+
+            # 1b) factory_health_check emits high_load power warning
+            fh = await s.call("factory_health_check")
+            assert any(
+                w.get("network_id") == net_id and w.get("reason") == "high_load" and w.get("generator_load_pct", 0) >= 85.0
+                for w in (fh.get("power_warnings") or [])
+            ), f"expected high_load warning in factory_health_check: {fh.get('power_warnings')}"
+
+            # 1c) factory_snapshot exposes max_generator_load_pct + headroom hint
+            snap = await s.call("factory_snapshot")
+            assert (snap["economy"]["power"].get("max_generator_load_pct") or 0) >= 85.0, f"expected max_generator_load_pct >= 85: {snap['economy']['power']}"
+            assert any("headroom threshold" in h for h in snap.get("hints") or []), f"expected headroom hint: {snap.get('hints')}"
+
+            # 2) find_build_site(mode='check'): isolated pole detection, batch chain propagation, and blocker_kind classification
+            chk = await s.call(
+                "find_build_site",
+                mode="check",
+                entities=[
+                    {"name": "small-electric-pole", "x": px + 11.0, "y": py},          # 11 tiles > 7.5 reach -> isolated island
+                    {"name": "small-electric-pole", "x": px, "y": py + 6.0},           # within 7.5 of pole -> connects
+                    {"name": "small-electric-pole", "x": px, "y": py + 12.0},          # chained via previous -> connects
+                    {"name": "stone-furnace", "x": px, "y": py},                        # collides with own small-electric-pole
+                ],
+            )
+            assert chk.get("isolated_pole_warnings") == 1, f"expected 1 isolated_pole_warning: {chk}"
+            assert chk.get("own_building_conflicts", 0) >= 1, f"expected own_building_conflicts >= 1: {chk}"
+            r0, r1, r2, r3 = chk["results"]
+            assert r0["ok"] is True and r0.get("warning") == "isolated_pole_island", f"expected isolated warning on r0: {r0}"
+            assert r0.get("connects_to_powered_grid") is False
+            assert (r0.get("nearest_powered_pole") or {}).get("distance", 0) > 7.5
+            assert r0.get("suggested_bridge_position") is not None, f"expected suggested_bridge_position: {r0}"
+            assert r1["ok"] is True and r1.get("connects_to_powered_grid") is True and "warning" not in r1, f"r1 should connect: {r1}"
+            assert r2["ok"] is True and r2.get("connects_to_powered_grid") is True and "warning" not in r2, f"r2 should chain-connect: {r2}"
+            assert r3["ok"] is False and any(b.get("blocker_kind") == "own_building" for b in (r3.get("blocked_by") or [])), (
+                f"expected own_building blocker_kind: {r3}"
+            )
+
+            # 3) ai_place placing an isolated pole surfaces nearest_powered_pole + suggested_bridge_position + grid_hint
+            pl_iso = await s.call(
+                "ai_place",
+                agent_id="test_v0710b",
+                entities=[{"name": "small-electric-pole", "x": px + 11.0, "y": py}],
+                auto_walk=True,
+            )
+            assert pl_iso.get("ok") is True and pl_iso.get("placed_count") == 1, f"isolated pole place failed: {pl_iso}"
+            ent_iso = pl_iso["placed"][0]["entity"]
+            placed_units.append(ent_iso["unit_number"])
+            assert ent_iso.get("grid_warning") == "unpowered_island", f"expected unpowered_island: {ent_iso}"
+            assert ent_iso.get("nearest_powered_pole") is not None, f"expected nearest_powered_pole: {ent_iso}"
+            assert ent_iso.get("suggested_bridge_position") is not None, f"expected suggested_bridge_position: {ent_iso}"
+            assert "bridge pole" in (ent_iso.get("grid_hint") or ""), f"expected bridge hint on entity: {ent_iso}"
+            assert "bridge pole" in (pl_iso.get("grid_hint") or ""), f"expected bridge hint on batch summary: {pl_iso}"
+
+            # 4) render_map oversized area error hints step=2, and step=2 renders cleanly
+            err_msg = ""
+            try:
+                await s.call("render_map", position={"x": 0, "y": 0}, radius=70)
+            except Exception as exc:
+                err_msg = str(exc)
+            assert "step=2" in err_msg, f"expected step=2 hint in oversized render_map error, got: {err_msg!r}"
+
+            rm_step = await s.call("render_map", position={"x": 0, "y": 0}, radius=70, step=2)
+            assert rm_step.get("step") == 2 and rm_step.get("width") == 70 and rm_step.get("height") == 70, f"step=2 render failed: {rm_step}"
+            assert rm_step.get("area_tiles") == {"width": 140, "height": 140}, f"unexpected area_tiles: {rm_step}"
+        finally:
+            all_kill = rcon_units + placed_units
+            if all_kill:
+                id_set = ",".join(f"[{u}]=true" for u in all_kill)
+                _raw_rcon_exec(
+                    f'/silent-command local s = game.surfaces[1] s.freeze_daytime = false '
+                    f'local kill = {{{id_set}}} '
+                    'for _, e in pairs(s.find_entities_filtered{force="player"}) '
+                    'do if e.valid and e.unit_number and kill[e.unit_number] then e.destroy() end end'
+                )
+            await s.call("ai_spawn", agent_id="test_v0710b", dismiss=True)
+
+
+
 
 
 

@@ -259,12 +259,13 @@ for _, pole in pairs(poles) do
           end
         end)
       end
-      local rt_sat = nil
+      local rt_sat, rt_load = nil, nil
       if parent_net then
         pcall(function()
           local fl = parent_net.flow_last_tick
-          if fl and fl.consumption_satisfaction ~= nil then
-            rt_sat = fl.consumption_satisfaction
+          if fl then
+            if fl.consumption_satisfaction ~= nil then rt_sat = fl.consumption_satisfaction end
+            if fl.production_satisfaction ~= nil then rt_load = fl.production_satisfaction end
           end
         end)
       end
@@ -292,8 +293,21 @@ for _, pole in pairs(poles) do
             network_id = nid,
             reason = "brownout",
             satisfaction_pct = MCP.round(sat * 100, 1),
+            generator_load_pct = (rt_load ~= nil) and MCP.round(rt_load * 100, 1) or nil,
             stalled_consumers = (stalled_on_net > 0) and stalled_on_net or nil,
             position = MCP.P(pole.position),
+          }
+        elseif rt_load ~= nil and rt_load >= 0.85 then
+          power_warnings[#power_warnings + 1] = {
+            network_id = nid,
+            reason = "high_load",
+            satisfaction_pct = MCP.round(sat * 100, 1),
+            generator_load_pct = MCP.round(rt_load * 100, 1),
+            position = MCP.P(pole.position),
+            hint = string.format(
+              "Electric network #%d generator load is %.1f%% (>=85%% headroom threshold); expand power generation before adding heavy consumers.",
+              nid, rt_load * 100
+            ),
           }
         end
       elseif prod == 0 and stalled_on_net > 0 then
@@ -353,12 +367,16 @@ pcall(function()
           unit_number = ins.unit_number,
           name = ins.name,
           position = MCP.P(ins.position),
+          reason = jam.reason,
           held_item = jam.held_item,
           held_count = jam.held_count,
+          pickup_target = jam.pickup_target,
+          pickup_target_unit_number = jam.pickup_target_unit_number,
           drop_target = jam.drop_target,
           drop_target_unit_number = jam.drop_target_unit_number,
           target_recipe = jam.target_recipe,
           expected_items = jam.expected_items,
+          blocking_belt_items = jam.blocking_belt_items,
           hint = jam.hint,
         }
       end
@@ -516,6 +534,23 @@ if args._stream_fx then
   local stalled_total = total_machines - working
   local banner_txt
   local extra_tail = ""
+  local worst_brownout_pct, worst_load_pct = nil, nil
+  for _, pw in ipairs(power_warnings) do
+    if pw.reason == "brownout" and pw.satisfaction_pct ~= nil then
+      if worst_brownout_pct == nil or pw.satisfaction_pct < worst_brownout_pct then
+        worst_brownout_pct = pw.satisfaction_pct
+      end
+    elseif pw.reason == "high_load" and pw.generator_load_pct ~= nil then
+      if worst_load_pct == nil or pw.generator_load_pct > worst_load_pct then
+        worst_load_pct = pw.generator_load_pct
+      end
+    end
+  end
+  if worst_brownout_pct ~= nil then
+    extra_tail = extra_tail .. string.format(" / 欠压 %.0f%%", worst_brownout_pct)
+  elseif worst_load_pct ~= nil then
+    extra_tail = extra_tail .. string.format(" / 电力负载 %.0f%%", worst_load_pct)
+  end
   if dangling_total > 0 then
     extra_tail = extra_tail .. string.format(" / 悬空臂 %d", dangling_total)
   end
@@ -529,30 +564,29 @@ if args._stream_fx then
     extra_tail = extra_tail .. string.format(" / 受损 %d", damaged_total)
   end
   if stalled_total > 0 and #status_summary > 0 then
-    -- Guarantee highest-priority critical outage (power/fluid/science) is never buried in "其它 N"
+    -- Guarantee high-priority actionable outages (power/fluid/science/depleted drills) are never buried in "其它 N"
     local top_rows = {}
-    local picked = {}
-    local top_k = math.min(#status_summary, 3)
+    local max_buckets = 4
+    local top_k = math.min(#status_summary, max_buckets)
     for i = 1, top_k do
       top_rows[#top_rows + 1] = status_summary[i]
-      picked[status_summary[i].status] = true
     end
-    if #status_summary > 3 then
+    if #status_summary > max_buckets then
       local best_crit = nil
       local best_prio = 0
-      for i = 4, #status_summary do
+      for i = max_buckets + 1, #status_summary do
         local row = status_summary[i]
         local p = STATUS_PRIORITY[row.status] or 0
-        if p >= 80 and p > best_prio then
+        if p >= 65 and p > best_prio then
           best_prio = p
           best_crit = row
         end
       end
       if best_crit then
         -- Replace the lowest-priority slot among top_rows (preferring passive full_output/waiting)
-        local rep_idx = 3
-        local rep_prio = STATUS_PRIORITY[top_rows[3].status] or 50
-        for i = 1, 3 do
+        local rep_idx = max_buckets
+        local rep_prio = STATUS_PRIORITY[top_rows[max_buckets].status] or 50
+        for i = 1, max_buckets do
           local p = STATUS_PRIORITY[top_rows[i].status] or 50
           if p < rep_prio then
             rep_prio = p

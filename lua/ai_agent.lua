@@ -227,6 +227,11 @@ local _STAGE_WORD_CN = {
   mall = "商场", gear = "齿轮", circuit = "电路",
   feed = "送料", trunk = "主干", bus = "总线",
   pipe = "管道", pipes = "管道", pump = "水泵",
+  pumpjack = "抽油机", pumpjacks = "抽油机", tank = "储液罐", tanks = "储液罐",
+  line = "产线", corridor = "走廊", drain = "排堵", sink = "收料", grid = "电网",
+  rail = "铁路", rails = "铁路", track = "铁轨", station = "车站", outpost = "矿点",
+  plastic = "塑料", sulfur = "硫磺", battery = "电池", batteries = "电池",
+  beacon = "插件塔", beacons = "插件塔", module = "插件", modules = "插件",
   wall = "石墙", walls = "石墙",
   oil = "石油", refinery = "炼油", chem = "化工",
   radar = "雷达", repair = "维修",
@@ -2862,7 +2867,9 @@ if action == "place" then
       in_crafting_queue = cq ~= nil or nil,
       crafting_queue_index = cq and cq.index or nil,
       crafting_queue_count = cq and cq.count or nil,
-      hint = cq and string.format("'%s' is currently in crafting_queue (slot #%d, count=%d); call ai_wait(until=['craft']) before placing.", chosen_item, cq.index, cq.count) or nil,
+      hint = cq
+        and string.format("'%s' is currently in crafting_queue (slot #%d, count=%d); call ai_wait(until=['craft']) before placing.", chosen_item, cq.index, cq.count)
+        or string.format("Missing '%s' in inventory (have %d, need %d); craft with ai_craft or fetch from chests before placing.", chosen_item, have, chosen_count),
     }
   end
 
@@ -3018,12 +3025,101 @@ if action == "place" then
 
     if created.type == "electric-pole" then
       local nid = created.electric_network_id
+      local reach = 7.5
+      pcall(function()
+        local r = created.prototype.get_max_wire_distance(created.quality)
+        if type(r) == "number" and r > 0 then reach = r end
+      end)
+      ent_out.max_wire_distance = MCP.round(reach, 2)
+      local conn_cnt = nil
+      pcall(function()
+        local cid = defines.wire_connector_id and defines.wire_connector_id.pole_copper
+        if cid then
+          local wc = created.get_wire_connector(cid, false)
+          if wc and wc.connection_count ~= nil then conn_cnt = wc.connection_count end
+        end
+      end)
+      if conn_cnt ~= nil then ent_out.connected_poles_count = conn_cnt end
       if nid ~= nil then
         ent_out.electric_network_id = nid
         local has_gen = grid_has_power_source(created, nid)
         ent_out.grid_has_power = has_gen
         if not has_gen then
           ent_out.grid_warning = "unpowered_island"
+          -- Locate nearest charted powered pole so callers can immediately place a bridge pole
+          pcall(function()
+            local cx, cy = created.position.x, created.position.y
+            local best, best_d2 = nil, 1e18
+            local net_cache = { [nid] = false }
+            local cid = defines.wire_connector_id and defines.wire_connector_id.pole_copper
+            for _, pe in ipairs(surface.find_entities_filtered({ force = force, type = "electric-pole" })) do
+              if pe.valid and pe.unit_number ~= created.unit_number and pe.electric_network_id ~= nil
+                and MCP.is_charted(surface, force, pe.position.x, pe.position.y)
+              then
+                local pnid = pe.electric_network_id
+                local pgen = net_cache[pnid]
+                if pgen == nil then
+                  pgen = grid_has_power_source(pe, pnid)
+                  net_cache[pnid] = pgen
+                end
+                if pgen then
+                  local dx, dy = cx - pe.position.x, cy - pe.position.y
+                  local d2 = dx * dx + dy * dy
+                  if d2 < best_d2 then best = pe; best_d2 = d2 end
+                end
+              end
+            end
+            if best then
+              local dist = math.sqrt(best_d2)
+              local breach = 7.5
+              pcall(function()
+                local r = best.prototype.get_max_wire_distance(best.quality)
+                if type(r) == "number" and r > 0 then breach = r end
+              end)
+              local bconn = 0
+              if cid then
+                pcall(function()
+                  local wc = best.get_wire_connector(cid, false)
+                  if wc and wc.connection_count then bconn = wc.connection_count end
+                end)
+              end
+              local eff = math.min(reach, breach)
+              ent_out.nearest_powered_pole = {
+                name = best.name,
+                position = MCP.P(best.position),
+                distance = MCP.round(dist, 2),
+                effective_wire_reach = MCP.round(eff, 2),
+                copper_connections = bconn,
+                network_id = best.electric_network_id,
+              }
+              if dist <= eff * 2.0 and bconn < 5 then
+                local mx = math.floor((cx + best.position.x) * 0.5) + 0.5
+                local my = math.floor((cy + best.position.y) * 0.5) + 0.5
+                local bpos = { x = mx, y = my }
+                pcall(function()
+                  if not surface.can_place_entity({ name = created.name, position = { mx, my }, force = force }) then
+                    local alt = surface.find_non_colliding_position(created.name, { mx, my }, 2.5, 0.5)
+                    if alt and MCP.is_charted(surface, force, alt.x, alt.y) then bpos = MCP.P(alt) end
+                  end
+                end)
+                ent_out.suggested_bridge_position = bpos
+                ent_out.grid_hint = string.format(
+                  "Placed %s at (%.1f, %.1f) is an unpowered island (nearest powered %s at (%.1f, %.1f) is %.2f tiles away, max wire reach %.1f). Place a bridge pole near (%.1f, %.1f).",
+                  created.name, cx, cy, best.name, best.position.x, best.position.y, dist, eff, bpos.x, bpos.y
+                )
+              elseif bconn >= 5 and dist <= eff + 0.01 then
+                ent_out.grid_hint = string.format(
+                  "Placed %s at (%.1f, %.1f) did not connect because nearest powered %s at (%.1f, %.1f) already has %d/5 copper wire connections.",
+                  created.name, cx, cy, best.name, best.position.x, best.position.y, bconn
+                )
+              else
+                ent_out.grid_hint = string.format(
+                  "Placed %s at (%.1f, %.1f) is an unpowered island: nearest powered %s at (%.1f, %.1f) is %.2f tiles away (max wire reach %.1f).",
+                  created.name, cx, cy, best.name, best.position.x, best.position.y, dist, eff
+                )
+              end
+            end
+          end)
         end
       end
     else

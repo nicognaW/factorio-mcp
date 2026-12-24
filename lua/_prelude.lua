@@ -1124,6 +1124,7 @@ function MCP.inspect_inserter_jam(ins)
       end)
       if #expected > 0 and not accepted[held_name] then
         out = {
+          reason = "rejected_by_lab",
           held_item = held_name,
           held_count = held_count,
           drop_target = dt.name,
@@ -1132,6 +1133,51 @@ function MCP.inspect_inserter_jam(ins)
           expected_items = MCP.arr(expected),
           hint = "Clear jammed inserter hand with ai_transfer(unit_number=" .. tostring(ins.unit_number) .. ", take_all=true)",
         }
+      end
+    elseif _INSERTER_BELT_TYPES[dt.type] then
+      local pt = ins.pickup_target
+      local ins_waiting = (defines.entity_status.waiting_for_space_in_destination ~= nil
+        and ins.status == defines.entity_status.waiting_for_space_in_destination)
+      local pt_full = (pt and pt.valid and pt.force == ins.force
+        and (pt.type == "furnace" or pt.type == "assembling-machine" or pt.type == "rocket-silo")
+        and pt.status == defines.entity_status.full_output)
+      if pt_full or ins_waiting then
+        local tl = MCP.read_transport_lines(dt)
+        if tl and tl.total_items and next(tl.total_items) and (tl.total_items[held_name] or 0) == 0 then
+          local blocking = {}
+          local block_names = {}
+          local other_total = 0
+          for k, v in pairs(tl.total_items) do
+            if k ~= held_name and v > 0 then
+              blocking[k] = v
+              other_total = other_total + v
+              block_names[#block_names + 1] = k
+            end
+          end
+          if #block_names > 0 and other_total >= 3 then
+            table.sort(block_names)
+            out = {
+              reason = "output_lane_blocked",
+              held_item = held_name,
+              held_count = held_count,
+              pickup_target = (pt and pt.valid) and pt.name or nil,
+              pickup_target_unit_number = (pt and pt.valid) and pt.unit_number or nil,
+              pickup_target_position = (pt and pt.valid) and P(pt.position) or nil,
+              drop_target = dt.name,
+              drop_target_unit_number = dt.unit_number,
+              drop_target_position = P(dt.position),
+              blocking_belt_items = blocking,
+              belt_lines = tl.lines,
+              hint = string.format(
+                "Output inserter holding '%s' is blocked by %s on %s%s; separate lanes or route output onto a dedicated belt/lane.",
+                held_name,
+                table.concat(block_names, ", "),
+                dt.name,
+                pt_full and (" while " .. pt.name .. " is full_output") or ""
+              ),
+            }
+          end
+        end
       end
     end
   end)

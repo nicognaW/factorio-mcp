@@ -253,11 +253,14 @@ pcall(function()
           power_summary.gen_kw = MCP.round(power_summary.gen_kw + g / 1000, 1)
           power_summary.cons_kw = MCP.round(power_summary.cons_kw + c_w / 1000, 1)
         end
-        local rt_sat = nil
+        local rt_sat, rt_load = nil, nil
         if parent_net then
           pcall(function()
             local fl = parent_net.flow_last_tick
-            if fl and fl.consumption_satisfaction ~= nil then rt_sat = fl.consumption_satisfaction end
+            if fl then
+              if fl.consumption_satisfaction ~= nil then rt_sat = fl.consumption_satisfaction end
+              if fl.production_satisfaction ~= nil then rt_load = fl.production_satisfaction end
+            end
           end)
         end
         local stalled_on_net = 0
@@ -283,6 +286,12 @@ pcall(function()
           local sat = (rt_sat ~= nil) and rt_sat or (g < c_w and (g / c_w) or 1.0)
           if active_min_sat == nil or sat < active_min_sat then
             active_min_sat = MCP.round(sat, 2)
+          end
+          if rt_load ~= nil then
+            local load_pct = MCP.round(rt_load * 100, 1)
+            if power_summary.max_generator_load_pct == nil or load_pct > power_summary.max_generator_load_pct then
+              power_summary.max_generator_load_pct = load_pct
+            end
           end
         elseif g > 0 then
           power_summary.active_networks = power_summary.active_networks + 1
@@ -521,6 +530,12 @@ if #unpowered_island_list > 0 then
     "%d unpowered island grid(s) with stalled machines (active grid satisfaction %.0f%%) -> link island poles to main power grid (see economy.power.unpowered_island_networks)",
     #unpowered_island_list,
     (power_summary.min_satisfaction or 0) * 100
+  )
+end
+if power_summary.max_generator_load_pct and power_summary.max_generator_load_pct >= 85 and (power_summary.min_satisfaction or 1.0) >= 0.95 then
+  hints[#hints + 1] = string.format(
+    "power generator load is %.0f%% (>=85%% headroom threshold) -> expand boilers/steam-engines or solar before adding new power-heavy lines",
+    power_summary.max_generator_load_pct
   )
 end
 if dangling_inserters_count > 0 then

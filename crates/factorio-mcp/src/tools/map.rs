@@ -137,7 +137,7 @@ pub fn specs() -> Vec<ToolSpec> {
             name: "inspect_entity",
             title: "Inspect entity",
             category: ToolCategory::Map,
-            description: "Deep inspection of one entity: status, recipe & progress, inventories, fluids (with capacity/filter), energy, fuel, modules, beacons/effects, splitters, underground belts, circuit wires/signals, train info, inserter targets.",
+            description: "Deep inspection of one entity (or up to 32 via `targets`): status, recipe & progress, inventories, fluids (with capacity/filter), energy, fuel, modules, beacons/effects, splitters, underground belts, transport belt lanes, circuit wires/signals, train info, inserter targets & jams.",
             input_schema: obj_schema(
                 json!({
                     "unit_number": { "type": "integer", "description": "entity unit_number (from find_entities)" },
@@ -145,7 +145,17 @@ pub fn specs() -> Vec<ToolSpec> {
                     "y": { "type": "number", "description": "entity y coordinate (pair with x)" },
                     "position": { "type": "object", "description": "alternative to x, y: {x, y}" },
                     "name": { "type": "string", "description": "prototype name to disambiguate at a position" },
-                    "allow_missing": { "type": "boolean", "default": false, "description": "when true, return {found: false} instead of raising an error if no entity exists at the requested coordinates/unit_number" },
+                    "targets": {
+                        "type": "array",
+                        "description": "batch inspect up to 32 entities in one call; each entry accepts {unit_number?, x?, y?, position?, name?, radius?, allow_missing?, surface?} (defaults allow_missing=true)",
+                        "items": { "type": "object" }
+                    },
+                    "positions": {
+                        "type": "array",
+                        "description": "alias for `targets`: list of {x, y, name?} or [x, y] coordinates to inspect in one call (up to 32)",
+                        "items": {}
+                    },
+                    "allow_missing": { "type": "boolean", "default": false, "description": "when true, return {found: false} instead of raising an error if no entity exists at the requested coordinates/unit_number (defaults true for batch targets)" },
                     "surface": surface_prop()
                 }),
                 &[],
@@ -180,16 +190,17 @@ pub fn specs() -> Vec<ToolSpec> {
             name: "render_map",
             title: "Render ASCII map",
             category: ToolCategory::Map,
-            description: "Render an area as a character grid (one char per tile) with a legend: buildings as letters, belts/splitters/inserters as arrows, ores as lowercase, water '~', lava '!'. Best tool for spatial reasoning before building.",
+            description: "Render an area as a character grid (one char per tile by default, or pass step=2..16 for a downsampled wide-area overview) with a legend: buildings as letters, belts/splitters/inserters as arrows, ores as lowercase, water '~', lava '!'. Best tool for spatial reasoning before building.",
             input_schema: obj_schema(
                 json!({
                     "surface": surface_prop(),
                     "position": pos_prop(),
-                    "radius": { "type": "number", "default": 16, "description": "half size in tiles (area must be <= max_cells)" },
+                    "radius": { "type": "number", "default": 16, "description": "half size in tiles (area cells at chosen step must be <= max_cells)" },
                     "area": area_prop(),
+                    "step": { "type": "integer", "default": 1, "minimum": 1, "maximum": 16, "description": "tile downsample factor (1 = 1 char per tile; 2..16 = NxN tiles per char for large corridor/region overviews)" },
                     "trees": { "type": "boolean", "default": true, "description": "show trees/rocks/cliffs" },
                     "show_floor": { "type": "boolean", "default": false, "description": "mark concrete/stone path/platform floor tiles as '_'" },
-                    "max_cells": { "type": "integer", "default": 10000, "description": "max tile count (width*height) to render" }
+                    "max_cells": { "type": "integer", "default": 10000, "description": "max rendered cell count (ceil(width/step)*ceil(height/step))" }
                 }),
                 &[],
             ),
@@ -537,24 +548,81 @@ pub async fn dispatch(
         "find_entities" => svc.snip("find_entities", args, None).await?,
         "count_entities" => svc.snip("entity_counts", args, None).await?,
         "inspect_entity" => {
-            let has_un = args.get("unit_number").is_some_and(|v| !v.is_null());
-            let mut pos = args.remove("position").filter(|v| !v.is_null());
-            if pos.is_none()
-                && let (Some(x), Some(y)) = (args.get("x").and_then(Value::as_f64), args.get("y").and_then(Value::as_f64))
-            {
-                pos = Some(json!({ "x": x, "y": y }));
+            let batch_val = args
+                .remove("targets")
+                .or_else(|| args.remove("positions"))
+                .filter(|v| !v.is_null());
+            if let Some(bv) = batch_val {
+                let arr = bv.as_array().ok_or_else(|| {
+                    Error::Tool("targets/positions must be a non-empty array of up to 32 entries".into())
+                })?;
+                if arr.is_empty() {
+                    return Err(Error::Tool("targets/positions array cannot be empty".into()));
+                }
+                if arr.len() > 32 {
+                    return Err(Error::Tool("maximum 32 targets per inspect_entity call".into()));
+                }
+                let mut normalized = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let mut entry = match item {
+                        Value::Object(m) => m.clone(),
+                        Value::Array(pair) if pair.len() >= 2 => {
+                            let mut m = Map::new();
+                            if let (Some(x), Some(y)) = (pair[0].as_f64(), pair[1].as_f64()) {
+                                m.insert("position".into(), json!({ "x": x, "y": y }));
+                            }
+                            m
+                        }
+                        _ => {
+                            return Err(Error::Tool(
+                                "each entry in targets/positions must be an object {unit_number | x,y | position} or [x, y]".into(),
+                            ));
+                        }
+                    };
+                    let has_un = entry.get("unit_number").is_some_and(|v| !v.is_null());
+                    let mut pos = entry.remove("position").filter(|v| !v.is_null());
+                    if pos.is_none()
+                        && let (Some(x), Some(y)) = (
+                            entry.get("x").and_then(Value::as_f64),
+                            entry.get("y").and_then(Value::as_f64),
+                        )
+                    {
+                        pos = Some(json!({ "x": x, "y": y }));
+                    }
+                    if !has_un && pos.is_none() {
+                        return Err(Error::Tool(
+                            "each target must specify unit_number or position (x and y)".into(),
+                        ));
+                    }
+                    if let Some(p) = pos {
+                        entry.insert("position".into(), p);
+                    }
+                    entry.remove("x");
+                    entry.remove("y");
+                    normalized.push(Value::Object(entry));
+                }
+                args.insert("targets".into(), Value::Array(normalized));
+                svc.snip("entity_detail", args, None).await?
+            } else {
+                let has_un = args.get("unit_number").is_some_and(|v| !v.is_null());
+                let mut pos = args.remove("position").filter(|v| !v.is_null());
+                if pos.is_none()
+                    && let (Some(x), Some(y)) = (args.get("x").and_then(Value::as_f64), args.get("y").and_then(Value::as_f64))
+                {
+                    pos = Some(json!({ "x": x, "y": y }));
+                }
+                if !has_un && pos.is_none() {
+                    return Err(Error::Tool(
+                        "give unit_number, position (x and y), or targets array".into(),
+                    ));
+                }
+                if let Some(p) = pos {
+                    args.insert("position".into(), p);
+                }
+                args.remove("x");
+                args.remove("y");
+                svc.snip("entity_detail", args, None).await?
             }
-            if !has_un && pos.is_none() {
-                return Err(Error::Tool(
-                    "give unit_number or position (x and y)".into(),
-                ));
-            }
-            if let Some(p) = pos {
-                args.insert("position".into(), p);
-            }
-            args.remove("x");
-            args.remove("y");
-            svc.snip("entity_detail", args, None).await?
         }
         "find_resources" => {
             args.entry("radius").or_insert_with(|| json!(64));
