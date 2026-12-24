@@ -73,10 +73,11 @@ pub fn specs() -> Vec<ToolSpec> {
             name: "take_screenshot",
             title: "Screenshot (rendering client only)",
             category: ToolCategory::Control,
-            description: "Render a screenshot of an explored (charted) area at actual in-game daytime and return it as an image. Only works when a Factorio client on this machine renders the game.",
+            description: "Render a screenshot of an explored (charted) area at actual in-game daytime and return both structured JSON metadata (including written file path) and the PNG image when script-output is accessible. In headless-server + separate rendering-client MP setups where script-output is on the client, returns an explicit structured status with the relative path instead of an empty string.",
             input_schema: obj_schema(
                 json!({
                     "player": { "description": "player name or index" },
+                    "by_player": { "description": "alias for player (Factorio game.take_screenshot parameter name)" },
                     "surface": { "description": "surface name or index" },
                     "x": { "type": "number" },
                     "y": { "type": "number" },
@@ -84,7 +85,12 @@ pub fn specs() -> Vec<ToolSpec> {
                     "zoom": { "type": "number", "default": 0.5 },
                     "width": { "type": "integer", "default": 1280 },
                     "height": { "type": "integer", "default": 720 },
+                    "resolution": { "description": "Optional [width, height] array or {x, y} / {width, height} object overriding width/height." },
+                    "show_gui": { "type": "boolean", "default": false, "description": "Whether to render the Factorio HUD/GUI overlay (default false for clean factory views)." },
                     "show_entity_info": { "type": "boolean", "default": true },
+                    "path": { "type": "string", "description": "Optional relative PNG path under Factorio's script-output/ (e.g. 'factorio-mcp/base.png')." },
+                    "keep_file": { "type": "boolean", "default": true, "description": "Keep the rendered PNG on disk so `path` can be read by external tools (auto-prunes old auto-named shots beyond 50)." },
+                    "return_image": { "type": "boolean", "default": true, "description": "Include MCP base64 image block alongside JSON metadata when the file is readable (default true)." },
                     "wait_seconds": { "type": "number", "default": 10.0 }
                 }),
                 &[],
@@ -92,7 +98,7 @@ pub fn specs() -> Vec<ToolSpec> {
             write: false,
             read_only_hint: true,
             destructive_hint: false,
-            example_args: r#"{"zoom": 0.5, "width": 1280, "height": 720}"#,
+            example_args: r#"{"zoom": 0.5, "resolution": [1280, 720], "show_gui": false}"#,
         },
     ]
 }
@@ -140,26 +146,76 @@ pub async fn dispatch(
             Ok(ToolOutput::Json(svc.snip("map_tags", args, None).await?))
         }
         "take_screenshot" => {
-            let rel = format!(
-                "factorio-mcp/shot-{}.png",
-                &Uuid::new_v4().simple().to_string()[..10]
-            );
-            let wait_secs = f64_or(&args, "wait_seconds", 10.0).max(0.5);
+            let custom_rel = str_opt(&args, "path").map(str::trim).filter(|s| !s.is_empty());
+            let rel = if let Some(p) = custom_rel {
+                let p = p.replace('\\', "/");
+                if p.starts_with('/') || p.contains("..") || p.contains(':') {
+                    return Err(Error::Tool(
+                        "take_screenshot 'path' must be a safe relative path inside script-output/ (no leading '/', ':', or '..')".into(),
+                    ));
+                }
+                if p.ends_with(".png") || p.ends_with(".jpg") || p.ends_with(".jpeg") {
+                    p
+                } else {
+                    format!("{p}.png")
+                }
+            } else {
+                format!(
+                    "factorio-mcp/shot-{}.png",
+                    &Uuid::new_v4().simple().to_string()[..10]
+                )
+            };
+            let wait_secs = f64_or(&args, "wait_seconds", 10.0).clamp(0.5, 30.0);
+            let keep_file = bool_or(&args, "keep_file", true);
+            let return_image = bool_or(&args, "return_image", true);
+            let mut width = i64_or(&args, "width", 1280);
+            let mut height = i64_or(&args, "height", 720);
+            if let Some(res) = args.get("resolution") {
+                if let Some(arr) = res.as_array()
+                    && arr.len() >= 2
+                {
+                    if let Some(w) = arr[0].as_i64().or_else(|| arr[0].as_f64().map(|v| v as i64)) {
+                        width = w;
+                    }
+                    if let Some(h) = arr[1].as_i64().or_else(|| arr[1].as_f64().map(|v| v as i64)) {
+                        height = h;
+                    }
+                } else if let Some(obj) = res.as_object() {
+                    if let Some(w) = obj
+                        .get("width")
+                        .or_else(|| obj.get("x"))
+                        .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
+                    {
+                        width = w;
+                    }
+                    if let Some(h) = obj
+                        .get("height")
+                        .or_else(|| obj.get("y"))
+                        .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
+                    {
+                        height = h;
+                    }
+                }
+            }
+            width = width.clamp(64, 4096);
+            height = height.clamp(64, 4096);
+            let zoom = f64_or(&args, "zoom", 0.5).clamp(0.1, 4.0);
+            let show_gui = bool_or(&args, "show_gui", false);
+            let show_entity_info = bool_or(&args, "show_entity_info", true);
+
             let mut m = Map::new();
-            for k in ["player", "surface", "x", "y", "position"] {
+            for k in ["player", "by_player", "surface", "x", "y", "position"] {
                 if let Some(v) = args.get(k).filter(|v| !v.is_null()) {
                     m.insert(k.into(), v.clone());
                 }
             }
-            m.insert("zoom".into(), json!(f64_or(&args, "zoom", 0.5)));
-            m.insert("width".into(), json!(i64_or(&args, "width", 1280)));
-            m.insert("height".into(), json!(i64_or(&args, "height", 720)));
-            m.insert(
-                "show_entity_info".into(),
-                json!(bool_or(&args, "show_entity_info", true)),
-            );
+            m.insert("zoom".into(), json!(zoom));
+            m.insert("width".into(), json!(width));
+            m.insert("height".into(), json!(height));
+            m.insert("show_gui".into(), json!(show_gui));
+            m.insert("show_entity_info".into(), json!(show_entity_info));
             m.insert("path".into(), json!(rel));
-            svc.snip("take_screenshot", m, None).await?;
+            let lua_res = svc.snip("take_screenshot", m, None).await?;
 
             let target = svc.script_output.join(&rel);
             let deadline = Instant::now() + Duration::from_secs_f64(wait_secs);
@@ -169,18 +225,83 @@ pub async fn dispatch(
                     let size = meta.len();
                     if size > 0 && last_size == Some(size) {
                         let data = tokio::fs::read(&target).await?;
-                        let _ = tokio::fs::remove_file(&target).await;
-                        return Ok(ToolOutput::PngImage(data));
+                        let kept_path = if keep_file {
+                            // Prune older auto-named shots beyond 50 so disk usage stays bounded.
+                            if custom_rel.is_none()
+                                && let Some(parent) = target.parent()
+                                && let Ok(mut rd) = tokio::fs::read_dir(parent).await
+                            {
+                                let mut shots = Vec::new();
+                                while let Ok(Some(ent)) = rd.next_entry().await {
+                                    let p = ent.path();
+                                    if p.file_name()
+                                        .and_then(|n| n.to_str())
+                                        .is_some_and(|n| n.starts_with("shot-") && n.ends_with(".png"))
+                                        && let Ok(md) = ent.metadata().await
+                                        && let Ok(mt) = md.modified()
+                                    {
+                                        shots.push((mt, p));
+                                    }
+                                }
+                                if shots.len() > 50 {
+                                    shots.sort_by_key(|(mt, _)| *mt);
+                                    for (_, old) in shots.into_iter().take(10) {
+                                        let _ = tokio::fs::remove_file(old).await;
+                                    }
+                                }
+                            }
+                            Some(target.display().to_string())
+                        } else {
+                            let _ = tokio::fs::remove_file(&target).await;
+                            None
+                        };
+                        let meta_json = json!({
+                            "ok": true,
+                            "status": "captured",
+                            "file_accessible": true,
+                            "path": kept_path,
+                            "relative_path": rel,
+                            "bytes": data.len(),
+                            "player": lua_res.get("player"),
+                            "surface": lua_res.get("surface"),
+                            "position": lua_res.get("position"),
+                            "resolution": [width, height],
+                            "zoom": zoom,
+                            "show_gui": show_gui,
+                            "show_entity_info": show_entity_info
+                        });
+                        if return_image {
+                            return Ok(ToolOutput::PngImage(data, Some(meta_json)));
+                        }
+                        return Ok(ToolOutput::Json(meta_json));
                     }
                     last_size = Some(size);
                 }
-                tokio::time::sleep(Duration::from_millis(300)).await;
+                tokio::time::sleep(Duration::from_millis(250)).await;
             }
-            Err(Error::Tool(format!(
-                "screenshot did not appear at {} within {:.1}s. It only works when a Factorio client on this machine renders the game (not a headless server); set FACTORIO_SCRIPT_OUTPUT if the user-data folder is elsewhere.",
-                target.display(),
-                wait_secs
-            )))
+            // Lua succeeded (a connected rendering player exists and game.take_screenshot ran),
+            // but the PNG was not seen under svc.script_output (e.g. headless server + separate rendering client).
+            Ok(ToolOutput::Json(json!({
+                "ok": true,
+                "status": "dispatched_to_client",
+                "file_accessible": false,
+                "relative_path": rel,
+                "checked_path": target.display().to_string(),
+                "player": lua_res.get("player"),
+                "surface": lua_res.get("surface"),
+                "position": lua_res.get("position"),
+                "resolution": [width, height],
+                "zoom": zoom,
+                "show_gui": show_gui,
+                "show_entity_info": show_entity_info,
+                "hint": format!(
+                    "game.take_screenshot was dispatched to connected player {}, but no PNG appeared at {} within {:.1}s. In headless-server + separate rendering-client MP setups, the client writes to its own <write-data>/script-output/{}; set FACTORIO_SCRIPT_OUTPUT to the rendering client's script-output folder to return the file path and image directly.",
+                    lua_res.get("player").and_then(Value::as_str).unwrap_or("?"),
+                    target.display(),
+                    wait_secs,
+                    rel
+                )
+            })))
         }
         _ => Err(Error::Tool(format!("unknown mod/control tool '{name}'"))),
     }

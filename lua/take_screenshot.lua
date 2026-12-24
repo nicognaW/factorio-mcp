@@ -1,6 +1,11 @@
 -- Request a client-rendered screenshot.
+if args.player == nil and args.by_player ~= nil then
+  args.player = args.by_player
+end
 local p = MCP.player(args)
-if not p.connected then MCP.err("player " .. p.name .. " is not connected") end
+if not p.connected then
+  MCP.err("player " .. p.name .. " is not connected (take_screenshot requires a connected rendering client)")
+end
 local surf = args.surface and MCP.surface(args) or p.surface
 local tx, ty = tonumber(args.x), tonumber(args.y)
 if (tx == nil or ty == nil) and type(args.position) == "table" then
@@ -16,17 +21,32 @@ if args._fair_play then
   -- Do not override night into noon in fair-play mode.
   daytime = nil
 end
+local w = math.max(64, math.min(4096, math.floor(tonumber(args.width) or 1280)))
+local h = math.max(64, math.min(4096, math.floor(tonumber(args.height) or 720)))
+local zoom = math.max(0.1, math.min(4.0, tonumber(args.zoom) or 0.5))
+local show_gui = (args.show_gui == true)
+local show_entity_info = (args.show_entity_info ~= false)
 game.take_screenshot({
   player = p,
   by_player = p,
   surface = args.surface and surf or nil,
   position = pos,
-  resolution = { args.width, args.height },
-  zoom = args.zoom,
+  resolution = { w, h },
+  zoom = zoom,
   path = args.path,
-  show_entity_info = args.show_entity_info,
+  show_gui = show_gui,
+  show_entity_info = show_entity_info,
   daytime = daytime,
   hide_clouds = not args._fair_play,
   force_render = true,
 })
-return { requested = args.path, player = p.name }
+return {
+  requested = args.path,
+  player = p.name,
+  surface = surf.name,
+  position = pos or MCP.P(p.position),
+  resolution = MCP.arr({ w, h }),
+  zoom = zoom,
+  show_gui = show_gui,
+  show_entity_info = show_entity_info,
+}

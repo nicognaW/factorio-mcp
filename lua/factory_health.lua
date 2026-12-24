@@ -916,15 +916,17 @@ pcall(function()
           local placed = false
           for ci = 1, #drill_clusters do
             local cl = drill_clusters[ci]
+            local nx0 = (p.x < cl.x0) and p.x or cl.x0
+            local ny0 = (p.y < cl.y0) and p.y or cl.y0
+            local nx1 = (p.x > cl.x1) and p.x or cl.x1
+            local ny1 = (p.y > cl.y1) and p.y or cl.y1
             if cl.ore == oname
               and p.x >= cl.x0 - 24 and p.x <= cl.x1 + 24
               and p.y >= cl.y0 - 24 and p.y <= cl.y1 + 24
+              and (nx1 - nx0) <= 96 and (ny1 - ny0) <= 96
             then
               cl.drills = cl.drills + 1
-              if p.x < cl.x0 then cl.x0 = p.x end
-              if p.y < cl.y0 then cl.y0 = p.y end
-              if p.x > cl.x1 then cl.x1 = p.x end
-              if p.y > cl.y1 then cl.y1 = p.y end
+              cl.x0, cl.y0, cl.x1, cl.y1 = nx0, ny0, nx1, ny1
               placed = true
               break
             end

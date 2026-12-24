@@ -33,7 +33,7 @@ pub fn specs() -> Vec<ToolSpec> {
                       Runs a sandboxed Rhai script (up to 64 SDK calls, 120s timeout) obeying fog-of-war, real inventory, reach, and --read-only.\n\
                       Available SDK functions:\n\
                       - `snapshot()` (1-tick executive decision briefing), `find_build_site(opts)`, `craft_plan(item, count)`\n\
-                      - High-level Planners & Root-Cause Diagnostics: `plan_belt_route(opts)`, `plan_pipe_route(opts)`, `plan_pole_route(opts)`, `plan_mining_outpost(opts)`, `diagnose_product(item)`, `trace_item_flow(item)` / `trace_item_flow(item, opts)`, `audit_belt_network(opts)`, `audit_pipe_network(opts)`, `audit_pollution(opts)`, `inspect_rail_network(opts)`\n\
+                      - High-level Planners & Root-Cause Diagnostics: `plan_belt_route(opts)`, `plan_pipe_route(opts)`, `plan_pole_route(opts)`, `plan_mining_outpost(opts)`, `diagnose_product(item)`, `diagnose_stalled_machines(opts)`, `trace_item_flow(item)` / `trace_item_flow(item, opts)`, `audit_belt_network(opts)`, `audit_pipe_network(opts)`, `audit_pollution(opts)`, `inspect_rail_network(opts)`\n\
                       - `status()`, `players()`, `surfaces()`, `health()`, `health_area(x, y, r)`\n\
                       - `render_map(x, y, r)`, `find_entities(opts)`, `verify_entities(expected)` / `verify_entities_opts(expected, opts)`, `find_resources(opts)`, `inspect(unit_number)`\n\
                       - `production(opts)`, `power()`, `logistics()`, `recipe(name)`, `recipes(name_list)`\n\
@@ -154,11 +154,15 @@ pub async fn dispatch(svc: &FactorioService, name: &str, args: Map<String, Value
                         }
                         Ok(Dynamic::from(s))
                     }
-                    Ok(ToolOutput::PngImage(bytes)) => {
+                    Ok(ToolOutput::PngImage(bytes, meta)) => {
                         if let Ok(mut t) = tr.lock() {
                             t.push(json!({ "step": n, "tool": tool, "ok": true }));
                         }
-                        Ok(json_to_dyn(&json!({ "png_bytes": bytes.len() })))
+                        let mut out = meta.unwrap_or_else(|| json!({}));
+                        if let Some(obj) = out.as_object_mut() {
+                            obj.insert("png_bytes".into(), json!(bytes.len()));
+                        }
+                        Ok(json_to_dyn(&out))
                     }
                     Err(e) => {
                         if let Ok(mut t) = tr.lock() {
@@ -884,6 +888,18 @@ pub async fn dispatch(svc: &FactorioService, name: &str, args: Map<String, Value
             let inv = invoke.clone();
             engine.register_fn("audit_pipe_network", move |opts: RhaiMap| {
                 inv("audit_pipe_network", dyn_to_json(&Dynamic::from_map(opts)))
+            });
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("diagnose_stalled_machines", move || {
+                inv("diagnose_stalled_machines", json!({}))
+            });
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("diagnose_stalled_machines", move |opts: RhaiMap| {
+                inv("diagnose_stalled_machines", dyn_to_json(&Dynamic::from_map(opts)))
             });
         }
         {

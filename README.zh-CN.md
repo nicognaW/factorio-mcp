@@ -215,12 +215,12 @@ cp -r skills/factorio-autonomous-engineer ~/.claude/skills/
 
 ---
 
-## 工具清单（共 90 个公平模式工具）
+## 工具清单（共 91 个公平模式工具）
 
-标注 `✏️` 的工具执行公平模式写入（AI 工程师行动、背包直出建造或 Helmod 产线表），开启 `--read-only` 时不会注册（剩余 59 个工具）；开启 `--offline` 时硬保证 0 RCON / 0 `/sc`（保留 13 个纯离线工具，含内置已验证黑盒蓝图库）。
+标注 `✏️` 的工具执行公平模式写入（AI 工程师行动、背包直出建造或 Helmod 产线表），开启 `--read-only` 时不会注册（剩余 60 个工具）；开启 `--offline` 时硬保证 0 RCON / 0 `/sc`（保留 13 个纯离线工具，含内置已验证黑盒蓝图库）。
 
 <details open>
-<summary><b>独立 AI 工程师分身 · 全自主纯观战模式（32 个）</b></summary>
+<summary><b>独立 AI 工程师分身 · 全自主纯观战模式（33 个）</b></summary>
 
 | 工具名 | 功能说明 |
 | :--- | :--- |
@@ -254,7 +254,8 @@ cp -r skills/factorio-autonomous-engineer ~/.claude/skills/
 | `plan_pipe_route` | 只读 A* 流体管道布线编译器：自动压缩直段并插入正确朝向的地下管道，直接输出可建造的 `entities` 与 `bom` |
 | `plan_pole_route` | 只读电线杆覆电与主网桥接规划器：为指定点位或自动发现的缺电机器计算最少电杆与主网连线 |
 | `plan_mining_outpost` | 只读高密度矿区布局编译器：扫描已探索矿脉一键生成双排采矿机 + 中央汇聚带 + 电杆全覆盖方案与预估产能 |
-| `diagnose_product` | 只读端到端供应链断链定位器：从目标产物递归逆向追溯机器、原料、流体、混带、供电与叠放，一帧锁定第一根因 |
+| `diagnose_product` | 只读端到端供应链断链定位器：从目标产物递归逆向追溯机器、逐原料精确 `feed_status`（`no_feed_connected` + 最近料源、`inserter_misoriented_or_unpowered`、`same_lane_contamination`、`empty_supply_lane`）、流体、供电与叠放 |
+| `diagnose_stalled_machines` | 只读一键停工/缺料产线与商城体检：按严重度汇总全部卡机设备、配方、缺料、`feed_status`、最近供料提示与上游根因 |
 
 </details>
 

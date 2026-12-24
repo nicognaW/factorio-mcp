@@ -203,15 +203,70 @@ pcall(function()
 end)
 
 if args.include_kills then
-  local k = force.get_kill_count_statistics(surface)
-  r.kills = top_map(k.input_quality_counts, args.limit or 50)
-  r.losses = top_map(k.output_quality_counts, args.limit or 50)
+  pcall(function()
+    local k = force.get_kill_count_statistics(surface)
+    if k then
+      r.kills = top_map(k.input_quality_counts, args.limit or 50)
+      r.losses = top_map(k.output_quality_counts, args.limit or 50)
+      local k_rates, l_rates = {}, {}
+      for q, tbl in pairs(k.input_quality_counts or {}) do
+        for n, _ in pairs(tbl) do
+          local v = k.get_flow_count({ name = { name = n, quality = q }, category = "input", precision_index = precision, count = false }) or 0
+          if v > 0 then
+            local key = (q ~= "normal") and (n .. "@" .. q) or n
+            k_rates[key] = MCP.round(v, 2)
+          end
+        end
+      end
+      for q, tbl in pairs(k.output_quality_counts or {}) do
+        for n, _ in pairs(tbl) do
+          local v = k.get_flow_count({ name = { name = n, quality = q }, category = "output", precision_index = precision, count = false }) or 0
+          if v > 0 then
+            local key = (q ~= "normal") and (n .. "@" .. q) or n
+            l_rates[key] = MCP.round(v, 2)
+          end
+        end
+      end
+      if next(k_rates) ~= nil then r.kills_per_min = k_rates end
+      if next(l_rates) ~= nil then r.losses_per_min = l_rates end
+    end
+  end)
+end
+if args.include_builds then
+  pcall(function()
+    local b = force.get_entity_build_count_statistics(surface)
+    if b then
+      r.entities_built = top_map(b.input_quality_counts, args.limit or 50)
+      r.entities_mined_or_lost = top_map(b.output_quality_counts, args.limit or 50)
+      local b_rates = {}
+      for q, tbl in pairs(b.input_quality_counts or {}) do
+        for n, _ in pairs(tbl) do
+          local v = b.get_flow_count({ name = { name = n, quality = q }, category = "input", precision_index = precision, count = false }) or 0
+          if v > 0 then
+            local key = (q ~= "normal") and (n .. "@" .. q) or n
+            b_rates[key] = MCP.round(v, 2)
+          end
+        end
+      end
+      if next(b_rates) ~= nil then r.entities_built_per_min = b_rates end
+    end
+  end)
 end
 if args.include_pollution then
   pcall(function()
     local ps = game.get_pollution_statistics(surface)
     r.pollution_produced_by = ps.input_counts
     r.pollution_absorbed_by = ps.output_counts
+    local em_m, ab_m = 0, 0
+    for n, _ in pairs(ps.input_counts or {}) do
+      em_m = em_m + (ps.get_flow_count({ name = n, category = "input", precision_index = precision, count = false }) or 0)
+    end
+    for n, _ in pairs(ps.output_counts or {}) do
+      ab_m = ab_m + (ps.get_flow_count({ name = n, category = "output", precision_index = precision, count = false }) or 0)
+    end
+    r.pollution_emission_per_min = MCP.round(em_m, 2)
+    r.pollution_absorption_per_min = MCP.round(ab_m, 2)
+    r.pollution_net_per_min = MCP.round(em_m - ab_m, 2)
   end)
 end
 return r

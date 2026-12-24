@@ -146,11 +146,13 @@ local function tc_accepts(tc_entry, iname)
   return false
 end
 
--- Check whether EVERY item in `foreign_map` is legitimately accepted by another consumer along the
--- same belt run (bounded 64-hop downstream + upstream BFS across transport/underground belts).
--- Called ONLY when a starved consumer's 2-lane belt has one empty lane (starved partner lane) and
--- one occupied lane, eliminating false positives on dry shared 2-lane buses (e.g., dry iron + steel).
-local function belt_run_accepts_foreign(start_e, foreign_map)
+-- Check whether a starved consumer's 2-lane belt (1 empty lane + 1 occupied lane) is simply a
+-- clean shared/dual-lane belt with an `empty_supply_lane` rather than foreign contamination:
+-- returns true if EITHER (a) every item in `foreign_map` is legitimately accepted by another
+-- consumer on the same belt run (64-hop downstream + upstream BFS, traversing undergrounds and
+-- splitters), OR (b) any tile upstream/downstream on the same belt run carries an item accepted
+-- by `self_tc` (proving the empty partner lane genuinely supplies this consumer and simply ran dry).
+local function belt_run_accepts_foreign(start_e, foreign_map, self_tc)
   local remaining = {}
   local rem_count = 0
   for iname, _ in pairs(foreign_map) do
@@ -171,6 +173,30 @@ local function belt_run_accepts_foreign(start_e, foreign_map)
     return rem_count == 0
   end
 
+  local function belt_carries_accepted(be)
+    if not self_tc or not be or not be.valid then return false end
+    local found = false
+    local ml = (be.type == "splitter") and 4 or 2
+    for li = 1, ml do
+      pcall(function()
+        local line = be.get_transport_line(li)
+        if line and line.valid and #line > 0 then
+          local lm = MCP.contents(line)
+          if lm then
+            for iname, cnt in pairs(lm) do
+              if cnt > 0 and tc_accepts(self_tc, iname) then
+                found = true
+                return
+              end
+            end
+          end
+        end
+      end)
+      if found then return true end
+    end
+    return false
+  end
+
   local visited = {}
   local q = { start_e }
   local qh = 1
@@ -179,7 +205,7 @@ local function belt_run_accepts_foreign(start_e, foreign_map)
     local cur = q[qh]; qh = qh + 1
     if cur and cur.valid then
       local cx, cy = math.floor(cur.position.x), math.floor(cur.position.y)
-      if cur ~= start_e and mark_tile(cx, cy) then return true end
+      if cur ~= start_e and (mark_tile(cx, cy) or belt_carries_accepted(cur)) then return true end
       local cdx, cdy = dir_delta(cur.direction)
       local nexts = {}
       if cur.type == "underground-belt" then
@@ -228,7 +254,7 @@ local function belt_run_accepts_foreign(start_e, foreign_map)
     local cur = uq[uqh]; uqh = uqh + 1
     if cur and cur.valid then
       local cx, cy = math.floor(cur.position.x), math.floor(cur.position.y)
-      if cur ~= start_e and mark_tile(cx, cy) then return true end
+      if cur ~= start_e and (mark_tile(cx, cy) or belt_carries_accepted(cur)) then return true end
       local prevs = {}
       if cur.type == "underground-belt" then
         local btg, nb = nil, nil
@@ -237,19 +263,34 @@ local function belt_run_accepts_foreign(start_e, foreign_map)
           prevs[#prevs + 1] = nb
         end
       end
-      for _, d in ipairs(CARD) do
-        local px, py = cx + d[1], cy + d[2]
-        local pe = by_tile[tkey(px, py)]
-        if pe and pe.valid and pe ~= cur and pe.type ~= "splitter" then
-          local pdx, pdy = dir_delta(pe.direction)
-          if px + pdx == cx and py + pdy == cy then
-            local ok_in = (pe.type == "transport-belt")
-            if not ok_in and pe.type == "underground-belt" then
-              local pbtg = nil
-              pcall(function() pbtg = pe.belt_to_ground_type end)
-              ok_in = (pbtg == "output")
+      if cur.type == "splitter" then
+        local bb = cur.bounding_box
+        local x0, y0 = math.floor(bb.left_top.x + 0.05), math.floor(bb.left_top.y + 0.05)
+        local x1, y1 = math.ceil(bb.right_bottom.x - 0.05) - 1, math.ceil(bb.right_bottom.y - 0.05) - 1
+        local sdx, sdy = dir_delta(cur.direction)
+        for sty = y0, y1 do
+          for stx = x0, x1 do
+            local pe = by_tile[tkey(stx - sdx, sty - sdy)]
+            if pe and pe.valid and pe ~= cur and pe.direction == cur.direction then
+              prevs[#prevs + 1] = pe
             end
-            if ok_in then prevs[#prevs + 1] = pe end
+          end
+        end
+      else
+        for _, d in ipairs(CARD) do
+          local px, py = cx + d[1], cy + d[2]
+          local pe = by_tile[tkey(px, py)]
+          if pe and pe.valid and pe ~= cur then
+            local pdx, pdy = dir_delta(pe.direction)
+            if px + pdx == cx and py + pdy == cy then
+              local ok_in = (pe.type == "transport-belt" or pe.type == "splitter")
+              if not ok_in and pe.type == "underground-belt" then
+                local pbtg = nil
+                pcall(function() pbtg = pe.belt_to_ground_type end)
+                ok_in = (pbtg == "output")
+              end
+              if ok_in then prevs[#prevs + 1] = pe end
+            end
           end
         end
       end
@@ -385,7 +426,7 @@ for i = 1, #belts do
         if (not tc.all_labs) and (e.type == "transport-belt" or e.type == "underground-belt") then
           local l1_has = (lane_items[1] ~= nil and next(lane_items[1]) ~= nil)
           local l2_has = (lane_items[2] ~= nil and next(lane_items[2]) ~= nil)
-          if (l1_has ~= l2_has) and belt_run_accepts_foreign(e, foreign) then
+          if (l1_has ~= l2_has) and belt_run_accepts_foreign(e, foreign, tc) then
             is_starved_shared_lane = true
             starved_shared_lanes_filtered = starved_shared_lanes_filtered + 1
           end

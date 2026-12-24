@@ -51,6 +51,25 @@ local function serialize_entity(e, spec)
       if #miss > 0 then return MCP.arr(miss) end
     end
   end)
+  try("ingredient_feeds", function()
+    local st = e.status
+    local is_starved = (
+      st == defines.entity_status.item_ingredient_shortage
+      or st == defines.entity_status.no_ingredients
+      or st == defines.entity_status.missing_science_packs
+      or st == defines.entity_status.no_input_fluid
+      or st == defines.entity_status.fluid_ingredient_shortage
+    )
+    if is_starved and (e.type == "assembling-machine" or e.type == "rocket-silo" or e.type == "furnace" or e.type == "lab") then
+      local fd = MCP.diagnose_machine_feeds(e.surface, e.force, e, {
+        trace_upstream = true,
+        include_nearest_source = true,
+        nearest_source_radius = 30,
+        fair = args._fair_play == true,
+      })
+      if fd and fd.ingredient_feeds then return fd.ingredient_feeds end
+    end
+  end)
   try("crafting_progress", function() return MCP.round(e.crafting_progress, 3) end)
   try("crafting_speed", function() return MCP.round(e.crafting_speed, 4) end)
   try("products_finished", function() return e.products_finished end)

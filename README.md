@@ -213,12 +213,12 @@ cp -r skills/factorio-autonomous-engineer ~/.claude/skills/
 
 ---
 
-## Tool Reference (90 Tools)
+## Tool Reference (91 Tools)
 
-Tools marked `✏️` perform fair-play writes (AI Engineer actions, player backpack placement, or Helmod sheets) and are omitted in `--read-only` (59 tools). Use `--offline` for 13 guaranteed zero-RCON achievement-safe tools (blueprints, built-in black-box catalog, local library, `lookup_locale`, offline `code_mode`).
+Tools marked `✏️` perform fair-play writes (AI Engineer actions, player backpack placement, or Helmod sheets) and are omitted in `--read-only` (60 tools). Use `--offline` for 13 guaranteed zero-RCON achievement-safe tools (blueprints, built-in black-box catalog, local library, `lookup_locale`, offline `code_mode`).
 
 <details open>
-<summary><b>AI Engineer Companion — Autonomous Spectator Mode (32 tools)</b></summary>
+<summary><b>AI Engineer Companion — Autonomous Spectator Mode (33 tools)</b></summary>
 
 | Tool | Description |
 | :--- | :--- |
@@ -252,7 +252,8 @@ Tools marked `✏️` perform fair-play writes (AI Engineer actions, player back
 | `plan_pipe_route` | Read-only A* pipe route compiler on charted tiles with automatic `pipe-to-ground` compression & obstacle jumps, returning ready-to-build `entities` & `bom` |
 | `plan_pole_route` | Read-only electric-pole coverage & main-grid bridge planner for explicit targets or auto-discovered unpowered machines |
 | `plan_mining_outpost` | Read-only compact double-row mining drill layout compiler for charted ore patches (drills + shared central belts + poles + `bom` + `output_belt_ends`) |
-| `diagnose_product` | Read-only end-to-end recursive supply-chain bottleneck tracer pinpointing the #1 root cause (contamination, power, fluid, fuel, stacking, or capacity) in 1 tick |
+| `diagnose_product` | Read-only end-to-end recursive supply-chain bottleneck tracer with exact per-ingredient `feed_status` (`no_feed_connected` + `nearest_source`, `inserter_misoriented_or_unpowered`, `same_lane_contamination`, `empty_supply_lane`) in 1 tick |
+| `diagnose_stalled_machines` | Read-only 1-call stalled/starved producer & mall health check listing `[machine, recipe, position, missing_ingredients, feed_status, nearest_source, upstream_cause]` sorted by severity |
 
 </details>
 

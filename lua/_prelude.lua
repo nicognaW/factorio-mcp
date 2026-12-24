@@ -1285,7 +1285,7 @@ function MCP.trace_belt_upstream(surface, force, start_belt, target_items, max_s
       local node = queue[qhead]
       qhead = qhead + 1
       local b = node.ent
-      if b and b.valid and b.force == force and MCP.is_charted(surface, force, b.position.x, b.position.y) then
+      if b and b.valid and b.force == force and MCP.can_see(surface, force, b) then
         scanned = scanned + 1
         local tl = MCP.read_transport_lines(b)
         local matched = matches_items(tl)
@@ -1359,7 +1359,26 @@ function MCP.trace_belt_upstream(surface, force, start_belt, target_items, max_s
                       if pt and pt.valid then
                         entry.pickup_target = { name = pt.name, type = pt.type, unit_number = pt.unit_number, position = P(pt.position) }
                         local rok, prec = pcall(function() return pt.get_recipe() end)
-                        if rok and prec and prec.name then entry.pickup_recipe = prec.name end
+                        if (not rok or not prec) and pt.type == "furnace" then
+                          local pok, pprev = pcall(function() return pt.previous_recipe end)
+                          if pok and pprev then
+                            if type(pprev) == "table" and pprev.name then
+                              prec = (type(pprev.name) == "table") and pprev.name or prototypes.recipe[pprev.name]
+                            else
+                              prec = pprev
+                            end
+                          end
+                        end
+                        if prec and prec.name then
+                          entry.pickup_recipe = prec.name
+                          if prec.products then
+                            local prods = {}
+                            for _, pr in ipairs(prec.products) do
+                              if pr.name then prods[#prods + 1] = pr.name end
+                            end
+                            if #prods > 0 then entry.pickup_products = MCP.arr(prods) end
+                          end
+                        end
                       end
                     end)
                     pcall(function()
@@ -1488,7 +1507,7 @@ function MCP.trace_belt_downstream(surface, force, start_belt, target_items, max
       local node = queue[qhead]
       qhead = qhead + 1
       local b = node.ent
-      if b and b.valid and b.force == force and MCP.is_charted(surface, force, b.position.x, b.position.y) then
+      if b and b.valid and b.force == force and MCP.can_see(surface, force, b) then
         scanned = scanned + 1
         local tl = MCP.read_transport_lines(b)
         local matched = matches_items(tl)
@@ -1747,26 +1766,302 @@ end
 
 -- Diagnose a starved assembling-machine / rocket-silo / furnace / lab: list missing inputs
 -- and inspect belts feeding its input inserters to catch:
---   1) Dedicated belt carrying only unexpected items (zero needed items),
---   2) Single-lane contamination (a lane mixing >= 2 distinct item types incl. an unexpected item),
---   3) Fuel-flooded furnace belts (both lanes filled only with fuel, crowding out ore/plates),
---   4) Foreign non-lab items on a belt feeding a starved lab.
-function MCP.diagnose_starved_machine(surface, force, e, trace_upstream)
+-- Helper: check whether a machine/drill/chest/belt currently carries or produces `item_name`.
+local function _entity_produces_item(ent, item_name)
+  if not ent or not ent.valid or not item_name then return false end
+  local et = ent.type
+  local found = false
+  if et == "mining-drill" then
+    pcall(function()
+      local mt = ent.mining_target
+      if mt and mt.valid then
+        local mp = mt.prototype and mt.prototype.mineable_properties
+        if mp and mp.products then
+          for _, pr in ipairs(mp.products) do
+            if pr.name == item_name then found = true break end
+          end
+        elseif mt.name == item_name then
+          found = true
+        end
+      end
+    end)
+  elseif et == "assembling-machine" or et == "furnace" or et == "rocket-silo" then
+    pcall(function()
+      local rec = ent.get_recipe()
+      if not rec and et == "furnace" then
+        local pr = ent.previous_recipe
+        if pr then
+          if type(pr) == "table" and pr.name then
+            rec = (type(pr.name) == "table") and pr.name or prototypes.recipe[pr.name]
+          else
+            rec = pr
+          end
+        end
+      end
+      if rec and rec.products then
+        for _, p in ipairs(rec.products) do
+          if p.name == item_name then found = true break end
+        end
+      end
+    end)
+  end
+  return found
+end
+
+local function _entity_item_count(ent, item_name)
+  if not ent or not ent.valid or not item_name then return 0 end
+  local et = ent.type
+  local cnt = 0
+  if _INSERTER_BELT_TYPES[et] then
+    local ml = (et == "splitter") and 4 or 2
+    for li = 1, ml do
+      pcall(function()
+        local line = ent.get_transport_line(li)
+        if line and line.valid and #line > 0 then
+          cnt = cnt + (line.get_item_count(item_name) or 0)
+        end
+      end)
+    end
+  elseif et == "container" or et == "logistic-container" then
+    pcall(function()
+      local inv = ent.get_inventory(defines.inventory.chest)
+      if inv and inv.valid then cnt = inv.get_item_count(item_name) or 0 end
+    end)
+  elseif et == "assembling-machine" or et == "furnace" or et == "rocket-silo" then
+    pcall(function()
+      local inv = ent.get_output_inventory()
+      if inv and inv.valid then cnt = inv.get_item_count(item_name) or 0 end
+    end)
+  end
+  return cnt
+end
+
+local function _inserter_allows_item(ins, item_name)
+  if not ins or not ins.valid or not item_name then return true end
+  local allowed = true
+  pcall(function()
+    local fcount = ins.filter_slot_count or 0
+    if ins.use_filters and fcount > 0 then
+      local mode = ins.inserter_filter_mode or "whitelist"
+      local matched = false
+      for i = 1, fcount do
+        local f = ins.get_filter(i)
+        if f then
+          local fn = (type(f) == "table") and f.name or f
+          if fn == item_name then matched = true break end
+        end
+      end
+      if mode == "blacklist" then
+        allowed = not matched
+      else
+        allowed = matched
+      end
+    end
+  end)
+  return allowed
+end
+
+local function _inserter_fault_reason(ins)
+  if not ins or not ins.valid then return nil end
+  local st = ins.status
+  if st == defines.entity_status.no_power or st == defines.entity_status.low_power then
+    return "unpowered"
+  elseif st == defines.entity_status.no_fuel then
+    return "no_fuel"
+  elseif st == defines.entity_status.disabled_by_control_behavior then
+    return "circuit_disabled"
+  elseif st == defines.entity_status.disabled_by_logistic_network then
+    return "logistic_disabled"
+  end
+  local no_net = false
+  pcall(function()
+    if ins.prototype and ins.prototype.electric_energy_source_prototype ~= nil and ins.electric_network_id == nil then
+      no_net = true
+    end
+  end)
+  if no_net then return "unpowered" end
+  return nil
+end
+
+-- Check if a clean (non-mixed) belt carrying `items_map` is legitimately consumed by ANY other
+-- own-force machine along the same belt run (bounded 24-hop downstream + upstream BFS).
+-- Prevents false `belt_contamination` reports when a stalled machine sits next to a clean shared bus!
+local function _belt_items_used_by_other_consumer(surface, force, start_belt, self_ent, items_map)
+  if not start_belt or not start_belt.valid or not items_map or not next(items_map) then return false end
+  local remaining = {}
+  local rem_count = 0
+  for k, _ in pairs(items_map) do remaining[k] = true; rem_count = rem_count + 1 end
+  if rem_count == 0 then return false end
+
+  local found_all = false
+  pcall(function()
+    local function check_belt_consumers(b)
+      local bp = b.position
+      local nearby = surface.find_entities_filtered({
+        force = force,
+        type = "inserter",
+        area = { { bp.x - 2.6, bp.y - 2.6 }, { bp.x + 2.6, bp.y + 2.6 } },
+      })
+      for _, ins in ipairs(nearby) do
+        if ins.valid and ins.pickup_target == b then
+          local dt = ins.drop_target
+          if dt and dt.valid and dt ~= self_ent and dt.force == force then
+            local dty = dt.type
+            if dty == "assembling-machine" or dty == "rocket-silo" or dty == "furnace" then
+              local rec = dt.get_recipe()
+              if not rec and dty == "furnace" then
+                local pr = dt.previous_recipe
+                if pr then rec = (type(pr) == "table" and pr.name) and ((type(pr.name) == "table") and pr.name or prototypes.recipe[pr.name]) or pr end
+              end
+              if rec and rec.ingredients then
+                for _, ing in pairs(rec.ingredients) do
+                  if (ing.type or "item") == "item" and remaining[ing.name] then
+                    remaining[ing.name] = nil
+                    rem_count = rem_count - 1
+                  end
+                end
+              end
+              if dt.burner then
+                for iname, _ in pairs(remaining) do
+                  local ip = prototypes.item[iname]
+                  if ip and (ip.fuel_value or 0) > 0 then remaining[iname] = nil; rem_count = rem_count - 1 end
+                end
+              end
+            elseif dty == "lab" then
+              for _, nm in pairs(dt.prototype.lab_inputs or {}) do
+                if remaining[nm] then remaining[nm] = nil; rem_count = rem_count - 1 end
+              end
+            elseif dty == "boiler" or dty == "reactor" then
+              for iname, _ in pairs(remaining) do
+                local ip = prototypes.item[iname]
+                if ip and (ip.fuel_value or 0) > 0 then remaining[iname] = nil; rem_count = rem_count - 1 end
+              end
+            elseif dty == "ammo-turret" then
+              for iname, _ in pairs(remaining) do
+                local ip = prototypes.item[iname]
+                if ip and ip.type == "ammo" then remaining[iname] = nil; rem_count = rem_count - 1 end
+              end
+            end
+            if rem_count <= 0 then return true end
+          end
+        end
+      end
+      return rem_count <= 0
+    end
+
+    local vis = {}
+    local q = { start_belt }
+    local qh = 1
+    vis[start_belt.unit_number or tostring(start_belt.position.x) .. "," .. tostring(start_belt.position.y)] = true
+    while qh <= #q and qh <= 24 do
+      local cur = q[qh]; qh = qh + 1
+      if cur and cur.valid then
+        if check_belt_consumers(cur) then found_all = true; return end
+        local nbs = {}
+        local bn = cur.belt_neighbours
+        if bn then
+          for _, ne in ipairs(bn.outputs or {}) do if ne and ne.valid then nbs[#nbs + 1] = ne end end
+          for _, ne in ipairs(bn.inputs or {}) do if ne and ne.valid then nbs[#nbs + 1] = ne end end
+        end
+        if cur.type == "underground-belt" then
+          local un = cur.underground_belt_neighbour
+          if un and un.valid then nbs[#nbs + 1] = un end
+        end
+        for _, ne in ipairs(nbs) do
+          local nk = ne.unit_number or tostring(ne.position.x) .. "," .. tostring(ne.position.y)
+          if not vis[nk] then vis[nk] = true; q[#q + 1] = ne end
+        end
+      end
+    end
+  end)
+  return found_all
+end
+
+-- Zero-cheat charted-only search for the nearest belt, chest, or producer carrying/making `item_name`
+-- within `radius` tiles (default 30, max 48). Used as a `nearest_source` hint on `no_feed_connected`.
+function MCP.find_nearest_item_source(surface, force, pos, item_name, radius, fair, exclude_unit)
+  if not surface or not force or not pos or not item_name then return nil end
+  local r = math.max(2, math.min(48, tonumber(radius) or 30))
+  local best = nil
+  local best_score = 1e9
+  pcall(function()
+    local ents = surface.find_entities_filtered({
+      force = force,
+      position = pos,
+      radius = r,
+      type = { "transport-belt", "underground-belt", "splitter", "container", "logistic-container", "assembling-machine", "furnace", "rocket-silo", "mining-drill" },
+    })
+    for i = 1, #ents do
+      local ent = ents[i]
+      if ent.valid and ent.unit_number ~= exclude_unit and (not fair or MCP.can_see(surface, force, ent)) then
+        local dx = ent.position.x - pos.x
+        local dy = ent.position.y - pos.y
+        local dist = math.sqrt(dx * dx + dy * dy)
+        if dist < best_score + 3.0 then
+          local et = ent.type
+          local kind, cnt = nil, nil
+          if _INSERTER_BELT_TYPES[et] then
+            local c = _entity_item_count(ent, item_name)
+            if c > 0 then kind = "belt"; cnt = c end
+          elseif et == "container" or et == "logistic-container" then
+            local c = _entity_item_count(ent, item_name)
+            if c > 0 then kind = "chest"; cnt = c end
+          else
+            if _entity_produces_item(ent, item_name) then
+              kind = "producer"
+              local c = _entity_item_count(ent, item_name)
+              if c > 0 then cnt = c end
+            end
+          end
+          if kind then
+            local score = dist + ((kind == "producer") and 2.5 or 0)
+            if score < best_score then
+              best_score = score
+              best = {
+                kind = kind,
+                name = ent.name,
+                unit_number = ent.unit_number,
+                position = P(ent.position),
+                distance = MCP.round(dist, 1),
+                count = cnt,
+              }
+            end
+          end
+        end
+      end
+    end
+  end)
+  return best
+end
+
+-- Exact per-ingredient feed root-cause classifier for any stalled machine (read-only, zero-cheat):
+-- Classifies each missing ingredient into one of 4 canonical `feed_status` values:
+--   - `same_lane_contamination`: foreign item physically shares/blocks the ingredient's lane (or dedicated garbage belt)
+--   - `inserter_misoriented_or_unpowered`: inserter touches a source carrying the item, but is unpowered/filtered/reversed/misoriented
+--   - `empty_supply_lane`: connected belt/chest/producer supplies this ingredient (seen locally or upstream) but ran dry
+--   - `no_feed_connected`: zero connected inserters/belts/chests/pipes carry or trace upstream to this ingredient (+ nearest_source hint)
+function MCP.diagnose_machine_feeds(surface, force, e, opts)
   if not surface or not force or not e or not e.valid then return nil end
   if e.type ~= "assembling-machine" and e.type ~= "rocket-silo" and e.type ~= "furnace" and e.type ~= "lab" then return nil end
+  opts = opts or {}
+  local trace_upstream = (opts.trace_upstream ~= false)
+  local include_nearest = (opts.include_nearest_source ~= false)
+  local nearest_r = tonumber(opts.nearest_source_radius) or 30
+  local fair = (opts.fair == true)
   local out = nil
+
   pcall(function()
     local rec = nil
     local accepted = {}
-    local missing = {}
+    local recipe_products = {}
+    local missing_items = {}
+    local missing_fluids = {}
     local in_inv = nil
 
     if e.type == "lab" then
       pcall(function() in_inv = e.get_inventory(defines.inventory.lab_input) end)
       pcall(function()
-        for _, nm in pairs(e.prototype.lab_inputs or {}) do
-          accepted[nm] = true
-        end
+        for _, nm in pairs(e.prototype.lab_inputs or {}) do accepted[nm] = true end
       end)
       local cr = force.current_research
       if cr and cr.research_unit_ingredients then
@@ -1774,7 +2069,9 @@ function MCP.diagnose_starved_machine(surface, force, e, trace_upstream)
           if ing and ing.name then
             accepted[ing.name] = true
             local cur = (in_inv and in_inv.valid) and in_inv.get_item_count(ing.name) or 0
-            if cur <= 0 then missing[#missing + 1] = ing.name end
+            if cur <= 0 then
+              missing_items[#missing_items + 1] = { name = ing.name, required = ing.amount or 1, have = 0 }
+            end
           end
         end
       end
@@ -1802,18 +2099,35 @@ function MCP.diagnose_starved_machine(surface, force, e, trace_upstream)
           in_inv = e.get_inventory(defines.inventory.assembling_machine_input)
         end
       end)
+      local fluid_have = {}
+      pcall(function()
+        for fi = 1, (e.fluids_count or 0) do
+          local fl = e.get_fluid(fi)
+          if fl and fl.name then fluid_have[fl.name] = (fluid_have[fl.name] or 0) + (fl.amount or 0) end
+        end
+      end)
+      if rec and rec.products then
+        for _, pr in pairs(rec.products) do
+          if pr.name then recipe_products[pr.name] = true end
+        end
+      end
       if rec and rec.ingredients then
         for _, ing in pairs(rec.ingredients) do
-          if (ing.type or "item") == "item" and ing.name then
+          local itype = ing.type or "item"
+          if itype == "item" and ing.name then
             accepted[ing.name] = true
-            local cur = 0
-            if in_inv and in_inv.valid then cur = in_inv.get_item_count(ing.name) end
+            local cur = (in_inv and in_inv.valid) and (in_inv.get_item_count(ing.name) or 0) or 0
             if cur < (ing.amount or 1) then
-              missing[#missing + 1] = ing.name
+              missing_items[#missing_items + 1] = { name = ing.name, required = ing.amount or 1, have = cur }
+            end
+          elseif itype == "fluid" and ing.name then
+            local cur = fluid_have[ing.name] or 0
+            if cur < (ing.amount or 1) then
+              missing_fluids[#missing_fluids + 1] = { name = ing.name, required = ing.amount or 1, have = MCP.round(cur, 2) }
             end
           end
         end
-        if #missing == 0 and e.type ~= "furnace" then return end
+        if #missing_items == 0 and #missing_fluids == 0 and e.type ~= "furnace" then return end
       elseif e.type ~= "furnace" then
         return
       end
@@ -1828,7 +2142,16 @@ function MCP.diagnose_starved_machine(surface, force, e, trace_upstream)
     local bb = e.bounding_box
     local belt_items = {}
     local contam = {}
+    local contam_by_belt = {}
     local has_recipe_known = next(accepted) ~= nil
+
+    local in_inserters = {}
+    local other_inserters = {}
+    local belt_tls = {}
+    local belt_mixed_bad = {}
+    local belt_fuel_flooded = {}
+    local belt_unexp = {}
+
     if bb then
       local ins_list = surface.find_entities_filtered({
         force = force,
@@ -1839,11 +2162,23 @@ function MCP.diagnose_starved_machine(surface, force, e, trace_upstream)
         },
       })
       for _, ins in ipairs(ins_list) do
-        if ins.valid and ins.drop_target == e then
-          local pt = ins.pickup_target
-          if pt and pt.valid and _INSERTER_BELT_TYPES[pt.type] then
-            local tl = MCP.read_transport_lines(pt)
-            if tl and tl.total_items and next(tl.total_items) then
+        if ins.valid then
+          if ins.drop_target == e then
+            in_inserters[#in_inserters + 1] = ins
+          else
+            other_inserters[#other_inserters + 1] = ins
+          end
+        end
+      end
+
+      for _, ins in ipairs(in_inserters) do
+        local pt = ins.pickup_target
+        if pt and pt.valid and _INSERTER_BELT_TYPES[pt.type] then
+          local bk = pt.unit_number or tostring(pt.position.x) .. "," .. tostring(pt.position.y)
+          if not belt_tls[bk] then
+            local tl = MCP.read_transport_lines(pt) or {}
+            belt_tls[bk] = tl
+            if tl.total_items and next(tl.total_items) then
               local unexpected = {}
               local has_needed = false
               local has_non_fuel = false
@@ -1860,7 +2195,6 @@ function MCP.diagnose_starved_machine(surface, force, e, trace_upstream)
                 end
               end
 
-              -- Case 2: single-lane contamination (a lane has >= 2 distinct item types incl. unexpected item)
               local mixed_bad_lanes = {}
               if tl.mixed_lanes and tl.lines then
                 for _, lidx in ipairs(tl.mixed_lanes) do
@@ -1878,41 +2212,70 @@ function MCP.diagnose_starved_machine(surface, force, e, trace_upstream)
                         if not is_fuel_item(iname) then unexpected[iname] = unexpected[iname] or cnt end
                       end
                     end
-                    if has_unexp_on_lane then
-                      mixed_bad_lanes[#mixed_bad_lanes + 1] = lidx
-                    end
+                    if has_unexp_on_lane then mixed_bad_lanes[#mixed_bad_lanes + 1] = lidx end
                   end
                 end
               end
+              belt_mixed_bad[bk] = mixed_bad_lanes
+              belt_unexp[bk] = unexpected
 
-              -- Case 3: starved burner furnace whose input belt has fuel flooding BOTH lanes (0 ore/plates)
               local fuel_flooded = false
               if e.type == "furnace" and e.burner and not has_non_fuel and tl.lines then
                 local fuel_lanes = 0
                 for _, lmap in pairs(tl.lines) do
                   if lmap and next(lmap) then
-                    local lane_has_fuel = false
                     for iname, _ in pairs(lmap) do
-                      if is_fuel_item(iname) then lane_has_fuel = true break end
+                      if is_fuel_item(iname) then fuel_lanes = fuel_lanes + 1; break end
                     end
-                    if lane_has_fuel then fuel_lanes = fuel_lanes + 1 end
                   end
                 end
                 if fuel_lanes >= 2 then
                   fuel_flooded = true
-                  for iname, cnt in pairs(tl.total_items) do
-                    unexpected[iname] = cnt
+                  for iname, cnt in pairs(tl.total_items) do unexpected[iname] = cnt end
+                end
+              end
+              belt_fuel_flooded[bk] = fuel_flooded
+
+              local lab_foreign = (e.type == "lab" and next(unexpected) ~= nil)
+              local dedicated_foreign = false
+              local ins_holding_accepted = false
+              pcall(function()
+                local hs = ins.held_stack
+                if hs and hs.valid_for_read and accepted[hs.name] then ins_holding_accepted = true end
+              end)
+              if has_recipe_known and (not has_needed) and (not ins_holding_accepted) and next(unexpected) ~= nil and #mixed_bad_lanes == 0 and (not fuel_flooded) and (not lab_foreign) then
+                local is_clean_dual_empty = false
+                if (pt.type == "transport-belt" or pt.type == "underground-belt") and tl.lines then
+                  local l1_has = (tl.lines["1"] ~= nil and next(tl.lines["1"]) ~= nil)
+                  local l2_has = (tl.lines["2"] ~= nil and next(tl.lines["2"]) ~= nil)
+                  if l1_has ~= l2_has then
+                    local t_acc = MCP.trace_belt_upstream(surface, force, pt, accepted, 36)
+                    if t_acc and (t_acc.carrying_belts or 0) > 0 then
+                      is_clean_dual_empty = true
+                    elseif t_acc and type(t_acc.suspected_sources) == "table" then
+                      for _, src in ipairs(t_acc.suspected_sources) do
+                        if (src.kind == "splitter" and src.filter and accepted[src.filter])
+                          or (src.kind == "mining-drill" and src.mining_resource and accepted[src.mining_resource])
+                          or (src.kind == "inserter" and src.held_item and accepted[src.held_item])
+                        then
+                          is_clean_dual_empty = true
+                          break
+                        elseif src.kind == "inserter" and type(src.pickup_products) == "table" then
+                          for _, pp in ipairs(src.pickup_products) do
+                            if accepted[pp] then is_clean_dual_empty = true; break end
+                          end
+                          if is_clean_dual_empty then break end
+                        end
+                      end
+                    end
                   end
+                end
+                if (not is_clean_dual_empty) and (not _belt_items_used_by_other_consumer(surface, force, pt, e, unexpected)) then
+                  dedicated_foreign = true
                 end
               end
 
-              -- Case 4: starved lab whose input belt carries ANY non-lab item (foreign item occupying a science lane)
-              local lab_foreign = (e.type == "lab" and next(unexpected) ~= nil)
-
-              local is_contam = (has_recipe_known and (not has_needed) and next(unexpected) ~= nil)
-                or (#mixed_bad_lanes > 0)
-                or fuel_flooded
-                or lab_foreign
+              local is_contam = dedicated_foreign or (#mixed_bad_lanes > 0) or fuel_flooded or lab_foreign
               if is_contam then
                 local c_entry = {
                   belt_name = pt.name,
@@ -1921,6 +2284,7 @@ function MCP.diagnose_starved_machine(surface, force, e, trace_upstream)
                   unexpected_items = unexpected,
                   mixed_lanes = (#mixed_bad_lanes > 0) and MCP.arr(mixed_bad_lanes) or nil,
                   fuel_flooded_both_lanes = fuel_flooded or nil,
+                  dedicated_wrong_belt = dedicated_foreign or nil,
                 }
                 if trace_upstream then
                   local tr = MCP.trace_belt_upstream(surface, force, pt, unexpected, 28)
@@ -1929,6 +2293,7 @@ function MCP.diagnose_starved_machine(surface, force, e, trace_upstream)
                   end
                 end
                 contam[#contam + 1] = c_entry
+                contam_by_belt[bk] = c_entry
               end
             end
           end
@@ -1936,15 +2301,308 @@ function MCP.diagnose_starved_machine(surface, force, e, trace_upstream)
       end
     end
 
-    if #missing == 0 and not next(belt_items) and #contam == 0 then return end
+    local upstream_cache = {}
+    local function get_upstream(pt)
+      local bk = pt.unit_number or tostring(pt.position.x) .. "," .. tostring(pt.position.y)
+      if upstream_cache[bk] ~= nil then
+        return upstream_cache[bk] or nil
+      end
+      local tr = MCP.trace_belt_upstream(surface, force, pt, nil, 36)
+      upstream_cache[bk] = tr or false
+      return tr
+    end
+
+    local function upstream_carries_item(pt, iname)
+      local tr = get_upstream(pt)
+      if not tr then return false, nil end
+      if type(tr.suspected_sources) == "table" then
+        for _, src in ipairs(tr.suspected_sources) do
+          if src.kind == "splitter" and (src.filter == iname or (src.items_seen and src.items_seen[iname])) then
+            return true, tr
+          elseif src.kind == "mining-drill" and src.mining_resource == iname then
+            return true, tr
+          elseif src.kind == "inserter" then
+            if src.held_item == iname then return true, tr end
+            if type(src.pickup_products) == "table" then
+              for _, pp in ipairs(src.pickup_products) do
+                if pp == iname then return true, tr end
+              end
+            elseif src.pickup_recipe == iname then
+              return true, tr
+            end
+          end
+        end
+      end
+      local has_on_belt = false
+      pcall(function()
+        local t2 = MCP.trace_belt_upstream(surface, force, pt, { iname }, 36)
+        if t2 and (t2.carrying_belts or 0) > 0 then has_on_belt = true end
+      end)
+      if has_on_belt then return true, tr end
+      return false, tr
+    end
+
+    local ingredient_feeds = {}
+    local status_rank = {
+      same_lane_contamination = 1,
+      inserter_misoriented_or_unpowered = 2,
+      no_feed_connected = 3,
+      empty_supply_lane = 4,
+    }
+    local primary_status = nil
+    local primary_rank = 99
+
+    for _, mi in ipairs(missing_items) do
+      local iname = mi.name
+      local feed_status = nil
+      local detail = {}
+
+      local has_healthy_source = false
+      local faulted_ins = nil
+      local contam_match = nil
+      local empty_belt_supply = nil
+      local empty_nonbelt_supply = nil
+      local any_empty_lane_belt = nil
+
+      for _, ins in ipairs(in_inserters) do
+        local pt = ins.pickup_target
+        local fault = _inserter_fault_reason(ins)
+        local filter_ok = _inserter_allows_item(ins, iname)
+        local hs_match = false
+        pcall(function()
+          local hs = ins.held_stack
+          if hs and hs.valid_for_read and hs.name == iname then hs_match = true end
+        end)
+
+        if pt and pt.valid then
+          if _INSERTER_BELT_TYPES[pt.type] then
+            local bk = pt.unit_number or tostring(pt.position.x) .. "," .. tostring(pt.position.y)
+            local tl = belt_tls[bk] or {}
+            local local_cnt = (tl.total_items and tl.total_items[iname]) or 0
+            local c_entry = contam_by_belt[bk]
+            if c_entry then
+              if c_entry.mixed_lanes or c_entry.fuel_flooded_both_lanes or e.type == "lab" or c_entry.dedicated_wrong_belt then
+                contam_match = contam_match or c_entry
+              end
+            end
+            if local_cnt > 0 or hs_match then
+              if fault or not filter_ok then
+                faulted_ins = faulted_ins or {
+                  unit_number = ins.unit_number,
+                  name = ins.name,
+                  position = P(ins.position),
+                  reason = fault or "wrong_filter",
+                }
+              else
+                has_healthy_source = true
+              end
+            else
+              local up_has, up_tr = upstream_carries_item(pt, iname)
+              if up_has then
+                if fault or not filter_ok then
+                  faulted_ins = faulted_ins or {
+                    unit_number = ins.unit_number,
+                    name = ins.name,
+                    position = P(ins.position),
+                    reason = fault or "wrong_filter",
+                  }
+                else
+                  empty_belt_supply = empty_belt_supply or {
+                    belt_unit_number = pt.unit_number,
+                    belt_position = P(pt.position),
+                    unpaired_underground_outputs = up_tr and up_tr.unpaired_underground_outputs or nil,
+                  }
+                end
+                if up_tr and up_tr.mixed_lane_belts and not contam_match then
+                  contam_match = {
+                    belt_name = up_tr.mixed_lane_belts[1].name,
+                    belt_unit_number = up_tr.mixed_lane_belts[1].unit_number,
+                    belt_position = up_tr.mixed_lane_belts[1].position,
+                    mixed_lanes = up_tr.mixed_lane_belts[1].mixed_lanes,
+                    unexpected_items = up_tr.mixed_lane_belts[1].items,
+                    upstream_mixed = true,
+                  }
+                end
+              elseif tl.total_items == nil or not next(tl.total_items) then
+                local explicit_for_item = (ins.use_filters and filter_ok)
+                if explicit_for_item or (up_tr and up_tr.unpaired_underground_outputs) then
+                  any_empty_lane_belt = any_empty_lane_belt or {
+                    belt_unit_number = pt.unit_number,
+                    belt_position = P(pt.position),
+                    unpaired_underground_outputs = up_tr and up_tr.unpaired_underground_outputs or nil,
+                  }
+                end
+              end
+            end
+          else
+            local cnt = _entity_item_count(pt, iname)
+            local produces = _entity_produces_item(pt, iname)
+            if cnt > 0 or hs_match then
+              if fault or not filter_ok then
+                faulted_ins = faulted_ins or {
+                  unit_number = ins.unit_number,
+                  name = ins.name,
+                  position = P(ins.position),
+                  reason = fault or "wrong_filter",
+                }
+              else
+                has_healthy_source = true
+              end
+            elseif produces then
+              if fault or not filter_ok then
+                faulted_ins = faulted_ins or {
+                  unit_number = ins.unit_number,
+                  name = ins.name,
+                  position = P(ins.position),
+                  reason = fault or "wrong_filter",
+                }
+              else
+                empty_nonbelt_supply = empty_nonbelt_supply or {
+                  source_kind = "producer",
+                  source_name = pt.name,
+                  source_unit_number = pt.unit_number,
+                  source_position = P(pt.position),
+                }
+              end
+            elseif (pt.type == "container" or pt.type == "logistic-container") and ins.use_filters and filter_ok then
+              empty_nonbelt_supply = empty_nonbelt_supply or {
+                source_kind = "chest",
+                source_name = pt.name,
+                source_unit_number = pt.unit_number,
+                source_position = P(pt.position),
+              }
+            end
+          end
+        end
+      end
+
+      if not has_healthy_source and not faulted_ins and not contam_match then
+        for _, ins in ipairs(other_inserters) do
+          if ins.valid then
+            local ipos = ins.position
+            if ins.pickup_target == e and not recipe_products[iname] then
+              local dt = ins.drop_target
+              if dt and dt.valid and (_entity_item_count(dt, iname) > 0 or _entity_produces_item(dt, iname)) then
+                faulted_ins = {
+                  unit_number = ins.unit_number,
+                  name = ins.name,
+                  position = P(ipos),
+                  direction = MCP.dir(ins.direction),
+                  reason = "reversed",
+                }
+                break
+              end
+            else
+              local pt = ins.pickup_target
+              if pt and pt.valid and pt ~= e and (_entity_item_count(pt, iname) > 0 or _entity_produces_item(pt, iname)) then
+                local arm_reach = math.max(
+                  math.abs(ins.drop_position.x - ipos.x),
+                  math.abs(ins.drop_position.y - ipos.y),
+                  1.0
+                )
+                local near_x = (ipos.x >= bb.left_top.x - arm_reach - 0.35 and ipos.x <= bb.right_bottom.x + arm_reach + 0.35)
+                local near_y = (ipos.y >= bb.left_top.y - arm_reach - 0.35 and ipos.y <= bb.right_bottom.y + arm_reach + 0.35)
+                local dt = ins.drop_target
+                local busy_for_other = dt and dt.valid and dt ~= e and (dt.type == "assembling-machine" or dt.type == "furnace" or dt.type == "lab" or dt.type == "rocket-silo")
+                if near_x and near_y and not busy_for_other then
+                  faulted_ins = {
+                    unit_number = ins.unit_number,
+                    name = ins.name,
+                    position = P(ipos),
+                    direction = MCP.dir(ins.direction),
+                    reason = _inserter_fault_reason(ins) or "misoriented",
+                  }
+                  break
+                end
+              end
+            end
+          end
+        end
+      end
+
+      if contam_match and (not has_healthy_source or contam_match.mixed_lanes or contam_match.fuel_flooded_both_lanes or e.type == "lab") then
+        feed_status = "same_lane_contamination"
+        detail.contamination = contam_match
+      elseif faulted_ins and not has_healthy_source then
+        feed_status = "inserter_misoriented_or_unpowered"
+        detail.inserter_issue = faulted_ins
+      elseif has_healthy_source or empty_belt_supply or empty_nonbelt_supply or any_empty_lane_belt then
+        feed_status = "empty_supply_lane"
+        if empty_belt_supply then detail.belt = empty_belt_supply
+        elseif any_empty_lane_belt then detail.belt = any_empty_lane_belt
+        elseif empty_nonbelt_supply then detail.source = empty_nonbelt_supply end
+      else
+        feed_status = "no_feed_connected"
+        if include_nearest then
+          detail.nearest_source = MCP.find_nearest_item_source(surface, force, e.position, iname, nearest_r, fair, e.unit_number)
+        end
+      end
+
+      local frow = {
+        item = iname,
+        type = "item",
+        required = mi.required,
+        have = mi.have,
+        feed_status = feed_status,
+        nearest_source = detail.nearest_source,
+        inserter_issue = detail.inserter_issue,
+        contamination = detail.contamination,
+        belt = detail.belt,
+        source = detail.source,
+      }
+      ingredient_feeds[#ingredient_feeds + 1] = frow
+      local rk = status_rank[feed_status] or 50
+      if rk < primary_rank then
+        primary_rank = rk
+        primary_status = feed_status
+      end
+    end
+
+    if #missing_fluids > 0 then
+      local _, fd = MCP.read_fluids(surface, force, e, true)
+      local f_disconnected = (fd and fd.likely_cause == "disconnected_no_pipe_attached")
+      for _, mf in ipairs(missing_fluids) do
+        local fs = f_disconnected and "no_feed_connected" or "empty_supply_lane"
+        ingredient_feeds[#ingredient_feeds + 1] = {
+          item = mf.name,
+          type = "fluid",
+          required = mf.required,
+          have = mf.have,
+          feed_status = fs,
+          fluid_cause = fd and (fd.sub_cause or fd.likely_cause) or nil,
+          hint = fd and fd.hint or nil,
+        }
+        local rk = status_rank[fs] or 50
+        if rk < primary_rank then
+          primary_rank = rk
+          primary_status = fs
+        end
+      end
+    end
+
+    local missing_names = {}
+    for _, mi in ipairs(missing_items) do missing_names[#missing_names + 1] = mi.name end
+    for _, mf in ipairs(missing_fluids) do missing_names[#missing_names + 1] = mf.name end
+
+    if #missing_names == 0 and not next(belt_items) and #contam == 0 then return end
     out = {
       recipe = rec and rec.name or (e.type == "lab" and force.current_research and force.current_research.name or nil),
-      missing_ingredients = (#missing > 0) and MCP.arr(missing) or nil,
+      missing_ingredients = (#missing_names > 0) and MCP.arr(missing_names) or nil,
+      ingredient_feeds = (#ingredient_feeds > 0) and MCP.arr(ingredient_feeds) or nil,
+      primary_feed_status = primary_status,
       input_belt_items = next(belt_items) and belt_items or nil,
       contaminated_belts = (#contam > 0) and MCP.arr(contam) or nil,
     }
   end)
   return out
+end
+
+-- Backward-compatible wrapper used by factory_health_check / diagnose_product.
+function MCP.diagnose_starved_machine(surface, force, e, trace_upstream)
+  return MCP.diagnose_machine_feeds(surface, force, e, {
+    trace_upstream = trace_upstream == true,
+    include_nearest_source = false,
+  })
 end
 
 -- Universal downstream output-blockage inspector for ANY backed-up producer (full_output / waiting_for_space).

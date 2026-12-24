@@ -265,9 +265,9 @@ pub fn specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "production_stats",
-            title: "Production statistics",
+            title: "Production, combat & build statistics",
             category: ToolCategory::Map,
-            description: "Quality-aware item and fluid production/consumption per minute (over the chosen window) and all-time totals for a force on a surface.",
+            description: "Quality-aware item and fluid production/consumption per minute (over the chosen window) and all-time totals for a force on a surface. Set `include_kills=true`, `include_builds=true`, and/or `include_pollution=true` for combat kill/loss stats, entity build/mined stats, and pollution emission/absorption rates.",
             input_schema: obj_schema(
                 json!({
                     "surface": surface_prop(),
@@ -276,8 +276,9 @@ pub fn specs() -> Vec<ToolSpec> {
                     "names": { "type": "array", "items": { "type": "string" }, "description": "only these items/fluids (supports 'name@quality')" },
                     "sort": { "type": "string", "enum": ["produced_per_min", "consumed_per_min", "net_per_min", "deficit", "produced_total", "consumed_total"], "default": "produced_per_min" },
                     "limit": { "type": "integer", "default": 40 },
-                    "include_kills": { "type": "boolean", "default": false },
-                    "include_pollution": { "type": "boolean", "default": false }
+                    "include_kills": { "type": "boolean", "default": false, "description": "Include kill_count_statistics (kills/losses totals and windowed per-minute rates)." },
+                    "include_builds": { "type": "boolean", "default": false, "description": "Include entity_build_count_statistics (built/mined-or-lost totals and windowed build rates)." },
+                    "include_pollution": { "type": "boolean", "default": false, "description": "Include pollution_statistics (produced_by/absorbed_by totals and windowed emission/absorption/net rates)." }
                 }),
                 &[],
             ),
@@ -376,9 +377,9 @@ pub fn specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "search_prototypes",
-            title: "Search prototypes",
+            title: "Search prototypes (live Factoriopedia)",
             category: ToolCategory::Map,
-            description: "Look up internal prototype names (works with any mod set). Use details=true for recipe ingredients/products, machine sizes, crafting speeds.",
+            description: "Live Factorio 2.1 Factoriopedia prototype inspector (works with any mod set). Pass `details=true` (and optional `names: [...]` for exact batch lookup up to 32) for game-truth specs: entity footprint/collision_box, crafting/mining speeds, energy & emissions_per_minute, exact fluid_boxes pipe ports, belt_speed/underground distance, pole/roboport radii, item spoil_ticks & rocket_lift_weight, quality multipliers, technology prereqs/triggers/unlocks, and space_location gravity/solar/surface_properties.",
             input_schema: obj_schema(
                 json!({
                     "kind": {
@@ -387,6 +388,7 @@ pub fn specs() -> Vec<ToolSpec> {
                         "default": "item"
                     },
                     "query": { "type": "string", "description": "substring of the internal name" },
+                    "names": { "type": "array", "items": { "type": "string" }, "maxItems": 32, "description": "Optional exact prototype names for single-call batch lookup (up to 32)." },
                     "type": { "type": "string", "description": "prototype type filter, e.g. assembling-machine" },
                     "details": { "type": "boolean", "default": false },
                     "force": force_prop(),
@@ -398,7 +400,7 @@ pub fn specs() -> Vec<ToolSpec> {
             write: false,
             read_only_hint: true,
             destructive_hint: false,
-            example_args: r#"{"kind": "recipe", "query": "circuit", "details": true, "limit": 10}"#,
+            example_args: r#"{"kind": "entity", "names": ["assembling-machine-2", "chemical-plant"], "details": true}"#,
         },
         ToolSpec {
             name: "recipe_info",
@@ -716,9 +718,10 @@ pub fn specs() -> Vec<ToolSpec> {
             title: "End-to-end supply chain bottleneck tracer",
             category: ToolCategory::Map,
             description: "Read-only fair-play recursive supply-chain diagnoser: given a target item or fluid (e.g. \
-                          'chemical-science-pack', 'automation-science-pack', 'processing-unit'), traces backwards across \
-                          live own-force producers, missing ingredients, fluid pipes, contaminated belts (+ upstream sources), \
-                          unpowered machines, and stacked entities to pinpoint the #1 `root_cause` in ONE call.",
+                          'chemical-science-pack', 'automation-science-pack', 'processing-unit', 'assembling-machine-2'), traces backwards across \
+                          live own-force producers, classifying each missing ingredient with exact `feed_status` \
+                          (`no_feed_connected` + `nearest_source` hint within 30 tiles, `inserter_misoriented_or_unpowered`, \
+                          `same_lane_contamination`, or `empty_supply_lane`), fluid pipes, power, fuel, and stacked entities to pinpoint the #1 `root_cause` in ONE call.",
             input_schema: obj_schema(
                 json!({
                     "item": { "type": "string", "description": "Target item or fluid prototype name to diagnose." },
@@ -733,6 +736,40 @@ pub fn specs() -> Vec<ToolSpec> {
             read_only_hint: true,
             destructive_hint: false,
             example_args: r#"{"item": "chemical-science-pack", "max_depth": 4}"#,
+        },
+        ToolSpec {
+            name: "diagnose_stalled_machines",
+            title: "1-call stalled/starved producer & mall health check",
+            category: ToolCategory::Map,
+            description: "Read-only 1-call summary of ALL stalled/starved producers (especially 0/min mall & intermediate assemblers) \
+                          across charted chunks or a bounded `area`/`position`+`radius`. Returns compact `[machine, recipe, position, \
+                          missing_ingredients, feed_status, ingredient_feeds, upstream_cause]` sorted by severity \
+                          (`same_lane_contamination`, `inserter_misoriented_or_unpowered`, `no_feed_connected` + `nearest_source`, \
+                          `no_power`, `no_fuel`, `empty_supply_lane`) so agents immediately spot dead links instead of polling empty output chests.",
+            input_schema: obj_schema(
+                json!({
+                    "area": area_prop(),
+                    "position": pos_prop(),
+                    "radius": { "type": "number", "description": "Optional scan radius around `position`." },
+                    "types": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Entity types to scan (default: ['assembling-machine', 'furnace', 'rocket-silo', 'lab'])."
+                    },
+                    "include_full_output": { "type": "boolean", "default": false, "description": "Also include full_output/waiting_for_space machines in `stalled_machines`." },
+                    "include_nearest_source": { "type": "boolean", "default": true, "description": "Include charted `nearest_source` belt/chest/producer hint for `no_feed_connected` ingredients." },
+                    "nearest_source_radius": { "type": "integer", "default": 30, "description": "Search radius (5..48) for `nearest_source` hints." },
+                    "limit": { "type": "integer", "default": 40, "description": "Max stalled machines returned (1..100)." },
+                    "fresh": { "type": "boolean", "default": false, "description": "Bypass short server-side full-map scan cache." },
+                    "surface": surface_prop(),
+                    "force": force_prop()
+                }),
+                &[],
+            ),
+            write: false,
+            read_only_hint: true,
+            destructive_hint: false,
+            example_args: r#"{"position": {"x": 0, "y": 0}, "radius": 60}"#,
         },
         ToolSpec {
             name: "audit_belt_network",
@@ -912,6 +949,11 @@ pub async fn dispatch(
                 for item in arr {
                     let mut entry = match item {
                         Value::Object(m) => m.clone(),
+                        Value::Number(n) if n.is_u64() || n.is_i64() => {
+                            let mut m = Map::new();
+                            m.insert("unit_number".into(), Value::Number(n.clone()));
+                            m
+                        }
                         Value::Array(pair) if pair.len() >= 2 => {
                             let mut m = Map::new();
                             if let (Some(x), Some(y)) = (pair[0].as_f64(), pair[1].as_f64()) {
@@ -921,7 +963,7 @@ pub async fn dispatch(
                         }
                         _ => {
                             return Err(Error::Tool(
-                                "each entry in targets/positions must be an object {unit_number | x,y | position} or [x, y]".into(),
+                                "each entry in targets/positions must be a unit_number integer, an object {unit_number | x,y | position}, or [x, y]".into(),
                             ));
                         }
                     };
@@ -1150,6 +1192,7 @@ pub async fn dispatch(
             svc.snip("plan_outpost", args, None).await?
         }
         "diagnose_product" => svc.snip("diagnose_product", args, None).await?,
+        "diagnose_stalled_machines" => svc.snip("diagnose_stalled", args, None).await?,
         "audit_belt_network" => svc.snip("audit_belts", args, None).await?,
         "audit_pipe_network" => svc.snip("audit_pipes", args, None).await?,
         "audit_pollution" => svc.snip("audit_pollution", args, None).await?,

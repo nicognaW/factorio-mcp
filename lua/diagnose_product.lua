@@ -90,11 +90,21 @@ local function analyze(item_name, depth)
   local working, stalled = 0, 0
   local by_status = {}
   local missing_ing_counts = {}
+  local ing_feed_agg = {}
   local contam_samples = {}
+  local no_feed_samples = {}
+  local bad_ins_samples = {}
   local fluid_samples = {}
   local power_samples = {}
   local fuel_samples = {}
   local overlapping_samples = {}
+  local feed_rank = {
+    same_lane_contamination = 1,
+    inserter_misoriented_or_unpowered = 2,
+    no_feed_connected = 3,
+    empty_supply_lane = 4,
+  }
+  local feed_diag_budget = 6
 
   for _, e in ipairs(list) do
     local st = e.status
@@ -121,15 +131,62 @@ local function analyze(item_name, depth)
           if fd and type(fd.missing_fluids) == "table" then
             for _, mf in ipairs(fd.missing_fluids) do
               missing_ing_counts[mf] = (missing_ing_counts[mf] or 0) + 1
+              local ag = ing_feed_agg[mf]
+              if not ag then ag = { counts = {}, best_rank = 99 }; ing_feed_agg[mf] = ag end
+              local fstat = (fd.likely_cause == "disconnected_no_pipe_attached") and "no_feed_connected" or "empty_supply_lane"
+              ag.counts[fstat] = (ag.counts[fstat] or 0) + 1
+              if (feed_rank[fstat] or 99) < ag.best_rank then
+                ag.best_rank = feed_rank[fstat] or 99
+                ag.feed_status = fstat
+                ag.sample_machine = { unit_number = e.unit_number, name = e.name, position = MCP.P(e.position) }
+              end
             end
           end
         end
       elseif sname == "item_ingredient_shortage" or sname == "no_ingredients" then
-        local sd = MCP.diagnose_starved_machine(surface, force, e, #contam_samples < 2)
+        local do_deep = (feed_diag_budget > 0)
+        if do_deep then feed_diag_budget = feed_diag_budget - 1 end
+        local sd = MCP.diagnose_machine_feeds(surface, force, e, {
+          trace_upstream = do_deep and (#contam_samples < 3),
+          include_nearest_source = do_deep and (#no_feed_samples < 3),
+          nearest_source_radius = 30,
+          fair = fair,
+        })
         if sd then
           if type(sd.missing_ingredients) == "table" then
             for _, mi in ipairs(sd.missing_ingredients) do
               missing_ing_counts[mi] = (missing_ing_counts[mi] or 0) + 1
+            end
+          end
+          if type(sd.ingredient_feeds) == "table" then
+            for _, inf in ipairs(sd.ingredient_feeds) do
+              local iname = inf.item
+              local fstat = inf.feed_status or "empty_supply_lane"
+              local ag = ing_feed_agg[iname]
+              if not ag then ag = { counts = {}, best_rank = 99 }; ing_feed_agg[iname] = ag end
+              ag.counts[fstat] = (ag.counts[fstat] or 0) + 1
+              local rk = feed_rank[fstat] or 50
+              if rk < ag.best_rank or (rk == ag.best_rank and not ag.nearest_source and inf.nearest_source) then
+                ag.best_rank = rk
+                ag.feed_status = fstat
+                ag.sample_machine = { unit_number = e.unit_number, name = e.name, position = MCP.P(e.position) }
+                if inf.nearest_source then ag.nearest_source = inf.nearest_source end
+                if inf.inserter_issue then ag.inserter_issue = inf.inserter_issue end
+                if inf.contamination then ag.contamination = inf.contamination end
+              end
+              if fstat == "no_feed_connected" and #no_feed_samples < 3 then
+                no_feed_samples[#no_feed_samples + 1] = {
+                  missing_ingredient = iname,
+                  machine = { unit_number = e.unit_number, name = e.name, position = MCP.P(e.position) },
+                  nearest_source = inf.nearest_source,
+                }
+              elseif fstat == "inserter_misoriented_or_unpowered" and #bad_ins_samples < 3 then
+                bad_ins_samples[#bad_ins_samples + 1] = {
+                  missing_ingredient = iname,
+                  machine = { unit_number = e.unit_number, name = e.name, position = MCP.P(e.position) },
+                  inserter_issue = inf.inserter_issue,
+                }
+              end
             end
           end
           if sd.contaminated_belts and #contam_samples < 3 then
@@ -159,7 +216,18 @@ local function analyze(item_name, depth)
 
   local sorted_missing = {}
   for iname, cnt in pairs(missing_ing_counts) do
-    sorted_missing[#sorted_missing + 1] = { item = iname, starved_machines = cnt }
+    local ag = ing_feed_agg[iname]
+    local row = {
+      item = iname,
+      starved_machines = cnt,
+      feed_status = ag and ag.feed_status or nil,
+      feed_status_counts = (ag and next(ag.counts)) and ag.counts or nil,
+      sample_machine = ag and ag.sample_machine or nil,
+      nearest_source = ag and ag.nearest_source or nil,
+      inserter_issue = ag and ag.inserter_issue or nil,
+      contamination = ag and ag.contamination or nil,
+    }
+    sorted_missing[#sorted_missing + 1] = row
   end
   table.sort(sorted_missing, function(a, b)
     if a.starved_machines ~= b.starved_machines then return a.starved_machines > b.starved_machines end
@@ -187,6 +255,8 @@ local function analyze(item_name, depth)
     stalled_by_status = next(by_status) and by_status or nil,
     missing_ingredients = (#sorted_missing > 0) and MCP.arr(sorted_missing) or nil,
     contaminated_belts = (#contam_samples > 0) and MCP.arr(contam_samples) or nil,
+    no_feed_issues = (#no_feed_samples > 0) and MCP.arr(no_feed_samples) or nil,
+    inserter_issues = (#bad_ins_samples > 0) and MCP.arr(bad_ins_samples) or nil,
     output_blockage = node_output_blockage,
     fluid_issues = (#fluid_samples > 0) and MCP.arr(fluid_samples) or nil,
     power_issues = (#power_samples > 0) and MCP.arr(power_samples) or nil,
@@ -218,9 +288,51 @@ local function analyze(item_name, depth)
   if #contam_samples > 0 and not root_cause then
     root_cause = {
       kind = "belt_contamination",
+      feed_status = "same_lane_contamination",
       item = item_name,
       sample = contam_samples[1],
-      summary = string.format("Input belt feeding '%s' is contaminated (see contaminated_belts & upstream_sources) — remove source and flush belt with ai_transfer(types=['transport-belt'], items=[...]).", item_name),
+      summary = string.format("Input belt feeding '%s' is contaminated (see contaminated_belts & upstream_sources) — remove source and flush belt with ai_flush_belt.", item_name),
+    }
+    return
+  end
+  if #bad_ins_samples > 0 and not root_cause then
+    local bi = bad_ins_samples[1]
+    local ii = bi.inserter_issue or {}
+    root_cause = {
+      kind = "inserter_misoriented_or_unpowered",
+      feed_status = "inserter_misoriented_or_unpowered",
+      item = item_name,
+      missing_ingredient = bi.missing_ingredient,
+      machine = bi.machine,
+      inserter_issue = ii,
+      summary = string.format(
+        "'%s' producer at (%.1f, %.1f) is starved for '%s' because inserter at (%.1f, %.1f) is %s — fix power, filter, or direction.",
+        item_name,
+        bi.machine.position.x, bi.machine.position.y,
+        bi.missing_ingredient,
+        ii.position and ii.position.x or 0, ii.position and ii.position.y or 0,
+        ii.reason or "misoriented"
+      ),
+    }
+    return
+  end
+  if #no_feed_samples > 0 and not root_cause then
+    local nf = no_feed_samples[1]
+    local ns = nf.nearest_source
+    local ns_txt = ns
+      and string.format(" (nearest supply: %s '%s' at (%.1f, %.1f), %.1f tiles away)", ns.kind, ns.name, ns.position.x, ns.position.y, ns.distance)
+      or " (no charted supply found within 30 tiles)"
+    root_cause = {
+      kind = "no_feed_connected",
+      feed_status = "no_feed_connected",
+      item = item_name,
+      missing_ingredient = nf.missing_ingredient,
+      machine = nf.machine,
+      nearest_source = ns,
+      summary = string.format(
+        "'%s' producer %s at (%.1f, %.1f) has NO input feed connected for '%s'%s — route a belt or add an inserter.",
+        item_name, nf.machine.name, nf.machine.position.x, nf.machine.position.y, nf.missing_ingredient, ns_txt
+      ),
     }
     return
   end
@@ -245,6 +357,7 @@ local function analyze(item_name, depth)
   if #fluid_samples > 0 and fluid_samples[1].fluid_diagnosis and fluid_samples[1].fluid_diagnosis.likely_cause == "disconnected_no_pipe_attached" and not root_cause then
     root_cause = {
       kind = "disconnected_pipe",
+      feed_status = "no_feed_connected",
       item = item_name,
       sample = fluid_samples[1],
       summary = string.format("'%s' producer at (%.1f, %.1f) has disconnected fluid pipe — connect via plan_pipe_route.", item_name, fluid_samples[1].position.x, fluid_samples[1].position.y),
@@ -252,7 +365,7 @@ local function analyze(item_name, depth)
     return
   end
 
-  -- Otherwise recurse into top 2 missing upstream ingredients!
+  -- Otherwise recurse into top 2 missing upstream ingredients (which are starved empty_supply_lane/pipe)!
   if #sorted_missing > 0 then
     for i = 1, math.min(#sorted_missing, 2) do
       analyze(sorted_missing[i].item, depth + 1)

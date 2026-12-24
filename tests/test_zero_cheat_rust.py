@@ -90,7 +90,7 @@ async def test_zero_cheat_tool_surface_and_guards(tmp_path):
         tool_list = (await client.list_tools()).tools
         assert tool_list[0].name == "code_mode", f"expected code_mode first, got {tool_list[0].name}"
         tools = {t.name for t in tool_list}
-        assert len(tools) == 90, f"expected 90 fair-play tools, got {len(tools)}: {sorted(tools)}"
+        assert len(tools) == 91, f"expected 91 fair-play tools, got {len(tools)}: {sorted(tools)}"
         assert "verify_entities" in tools
         assert {
             "factory_snapshot",
@@ -101,6 +101,7 @@ async def test_zero_cheat_tool_surface_and_guards(tmp_path):
             "plan_pole_route",
             "plan_mining_outpost",
             "diagnose_product",
+            "diagnose_stalled_machines",
             "ai_spawn",
             "ai_status",
             "ai_hud",
@@ -596,13 +597,14 @@ async def test_read_only_mode_drops_helmod_writes(tmp_path):
 
     async with Client(_params(tmp_path, read_only=True)) as client:
         tools = {t.name for t in (await client.list_tools()).tools}
-        assert len(tools) == 59
+        assert len(tools) == 60
         assert "trace_item_flow" in tools
         assert "plan_belt_route" in tools
         assert "plan_pipe_route" in tools
         assert "plan_pole_route" in tools
         assert "plan_mining_outpost" in tools
         assert "diagnose_product" in tools
+        assert "diagnose_stalled_machines" in tools
         assert "ai_order_deconstruct" not in tools
         assert "ai_order_upgrade" not in tools
         assert "ai_build_blueprint" not in tools
@@ -640,7 +642,7 @@ async def test_strict_code_mode_enforces_script_batching(tmp_path):
         tool_list = (await client.list_tools()).tools
         assert tool_list[0].name == "code_mode"
         tools = {t.name for t in tool_list}
-        assert len(tools) == 80, f"expected 80 tools in strict-code-mode, got {len(tools)}"
+        assert len(tools) == 81, f"expected 81 tools in strict-code-mode, got {len(tools)}"
         for hidden in ("ai_walk_to", "ai_mine", "ai_craft", "ai_place", "ai_rotate", "ai_configure", "ai_repair", "ai_transfer", "ai_pickup", "place_from_inventory"):
             assert hidden not in tools
         assert {"code_mode", "factory_snapshot", "find_build_site", "craft_plan", "ai_spawn", "ai_status", "ai_hud"} <= tools
@@ -6368,6 +6370,264 @@ async def test_v0910_roboport_circuit_pollution_spatial_overlays_and_ore_ttl(tmp
                     f'end'
                 )
             await s.call("ai_spawn", agent_id="test_v0910", dismiss=True)
+
+
+@pytest.mark.anyio
+async def test_v0911_screenshot_factoriopedia_stats_pipe_extent_and_inspect_ids(tmp_path):
+    """Verify v0.9.11:
+    1) search_prototypes(details=True, names=[...]) returns live 2.1 Factoriopedia fields
+       (fluid_boxes/pipe_connections, emissions_per_minute, belt_items_per_second,
+       supply_area_distance, rocket_lift_weight/capacity, tech unlocks/ingredients, quality).
+    2) production_stats(include_builds=True, include_kills=True, include_pollution=True) returns
+       entity_build_count_statistics, kill/loss stats, and pollution net rates.
+    3) inspect_entity accepts bare integer unit_numbers inside targets=[...].
+    4) audit_pipe_network reports segment extent_x/extent_y/max_extent and proactively warns
+       via near_extent_limit_segments when a fluid segment reaches >=260/320 tiles.
+    5) take_screenshot rejects unsafe paths and returns an actionable error (never empty string)
+       when no rendering client is connected.
+    """
+    from mcp import Client
+
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        s = Session(client)
+        clear_area = None
+        try:
+            # 1) Live 2.1 Factoriopedia prototype lookup
+            pe = await s.call(
+                "search_prototypes",
+                kind="entity",
+                names=["assembling-machine-2", "chemical-plant", "oil-refinery", "transport-belt", "medium-electric-pole"],
+                details=True,
+            )
+            by_name = {r["name"]: r for r in (pe.get("results") or [])}
+            assert len(by_name) == 5, f"expected 5 entity prototypes: {pe}"
+            assert by_name["assembling-machine-2"].get("module_slots", 0) >= 2, f"expected module_slots: {by_name['assembling-machine-2']}"
+            assert by_name["assembling-machine-2"].get("collision_box"), f"expected collision_box: {by_name['assembling-machine-2']}"
+            assert by_name["assembling-machine-2"].get("emissions_per_minute"), f"expected emissions_per_minute: {by_name['assembling-machine-2']}"
+            cp_fbs = by_name["chemical-plant"].get("fluid_boxes") or []
+            assert len(cp_fbs) >= 4 and any(fb.get("pipe_connections") for fb in cp_fbs), (
+                f"expected chemical-plant fluid_boxes with pipe_connections: {by_name['chemical-plant']}"
+            )
+            assert by_name["transport-belt"].get("belt_items_per_second") == 15.0, (
+                f"expected 15 items/s on transport-belt: {by_name['transport-belt']}"
+            )
+            assert (by_name["medium-electric-pole"].get("supply_area_distance") or 0) >= 3.0 and (
+                by_name["medium-electric-pole"].get("max_wire_distance") or 0
+            ) >= 8.0, f"expected pole supply & wire distance: {by_name['medium-electric-pole']}"
+
+            pi = await s.call("search_prototypes", kind="item", names=["iron-plate", "coal"], details=True)
+            items_by_name = {r["name"]: r for r in (pi.get("results") or [])}
+            assert items_by_name["iron-plate"].get("stack_size") == 100, f"expected iron-plate stack_size: {pi}"
+            assert (items_by_name["coal"].get("fuel_value") or 0) > 0, f"expected coal fuel_value: {pi}"
+
+            pt = await s.call("search_prototypes", kind="technology", names=["automation-2"], details=True)
+            t0 = (pt.get("results") or [{}])[0]
+            assert "assembling-machine-2" in (t0.get("unlocks_recipes") or []), f"expected unlocks_recipes: {pt}"
+            assert len(t0.get("unit_ingredients") or []) >= 1, f"expected unit_ingredients: {pt}"
+
+            # 2) production_stats with include_builds, include_kills, include_pollution
+            ps = await s.call("production_stats", include_builds=True, include_kills=True, include_pollution=True, limit=20)
+            assert isinstance(ps.get("entities_built"), dict), f"expected entities_built map: {ps}"
+            assert isinstance(ps.get("entities_mined_or_lost"), dict), f"expected entities_mined_or_lost map: {ps}"
+            assert isinstance(ps.get("kills"), dict) and isinstance(ps.get("losses"), dict), f"expected kills/losses: {ps}"
+            assert isinstance(ps.get("pollution_net_per_min"), (int, float)), f"expected pollution_net_per_min: {ps}"
+
+            # 3) inspect_entity bare integer unit_numbers + 4) audit_pipe_network proactive >=260/320 extent warning
+            setup = json.loads(
+                _raw_rcon_exec(
+                    '/silent-command local s, f = game.surfaces[1], game.forces.player '
+                    'local bx, by = 1400, -1400 '
+                    's.request_to_generate_chunks({bx + 140, by}, 6) s.force_generate_chunk_requests() '
+                    'f.chart(s, {{bx - 16, by - 16}, {bx + 290, by + 16}}) '
+                    'local land = {} '
+                    'for tx = bx - 2, bx + 282 do '
+                    '  for ty = by - 5, by + 2 do '
+                    '    land[#land + 1] = {name="grass-1", position={tx, ty}} '
+                    '  end '
+                    'end '
+                    's.set_tiles(land) '
+                    'for _, e in pairs(s.find_entities_filtered{area={{bx - 8, by - 8}, {bx + 285, by + 8}}}) do '
+                    '  if e.valid and e.type ~= "character" then e.destroy() end '
+                    'end '
+                    'local c1 = s.create_entity{name="iron-chest", position={bx + 0.5, by - 3.5}, force=f} '
+                    'local c2 = s.create_entity{name="iron-chest", position={bx + 2.5, by - 3.5}, force=f} '
+                    'local x = bx + 0.5 '
+                    'while x <= bx + 264.5 do '
+                    '  s.create_entity{name="pipe-to-ground", position={x, by + 0.5}, direction=defines.direction.west, force=f} '
+                    '  s.create_entity{name="pipe-to-ground", position={x + 10, by + 0.5}, direction=defines.direction.east, force=f} '
+                    '  s.create_entity{name="pipe", position={x + 11, by + 0.5}, force=f} '
+                    '  x = x + 12 '
+                    'end '
+                    'rcon.print(helpers.table_to_json({bx=bx, by=by, c1=c1.unit_number, c2=c2.unit_number}))'
+                )
+            )
+            bx, by = setup["bx"], setup["by"]
+            clear_area = (bx - 8, by - 8, bx + 285, by + 8)
+
+            insp_ids = await s.call("inspect_entity", targets=[setup["c1"], setup["c2"]])
+            assert insp_ids.get("found_count") == 2 and len(insp_ids.get("results") or []) == 2, (
+                f"expected inspect_entity bare integer targets to resolve 2 chests: {insp_ids}"
+            )
+
+            ap = await s.call(
+                "audit_pipe_network",
+                area={"left_top": {"x": bx - 4, "y": by - 4}, "right_bottom": {"x": bx + 282, "y": by + 4}},
+            )
+            segs = ap.get("segments") or []
+            assert len(segs) >= 1 and (segs[0].get("max_extent") or 0) >= 260, (
+                f"expected pipe segment max_extent >= 260: {ap}"
+            )
+            near = ap.get("near_extent_limit_segments") or []
+            assert len(near) >= 1 and near[0].get("suggested_pump_midpoint"), (
+                f"expected proactive near_extent_limit_segments warning with suggested_pump_midpoint: {ap}"
+            )
+            assert (ap.get("summary") or {}).get("near_extent_limit_segments", 0) >= 1, f"expected summary counter: {ap}"
+
+            # 5) take_screenshot path traversal guard & explicit error (never empty string) on headless server
+            err_path = await s.call_error("take_screenshot", path="../escape.png", wait_seconds=0.5)
+            assert "relative path" in err_path.lower(), f"expected path sanitization error: {err_path}"
+            err_headless = await s.call_error(
+                "take_screenshot",
+                by_player=1,
+                position={"x": bx, "y": by},
+                resolution=[640, 360],
+                show_gui=False,
+                wait_seconds=0.5,
+            )
+            assert err_headless and ("player" in err_headless.lower() or "connected" in err_headless.lower()), (
+                f"expected actionable headless screenshot error, got: {err_headless!r}"
+            )
+
+            # 6) Sharper diagnose_product, inspect_entity.ingredient_feeds, diagnose_stalled_machines & clean dual-lane belt audit
+            diag_setup = json.loads(
+                _raw_rcon_exec(
+                    f'/silent-command local s, f = game.surfaces[1], game.forces.player '
+                    f'local dx, dy = {bx + 10}, {by - 20} '
+                    f's.request_to_generate_chunks({{dx + 10, dy}}, 3) s.force_generate_chunk_requests() '
+                    f'f.chart(s, {{{{dx - 16, dy - 16}}, {{dx + 32, dy + 20}}}}) '
+                    f'local lt = {{}} for tx = dx - 6, dx + 26 do for ty = dy - 8, dy + 14 do lt[#lt+1] = {{name="grass-1", position={{tx, ty}}}} end end '
+                    f's.set_tiles(lt) '
+                    f'for _, e in pairs(s.find_entities_filtered{{area={{{{dx - 6, dy - 8}}, {{dx + 26, dy + 14}}}}}}) do '
+                    f'  if e.valid and e.type ~= "character" then e.destroy() end '
+                    f'end '
+                    f'local pole = s.create_entity{{name="medium-electric-pole", position={{dx + 2.5, dy + 3.5}}, force=f}} '
+                    f'local pole2 = s.create_entity{{name="medium-electric-pole", position={{dx + 10.5, dy + 3.5}}, force=f}} '
+                    f'local pole3 = s.create_entity{{name="medium-electric-pole", position={{dx + 16.5, dy + 0.5}}, force=f}} '
+                    f'local pole4 = s.create_entity{{name="medium-electric-pole", position={{dx + 16.5, dy - 1.5}}, force=f}} '
+                    f'local eei = s.create_entity{{name="solar-panel", position={{dx + 2.5, dy + 6.5}}, force=f}} '
+                    f'local eei2 = s.create_entity{{name="accumulator", position={{dx + 5.5, dy + 6.5}}, force=f}} '
+                    f'eei2.energy = eei2.electric_buffer_size '
+                    # Case A: AM2 crafting assembling-machine-2 missing ONLY steel-plate (gears/circuits/AM1 present),
+                    # with an input inserter touching a clean shared iron+copper bus feeding a neighbor iron-gear-wheel AM,
+                    # AND a full steel-plate belt just 3 tiles away -> MUST be no_feed_connected (NOT belt_contamination!)
+                    f'local am2 = s.create_entity{{name="assembling-machine-2", position={{dx + 1.5, dy + 0.5}}, force=f, recipe="assembling-machine-2"}} '
+                    f'local inv2 = am2.get_inventory(defines.inventory.crafter_input or defines.inventory.assembling_machine_input) '
+                    f'inv2.insert{{name="iron-gear-wheel", count=10}} '
+                    f'inv2.insert{{name="electronic-circuit", count=10}} '
+                    f'inv2.insert{{name="assembling-machine-1", count=4}} '
+                    f'local bus1 = s.create_entity{{name="transport-belt", position={{dx + 1.5, dy - 2.5}}, direction=defines.direction.east, force=f}} '
+                    f'local bus2 = s.create_entity{{name="transport-belt", position={{dx + 2.5, dy - 2.5}}, direction=defines.direction.east, force=f}} '
+                    f'local bus3 = s.create_entity{{name="transport-belt", position={{dx + 3.5, dy - 2.5}}, direction=defines.direction.east, force=f}} '
+                    f'local bus4 = s.create_entity{{name="transport-belt", position={{dx + 4.5, dy - 2.5}}, direction=defines.direction.east, force=f}} '
+                    f'bus1.get_transport_line(1).insert_at_back({{name="iron-plate", count=4}}) '
+                    f'bus1.get_transport_line(2).insert_at_back({{name="copper-plate", count=4}}) '
+                    f'bus2.get_transport_line(1).insert_at_back({{name="iron-plate", count=4}}) '
+                    f'bus2.get_transport_line(2).insert_at_back({{name="copper-plate", count=4}}) '
+                    f'bus3.get_transport_line(1).insert_at_back({{name="iron-plate", count=4}}) '
+                    f'bus3.get_transport_line(2).insert_at_back({{name="copper-plate", count=4}}) '
+                    f'bus4.get_transport_line(1).insert_at_back({{name="iron-plate", count=4}}) '
+                    f'bus4.get_transport_line(2).insert_at_back({{name="copper-plate", count=4}}) '
+                    f'local ins_bus = s.create_entity{{name="inserter", position={{dx + 1.5, dy - 1.5}}, direction=defines.direction.north, force=f}} '
+                    f'local am_nb = s.create_entity{{name="assembling-machine-1", position={{dx + 4.5, dy + 0.5}}, force=f, recipe="electronic-circuit"}} '
+                    f'local ins_nb = s.create_entity{{name="inserter", position={{dx + 4.5, dy - 1.5}}, direction=defines.direction.north, force=f}} '
+                    f'local am_nb2 = s.create_entity{{name="assembling-machine-1", position={{dx + 4.5, dy - 5.5}}, force=f, recipe="copper-cable"}} '
+                    f'local ins_nb2 = s.create_entity{{name="inserter", position={{dx + 4.5, dy - 3.5}}, direction=defines.direction.south, force=f}} '
+                    # Nearby full steel-plate belt 3 tiles away from am2
+                    f'local steel_belt = s.create_entity{{name="transport-belt", position={{dx - 1.5, dy + 0.5}}, direction=defines.direction.south, force=f}} '
+                    f'steel_belt.get_transport_line(1).insert_at_back({{name="steel-plate", count=4}}) '
+                    # Case B: Reversed inserter on an engine-unit assembler touching steel-plate belt -> inserter_misoriented_or_unpowered
+                    f'local am_rev = s.create_entity{{name="assembling-machine-2", position={{dx + 10.5, dy + 0.5}}, force=f, recipe="engine-unit"}} '
+                    f'local inv_r = am_rev.get_inventory(defines.inventory.crafter_input or defines.inventory.assembling_machine_input) '
+                    f'inv_r.insert{{name="iron-gear-wheel", count=4}} inv_r.insert{{name="pipe", count=4}} '
+                    f'local b_rev = s.create_entity{{name="transport-belt", position={{dx + 10.5, dy - 2.5}}, direction=defines.direction.west, force=f}} '
+                    f'b_rev.get_transport_line(1).insert_at_back({{name="steel-plate", count=1}}) '
+                    f'local ins_rev = s.create_entity{{name="inserter", position={{dx + 10.5, dy - 1.5}}, direction=defines.direction.south, force=f}} '
+                    # Case C: Clean dual-lane belt (lane 1 = iron-plate [EMPTY at consumer, iron-plate 6 tiles upstream], lane 2 = steel-plate [FULL])
+                    f'local am_dry = s.create_entity{{name="assembling-machine-1", position={{dx + 18.5, dy + 0.5}}, force=f, recipe="iron-gear-wheel"}} '
+                    f'local ins_dry = s.create_entity{{name="inserter", position={{dx + 18.5, dy - 1.5}}, direction=defines.direction.north, force=f}} '
+                    f'local db_first, db3 = nil, nil '
+                    f'for ox = 12, 18 do '
+                    f'  local b = s.create_entity{{name="transport-belt", position={{dx + ox + 0.5, dy - 2.5}}, direction=defines.direction.east, force=f}} '
+                    f'  if ox == 12 then db_first = b end '
+                    f'  if ox == 18 then db3 = b end '
+                    f'end '
+                    f'db_first.get_transport_line(1).insert_at_back({{name="iron-plate", count=1}}) '
+                    f'db3.get_transport_line(2).insert_at_back({{name="steel-plate", count=1}}) '
+                    f'rcon.print(helpers.table_to_json({{dx=dx, dy=dy, am2=am2.unit_number, am_rev=am_rev.unit_number, am_dry=am_dry.unit_number, db3=db3.unit_number, steel_belt=steel_belt.unit_number}}))'
+                )
+            )
+            diag_area = {
+                "left_top": {"x": diag_setup["dx"] - 6, "y": diag_setup["dy"] - 6},
+                "right_bottom": {"x": diag_setup["dx"] + 26, "y": diag_setup["dy"] + 14},
+            }
+            await asyncio.sleep(0.2)
+
+            # 6a) diagnose_product('assembling-machine-2') -> no_feed_connected + nearest_source (NOT belt_contamination!)
+            dp_am2 = await s.call("diagnose_product", item="assembling-machine-2")
+            rc2 = dp_am2.get("root_cause") or {}
+            assert rc2.get("kind") == "no_feed_connected" and rc2.get("missing_ingredient") == "steel-plate", (
+                f"expected no_feed_connected for steel-plate (not belt_contamination!): {dp_am2}"
+            )
+            assert (rc2.get("nearest_source") or {}).get("unit_number") == diag_setup["steel_belt"], (
+                f"expected nearest_source pointing to nearby steel belt: {rc2}"
+            )
+
+            # 6b) inspect_entity returns per-ingredient ingredient_feeds for all 3 cases
+            insp_am2 = await s.call("inspect_entity", unit_number=diag_setup["am2"])
+            feeds_am2 = {f["item"]: f for f in (insp_am2.get("ingredient_feeds") or [])}
+            assert feeds_am2.get("steel-plate", {}).get("feed_status") == "no_feed_connected", f"unexpected am2 feed_status: {insp_am2}"
+            assert (feeds_am2["steel-plate"].get("nearest_source") or {}).get("unit_number") == diag_setup["steel_belt"]
+
+            insp_rev = await s.call("inspect_entity", unit_number=diag_setup["am_rev"])
+            feeds_rev = {f["item"]: f for f in (insp_rev.get("ingredient_feeds") or [])}
+            assert feeds_rev.get("steel-plate", {}).get("feed_status") == "inserter_misoriented_or_unpowered", (
+                f"expected inserter_misoriented_or_unpowered on reversed inserter: {insp_rev}"
+            )
+
+            insp_dry = await s.call("inspect_entity", unit_number=diag_setup["am_dry"])
+            feeds_dry = {f["item"]: f for f in (insp_dry.get("ingredient_feeds") or [])}
+            assert feeds_dry.get("iron-plate", {}).get("feed_status") == "empty_supply_lane", (
+                f"expected empty_supply_lane on starved dual-lane belt: {insp_dry}"
+            )
+
+            # 6c) audit_belt_network does NOT false-positive on clean dual-lane belt with empty iron lane + full steel lane!
+            aud_dry = await s.call("audit_belt_network", area=diag_area)
+            cmm_units = {m.get("unit_number") for m in (aud_dry.get("consumer_belt_mismatches") or [])}
+            assert diag_setup["db3"] not in cmm_units, f"audit_belt_network false-positived on clean starved dual-lane belt: {aud_dry}"
+
+            # 6d) 1-call diagnose_stalled_machines + Rhai SDK binding summarizes all 3 stalled machines cleanly
+            dsm = await s.call("diagnose_stalled_machines", area=diag_area)
+            assert dsm.get("ok") is True and (dsm.get("summary") or {}).get("stalled", 0) >= 3, f"diagnose_stalled_machines failed: {dsm}"
+            by_u = {m["unit_number"]: m for m in (dsm.get("stalled_machines") or [])}
+            assert by_u.get(diag_setup["am2"], {}).get("feed_status") == "no_feed_connected", f"missing am2 no_feed_connected: {by_u}"
+            assert by_u.get(diag_setup["am_rev"], {}).get("feed_status") == "inserter_misoriented_or_unpowered", f"missing am_rev: {by_u}"
+            assert by_u.get(diag_setup["am_dry"], {}).get("feed_status") == "empty_supply_lane", f"missing am_dry: {by_u}"
+
+            cm_dsm = await s.call(
+                "code_mode",
+                script=f'let d = diagnose_stalled_machines(#{{area: #{{left_top: #{{x: {diag_setup["dx"] - 6}, y: {diag_setup["dy"] - 6}}}, right_bottom: #{{x: {diag_setup["dx"] + 26}, y: {diag_setup["dy"] + 14}}}}}}}); d["ok"] && d["summary"]["stalled"] >= 3',
+            )
+            assert cm_dsm.get("ok") is True and cm_dsm.get("result") is True, f"code_mode diagnose_stalled_machines failed: {cm_dsm}"
+        finally:
+            if clear_area:
+                x0, y0, x1, y1 = clear_area
+                _raw_rcon_exec(
+                    f'/silent-command local s = game.surfaces[1] '
+                    f'for _, e in pairs(s.find_entities_filtered{{area={{{{{x0},{y0 - 30}}},{{{x1},{y1}}}}}}}) do '
+                    f'  if e.valid and e.type ~= "character" then e.destroy() end '
+                    f'end'
+                )
+
 
 
 

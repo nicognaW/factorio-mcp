@@ -614,31 +614,67 @@ table.sort(seg_list, function(a, b)
 end)
 
 local segments_out = {}
-for i = 1, math.min(#seg_list, sample_limit) do
+local near_extent_limit = {}
+local EXTENT_WARN_THRESHOLD = 260
+for i = 1, #seg_list do
   local s = seg_list[i]
-  local cap = MCP.round(s.fluid_capacity, 1)
-  local amt = MCP.round(s.fluid_amount, 1)
-  segments_out[#segments_out + 1] = {
-    segment_id = s.segment_id,
-    fluid_name = s.fluid_name,
-    fluid_amount = amt,
-    fluid_capacity = cap,
-    fill_ratio = (s.fluid_capacity > 0) and MCP.round(s.fluid_amount / s.fluid_capacity, 3) or nil,
-    pipe_count = s.pipe_count,
-    underground_count = s.underground_count,
-    tank_count = s.tank_count,
-    pump_count = s.pump_count,
-    machine_count = s.machine_count,
-    overextended = s.overextended or nil,
-    bounds = (s.min_x <= s.max_x) and {
-      min_x = MCP.round(s.min_x, 1),
-      min_y = MCP.round(s.min_y, 1),
-      max_x = MCP.round(s.max_x, 1),
-      max_y = MCP.round(s.max_y, 1),
-    } or nil,
-    junctions = (#s.junctions > 0) and MCP.arr(s.junctions) or nil,
-    connected_machines = (#s.connected_machines > 0) and MCP.arr(s.connected_machines) or nil,
-  }
+  local ex = (s.min_x <= s.max_x) and MCP.round(s.max_x - s.min_x + 1, 1) or 0
+  local ey = (s.min_y <= s.max_y) and MCP.round(s.max_y - s.min_y + 1, 1) or 0
+  local max_ext = math.max(ex, ey)
+  local near_lim = (not s.overextended) and (max_ext >= EXTENT_WARN_THRESHOLD)
+  if near_lim and #near_extent_limit < sample_limit then
+    local mid_x = MCP.round((s.min_x + s.max_x) * 0.5, 1)
+    local mid_y = MCP.round((s.min_y + s.max_y) * 0.5, 1)
+    near_extent_limit[#near_extent_limit + 1] = {
+      segment_id = s.segment_id,
+      fluid_name = s.fluid_name,
+      extent_x = ex,
+      extent_y = ey,
+      max_extent = max_ext,
+      headroom_tiles = MCP.round(math.max(0, 320 - max_ext), 1),
+      suggested_pump_midpoint = { x = mid_x, y = mid_y },
+      bounds = {
+        min_x = MCP.round(s.min_x, 1),
+        min_y = MCP.round(s.min_y, 1),
+        max_x = MCP.round(s.max_x, 1),
+        max_y = MCP.round(s.max_y, 1),
+      },
+      hint = string.format(
+        "Fluid segment #%s (%s) spans %.0f/320 tiles (headroom %.0f tiles) — insert a pump near (%.1f, %.1f) BEFORE extending this pipeline to avoid Factorio 2.x 320x320 pipeline_overextended shutdown!",
+        tostring(s.segment_id), tostring(s.fluid_name or "empty"), max_ext, math.max(0, 320 - max_ext), mid_x, mid_y
+      ),
+    }
+  end
+  if #segments_out < sample_limit then
+    local cap = MCP.round(s.fluid_capacity, 1)
+    local amt = MCP.round(s.fluid_amount, 1)
+    segments_out[#segments_out + 1] = {
+      segment_id = s.segment_id,
+      fluid_name = s.fluid_name,
+      fluid_amount = amt,
+      fluid_capacity = cap,
+      fill_ratio = (s.fluid_capacity > 0) and MCP.round(s.fluid_amount / s.fluid_capacity, 3) or nil,
+      pipe_count = s.pipe_count,
+      underground_count = s.underground_count,
+      tank_count = s.tank_count,
+      pump_count = s.pump_count,
+      machine_count = s.machine_count,
+      overextended = s.overextended or nil,
+      extent_x = (s.min_x <= s.max_x) and ex or nil,
+      extent_y = (s.min_y <= s.max_y) and ey or nil,
+      max_extent = (s.min_x <= s.max_x) and max_ext or nil,
+      approaching_extent_limit = near_lim or nil,
+      headroom_tiles = near_lim and MCP.round(math.max(0, 320 - max_ext), 1) or nil,
+      bounds = (s.min_x <= s.max_x) and {
+        min_x = MCP.round(s.min_x, 1),
+        min_y = MCP.round(s.min_y, 1),
+        max_x = MCP.round(s.max_x, 1),
+        max_y = MCP.round(s.max_y, 1),
+      } or nil,
+      junctions = (#s.junctions > 0) and MCP.arr(s.junctions) or nil,
+      connected_machines = (#s.connected_machines > 0) and MCP.arr(s.connected_machines) or nil,
+    }
+  end
 end
 
 -- 6) Optional compact ASCII overlay (auto-on for bounded areas <= 64x64, or when include_ascii=true)
@@ -749,6 +785,9 @@ end
 if disconnected_machines_total > 0 then
   hints[#hints + 1] = string.format("%d fluid machine(s) starved/disconnected — inspect `disconnected_machines` for exact port & cause.", disconnected_machines_total)
 end
+if #near_extent_limit > 0 then
+  hints[#hints + 1] = string.format("%d fluid segment(s) are approaching Factorio 2.x's 320-tile extent limit (>=260 tiles) — insert a pump before connecting new branches!", #near_extent_limit)
+end
 if total_walkable_freed > 0 then
   hints[#hints + 1] = string.format("%d straight surface pipe run(s) can be safely compressed into %d pipe-to-ground pair(s), freeing %d walkable tiles without breaking any branches.", total_compressible_runs, total_pairs_needed, total_walkable_freed)
 end
@@ -773,6 +812,7 @@ return {
     misoriented_underground_hoods = misoriented_total,
     disconnected_machines = disconnected_machines_total,
     overextended_pipelines = #overextended,
+    near_extent_limit_segments = #near_extent_limit,
   },
   segments = MCP.arr(segments_out),
   compressible_runs = MCP.arr(compressible_runs),
@@ -781,6 +821,7 @@ return {
   disconnected_machines = MCP.arr(disconnected_machines),
   isolated_pipes = (#isolated_pipes > 0) and MCP.arr(isolated_pipes) or nil,
   overextended_pipelines = (#overextended > 0) and MCP.arr(overextended) or nil,
+  near_extent_limit_segments = (#near_extent_limit > 0) and MCP.arr(near_extent_limit) or nil,
   ascii_map = ascii_out,
   hints = (#hints > 0) and MCP.arr(hints) or nil,
 }
