@@ -163,7 +163,13 @@ end
 local stalled_generator_count = 0
 local stalled_boiler_count = 0
 local no_fuel_boiler_count = 0
+local low_fuel_boiler_count = 0
+local boiler_total_count = 0
+local boiler_working_count = 0
+local boiler_fuel_items_total = 0
+local min_boiler_fuel_items = nil
 local stalled_boilers = {}
+local low_fuel_boilers = {}
 local fuel_supply_deficits = {}
 pcall(function()
   local ok_st = {
@@ -245,23 +251,50 @@ pcall(function()
 
   local boilers = surface.find_entities_filtered({ force = force, type = "boiler" })
   local boiler_total = #boilers
+  boiler_total_count = boiler_total
   local boiler_fuel_items = {}
   for _, b in ipairs(boilers) do
     if b.valid then
+      local b_fuel_cnt = 0
+      local has_burner = false
       pcall(function()
         if b.burner then
+          has_burner = true
           local cb = b.burner.currently_burning
           if cb and cb.name and cb.name.name then boiler_fuel_items[cb.name.name] = true end
           local finv = b.get_fuel_inventory()
           if finv and finv.valid then
             for _, it in pairs(finv.get_contents()) do
-              if it and it.name then boiler_fuel_items[it.name] = true end
+              if it and it.name then
+                boiler_fuel_items[it.name] = true
+                b_fuel_cnt = b_fuel_cnt + (it.count or 0)
+              end
             end
           end
         end
       end)
+      if has_burner then
+        boiler_fuel_items_total = boiler_fuel_items_total + b_fuel_cnt
+        if min_boiler_fuel_items == nil or b_fuel_cnt < min_boiler_fuel_items then
+          min_boiler_fuel_items = b_fuel_cnt
+        end
+        if b_fuel_cnt < 5 then
+          low_fuel_boiler_count = low_fuel_boiler_count + 1
+          if #low_fuel_boilers < 4 then
+            low_fuel_boilers[#low_fuel_boilers + 1] = {
+              name = b.name,
+              unit_number = b.unit_number,
+              position = MCP.P(b.position),
+              fuel_count = b_fuel_cnt,
+              status = MCP.status_name(b) or tostring(b.status),
+            }
+          end
+        end
+      end
       local st = b.status
-      if st ~= nil and not boiler_ok_st[st] then
+      if st == nil or boiler_ok_st[st] then
+        boiler_working_count = boiler_working_count + 1
+      else
         stalled_boiler_count = stalled_boiler_count + 1
         if st == defines.entity_status.no_fuel then
           no_fuel_boiler_count = no_fuel_boiler_count + 1
@@ -271,6 +304,7 @@ pcall(function()
             name = b.name,
             unit_number = b.unit_number,
             position = MCP.P(b.position),
+            fuel_count = b_fuel_cnt,
             status = MCP.status_name(b) or tostring(st),
           }
         end
@@ -546,18 +580,36 @@ local power_nudge = nil
 if active_min_sat ~= nil and active_min_sat < 0.95 then
   power_nudge = string.format("CRITICAL BROWNOUT (satisfaction %.0f%%): Expand boilers/steam-engines/solar or restore boiler coal IMMEDIATELY — do not idle!", active_min_sat * 100)
 elseif stalled_boiler_count > 0 then
-  power_nudge = string.format("CRITICAL: %d boiler(s) stalled (power collapse risk) -> restore coal/water feed immediately via ai_transfer or belt fix!", stalled_boiler_count)
+  power_nudge = string.format(
+    "CRITICAL: %d/%d boiler(s) stalled (%d physically out of fuel, %d low <5 fuel; total stored boiler fuel=%d items — NOT statistical noise!) -> restore coal/water feed immediately via ai_transfer or belt fix!",
+    stalled_boiler_count, boiler_total_count, no_fuel_boiler_count, low_fuel_boiler_count, boiler_fuel_items_total
+  )
 elseif #high_load_nets > 0 then
-  local ftail = (#fuel_supply_deficits > 0) and string.format(" AND boiler fuel '%s' is in deficit (%.1f/m prod < %.1f/m cons)!", fuel_supply_deficits[1].item, fuel_supply_deficits[1].prod_1m, fuel_supply_deficits[1].cons_1m) or ""
+  local ftail = (#fuel_supply_deficits > 0) and string.format(" AND boiler fuel '%s' is in deficit (%.1f/m prod < %.1f/m cons; %d/%d boilers low <5 fuel, stored=%d)!", fuel_supply_deficits[1].item, fuel_supply_deficits[1].prod_1m, fuel_supply_deficits[1].cons_1m, low_fuel_boiler_count, boiler_total_count, boiler_fuel_items_total) or ""
   power_nudge = string.format("POWER HEADROOM LOW (generator load %.0f%% >= 85%%, headroom %.0f%%)%s Expand power generation now before adding new factory load!", active_max_load_pct or 85, math.max(0, 100 - (active_max_load_pct or 85)), ftail)
 elseif #fuel_supply_deficits > 0 then
   local fd = fuel_supply_deficits[1]
-  power_nudge = string.format("BOILER FUEL DEFICIT: '%s' prod %.1f/m < cons %.1f/m (deficit %.1f/m across %d boiler(s)) -> expand fuel mining before boilers run dry and trigger a blackout!", fd.item, fd.prod_1m, fd.cons_1m, fd.deficit_1m, fd.boilers)
+  local phys = (low_fuel_boiler_count > 0)
+    and string.format(" [PHYSICAL PROOF: %d/%d boilers already <5 fuel, min=%d, total stored=%d — NOT statistical noise!]", low_fuel_boiler_count, boiler_total_count, min_boiler_fuel_items or 0, boiler_fuel_items_total)
+    or string.format(" [boilers=%d, total stored fuel=%d, min=%d]", boiler_total_count, boiler_fuel_items_total, min_boiler_fuel_items or 0)
+  power_nudge = string.format("BOILER FUEL DEFICIT: '%s' prod %.1f/m < cons %.1f/m (deficit %.1f/m)%s -> expand fuel mining before boilers run dry and trigger a blackout!", fd.item, fd.prod_1m, fd.cons_1m, fd.deficit_1m, phys)
+elseif low_fuel_boiler_count > 0 and boiler_total_count > 0 then
+  power_nudge = string.format("BOILER FUEL LOW: %d/%d boiler(s) have <5 fuel items (min=%d, total stored=%d) -> inspect coal belt/inserters feeding boilers before capacity drops!", low_fuel_boiler_count, boiler_total_count, min_boiler_fuel_items or 0, boiler_fuel_items_total)
 elseif stalled_generator_count > 0 then
   power_nudge = string.format("POWER CAPACITY STALLED: %d generator(s) idle/starved -> inspect upstream boilers/pipes now instead of idling.", stalled_generator_count)
 elseif #unpowered_fragments > 0 then
   power_nudge = string.format("DISCONNECTED POWER FRAGMENT: %d isolated pole fragment(s) have 0 generators -> reconnect with plan_pole_route(only_unpowered=true).", #unpowered_fragments)
 end
+local boiler_health = (boiler_total_count > 0) and {
+  total = boiler_total_count,
+  working = boiler_working_count,
+  stalled = stalled_boiler_count,
+  no_fuel = no_fuel_boiler_count,
+  low_fuel_lt5 = low_fuel_boiler_count,
+  fuel_items_total = boiler_fuel_items_total,
+  min_fuel_items = min_boiler_fuel_items,
+  low_fuel_samples = (#low_fuel_boilers > 0) and MCP.arr(low_fuel_boilers) or nil,
+} or nil
 return {
   surface = surface.name,
   force = force.name,
@@ -573,6 +625,7 @@ return {
   stalled_generator_count = (stalled_generator_count > 0) and stalled_generator_count or nil,
   stalled_boiler_count = (stalled_boiler_count > 0) and stalled_boiler_count or nil,
   no_fuel_boiler_count = no_fuel_boiler_count,
+  boiler_health = boiler_health,
   stalled_boilers = (#stalled_boilers > 0) and MCP.arr(stalled_boilers) or nil,
   unlinked_island_count = (unlinked_islands > 0) and unlinked_islands or nil,
   unpowered_fragments = (#unpowered_fragments > 0) and MCP.arr(unpowered_fragments) or nil,

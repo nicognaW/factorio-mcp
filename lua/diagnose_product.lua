@@ -302,7 +302,7 @@ local function analyze(item_name, depth)
           end
           if stalled > 0 and half_yb > 1.05 and not belt_warn then
             belt_warn = string.format(
-              "BELT CAPACITY CHECK: %d machine(s) demand %.0f/m '%s' (needs %.2f full yellow belts / %.2f half-lanes; max ~%s machines per full yellow belt or %s per half-lane) — verify you are not overloading a single belt/lane!",
+              "BELT CAPACITY CHECK: %d machine(s) demand %.0f/m '%s' (needs %.2f full yellow belts / %.2f half-lanes; max ~%s machines per full yellow belt or %s per half-lane) — run scan_belt_lines(anomalies_only=true) to check for overloaded_belt_line!",
               #list, dem, iname, full_yb, half_yb, tostring(max_m_yb or "?"), tostring(max_m_yb_half or "?")
             )
           end
@@ -323,6 +323,74 @@ local function analyze(item_name, depth)
     end)
   end
 
+  -- Spatial producer bank breakdown (depth == 1) so starved furnace/assembler rows at specific
+  -- coordinates (e.g. a half-belt-overloaded smelting bank) are immediately pinpointed with bounds.
+  local producer_clusters = nil
+  if depth == 1 and #list > 0 then
+    pcall(function()
+      local clusters = {}
+      local max_dist2 = 16 * 16
+      for _, e in ipairs(list) do
+        if e.valid then
+          local ex, ey = e.position.x, e.position.y
+          local st = e.status
+          local is_work = (st == defines.entity_status.working or st == defines.entity_status.normal)
+          local is_starved = (st == defines.entity_status.no_ingredients or st == defines.entity_status.item_ingredient_shortage)
+          local best_cl = nil
+          for _, cl in ipairs(clusters) do
+            if ex >= cl.min_x - 16 and ex <= cl.max_x + 16 and ey >= cl.min_y - 16 and ey <= cl.max_y + 16 then
+              local dx = ex - (cl.sum_x / cl.total)
+              local dy = ey - (cl.sum_y / cl.total)
+              if (dx * dx + dy * dy) <= max_dist2 or (ex >= cl.min_x - 8 and ex <= cl.max_x + 8 and ey >= cl.min_y - 8 and ey <= cl.max_y + 8) then
+                best_cl = cl
+                break
+              end
+            end
+          end
+          if not best_cl then
+            best_cl = {
+              min_x = ex, max_x = ex, min_y = ey, max_y = ey,
+              sum_x = 0, sum_y = 0, total = 0, working = 0, starved = 0,
+              by_type = {},
+            }
+            clusters[#clusters + 1] = best_cl
+          end
+          if ex < best_cl.min_x then best_cl.min_x = ex end
+          if ex > best_cl.max_x then best_cl.max_x = ex end
+          if ey < best_cl.min_y then best_cl.min_y = ey end
+          if ey > best_cl.max_y then best_cl.max_y = ey end
+          best_cl.sum_x = best_cl.sum_x + ex
+          best_cl.sum_y = best_cl.sum_y + ey
+          best_cl.total = best_cl.total + 1
+          if is_work then best_cl.working = best_cl.working + 1 end
+          if is_starved then best_cl.starved = best_cl.starved + 1 end
+          best_cl.by_type[e.name] = (best_cl.by_type[e.name] or 0) + 1
+        end
+      end
+      table.sort(clusters, function(a, b)
+        if a.starved ~= b.starved then return a.starved > b.starved end
+        return a.total > b.total
+      end)
+      local out_cl = {}
+      for i = 1, math.min(#clusters, 8) do
+        local cl = clusters[i]
+        out_cl[#out_cl + 1] = {
+          center = { x = MCP.round(cl.sum_x / cl.total, 1), y = MCP.round(cl.sum_y / cl.total, 1) },
+          bounds = {
+            left_top = { x = math.floor(cl.min_x) - 2, y = math.floor(cl.min_y) - 2 },
+            right_bottom = { x = math.ceil(cl.max_x) + 2, y = math.ceil(cl.max_y) + 2 },
+          },
+          machines_total = cl.total,
+          machines_working = cl.working,
+          machines_starved = cl.starved,
+          working_pct = MCP.round((cl.working / math.max(1, cl.total)) * 100.0, 1),
+          machines_by_type = cl.by_type,
+        }
+      end
+      if #out_cl > 0 then producer_clusters = MCP.arr(out_cl) end
+    end)
+  end
+
   local node = {
     depth = depth,
     item = item_name,
@@ -332,6 +400,7 @@ local function analyze(item_name, depth)
     machines_working = working,
     machines_stalled = stalled,
     throughput_budget = throughput_budget,
+    producer_clusters = producer_clusters,
     stalled_by_status = next(by_status) and by_status or nil,
     missing_ingredients = (#sorted_missing > 0) and MCP.arr(sorted_missing) or nil,
     contaminated_belts = (#contam_samples > 0) and MCP.arr(contam_samples) or nil,

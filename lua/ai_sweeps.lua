@@ -25,10 +25,11 @@ if action == "fetch_plan" then
   local ainv = c.get_main_inventory()
 
   -- Calculate exact deficit after subtracting items already in AI Engineer's backpack.
-  -- Optional `round_to_stacks=true`: round requested totals up to full stack multiples
-  -- (at least `min_stacks` stacks, default 1) within available free backpack slots so
-  -- one mall trip restocks full stacks instead of ping-ponging for tiny batches!
-  local round_to_stacks = (args.round_to_stacks == true)
+  -- Optional `round_to_stacks=true` / `extra_stacks=N` (or count-free array `items`):
+  -- round requested totals up to full native `stack_size` multiples (`max(min_stacks, ceil(want/ss)) + extra_stacks`)
+  -- within available free backpack slots so ONE mall trip restocks whole stacks instead of ping-ponging!
+  local extra_stacks = math.max(0, math.min(4, math.floor(tonumber(args.extra_stacks) or 0)))
+  local round_to_stacks = (args.round_to_stacks == true) or (extra_stacks > 0)
   local min_stacks = math.max(1, math.min(6, math.floor(tonumber(args.min_stacks) or 1)))
   local free_slots = (ainv and ainv.valid) and ainv.count_empty_stacks() or 0
   local reserved_extra_slots = 0
@@ -42,16 +43,28 @@ if action == "fetch_plan" then
       local have = (ainv and ainv.valid) and ainv.get_item_count(iname) or 0
       if round_to_stacks then
         local ip = prototypes.item and prototypes.item[iname]
-        local ss = (ip and ip.stack_size and ip.stack_size > 1) and ip.stack_size or nil
+        local ss = (ip and ip.stack_size and ip.stack_size >= 1) and ip.stack_size or nil
         if ss then
-          local target_stacks = math.max(min_stacks, math.ceil(want / ss))
+          local base_stacks = math.max(min_stacks, math.ceil(want / ss))
+          local target_stacks = base_stacks + extra_stacks
           local target_want = target_stacks * ss
           if target_want > want then
             local extra_slots = math.max(0, math.ceil(target_want / ss) - math.ceil(math.max(have, want) / ss))
             if extra_slots == 0 or (reserved_extra_slots + extra_slots) <= math.max(0, free_slots - 4) then
               reserved_extra_slots = reserved_extra_slots + extra_slots
-              rounded_up[iname] = { requested = want, target_total = target_want, stack_size = ss }
+              rounded_up[iname] = { requested = want, target_total = target_want, stack_size = ss, stacks = target_stacks }
               want = target_want
+            elseif extra_stacks > 0 then
+              -- If extra_stacks didn't fit in free slots, still try base whole-stack alignment first
+              local fallback_want = base_stacks * ss
+              if fallback_want > want then
+                local fb_slots = math.max(0, math.ceil(fallback_want / ss) - math.ceil(math.max(have, want) / ss))
+                if fb_slots == 0 or (reserved_extra_slots + fb_slots) <= math.max(0, free_slots - 4) then
+                  reserved_extra_slots = reserved_extra_slots + fb_slots
+                  rounded_up[iname] = { requested = want, target_total = fallback_want, stack_size = ss, stacks = base_stacks }
+                  want = fallback_want
+                end
+              end
             end
           end
         end
@@ -884,16 +897,29 @@ if action == "flush_plan" then
   local max_belts = math.max(1, math.min(200, math.floor(tonumber(args.max_belts) or 64)))
   local lane_mode = string.lower(tostring(args.lane or "both"))
   local start_e = nil
+  local bx = tonumber(args.x) or (type(args.position) == "table" and tonumber(args.position.x or args.position[1]) or nil)
+  local by = tonumber(args.y) or (type(args.position) == "table" and tonumber(args.position.y or args.position[2]) or nil)
+  local belt_types = { "transport-belt", "underground-belt", "splitter" }
   if args.unit_number then
     local un = tonumber(args.unit_number)
-    for _, e in ipairs(surface.find_entities_filtered({ force = force, type = { "transport-belt", "underground-belt", "splitter" } })) do
-      if e.valid and e.unit_number == un then start_e = e break end
+    if type(bx) == "number" and type(by) == "number" then
+      for _, e in ipairs(surface.find_entities_filtered({ position = { bx, by }, radius = 2.0, force = force, type = belt_types })) do
+        if e.valid and e.unit_number == un then start_e = e break end
+      end
+    end
+    if not start_e then
+      for _, e in ipairs(surface.find_entities_filtered({ position = c.position, radius = 32, force = force, type = belt_types })) do
+        if e.valid and e.unit_number == un then start_e = e break end
+      end
+    end
+    if not start_e then
+      for _, e in ipairs(surface.find_entities_filtered({ force = force, type = belt_types })) do
+        if e.valid and e.unit_number == un then start_e = e break end
+      end
     end
   else
-    local bx = tonumber(args.x) or (type(args.position) == "table" and tonumber(args.position.x or args.position[1]))
-    local by = tonumber(args.y) or (type(args.position) == "table" and tonumber(args.position.y or args.position[2]))
     if bx == nil or by == nil then MCP.err("ai_flush_belt requires unit_number or x, y (or position)") end
-    local hits = surface.find_entities_filtered({ position = { bx, by }, radius = 1.5, force = force, type = { "transport-belt", "underground-belt", "splitter" } })
+    local hits = surface.find_entities_filtered({ position = { bx, by }, radius = 1.5, force = force, type = belt_types })
     local best_d2 = math.huge
     for _, e in ipairs(hits) do
       if e.valid then
@@ -1017,37 +1043,39 @@ if action == "flush_plan" then
     cur_x, cur_y = dirty[best_i].x, dirty[best_i].y
   end
 
+  local rd = 10
+  pcall(function() rd = c.reach_distance end)
   return {
     ok = true,
     scanned_belts = scanned,
     dirty_belts_count = #ordered,
     targets = MCP.arr(ordered),
+    agent_position = MCP.P(c.position),
+    reach_distance = MCP.round(rd, 2),
     est_walk_tiles = MCP.round(est_tiles, 1),
     est_walk_secs = MCP.est_walk_secs(est_tiles, MCP.agent_run_speed(c)),
   }
 end
 
-if action == "flush_one" then
+if action == "flush_one" or action == "flush_batch" then
   if not c then MCP.err("AI Engineer '" .. tostring(agent_id) .. "' is not spawned yet. Call ai_spawn first.") end
   surface = c.surface
   force = c.force
-  local un = tonumber(args.unit_number)
-  if not un then MCP.err("flush_one requires unit_number") end
-  local target = nil
-  for _, e in ipairs(surface.find_entities_filtered({ position = c.position, radius = 32, force = force, type = { "transport-belt", "underground-belt", "splitter" } })) do
-    if e.valid and e.unit_number == un then target = e break end
-  end
-  if not target then
-    for _, e in ipairs(surface.find_entities_filtered({ force = force, type = { "transport-belt", "underground-belt", "splitter" } })) do
-      if e.valid and e.unit_number == un then target = e break end
+  local belt_types = { "transport-belt", "underground-belt", "splitter" }
+
+  local function find_belt_fast(un, hx, hy)
+    if hx ~= nil and hy ~= nil then
+      for _, e in ipairs(surface.find_entities_filtered({ position = { hx, hy }, radius = 1.5, force = force, type = belt_types })) do
+        if e.valid and e.unit_number == un then return e end
+      end
     end
-  end
-  if not target or not target.valid then return { ok = false, reason = "belt_not_found" } end
-  local rd = 10
-  pcall(function() rd = c.reach_distance end)
-  local dist = math.sqrt((target.position.x - c.position.x)^2 + (target.position.y - c.position.y)^2)
-  if dist > rd + 1.0 then
-    return { ok = false, reason = "out_of_reach", target_position = MCP.P(target.position), distance = MCP.round(dist, 2), reach_distance = MCP.round(rd, 2) }
+    for _, e in ipairs(surface.find_entities_filtered({ position = c.position, radius = 32, force = force, type = belt_types })) do
+      if e.valid and e.unit_number == un then return e end
+    end
+    for _, e in ipairs(surface.find_entities_filtered({ force = force, type = belt_types })) do
+      if e.valid and e.unit_number == un then return e end
+    end
+    return nil
   end
 
   local remove_set, keep_set = nil, nil
@@ -1066,31 +1094,97 @@ if action == "flush_one" then
   end
 
   local lane_mode = string.lower(tostring(args.lane or "both"))
-  local lidx = (target.type == "splitter")
-    and ((lane_mode == "left" and { 1, 3 }) or (lane_mode == "right" and { 2, 4 }) or { 1, 2, 3, 4 })
-    or ((lane_mode == "left" and { 1 }) or (lane_mode == "right" and { 2 }) or { 1, 2 })
-
+  local rd = 10
+  pcall(function() rd = c.reach_distance end)
   local ainv = c.get_main_inventory()
-  local taken = {}
-  local backpack_full = false
-  for _, li in ipairs(lidx) do
-    pcall(function()
-      local line = target.get_transport_line(li)
-      if line and line.valid then
-        for _, it in pairs(line.get_contents() or {}) do
-          if (it.count or 0) > 0 and should_remove(it.name) then
-            local q = it.quality or "normal"
-            local ins = ainv.insert({ name = it.name, count = it.count, quality = q })
-            if ins > 0 then
-              line.remove_item({ name = it.name, count = ins, quality = q })
-              taken[it.name] = (taken[it.name] or 0) + ins
+
+  local function flush_entity(target, taken_acc)
+    local lidx = (target.type == "splitter")
+      and ((lane_mode == "left" and { 1, 3 }) or (lane_mode == "right" and { 2, 4 }) or { 1, 2, 3, 4 })
+      or ((lane_mode == "left" and { 1 }) or (lane_mode == "right" and { 2 }) or { 1, 2 })
+    local any_taken = false
+    local bp_full = false
+    for _, li in ipairs(lidx) do
+      pcall(function()
+        local line = target.get_transport_line(li)
+        if line and line.valid then
+          for _, it in pairs(line.get_contents() or {}) do
+            if (it.count or 0) > 0 and should_remove(it.name) then
+              local q = it.quality or "normal"
+              local ins = ainv.insert({ name = it.name, count = it.count, quality = q })
+              if ins > 0 then
+                line.remove_item({ name = it.name, count = ins, quality = q })
+                taken_acc[it.name] = (taken_acc[it.name] or 0) + ins
+                any_taken = true
+              end
+              if ins < it.count then bp_full = true end
             end
-            if ins < it.count then backpack_full = true end
+          end
+        end
+      end)
+    end
+    return any_taken, bp_full
+  end
+
+  if action == "flush_batch" then
+    local req = args.targets
+    if type(req) ~= "table" then MCP.err("flush_batch requires targets array") end
+    local taken = {}
+    local belts_cleaned = 0
+    local backpack_full = false
+    local out_of_reach = {}
+    local max_r2 = (rd + 1.0) * (rd + 1.0)
+    local cx, cy = c.position.x, c.position.y
+    for _, item in ipairs(req) do
+      local un = tonumber(item.unit_number)
+      local hx = tonumber(item.x)
+      local hy = tonumber(item.y)
+      if un then
+        if hx ~= nil and hy ~= nil and ((hx - cx)^2 + (hy - cy)^2) > max_r2 then
+          out_of_reach[#out_of_reach + 1] = { unit_number = un, x = hx, y = hy }
+        else
+          local target = find_belt_fast(un, hx, hy)
+          if target and target.valid then
+            local d2 = (target.position.x - cx)^2 + (target.position.y - cy)^2
+            if d2 > max_r2 then
+              out_of_reach[#out_of_reach + 1] = {
+                unit_number = target.unit_number,
+                x = MCP.round(target.position.x, 2),
+                y = MCP.round(target.position.y, 2),
+              }
+            else
+              local did, full = flush_entity(target, taken)
+              if did then belts_cleaned = belts_cleaned + 1 end
+              if full then
+                backpack_full = true
+                break
+              end
+            end
           end
         end
       end
-    end)
+    end
+    return {
+      ok = true,
+      belts_cleaned = belts_cleaned,
+      taken = taken,
+      backpack_full = backpack_full or nil,
+      out_of_reach = MCP.arr(out_of_reach),
+      agent_position = MCP.P(c.position),
+      reach_distance = MCP.round(rd, 2),
+    }
   end
+
+  local un = tonumber(args.unit_number)
+  if not un then MCP.err("flush_one requires unit_number") end
+  local target = find_belt_fast(un, tonumber(args.x), tonumber(args.y))
+  if not target or not target.valid then return { ok = false, reason = "belt_not_found" } end
+  local dist = math.sqrt((target.position.x - c.position.x)^2 + (target.position.y - c.position.y)^2)
+  if dist > rd + 1.0 then
+    return { ok = false, reason = "out_of_reach", target_position = MCP.P(target.position), distance = MCP.round(dist, 2), reach_distance = MCP.round(rd, 2) }
+  end
+  local taken = {}
+  local _, backpack_full = flush_entity(target, taken)
   return {
     ok = true,
     unit_number = target.unit_number,

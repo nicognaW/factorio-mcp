@@ -752,7 +752,7 @@ rcon.print(helpers.table_to_json({
             assert info["p1_nid"] != info["p2_nid"]
 
             # 1) power_networks MUST report BOTH new isolated networks (never drop consecutive IDs)
-            after_nets = await s.call("power_networks")
+            after_nets = await s.call("power_networks", fresh=True)
             after_ids = {n["network_id"] for n in after_nets["networks"]}
             assert info["p1_nid"] in after_ids, f"dropped network {info['p1_nid']}: {after_nets}"
             assert info["p2_nid"] in after_ids, f"dropped network {info['p2_nid']}: {after_nets}"
@@ -8165,20 +8165,193 @@ async def test_v0104_personal_logistics_clear_span_waypoints_and_fast_inspect(tm
             await s.call("ai_spawn", agent_id="test_v0104_b", dismiss=True)
 
 
+@pytest.mark.anyio
+async def test_v0105_flush_belt_batch_product_clusters_defense_spares_and_hud_fixes(tmp_path):
+    """Verify v0.10.5 live fixes:
+    1) Batched O(1) ai_flush_belt cleans a multi-tile contaminated belt segment quickly and fairly.
+    2) diagnose_product returns spatial `producer_clusters` with center, bounds, working/starved counts.
+    3) factory_health_check surfaces `defense_spare_shortage` when active defense attrition occurs with low mall chest reserves.
+    4) ai_hud sanitizes `(M1,P1,FAR`, `USER instruction (relayed...`, and `P0 USER URGENT (09:5x): scie...`.
+    """
+    import time
+    from mcp import Client
 
+    rcon_units: list[int] = []
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        s = Session(client)
+        loc = json.loads(
+            _raw_rcon_exec(
+                '/silent-command local s=game.surfaces[1] '
+                'local base=s.find_non_colliding_position("rocket-silo", {-90, 90}, 96, 1) '
+                'local bx, by = math.floor(base.x)+0.5, math.floor(base.y)+0.5 '
+                'for _, e in pairs(s.find_entities_filtered{area={{bx-12,by-12},{bx+18,by+12}}, type={"tree","simple-entity"}}) do if e.valid then e.destroy() end end '
+                'rcon.print(helpers.table_to_json({bx=bx, by=by}))'
+            )
+        )
+        bx, by = float(loc["bx"]), float(loc["by"])
+        sp = await s.call("ai_spawn", agent_id="test_v0105", x=bx - 2.0, y=by)
+        assert sp.get("spawned") is True, f"ai_spawn failed: {sp}"
 
+        try:
+            # 1) Create 6-tile contaminated belt segment & flush via batched ai_flush_belt
+            belt_setup = json.loads(
+                _raw_rcon_exec(
+                    f'/silent-command local s=game.surfaces[1] local f=game.forces["player"] '
+                    f'local units={{}} '
+                    f'for dx=0,5 do '
+                    f'  local b=s.create_entity{{name="transport-belt", position={{{bx}+dx, {by}}}, direction=defines.direction.east, force=f}} '
+                    f'  if b then '
+                    f'    b.get_transport_line(1).insert_at(0.25, {{name="iron-ore", count=1}}) '
+                    f'    b.get_transport_line(1).insert_at(0.75, {{name="copper-ore", count=1}}) '
+                    f'    units[#units+1]=b.unit_number '
+                    f'  end '
+                    f'end '
+                    f'rcon.print(helpers.table_to_json({{units=units}}))'
+                )
+            )
+            rcon_units.extend(belt_setup["units"])
 
+            t0 = time.monotonic()
+            fl = await s.call(
+                "ai_flush_belt",
+                agent_id="test_v0105",
+                unit_number=belt_setup["units"][0],
+                keep_items=["iron-ore"],
+            )
+            elapsed_ms = (time.monotonic() - t0) * 1000.0
+            assert fl.get("ok") is True and fl.get("belts_cleaned") == 6, f"batch flush failed: {fl}"
+            assert (fl.get("removed_to_backpack") or {}).get("copper-ore") == 6, f"unexpected removed: {fl}"
+            assert elapsed_ms < 2500.0, f"batch flush too slow: {elapsed_ms:.1f}ms"
 
+            # 2) Place 2 starved assembling-machine-2 producing iron-gear-wheel and verify diagnose_product.producer_clusters
+            asm_setup = json.loads(
+                _raw_rcon_exec(
+                    f'/silent-command local s=game.surfaces[1] local f=game.forces["player"] '
+                    f'local units={{}} '
+                    f'local a1=s.create_entity{{name="assembling-machine-2", position={{{bx+2}, {by+5}}}, force=f, recipe="iron-gear-wheel"}} '
+                    f'local a2=s.create_entity{{name="assembling-machine-2", position={{{bx+5}, {by+5}}}, force=f, recipe="iron-gear-wheel"}} '
+                    f'local p=s.create_entity{{name="medium-electric-pole", position={{{bx+3.5}, {by+3}}}, force=f}} '
+                    f'local eei=s.create_entity{{name="electric-energy-interface", position={{{bx+3.5}, {by+1}}}, force=f}} '
+                    f'local tur=s.create_entity{{name="gun-turret", position={{{bx-4}, {by+5}}}, force=f}} '
+                    f'if tur then tur.health = tur.max_health * 0.5 end '
+                    f'for _, e in ipairs({{a1,a2,p,eei,tur}}) do if e then units[#units+1]=e.unit_number end end '
+                    f'rcon.print(helpers.table_to_json({{units=units}}))'
+                )
+            )
+            rcon_units.extend(asm_setup["units"])
+            await asyncio.sleep(0.25)
 
+            dp = await s.call("diagnose_product", item="iron-gear-wheel", fresh=True)
+            chain0 = (dp.get("causal_chain") or [{}])[0]
+            clusters = chain0.get("producer_clusters") or []
+            assert len(clusters) >= 1, f"expected producer_clusters: {chain0}"
+            c0 = clusters[0]
+            assert c0.get("machines_total", 0) >= 2 and c0.get("machines_starved", 0) >= 2, f"unexpected cluster: {c0}"
+            assert "center" in c0 and "bounds" in c0, f"missing geometry in cluster: {c0}"
 
+            # 3) factory_health_check detects defense_spare_shortage on damaged turret with empty base chests
+            hc = await s.call(
+                "factory_health_check",
+                area={"left_top": {"x": bx - 8, "y": by - 4}, "right_bottom": {"x": bx + 10, "y": by + 10}},
+                fresh=True,
+            )
+            dss = hc.get("defense_spare_shortage")
+            assert isinstance(dss, dict) and dss.get("damaged_count", 0) >= 1, f"expected defense_spare_shortage: {hc}"
+            assert "gun-turret" in (dss.get("missing_spares") or []), f"missing gun-turret spare alert: {dss}"
 
+            # 4) ai_hud sanitizes truncated/relayed orchestrator prefixes & stage IDs cleanly
+            for raw in [
+                "(M1,P1,FAR",
+                "USER instruction (relayed from chat)",
+                "P0 USER URGENT (09:5x): scie...",
+                "ABn1_poles",
+                "ONE bundled trip (repea",
+                "Finish 阶段施工.",
+            ]:
+                h = await s.call("ai_hud", agent_id="test_v0105", state="thinking", text=raw)
+                rendered = ((h.get("hud") or {}).get("text")) or ""
+                assert (
+                    "USER" not in rendered
+                    and "M1" not in rendered
+                    and "relayed" not in rendered
+                    and "ABn1" not in rendered
+                    and "bundled" not in rendered
+                    and "Finish" not in rendered
+                ), f"ai_hud leaked internal prefix for {raw!r}: {rendered!r}"
 
+            # 5) Count-free whole-stack ai_fetch_items(items=[...]) + extra_stacks (Issue #1 8042467780)
+            #    + power_networks physical boiler_health proof + factory_health_check empty_roboport_network
+            extra_setup = json.loads(
+                _raw_rcon_exec(
+                    f'/silent-command local s=game.surfaces[1] local f=game.forces["player"] '
+                    f'local units={{}} '
+                    f'local ch=s.create_entity{{name="steel-chest", position={{{bx-4}, {by-3}}}, force=f}} '
+                    f'if ch then '
+                    f'  ch.get_inventory(defines.inventory.chest).insert({{name="transport-belt", count=250}}) '
+                    f'  ch.get_inventory(defines.inventory.chest).insert({{name="iron-gear-wheel", count=150}}) '
+                    f'  units[#units+1]=ch.unit_number '
+                    f'end '
+                    f'local bl=s.create_entity{{name="boiler", position={{{bx-7}, {by-3}}}, force=f}} '
+                    f'if bl then units[#units+1]=bl.unit_number end '
+                    f'local rp=s.create_entity{{name="roboport", position={{{bx+7}, {by-5}}}, force=f}} '
+                    f'local p2=s.create_entity{{name="medium-electric-pole", position={{{bx+4}, {by-4}}}, force=f}} '
+                    f'local e2=s.create_entity{{name="electric-energy-interface", position={{{bx+4}, {by-6}}}, force=f}} '
+                    f'for _, e in ipairs({{rp, p2, e2}}) do if e then units[#units+1]=e.unit_number end end '
+                    f'for gx=0,5 do '
+                    f'  local g=s.create_entity{{name="entity-ghost", inner_name="transport-belt", position={{{bx}+gx, {by-7}}}, force=f}} '
+                    f'  if g then units[#units+1]=g.unit_number end '
+                    f'end '
+                    f'rcon.print(helpers.table_to_json({{units=units, rp=rp and rp.unit_number or nil}}))'
+                )
+            )
+            rcon_units.extend(extra_setup["units"])
+            await asyncio.sleep(0.25)
 
+            # Count-free array form fetches 1 full native stack (transport-belt=100, iron-gear-wheel=100)
+            cf = await s.call(
+                "ai_fetch_items",
+                agent_id="test_v0105",
+                items=["transport-belt", "iron-gear-wheel"],
+                radius=24,
+            )
+            assert cf.get("ok") is True, f"count-free ai_fetch_items failed: {cf}"
+            assert (cf.get("fetched") or {}).get("transport-belt") == 100, f"expected 1 full stack (100) belts: {cf}"
+            assert (cf.get("fetched") or {}).get("iron-gear-wheel") == 100, f"expected 1 full stack (100) gears: {cf}"
 
+            # extra_stacks=1 tops up transport-belt from 100 -> 200 (1 extra native stack)
+            es = await s.call(
+                "ai_fetch_items",
+                agent_id="test_v0105",
+                items={"transport-belt": 10},
+                extra_stacks=1,
+                radius=24,
+            )
+            assert es.get("ok") is True and (es.get("fetched") or {}).get("transport-belt") == 100, (
+                f"expected extra_stacks=1 to fetch 2nd full stack of belts: {es}"
+            )
 
+            # power_networks exposes physical boiler_health proof
+            pw = await s.call("power_networks", fresh=True)
+            bh = pw.get("boiler_health")
+            assert isinstance(bh, dict) and bh.get("total", 0) >= 1 and bh.get("no_fuel", 0) >= 1, (
+                f"expected boiler_health physical proof: {pw}"
+            )
+            assert "NOT statistical noise" in (pw.get("action_nudge") or ""), f"expected physical proof nudge: {pw}"
 
-
-
-
-
+            # factory_health_check detects empty_roboport_network (roboport with 0 construction bots + pending ghosts)
+            hc_full = await s.call("factory_health_check", fresh=True)
+            ern = hc_full.get("empty_roboport_network")
+            assert isinstance(ern, dict) and ern.get("roboports", 0) >= 1 and ern.get("construction_bots") == 0, (
+                f"expected empty_roboport_network: {hc_full}"
+            )
+            assert ern.get("pending_ghosts", 0) >= 5, f"expected pending_ghosts >= 5: {ern}"
+        finally:
+            if rcon_units:
+                id_set = ",".join(f"[{u}]=true" for u in rcon_units)
+                _raw_rcon_exec(
+                    f'/silent-command local s=game.surfaces[1] local kill={{{id_set}}} '
+                    'for _, e in pairs(s.find_entities_filtered{force="player"}) do '
+                    'if e.valid and e.unit_number and kill[e.unit_number] then e.destroy() end end'
+                )
+            await s.call("ai_spawn", agent_id="test_v0105", dismiss=True)
 

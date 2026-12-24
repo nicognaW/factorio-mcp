@@ -822,43 +822,55 @@ for i = 1, math.min(#low_ammo_all, max_samples) do
   }
 end
 
--- 7b. Ammo supply gap: turrets are empty or unfed-low while base chests hold idle magazine stockpiles
+-- 7b. Ammo supply gap & defense spare stock check (single chest pass, zero extra surface scans!)
 local ammo_supply_gap = nil
-if empty_turrets_total > 0 or low_ammo_unfed_total > 0 then
+local defense_spare_shortage = nil
+if empty_turrets_total > 0 or low_ammo_unfed_total > 0 or remnants_total > 0 or damaged_total > 0 then
   pcall(function()
     local mag_names = { "uranium-rounds-magazine", "piercing-rounds-magazine", "firearm-magazine" }
+    local spare_names = { "gun-turret", "stone-wall", "repair-pack" }
     local chests = s.find_entities_filtered({ force = f, type = { "container", "logistic-container" } })
     local buffered_total = 0
     local by_mag = {}
     local ammo_chests = {}
+    local spare_counts = { ["gun-turret"] = 0, ["stone-wall"] = 0, ["repair-pack"] = 0 }
+    local need_ammo_check = (empty_turrets_total > 0 or low_ammo_unfed_total > 0)
+    local need_spare_check = (remnants_total > 0 or damaged_total > 0)
     for _, ch in ipairs(chests) do
       if ch.valid and MCP.is_charted(s, f, ch.position.x, ch.position.y) then
         local inv = ch.get_inventory(defines.inventory.chest)
         if inv and inv.valid then
-          local c_sum = 0
-          local c_items = {}
-          for _, mname in ipairs(mag_names) do
-            local cnt = inv.get_item_count(mname)
-            if cnt > 0 then
-              c_sum = c_sum + cnt
-              c_items[mname] = cnt
-              by_mag[mname] = (by_mag[mname] or 0) + cnt
+          if need_ammo_check then
+            local c_sum = 0
+            local c_items = {}
+            for _, mname in ipairs(mag_names) do
+              local cnt = inv.get_item_count(mname)
+              if cnt > 0 then
+                c_sum = c_sum + cnt
+                c_items[mname] = cnt
+                by_mag[mname] = (by_mag[mname] or 0) + cnt
+              end
+            end
+            if c_sum >= 20 then
+              buffered_total = buffered_total + c_sum
+              ammo_chests[#ammo_chests + 1] = {
+                unit_number = ch.unit_number,
+                name = ch.name,
+                position = MCP.P(ch.position),
+                total_magazines = c_sum,
+                magazines = c_items,
+              }
             end
           end
-          if c_sum >= 20 then
-            buffered_total = buffered_total + c_sum
-            ammo_chests[#ammo_chests + 1] = {
-              unit_number = ch.unit_number,
-              name = ch.name,
-              position = MCP.P(ch.position),
-              total_magazines = c_sum,
-              magazines = c_items,
-            }
+          if need_spare_check then
+            for _, sname in ipairs(spare_names) do
+              spare_counts[sname] = spare_counts[sname] + inv.get_item_count(sname)
+            end
           end
         end
       end
     end
-    if buffered_total >= 20 then
+    if need_ammo_check and buffered_total >= 20 then
       table.sort(ammo_chests, function(a, b) return a.total_magazines > b.total_magazines end)
       local top_chests = {}
       for i = 1, math.min(#ammo_chests, 5) do top_chests[i] = ammo_chests[i] end
@@ -879,6 +891,29 @@ if empty_turrets_total > 0 or low_ammo_unfed_total > 0 then
           low_ammo_unfed_total
         ),
       }
+    end
+    if need_spare_check then
+      local missing_spares = {}
+      if spare_counts["gun-turret"] < 4 then missing_spares[#missing_spares + 1] = "gun-turret" end
+      if spare_counts["stone-wall"] < 20 then missing_spares[#missing_spares + 1] = "stone-wall" end
+      if spare_counts["repair-pack"] < 10 then missing_spares[#missing_spares + 1] = "repair-pack" end
+      if #missing_spares > 0 then
+        defense_spare_shortage = {
+          damaged_count = damaged_total,
+          destroyed_remnants_count = remnants_total,
+          chest_stock = spare_counts,
+          missing_spares = MCP.arr(missing_spares),
+          hint = string.format(
+            "Defense attrition active (damaged=%d, remnants=%d) with low/zero mall chest reserves for [%s] (turrets=%d, walls=%d, repair-packs=%d) — craft or automate mall spares BEFORE walking to empty chests!",
+            damaged_total,
+            remnants_total,
+            table.concat(missing_spares, ", "),
+            spare_counts["gun-turret"],
+            spare_counts["stone-wall"],
+            spare_counts["repair-pack"]
+          ),
+        }
+      end
     end
   end)
 end
@@ -1446,6 +1481,58 @@ if remnants_total > 0 then
   local sample = remnants_samples[1]
   push_opt("P1", "destroyed_remnants", remnants_total, string.format("Rebuild destroyed factory structure (%s) at remnants site and reinforce nearby turrets", tostring(sample and sample.entity_guess or "entity")), sample and sample.position or nil)
 end
+if defense_spare_shortage then
+  push_opt("P1", "defense_spare_shortage", #defense_spare_shortage.missing_spares, defense_spare_shortage.hint, nil)
+end
+-- 7c. Empty roboport network check (O(1) engine logistic_networks lookup):
+-- Catch roboports built with 0 construction robots while ghosts/upgrades/deconstructions/repairs are waiting!
+local empty_roboport_network = nil
+if not area then
+  pcall(function()
+    local lnets = f.logistic_networks and f.logistic_networks[s.name] or nil
+    if lnets and #lnets > 0 then
+      local total_rp, total_cbots, total_lbots = 0, 0, 0
+      local sample_rp = nil
+      for _, ln in ipairs(lnets) do
+        if ln and ln.valid then
+          local cells = ln.cells or {}
+          local ncells = #cells
+          total_rp = total_rp + ncells
+          total_cbots = total_cbots + (ln.all_construction_robots or 0)
+          total_lbots = total_lbots + (ln.all_logistic_robots or 0)
+          if not sample_rp and ncells > 0 and cells[1] and cells[1].owner and cells[1].owner.valid then
+            sample_rp = {
+              name = cells[1].owner.name,
+              unit_number = cells[1].owner.unit_number,
+              position = MCP.P(cells[1].owner.position),
+            }
+          end
+        end
+      end
+      local pending_bot_jobs = (backlog.ghosts or 0) + (backlog.to_be_upgraded or 0) + (backlog.to_be_deconstructed or 0) + damaged_total
+      if total_rp > 0 and total_cbots == 0 and pending_bot_jobs >= 5 then
+        local rp_pos = sample_rp and sample_rp.position or nil
+        empty_roboport_network = {
+          roboports = total_rp,
+          construction_bots = total_cbots,
+          logistic_bots = total_lbots,
+          pending_ghosts = backlog.ghosts or 0,
+          pending_upgrades = backlog.to_be_upgraded or 0,
+          pending_deconstructs = backlog.to_be_deconstructed or 0,
+          damaged_buildings = damaged_total,
+          sample_roboport = sample_rp,
+          hint = string.format(
+            "Roboport network has %d roboport(s) but 0 construction_bots (logistic_bots=%d) while %d ghost(s)/%d upgrade(s)/%d damaged await bots — insert construction-robot(s) into a roboport (e.g. unit_number=%s) so bots auto-build & auto-repair!",
+            total_rp, total_lbots, backlog.ghosts or 0, backlog.to_be_upgraded or 0, damaged_total,
+            tostring(sample_rp and sample_rp.unit_number or "?")
+          ),
+        }
+        local prio = ((backlog.ghosts or 0) >= 30) and "P0" or "P1"
+        push_opt(prio, "empty_roboport_network", pending_bot_jobs, empty_roboport_network.hint, rp_pos)
+      end
+    end
+  end)
+end
 if #delivery_deadlocks > 0 then
   local dd = delivery_deadlocks[1]
   push_opt("P0", "delivery_deadlock:" .. tostring(dd.item), dd.backed_up_producers, dd.hint, dd.producer_position)
@@ -1673,6 +1760,8 @@ return {
     samples = MCP.arr(low_ammo_samples),
   } or nil,
   ammo_supply_gap = ammo_supply_gap,
+  defense_spare_shortage = defense_spare_shortage,
+  empty_roboport_network = empty_roboport_network,
   overlapping_entities = (overlapping_total > 0) and {
     total = overlapping_total,
     samples = MCP.arr(overlapping_samples),

@@ -872,16 +872,23 @@ pub fn specs() -> Vec<ToolSpec> {
             name: "ai_fetch_items",
             title: "Auto-procure items / blueprint BOM from mall chests",
             category: ToolCategory::Agent,
-            description: "Fair-play mall & storage auto-procurement: given `items: {name: count}` OR a `blueprint_string`/`library_path` \
-                          (with optional `upgrade_map`), subtracts what's already in the AI Engineer's backpack, scans charted \
-                          own-force chests within `radius` (automatically skipping dedicated production/defense feeder chests \
+            description: "Fair-play mall & storage auto-procurement: given `items` as EITHER `{name: count}` OR a count-free array \
+                          `[\"transport-belt\", \"gun-turret\"]` (defaults to 1 full native `stack_size` per item, or `min_stacks` + `extra_stacks`), \
+                          OR a `blueprint_string`/`library_path` (with optional `upgrade_map`), subtracts what's already in the AI Engineer's backpack, \
+                          scans charted own-force chests within `radius` (automatically skipping dedicated production/defense feeder chests \
                           whose outgoing inserters feed machines, boilers, turrets, labs, or belts unless `skip_feeder_chests=false`), \
                           walks a shortest nearest-neighbor TSP route, and transfers real items into the AI Engineer's backpack. \
-                          Returns `fetched`, `already_had`, `still_missing`, and any `skipped_feeder_chests` / `skipped_unsafe_chests`.",
+                          Returns `fetched`, `already_had`, `still_missing`, `rounded_up`, and any `skipped_feeder_chests` / `skipped_unsafe_chests`.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "items": { "type": "object", "description": "Map of desired total items in backpack, e.g. {\"assembling-machine-2\": 6, \"fast-inserter\": 12}." },
+                    "items": {
+                        "oneOf": [
+                            { "type": "object", "description": "Map of desired total items in backpack, e.g. {\"assembling-machine-2\": 6, \"fast-inserter\": 12} (use null value for 1 full native stack)." },
+                            { "type": "array", "items": { "type": "string" }, "description": "Count-free list of item names to restock to full native stack(s) (`min_stacks` + `extra_stacks`, default 1 full stack each), e.g. [\"transport-belt\", \"gun-turret\"]." }
+                        ],
+                        "description": "Desired items as `{name: count}` map OR count-free `[\"item-a\", \"item-b\"]` whole-stack list."
+                    },
                     "blueprint_string": { "type": "string", "description": "Optional blueprint whose BOM should be fetched." },
                     "library_path": { "type": "string" },
                     "upgrade_map": { "type": "object", "description": "Optional entity upgrade map applied to blueprint BOM." },
@@ -890,8 +897,9 @@ pub fn specs() -> Vec<ToolSpec> {
                     "allow_assembler_output_fallback": { "type": "boolean", "default": false, "description": "When mall chests cannot satisfy the full request, optionally fall back to charted own-force assembling-machine/furnace output inventories (strictly output slots only, preferring backed-up full_output machines first; default false)." },
                     "exclude_unit_numbers": { "type": "array", "items": { "type": "integer" }, "description": "Optional chest unit_numbers to never pull from." },
                     "exclude_positions": { "type": "array", "items": { "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" }, "radius": { "type": "number", "default": 1.5 } } }, "description": "Optional protected chest coordinates {x, y, radius?} to never pull from." },
-                    "round_to_stacks": { "type": "boolean", "default": false, "description": "Round requested item counts UP to full stack multiples (at least `min_stacks` stacks, bounded by free backpack slots) so ONE mall trip bulk-restocks staples instead of frequent tiny trips." },
-                    "min_stacks": { "type": "integer", "default": 1, "description": "Minimum full stacks per item when `round_to_stacks=true` (1..6, default 1)." },
+                    "round_to_stacks": { "type": "boolean", "default": false, "description": "Round requested item counts UP to full native stack multiples (at least `min_stacks` stacks, bounded by free backpack slots) so ONE mall trip bulk-restocks staples instead of frequent tiny trips. Automatically enabled when `items` is an array or `extra_stacks > 0`." },
+                    "min_stacks": { "type": "integer", "default": 1, "description": "Minimum full stacks per item when `round_to_stacks=true` or count-free array `items` is used (1..6, default 1)." },
+                    "extra_stacks": { "type": "integer", "default": 0, "description": "Extra full native stacks to add on top of stack-aligned demand (0..4, default 0; bounded by chest stock & free backpack slots). Setting `extra_stacks > 0` implicitly enables `round_to_stacks=true`." },
                     "hud": { "type": "string" },
                     "agent_id": { "type": "string", "default": "ai" }
                 }
@@ -4341,11 +4349,29 @@ pub async fn dispatch(
         "ai_fetch_items" => {
             let hud_note = str_opt(&args, "hud").map(ToOwned::to_owned);
             svc.ai_agent_active.store(true, Ordering::Relaxed);
-            let mut items_map: Map<String, Value> = args
-                .get("items")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
+            let mut items_map: Map<String, Value> = Map::new();
+            let mut auto_round_to_stacks = false;
+            match args.get("items") {
+                Some(Value::Object(obj)) => {
+                    for (k, v) in obj {
+                        if v.is_null() {
+                            items_map.insert(k.clone(), json!(1));
+                            auto_round_to_stacks = true;
+                        } else {
+                            items_map.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+                Some(Value::Array(arr)) => {
+                    for el in arr {
+                        if let Some(nm) = el.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            items_map.insert(nm.to_owned(), json!(1));
+                            auto_round_to_stacks = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
             if items_map.is_empty() && (args.get("blueprint_string").is_some() || args.get("library_path").is_some()) {
                 let bp_str = svc.resolve_bp(
                     str_opt(&args, "blueprint_string"),
@@ -4375,7 +4401,7 @@ pub async fn dispatch(
                 }
             }
             if items_map.is_empty() {
-                return Err(Error::Tool("ai_fetch_items requires `items: {name: count}` or `blueprint_string` / `library_path`".into()));
+                return Err(Error::Tool("ai_fetch_items requires `items: {name: count}` or `items: [\"name\", ...]` or `blueprint_string` / `library_path`".into()));
             }
             let mut plan_args = Map::new();
             plan_args.insert("action".into(), json!("fetch_plan"));
@@ -4384,10 +4410,13 @@ pub async fn dispatch(
             if let Some(r) = args.get("radius") {
                 plan_args.insert("radius".into(), r.clone());
             }
-            for k in ["skip_feeder_chests", "allow_assembler_output_fallback", "exclude_unit_numbers", "exclude_positions", "round_to_stacks", "min_stacks"] {
+            for k in ["skip_feeder_chests", "allow_assembler_output_fallback", "exclude_unit_numbers", "exclude_positions", "round_to_stacks", "min_stacks", "extra_stacks"] {
                 if let Some(v) = args.get(k) {
                     plan_args.insert(k.into(), v.clone());
                 }
+            }
+            if auto_round_to_stacks && !plan_args.contains_key("round_to_stacks") {
+                plan_args.insert("round_to_stacks".into(), json!(true));
             }
             let plan = svc.snip("ai_sweeps", plan_args, None).await?;
             let stops = plan.get("stops").and_then(Value::as_array).cloned().unwrap_or_default();
@@ -4629,17 +4658,84 @@ pub async fn dispatch(
             if plan.get("ok").and_then(Value::as_bool) != Some(true) {
                 return Ok(ToolOutput::Json(plan));
             }
-            let targets = plan.get("targets").and_then(Value::as_array).cloned().unwrap_or_default();
+            let mut remaining = plan.get("targets").and_then(Value::as_array).cloned().unwrap_or_default();
             let mut total_removed: BTreeMap<String, i64> = BTreeMap::new();
             let mut belts_cleaned = 0usize;
             let mut backpack_full = false;
+            let mut cur_x = plan.pointer("/agent_position/x").and_then(Value::as_f64);
+            let mut cur_y = plan.pointer("/agent_position/y").and_then(Value::as_f64);
+            let mut reach_d = plan.get("reach_distance").and_then(Value::as_f64).unwrap_or(10.0);
 
-            for t in &targets {
-                let Some(un) = t.get("unit_number") else { continue };
+            // Cluster dirty belts into reach-sized batches so 15 adjacent dirty belts execute in
+            // ONE O(1)-lookup Lua call instead of 15 separate full-map RCON round-trips!
+            let mut safety_iters = 0usize;
+            while !remaining.is_empty() && !backpack_full && safety_iters < 40 {
+                safety_iters += 1;
+                let (mut in_reach, mut far): (Vec<Value>, Vec<Value>) = match (cur_x, cur_y) {
+                    (Some(cx), Some(cy)) => {
+                        let r2 = (reach_d + 0.75) * (reach_d + 0.75);
+                        remaining.into_iter().partition(|t| {
+                            if let (Some(tx), Some(ty)) = (t.get("x").and_then(Value::as_f64), t.get("y").and_then(Value::as_f64)) {
+                                (tx - cx).powi(2) + (ty - cy).powi(2) <= r2
+                            } else {
+                                true
+                            }
+                        })
+                    }
+                    _ => (remaining, Vec::new()),
+                };
+
+                if in_reach.is_empty() {
+                    // Walk once to the nearest remaining dirty belt, then partition again for a batched flush.
+                    let Some(first_far) = far.first() else { break };
+                    let Some(tx) = first_far.get("x").and_then(Value::as_f64) else { break };
+                    let Some(ty) = first_far.get("y").and_then(Value::as_f64) else { break };
+                    let dist = match (cur_x, cur_y) {
+                        (Some(cx), Some(cy)) => ((tx - cx).powi(2) + (ty - cy).powi(2)).sqrt(),
+                        _ => 25.0,
+                    };
+                    let wres = walk_loop(
+                        svc,
+                        &agent_id,
+                        tx,
+                        ty,
+                        6.5,
+                        ((dist / 4.5) + 12.0).clamp(15.0, 90.0),
+                        hud_note.as_deref(),
+                    )
+                    .await?;
+                    if let (Some(nx), Some(ny)) = (
+                        wres.pointer("/position/x").and_then(Value::as_f64),
+                        wres.pointer("/position/y").and_then(Value::as_f64),
+                    ) {
+                        cur_x = Some(nx);
+                        cur_y = Some(ny);
+                    }
+                    let (now_in, still_far): (Vec<Value>, Vec<Value>) = match (cur_x, cur_y) {
+                        (Some(cx), Some(cy)) => {
+                            let r2 = (reach_d + 0.9) * (reach_d + 0.9);
+                            far.into_iter().partition(|t| {
+                                if let (Some(bx), Some(by)) = (t.get("x").and_then(Value::as_f64), t.get("y").and_then(Value::as_f64)) {
+                                    (bx - cx).powi(2) + (by - cy).powi(2) <= r2
+                                } else {
+                                    true
+                                }
+                            })
+                        }
+                        _ => (far, Vec::new()),
+                    };
+                    if now_in.is_empty() {
+                        // Walk stopped short (e.g. obstacle or enemy safety brake); stop cleanly without spinning.
+                        break;
+                    }
+                    in_reach = now_in;
+                    far = still_far;
+                }
+
                 let mut f_args = Map::new();
-                f_args.insert("action".into(), json!("flush_one"));
+                f_args.insert("action".into(), json!("flush_batch"));
                 f_args.insert("agent_id".into(), json!(agent_id.clone()));
-                f_args.insert("unit_number".into(), un.clone());
+                f_args.insert("targets".into(), Value::Array(in_reach));
                 if let Some(ref ri) = remove_items {
                     f_args.insert("remove_items".into(), ri.clone());
                 }
@@ -4649,21 +4745,20 @@ pub async fn dispatch(
                 if let Some(ref ln) = lane {
                     f_args.insert("lane".into(), ln.clone());
                 }
-                let mut res = svc.snip("ai_sweeps", f_args.clone(), None).await?;
-                if res.get("reason").and_then(Value::as_str) == Some("out_of_reach")
-                    && let (Some(tx), Some(ty)) = (
-                        res.pointer("/target_position/x").and_then(Value::as_f64),
-                        res.pointer("/target_position/y").and_then(Value::as_f64),
-                    )
-                {
-                    let _ = walk_loop(svc, &agent_id, tx, ty, 6.5, auto_walk_timeout_for(&res), hud_note.as_deref()).await?;
-                    res = svc.snip("ai_sweeps", f_args, None).await?;
+                let res = svc.snip("ai_sweeps", f_args, None).await?;
+                if let (Some(nx), Some(ny)) = (
+                    res.pointer("/agent_position/x").and_then(Value::as_f64),
+                    res.pointer("/agent_position/y").and_then(Value::as_f64),
+                ) {
+                    cur_x = Some(nx);
+                    cur_y = Some(ny);
+                }
+                if let Some(rd) = res.get("reach_distance").and_then(Value::as_f64) {
+                    reach_d = rd;
                 }
                 if res.get("ok").and_then(Value::as_bool) == Some(true) {
-                    if let Some(tm) = res.get("taken").and_then(Value::as_object)
-                        && !tm.is_empty()
-                    {
-                        belts_cleaned += 1;
+                    belts_cleaned += res.get("belts_cleaned").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    if let Some(tm) = res.get("taken").and_then(Value::as_object) {
                         for (k, v) in tm {
                             *total_removed.entry(k.clone()).or_insert(0) += v.as_i64().unwrap_or(0);
                         }
@@ -4673,6 +4768,7 @@ pub async fn dispatch(
                         break;
                     }
                 }
+                remaining = far;
             }
 
             json!({

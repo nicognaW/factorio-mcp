@@ -43,6 +43,12 @@ pub struct ProgressWatchdog {
     researched_count: Option<i64>,
     current_research: Option<String>,
     research_progress: f64,
+    research_progress_last_moved_at: Option<Instant>,
+    stalled_research_packs: Vec<String>,
+    active_labs: Option<i64>,
+    total_labs: Option<i64>,
+    missing_science_labs: i64,
+    lab_utilization_degraded: bool,
     research_idle_since: Option<Instant>,
     consecutive_research_idle_polls: u64,
     ready_pack_techs: Vec<String>,
@@ -73,6 +79,12 @@ pub struct ProgressWatchdog {
     foundation_deficits: Vec<String>,
     depleted_drills: i64,
     foundation_deficit_since: Option<Instant>,
+
+    // Channel G: Empty roboport network (roboports deployed with 0 construction bots while ghosts pile up)
+    empty_roboport_count: i64,
+    empty_roboport_ghosts: i64,
+    empty_roboport_unit: Option<i64>,
+    empty_roboport_since: Option<Instant>,
 }
 
 impl Default for ProgressWatchdog {
@@ -93,6 +105,12 @@ impl ProgressWatchdog {
             researched_count: None,
             current_research: None,
             research_progress: 0.0,
+            research_progress_last_moved_at: None,
+            stalled_research_packs: Vec::new(),
+            active_labs: None,
+            total_labs: None,
+            missing_science_labs: 0,
+            lab_utilization_degraded: false,
             research_idle_since: None,
             consecutive_research_idle_polls: 0,
             ready_pack_techs: Vec::new(),
@@ -115,6 +133,10 @@ impl ProgressWatchdog {
             foundation_deficits: Vec::new(),
             depleted_drills: 0,
             foundation_deficit_since: None,
+            empty_roboport_count: 0,
+            empty_roboport_ghosts: 0,
+            empty_roboport_unit: None,
+            empty_roboport_since: None,
         }
     }
 
@@ -184,16 +206,76 @@ impl ProgressWatchdog {
                         .unwrap_or(0.0);
 
                     if cur.is_some() {
-                        if cur == self.current_research && prog >= self.research_progress + 0.015 {
+                        let same_tech = cur == self.current_research;
+                        if same_tech && prog >= self.research_progress + 0.015 {
                             self.mark_macro_progress(now);
+                        }
+                        if !same_tech || prog >= self.research_progress + 0.005 || self.research_progress_last_moved_at.is_none() {
+                            self.research_progress_last_moved_at = Some(now);
                         }
                         self.current_research = cur;
                         self.research_progress = prog;
                         self.research_idle_since = None;
                         self.consecutive_research_idle_polls = 0;
+
+                        if let Some(pd) = ro.get("pack_diagnosis").filter(|v| v.is_object()) {
+                            self.active_labs = pd.get("active_labs").and_then(Value::as_i64);
+                            self.total_labs = pd
+                                .get("labs_total")
+                                .or_else(|| pd.get("total_labs"))
+                                .and_then(Value::as_i64);
+                            self.missing_science_labs = pd
+                                .get("missing_pack_labs")
+                                .or_else(|| pd.get("stalled_labs"))
+                                .and_then(Value::as_i64)
+                                .unwrap_or(0);
+                            self.lab_utilization_degraded = pd
+                                .get("lab_utilization_degraded")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            let mut packs: Vec<String> = pd
+                                .get("bottleneck_packs")
+                                .or_else(|| pd.get("missing_in_labs"))
+                                .and_then(Value::as_array)
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|it| {
+                                            it.as_str().or_else(|| it.get("pack").and_then(Value::as_str))
+                                        })
+                                        .take(3)
+                                        .map(ToOwned::to_owned)
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            if packs.is_empty()
+                                && let Some(arr) = pd.get("unproduced_missing_packs").and_then(Value::as_array)
+                            {
+                                packs = arr
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .take(3)
+                                    .map(ToOwned::to_owned)
+                                    .collect();
+                            }
+                            self.stalled_research_packs = packs;
+                        } else if tool == "factory_snapshot" {
+                            let ms = val
+                                .pointer("/factory/issues_by_status/missing_science_packs")
+                                .and_then(Value::as_i64)
+                                .unwrap_or(0);
+                            self.missing_science_labs = ms;
+                            if ms == 0 {
+                                self.lab_utilization_degraded = false;
+                                self.stalled_research_packs.clear();
+                            }
+                        }
                     } else {
                         self.current_research = None;
                         self.research_progress = 0.0;
+                        self.research_progress_last_moved_at = None;
+                        self.stalled_research_packs.clear();
+                        self.lab_utilization_degraded = false;
+                        self.missing_science_labs = 0;
                         if self.research_idle_since.is_none() {
                             self.research_idle_since = Some(now);
                         }
@@ -334,6 +416,37 @@ impl ProgressWatchdog {
                     .pointer("/empty_turrets/total")
                     .and_then(Value::as_i64)
                     .unwrap_or(0);
+                if let Some(rd) = val.get("research_diagnosis").filter(|v| v.is_object()) {
+                    self.active_labs = rd.get("active_labs").and_then(Value::as_i64);
+                    self.total_labs = rd
+                        .get("labs_total")
+                        .or_else(|| rd.get("total_labs"))
+                        .and_then(Value::as_i64);
+                    self.missing_science_labs = rd
+                        .get("missing_pack_labs")
+                        .or_else(|| rd.get("stalled_labs"))
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0);
+                    self.lab_utilization_degraded = rd
+                        .get("lab_utilization_degraded")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let packs: Vec<String> = rd
+                        .get("bottleneck_packs")
+                        .or_else(|| rd.get("missing_in_labs"))
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|it| it.as_str().or_else(|| it.get("pack").and_then(Value::as_str)))
+                                .take(3)
+                                .map(ToOwned::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if !packs.is_empty() || !self.lab_utilization_degraded {
+                        self.stalled_research_packs = packs;
+                    }
+                }
                 if let Some(pws) = val.get("power_warnings").and_then(Value::as_array) {
                     let has_brownout = pws.iter().any(|w| {
                         matches!(
@@ -476,7 +589,35 @@ impl ProgressWatchdog {
                         .and_then(|r| r.get("count").and_then(Value::as_i64))
                 })
                 .unwrap_or(0);
+            if let Some(ern) = val.get("empty_roboport_network").filter(|v| v.is_object()) {
+                self.empty_roboport_count = ern.get("roboports").and_then(Value::as_i64).unwrap_or(0);
+                self.empty_roboport_ghosts = ern.get("pending_ghosts").and_then(Value::as_i64).unwrap_or(0);
+                self.empty_roboport_unit = ern.pointer("/sample_roboport/unit_number").and_then(Value::as_i64);
+                if self.empty_roboport_since.is_none() {
+                    self.empty_roboport_since = Some(now);
+                }
+            } else {
+                self.empty_roboport_count = 0;
+                self.empty_roboport_ghosts = 0;
+                self.empty_roboport_unit = None;
+                self.empty_roboport_since = None;
+            }
             saw_foundation = true;
+        } else if tool == "logistic_networks" {
+            let mut rp = 0i64;
+            let mut cb = 0i64;
+            if let Some(nets) = val.get("networks").and_then(Value::as_array) {
+                for n in nets {
+                    rp += n.get("cells_count").or_else(|| n.get("roboports")).and_then(Value::as_i64).unwrap_or(0);
+                    cb += n.get("all_construction_robots").or_else(|| n.get("construction_robots")).and_then(Value::as_i64).unwrap_or(0);
+                }
+            }
+            if cb > 0 || rp == 0 {
+                self.empty_roboport_count = 0;
+                self.empty_roboport_ghosts = 0;
+                self.empty_roboport_unit = None;
+                self.empty_roboport_since = None;
+            }
         } else if tool == "factory_snapshot" {
             self.depleted_drills = val
                 .pointer("/factory/issues_by_status/no_minable_resources")
@@ -616,6 +757,78 @@ impl ProgressWatchdog {
                     }
                 }
             }
+        } else if let Some(ref tech) = self.current_research
+            && let Some(since) = self.research_progress_last_moved_at
+        {
+            // Channel B2: Active research frozen (e.g. stuck at 98% because labs are starved of blue/purple science!)
+            let secs = now.saturating_duration_since(since).as_secs();
+            let all_labs_dark = self.active_labs == Some(0) && self.total_labs.unwrap_or(0) > 0;
+            let starved_labs = self.lab_utilization_degraded || self.missing_science_labs >= 4 || !self.stalled_research_packs.is_empty();
+            let lv = if all_labs_dark {
+                if secs >= 300 {
+                    PressureLevel::Critical
+                } else if secs >= 150 {
+                    PressureLevel::Escalated
+                } else if secs >= 60 {
+                    PressureLevel::Warning
+                } else {
+                    PressureLevel::None
+                }
+            } else if starved_labs {
+                if secs >= 420 {
+                    PressureLevel::Critical
+                } else if secs >= 240 {
+                    PressureLevel::Escalated
+                } else if secs >= 120 {
+                    PressureLevel::Warning
+                } else {
+                    PressureLevel::None
+                }
+            } else if secs >= 480 {
+                PressureLevel::Escalated
+            } else if secs >= 240 {
+                PressureLevel::Warning
+            } else {
+                PressureLevel::None
+            };
+            if lv != PressureLevel::None {
+                level = level.max(lv);
+                let pct = (self.research_progress * 100.0).clamp(0.0, 100.0);
+                let lab_desc = match (self.active_labs, self.total_labs) {
+                    (Some(a), Some(t)) if t > 0 => format!(" ({a}/{t} labs active)"),
+                    _ if self.missing_science_labs > 0 => {
+                        format!(" ({} labs missing science packs)", self.missing_science_labs)
+                    }
+                    _ => String::new(),
+                };
+                if let Some(first_pack) = self.stalled_research_packs.first() {
+                    let plist = self.stalled_research_packs.join(", ");
+                    let cmd = format!(
+                        "diagnose_product(item='{first_pack}') + trace_item_flow(item='{first_pack}')"
+                    );
+                    blockers.push(format!(
+                        "RESEARCH_PROGRESS_STALLED ({}m frozen at {:.1}% on '{tech}'{lab_desc}): bottleneck pack(s) [{plist}] — run {cmd} to restore lab feed immediately!",
+                        secs / 60,
+                        pct
+                    ));
+                    if required_action.is_none() {
+                        required_action = Some(format!(
+                            "Unblock starved science pack '{first_pack}' via {cmd} so '{tech}' ({pct:.1}%) finishes!"
+                        ));
+                    }
+                } else {
+                    blockers.push(format!(
+                        "RESEARCH_PROGRESS_STALLED ({}m frozen at {:.1}% on '{tech}'{lab_desc}): run research_status() + diagnose_product on missing science pack(s) to unblock labs!",
+                        secs / 60,
+                        pct
+                    ));
+                    if required_action.is_none() {
+                        required_action = Some(format!(
+                            "Call research_status() to inspect pack_diagnosis.bottleneck_packs and restore science feed for '{tech}' ({pct:.1}%)."
+                        ));
+                    }
+                }
+            }
         }
 
         // Channel C: Post-rocket-silo launch milestone stagnation (tracked independently of side-tech research!)
@@ -692,15 +905,48 @@ impl ProgressWatchdog {
                     fparts.push(format!("{} depleted mining drills", self.depleted_drills));
                 }
                 blockers.push(format!(
-                    "FOUNDATION_DEFICIT ({}m): {} — stabilize raw ore/smelting/coal supply & belt throughput ratios (use diagnose_product/recipe_info belt_limits) BEFORE expanding downstream lines!",
+                    "FOUNDATION_DEFICIT ({}m): {} — stabilize raw ore/smelting/coal supply & check belt overload (`scan_belt_lines(anomalies_only=true)` + `diagnose_product` producer_clusters/belt_limits) BEFORE expanding downstream lines!",
                     secs / 60,
                     fparts.join(", ")
                 ));
                 if required_action.is_none() {
                     required_action = Some(
-                        "Recycle depleted drills & expand deficient raw-material/smelting lines (check belt capacity via diagnose_product) before new tech expansion."
+                        "Recycle depleted drills & fix deficient/belt-overloaded smelting lines (`scan_belt_lines(anomalies_only=true)` + `diagnose_product`) before new tech expansion."
                             .into(),
                     );
+                }
+            }
+        }
+
+        // Channel G: Empty roboport network (roboports powered/deployed but 0 construction bots while ghosts pile up)
+        if let Some(since) = self.empty_roboport_since
+            && self.empty_roboport_count > 0
+            && self.empty_roboport_ghosts >= 10
+        {
+            let secs = now.saturating_duration_since(since).as_secs();
+            let lv = if secs >= 300 && self.empty_roboport_ghosts >= 30 {
+                PressureLevel::Escalated
+            } else if secs >= 90 {
+                PressureLevel::Warning
+            } else {
+                PressureLevel::None
+            };
+            if lv != PressureLevel::None {
+                level = level.max(lv);
+                let u_hint = self
+                    .empty_roboport_unit
+                    .map(|u| format!(" (e.g. unit_number={u})"))
+                    .unwrap_or_default();
+                blockers.push(format!(
+                    "EMPTY_ROBOPORT_NETWORK ({}m): {} roboport(s) deployed with 0 construction-robots while {} ghost(s) sit unbuilt — insert construction-robot(s) into a roboport{u_hint} so bots build & auto-repair!",
+                    secs / 60,
+                    self.empty_roboport_count,
+                    self.empty_roboport_ghosts
+                ));
+                if required_action.is_none() {
+                    required_action = Some(format!(
+                        "Craft or fetch construction-robot(s) and insert them into a roboport{u_hint} via ai_transfer to unlock automated ghost construction & repair."
+                    ));
                 }
             }
         }
@@ -931,5 +1177,102 @@ mod tests {
             .unwrap()
             .iter()
             .any(|b| b.as_str().unwrap().contains("FOUNDATION_DEFICIT")));
+    }
+
+    #[test]
+    fn escalates_when_active_research_is_frozen_due_to_missing_science_packs() {
+        let t0 = Instant::now();
+        let mut wd = ProgressWatchdog::new_at(t0);
+        let rs = json!({
+            "researched_count": 96,
+            "current_research": "worker-robots-speed-3",
+            "research_progress": 0.98,
+            "pack_diagnosis": {
+                "labs_total": 14,
+                "active_labs": 0,
+                "missing_pack_labs": 14,
+                "lab_utilization_degraded": true,
+                "bottleneck_packs": ["chemical-science-pack"]
+            }
+        });
+        wd.observe("research_status", &rs, t0);
+        // 75s frozen with 0/14 active labs -> WARNING naming chemical-science-pack
+        let p1 = wd
+            .maybe_pressure("ai_status", t0 + Duration::from_secs(75))
+            .expect("expected active-research stall WARNING");
+        assert_eq!(p1["level"], "WARNING");
+        assert!(p1["blockers"][0]
+            .as_str()
+            .unwrap()
+            .contains("RESEARCH_PROGRESS_STALLED"));
+        assert!(p1["required_action"]
+            .as_str()
+            .unwrap()
+            .contains("chemical-science-pack"));
+
+        // 320s frozen with 0/14 active labs -> CRITICAL
+        let p3 = wd
+            .maybe_pressure("ai_place", t0 + Duration::from_secs(320))
+            .expect("expected active-research stall CRITICAL");
+        assert_eq!(p3["level"], "CRITICAL");
+
+        // Progress advances + labs recover -> clears pressure
+        let rs_ok = json!({
+            "researched_count": 96,
+            "current_research": "worker-robots-speed-3",
+            "research_progress": 0.995,
+            "pack_diagnosis": {
+                "labs_total": 14,
+                "active_labs": 12,
+                "missing_pack_labs": 0,
+                "lab_utilization_degraded": false,
+                "bottleneck_packs": []
+            }
+        });
+        wd.observe("research_status", &rs_ok, t0 + Duration::from_secs(325));
+        assert!(wd
+            .maybe_pressure("ai_place", t0 + Duration::from_secs(330))
+            .is_none());
+    }
+
+    #[test]
+    fn escalates_empty_roboport_network_with_pending_ghosts() {
+        let t0 = Instant::now();
+        let mut wd = ProgressWatchdog::new_at(t0);
+        wd.observe(
+            "factory_health_check",
+            &json!({
+                "machines": {"no_fuel_boilers": 0, "by_issue": []},
+                "empty_turrets": {"total": 0},
+                "empty_roboport_network": {
+                    "roboports": 6,
+                    "construction_bots": 0,
+                    "logistic_bots": 0,
+                    "pending_ghosts": 106,
+                    "sample_roboport": {"unit_number": 9001}
+                }
+            }),
+            t0,
+        );
+        let p1 = wd
+            .maybe_pressure("ai_status", t0 + Duration::from_secs(120))
+            .expect("expected empty roboport warning");
+        assert_eq!(p1["level"], "WARNING");
+        assert!(p1["blockers"][0]
+            .as_str()
+            .unwrap()
+            .contains("EMPTY_ROBOPORT_NETWORK"));
+
+        // Inserting construction robots clears the alert
+        wd.observe(
+            "logistic_networks",
+            &json!({
+                "networks": [{"cells_count": 6, "all_construction_robots": 25}]
+            }),
+            t0 + Duration::from_secs(130),
+        );
+        assert!(wd
+            .maybe_pressure("ai_place", t0 + Duration::from_secs(135))
+            .is_none());
     }
 }

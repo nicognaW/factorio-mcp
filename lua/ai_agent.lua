@@ -265,7 +265,7 @@ local function humanize_snake_words(raw)
 end
 
 local function humanize_stage_id(tok)
-  local body = tok:match("^[A-Z][A-Z0-9]*[a-z]?_(.+)$")
+  local body = tok:match("^[A-Z][A-Za-z0-9]*_(.+)$")
   if not body or body == "" then return tok end
   local joined = humanize_snake_words(body)
   if not joined then return "阶段施工" end
@@ -279,18 +279,28 @@ local function sanitize_hud_text(raw)
   -- Fix common Chinese mall typo ("商场" -> "商城")
   s = s:gsub("商场", "商城")
   -- Strip leading orchestrator tag blocks & wrapper prefixes:
-  -- `{M1,P1,SOUTH} Architect: ...`, `(M1,P2,WEST) ...`, `P0 (audit 09:13): ...`, `USER zero-walk rule: ...`, `RP cell: ...`
+  -- `{M1,P1,SOUTH} Architect: ...`, `(M1,P2,WEST) ...`, `[M1,P1,NORTH] ...`, truncated `(M1,P1,FAR`,
+  -- `P0 (audit 09:13): ...`, `P0 USER URGENT (09:5x): ...`, `USER instruction (relayed...`, `RP cell: ...`
   s = s:gsub("^%{[^%}]+%}%s*", "")
   s = s:gsub("^%([A-Za-z]%d+[^%)]*%)%s*", "")
+  s = s:gsub("^%([A-Za-z]%d+,[^%)]*$", "")
   s = s:gsub("^%([%-]?%d+%s*,%s*[%-]?%d+%)%s*", "")
+  s = s:gsub("^[A-Za-z]%d+,[A-Za-z0-9_,]+%s+", "")
+  if s == "" then return "执行工厂自动规划" end
   s = s:gsub("^[Pp]%d+%s*%([Aa]udit[^%)]*%)%s*:?%s*", "巡检修复：")
   s = s:gsub("^[Aa]udit[or]*%s*[^:]*:%s*", "巡检修复：")
+  s = s:gsub("^[Pp]%d+%s+[Uu][Ss][Ee][Rr]%s+[^:]+:%s*", "优先任务：")
+  s = s:gsub("^[Pp]%d+%s+[Uu][Ss][Ee][Rr]%s+.*$", "执行工厂自动规划")
   s = s:gsub("^[Uu][Ss][Ee][Rr]%s+[Tt][Oo][Pp]%s+[Pp][Rr][Ii][Oo][Rr][Ii][Tt][Yy]%s*:%s*", "优先任务：")
   s = s:gsub("^[Uu][Ss][Ee][Rr]%s+[^:]+:%s*", "规则执行：")
+  s = s:gsub("^[Uu][Ss][Ee][Rr]%s+.*$", "执行工厂自动规划")
   s = s:gsub("^[Vv]iewer%s+[Ss]uggestion%s*:%s*", "弹幕建议：")
   s = s:gsub("^[A-Z][A-Z0-9]?[A-Z0-9]?[A-Z0-9]?%s+[Cc]ell%s*:%s*", "工位施工：")
   s = s:gsub("^factory_health_check%s*:?%s*", "全厂体检：")
   s = s:gsub("^[Cc]laude%s*:%s*", ""):gsub("^[Uu]ser%s+[Vv]isual%s+via%s+supervisor%s*:%s*", ""):gsub("^[Ss]upervisor%s*:%s*", "")
+  if s:match("^优先任务：[%w%s%p]+$") or s:match("^规则执行：[%w%s%p]+$") then
+    s = "执行工厂自动规划"
+  end
   -- Humanize leaked orchestrator prefixes such as `Architect fix_ac_tap.json: ...`,
   -- `Architect CIRCUIT_SUPPLY ...`, `Architect: ...`, and `Critic #44 item 3: repair (...)`
   local arch_file, arch_rest = s:match("^[Aa]rchitect%s+([%w_%-%.]+%.json)%s*:?%s*(.*)$")
@@ -347,10 +357,14 @@ local function sanitize_hud_text(raw)
   end
   -- Strip any remaining bare internal `.json` plan filenames
   s = s:gsub("[%w_%-]+%.json", function(fn) return humanize_snake_words(fn) or "蓝图方案" end)
-  -- Humanize leaked daemon stage IDs such as `I6e_turrets`, `P30f_chain_feed`, `MIL2C5_inserters`, `PUO_18.5_-134.5`
-  s = s:gsub("%f[%w][A-Z][A-Z0-9]*[a-z]?_[%w_%-%.]+%f[%W]", humanize_stage_id)
-  if s:find("单元测试") or s:find("守护进程") then
+  -- Humanize leaked daemon stage IDs such as `I6e_turrets`, `P30f_chain_feed`, `MIL2C5_inserters`, `PUO_18.5_-134.5`, `ABn1_poles`
+  s = s:gsub("%f[%w][A-Z][A-Za-z0-9]*_[%w_%-%.]+%f[%W]", humanize_stage_id)
+  if s:find("单元测试") or s:find("单测") or s:find("守护进程") or s:find("修复解构") or s:find("热重启") or s:find("写进代码") then
     return "工厂自动化巡检"
+  end
+  local ls = string.lower(s)
+  if ls:match("^one%s+bundled%s+trip") or ls:match("^finish%s+") then
+    return "阶段施工任务"
   end
   s = MCP.localize_cn(s)
   return utf8_truncate(s, 28)
