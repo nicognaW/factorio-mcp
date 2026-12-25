@@ -278,7 +278,7 @@ local function sanitize_hud_text(raw)
   if s == "" then return "" end
   -- Fix common Chinese mall typo ("商场" -> "商城"), ghost/lane/science-pack terminology, and inserter mistranslations
   s = s:gsub("建筑师库存箱", "商城物资箱"):gsub("首页区域", "主基地区域"):gsub("加装栏杆", "设置箱格上限"):gsub("加限量栏", "设置箱格上限")
-  s = s:gsub("为北东", "为东北"):gsub("处理器前端", "处理器上游"):gsub("取料插件", "取料机械臂")
+  s = s:gsub("为北东", "为东北"):gsub("处理器前端", "处理器上游"):gsub("取料插件", "取料机械臂"):gsub("指令平台电网", "指令平台网格")
   s = s:gsub("交流电供电", "高级电路供料"):gsub("交流电排", "高级电路产线"):gsub("交流电条", "高级电路产线")
   s = s:gsub("停靠表", "工位坐标表"):gsub("停放位", "落点位")
   s = s:gsub("磁铁上限", "弹药上限"):gsub("磁铁库存", "弹药库存"):gsub("磁铁储备", "弹药储备"):gsub("磁铁箱", "弹药箱"):gsub("磁铁供弹", "弹药供弹"):gsub("磁铁带", "弹药带"):gsub("磁铁补给", "弹药补给"):gsub("铁水", "铁板")
@@ -412,6 +412,7 @@ local function sanitize_hud_text(raw)
       or s:find("代码里的") or s:find("v0%.10%.") or s:find("v0%.11%.") or s:find("0%.10%.") or s:find("0%.11%.") or s:find("MCP") or s:find("修复解构")
       or s:find("热更新") or s:find("更新到新版") or s:find("回报修复") or s:find("汇报进展")
       or s:find("审阅方") or s:find("通知评论员") or s:find("评论员") or s:find("记录位置") or s:find("误报失败") or s:find("副本用错") or s:find("卡住守护")
+      or s:find("守卫拦下") or s:find("批评者标记") or s:find("哪段代码发出的")
       or s:find("热重启") or s:find("写进代码")
       or s:find("运行器") or s:find("走位代码") or s:find("守卫逻辑")
       or s:find("规划方") or s:find("规划员") or s:find("交给规划")
@@ -9091,15 +9092,59 @@ if action == "place_ghosts" then
       )
     end
   end
+  -- O(1) own-force construction robot coverage check so placing ghosts into a 0-bot network warns immediately
+  local gh_covered, gh_bots, gh_rports = false, 0, 0
+  pcall(function()
+    local ln = surface.find_logistic_network_by_position(pos, force)
+    if ln and ln.valid then
+      gh_covered = true
+      gh_bots = ln.all_construction_robots or 0
+      gh_rports = #(ln.cells or {})
+    end
+    if (not gh_covered) or gh_bots == 0 then
+      for _, net in pairs(force.logistic_networks[surface.name] or {}) do
+        if net and net.valid then
+          local nbots = net.all_construction_robots or 0
+          local ncells = #(net.cells or {})
+          if (not gh_covered) or nbots > gh_bots then
+            for _, cell in ipairs(net.cells or {}) do
+              if cell and cell.valid and cell.is_in_construction_range(pos) then
+                gh_covered = true
+                if nbots > gh_bots or (nbots == gh_bots and ncells > gh_rports) then
+                  gh_bots = nbots
+                  gh_rports = ncells
+                end
+                break
+              end
+            end
+          end
+        end
+      end
+    end
+  end)
+  local zero_bots_warn = (res_or_err > 0) and gh_covered and (gh_bots == 0)
+  local gh_nudge = zero_bots_warn and string.format(
+    "WARNING: Placed %d ghost(s) inside a %d-roboport network with 0 construction-robots! Ghosts will sit unbuilt until you insert construction-robot(s) into a roboport via ai_transfer (or build physically with ai_place / ai_build_blueprint(mode='hand')).",
+    res_or_err, gh_rports
+  ) or nil
   return {
     ok = true,
     ghosts_placed = res_or_err,
     wires_connected = wires_connected_delta > 0 and wires_connected_delta or nil,
     deconstruct_span_count = decon_span_count > 0 and decon_span_count or nil,
     deconstruct_belts_ordered = decon_belts_ordered > 0 and decon_belts_ordered or nil,
+    construction_coverage = {
+      covered = gh_covered,
+      construction_robots = gh_bots,
+      roboport_cells = gh_rports,
+    },
+    empty_roboport_warning = zero_bots_warn or nil,
+    action_nudge = gh_nudge,
     surface = surface.name,
     position = MCP.P(pos),
-    note = "Ghosts only (zero free items). Construction bots or ai_place must supply real items to build them.",
+    note = zero_bots_warn
+      and string.format("Ghosts placed, BUT roboport network (%d roboports) has 0 construction-robots — insert construction-robots into a roboport or build manually with ai_place!", gh_rports)
+      or "Ghosts only (zero free items). Construction bots or ai_place must supply real items to build them.",
   }
 end
 

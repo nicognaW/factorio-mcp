@@ -211,18 +211,37 @@ end)
 
 local power_summary = { networks = 0, active_networks = 0, gen_kw = 0, cons_kw = 0, min_satisfaction = 1.0 }
 local unpowered_island_list = {}
+local ins_flt_shared = { force = force, type = "inserter" }
+if area then ins_flt_shared.area = area end
+local shared_inserters = surface.find_entities_filtered(ins_flt_shared)
+local aux_flt_shared = { force = force, type = { "pump", "radar", "roboport", "laser-turret", "beacon" } }
+if area then aux_flt_shared.area = area end
+local shared_aux_ents = surface.find_entities_filtered(aux_flt_shared)
 pcall(function()
   local unpowered_by_net = {}
-  local mlist = surface.find_entities_filtered({
-    force = force,
-    type = { "assembling-machine", "furnace", "mining-drill", "lab", "rocket-silo", "radar", "inserter", "pump", "roboport", "laser-turret", "beacon" },
-  })
-  for _, m in ipairs(mlist) do
-    local st = m.status
-    if st == defines.entity_status.no_power or st == defines.entity_status.low_power then
-      local enid = m.electric_network_id
-      if enid then unpowered_by_net[enid] = (unpowered_by_net[enid] or 0) + 1 end
+  local ST_NO_POWER = defines.entity_status.no_power
+  local ST_LOW_POWER = defines.entity_status.low_power
+  local function record_unpowered_list(list)
+    for i = 1, #list do
+      local m = list[i]
+      local st = m.status
+      if st == ST_NO_POWER or st == ST_LOW_POWER then
+        local enid = m.electric_network_id
+        if enid then unpowered_by_net[enid] = (unpowered_by_net[enid] or 0) + 1 end
+      end
     end
+  end
+  -- Reuse already-scanned machines, inserters, and auxiliary entities instead of re-scanning the entire map
+  if area then
+    local mlist = surface.find_entities_filtered({
+      force = force,
+      type = { "assembling-machine", "furnace", "mining-drill", "lab", "rocket-silo", "radar", "inserter", "pump", "roboport", "laser-turret", "beacon" },
+    })
+    record_unpowered_list(mlist)
+  else
+    record_unpowered_list(machines)
+    record_unpowered_list(shared_inserters)
+    record_unpowered_list(shared_aux_ents)
   end
   local poles = surface.find_entities_filtered({ force = force, type = "electric-pole" })
   local seen_sub = {}
@@ -426,37 +445,35 @@ local unpowered_inserter_list = {}
 local unpowered_aux_count = 0
 local unpowered_aux_list = {}
 pcall(function()
-  local ins_flt = { force = force, type = "inserter" }
-  if area then ins_flt.area = area end
-  local inserters = surface.find_entities_filtered(ins_flt)
-  for _, ins in ipairs(inserters) do
-    if ins.status == defines.entity_status.no_power then
-      unpowered_inserters_count = unpowered_inserters_count + 1
-      local p = ins.position
-      local d = math.sqrt((p.x - ref_x)^2 + (p.y - ref_y)^2)
-      unpowered_inserter_list[#unpowered_inserter_list + 1] = {
-        unit_number = ins.unit_number,
-        name = ins.name,
-        position = MCP.P(p),
-        distance = MCP.round(d, 1),
-        est_walk_secs = MCP.est_walk_secs(d, agent_run_tps),
-      }
-    end
-    local has_both_targets = false
-    pcall(function()
-      has_both_targets = (ins.pickup_target ~= nil and ins.pickup_target.valid and ins.drop_target ~= nil and ins.drop_target.valid)
-    end)
-    if not has_both_targets then
-      local info = MCP.inspect_inserter_targets(surface, force, ins)
-      if info and info.issue then
-        dangling_inserters_count = dangling_inserters_count + 1
-        if info.missing_pickup then dangling_missing_pickup = dangling_missing_pickup + 1 end
+  local ST_NO_POWER = defines.entity_status.no_power
+  for i = 1, #shared_inserters do
+    local ins = shared_inserters[i]
+    if ins.valid then
+      if ins.status == ST_NO_POWER then
+        unpowered_inserters_count = unpowered_inserters_count + 1
+        local p = ins.position
+        local d = math.sqrt((p.x - ref_x)^2 + (p.y - ref_y)^2)
+        unpowered_inserter_list[#unpowered_inserter_list + 1] = {
+          unit_number = ins.unit_number,
+          name = ins.name,
+          position = MCP.P(p),
+          distance = MCP.round(d, 1),
+          est_walk_secs = MCP.est_walk_secs(d, agent_run_tps),
+        }
       end
-    end
-    local hs_valid = false
-    pcall(function() hs_valid = ins.held_stack and ins.held_stack.valid_for_read == true end)
-    if hs_valid and MCP.inspect_inserter_jam(ins) then
-      jammed_inserters_count = jammed_inserters_count + 1
+      local pt = ins.pickup_target
+      local dt = ins.drop_target
+      if not (pt ~= nil and pt.valid and dt ~= nil and dt.valid) then
+        local info = MCP.inspect_inserter_targets(surface, force, ins)
+        if info and info.issue then
+          dangling_inserters_count = dangling_inserters_count + 1
+          if info.missing_pickup then dangling_missing_pickup = dangling_missing_pickup + 1 end
+        end
+      end
+      local hs = ins.held_stack
+      if hs and hs.valid_for_read and MCP.inspect_inserter_jam(ins) then
+        jammed_inserters_count = jammed_inserters_count + 1
+      end
     end
   end
   if #unpowered_inserter_list > 1 then
@@ -464,11 +481,9 @@ pcall(function()
   end
   while #unpowered_inserter_list > sample_limit do table.remove(unpowered_inserter_list) end
 
-  local aux_flt = { force = force, type = { "pump", "radar", "roboport", "laser-turret", "beacon" } }
-  if area then aux_flt.area = area end
-  local aux_ents = surface.find_entities_filtered(aux_flt)
-  for _, ae in ipairs(aux_ents) do
-    if ae.status == defines.entity_status.no_power then
+  for i = 1, #shared_aux_ents do
+    local ae = shared_aux_ents[i]
+    if ae.valid and ae.status == ST_NO_POWER then
       unpowered_aux_count = unpowered_aux_count + 1
       local p = ae.position
       local d = math.sqrt((p.x - ref_x)^2 + (p.y - ref_y)^2)
@@ -496,27 +511,30 @@ pcall(function()
   local t_flt = { force = force, type = "ammo-turret" }
   if area then t_flt.area = area end
   local turrets = surface.find_entities_filtered(t_flt)
-  for _, t in ipairs(turrets) do
-    local ammo_cnt = 0
-    pcall(function()
-      local inv = t.get_inventory(defines.inventory.turret_ammo)
+  local INV_TURRET_AMMO = defines.inventory.turret_ammo
+  for i = 1, #turrets do
+    local t = turrets[i]
+    if t.valid then
+      local ammo_cnt = 0
+      local inv = t.get_inventory(INV_TURRET_AMMO)
       if inv and inv.valid then
-        for _, it in pairs(inv.get_contents()) do ammo_cnt = ammo_cnt + (it.count or 0) end
+        local ic = inv.get_contents()
+        for j = 1, #ic do ammo_cnt = ammo_cnt + (ic[j].count or 0) end
       end
-    end)
-    if ammo_cnt <= 0 then
-      empty_turrets_count = empty_turrets_count + 1
-    elseif ammo_cnt < 10 then
-      low_ammo_turrets_count = low_ammo_turrets_count + 1
-      local p = t.position
-      local d = math.sqrt((p.x - ref_x)^2 + (p.y - ref_y)^2)
-      low_ammo_turrets_list[#low_ammo_turrets_list + 1] = {
-        unit_number = t.unit_number,
-        name = t.name,
-        position = MCP.P(p),
-        ammo_count = ammo_cnt,
-        distance = MCP.round(d, 1),
-      }
+      if ammo_cnt <= 0 then
+        empty_turrets_count = empty_turrets_count + 1
+      elseif ammo_cnt < 10 then
+        low_ammo_turrets_count = low_ammo_turrets_count + 1
+        local p = t.position
+        local d = math.sqrt((p.x - ref_x)^2 + (p.y - ref_y)^2)
+        low_ammo_turrets_list[#low_ammo_turrets_list + 1] = {
+          unit_number = t.unit_number,
+          name = t.name,
+          position = MCP.P(p),
+          ammo_count = ammo_cnt,
+          distance = MCP.round(d, 1),
+        }
+      end
     end
   end
   if #low_ammo_turrets_list > 1 then
@@ -573,12 +591,25 @@ end
 
 -- 5. Nearest charted resources + water (sorted by distance from AI Engineer!)
 local nearest_res = {}
+local charted_chunk_cache = {}
+local function chunk_charted(tx, ty)
+  if not fair then return true end
+  local cx, cy = math.floor(tx / 32), math.floor(ty / 32)
+  local ck = cx * 100000 + cy
+  local v = charted_chunk_cache[ck]
+  if v == nil then
+    v = MCP.is_charted(surface, force, tx, ty) == true
+    charted_chunk_cache[ck] = v
+  end
+  return v
+end
 local r_area = { { ref_x - res_radius, ref_y - res_radius }, { ref_x + res_radius, ref_y + res_radius } }
 local r_ents = surface.find_entities_filtered({ area = r_area, type = "resource" })
 local best_tile = {}
-for _, e in ipairs(r_ents) do
+for i = 1, #r_ents do
+  local e = r_ents[i]
   local p = e.position
-  if not fair or MCP.is_charted(surface, force, p.x, p.y) then
+  if chunk_charted(p.x, p.y) then
     local d = (p.x - ref_x)^2 + (p.y - ref_y)^2
     local cur = best_tile[e.name]
     if not cur or d < cur.d2 then
@@ -599,7 +630,8 @@ for rname, info in pairs(best_tile) do
     visible_amount = info.amount,
   }
 end
--- Also locate nearest charted water tile for steam power (bounded ring + coarse grid search: avoids allocating 30k+ LuaTile objects in one tick)
+-- Also locate nearest charted water tile for steam power (expanding perimeter rings + chunk-cached visibility:
+-- eliminates 6,561 get_tile brute-force sweeps when the agent is >56 tiles from water!)
 pcall(function()
   local wnames = {}
   local wset = {}
@@ -612,7 +644,7 @@ pcall(function()
   if #wnames > 0 then
     local best_w = nil
     local function consider_tile(tx, ty)
-      if not fair or MCP.is_charted(surface, force, tx, ty) then
+      if chunk_charted(tx, ty) then
         local d2 = (tx - ref_x)^2 + (ty - ref_y)^2
         if not best_w or d2 < best_w.d2 then best_w = { d2 = d2, x = tx, y = ty } end
       end
@@ -632,22 +664,31 @@ pcall(function()
       end
       if r >= res_radius then break end
     end
-    -- Outer fallback (r > 56): coarse 4-tile grid via get_tile (zero bulk LuaTile array allocation) + local 1-tile refinement
+    -- Outer fallback (r > 56): expanding perimeter rings (step 4) with branch-and-bound early stop
     if not best_w and res_radius > 56 then
       if surface.count_tiles_filtered({ area = r_area, name = wnames, limit = 1 }) > 0 then
         local cx0, cy0 = math.floor(ref_x), math.floor(ref_y)
         local rmax = math.floor(res_radius)
-        for dy = -rmax, rmax, 4 do
-          for dx = -rmax, rmax, 4 do
-            if math.abs(dx) > 52 or math.abs(dy) > 52 then
-              local tx, ty = cx0 + dx, cy0 + dy
-              if (not best_w or (dx * dx + dy * dy) < best_w.d2) and (not fair or MCP.is_charted(surface, force, tx, ty)) then
-                local t = surface.get_tile(tx, ty)
-                if t and t.valid and wset[t.name] then
-                  best_w = { d2 = (tx - ref_x)^2 + (ty - ref_y)^2, x = tx, y = ty }
-                end
-              end
-            end
+        local function probe_water(tx, ty)
+          local dx, dy = tx - ref_x, ty - ref_y
+          local d2 = dx * dx + dy * dy
+          if best_w and d2 >= best_w.d2 then return end
+          if not chunk_charted(tx, ty) then return end
+          local t = surface.get_tile(tx, ty)
+          if t and t.valid and wset[t.name] then
+            best_w = { d2 = d2, x = tx, y = ty }
+          end
+        end
+        for ring = 60, rmax, 4 do
+          -- Exact Euclidean lower bound for any tile outside Chebyshev distance `ring` is `ring^2`
+          if best_w and (ring * ring) >= best_w.d2 then break end
+          for dx = -ring, ring, 4 do
+            probe_water(cx0 + dx, cy0 - ring)
+            probe_water(cx0 + dx, cy0 + ring)
+          end
+          for dy = -ring + 4, ring - 4, 4 do
+            probe_water(cx0 - ring, cy0 + dy)
+            probe_water(cx0 + ring, cy0 + dy)
           end
         end
         if best_w then

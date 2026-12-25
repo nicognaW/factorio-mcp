@@ -19,20 +19,27 @@ local function has_construction_coverage(pos)
       covered = true
       bots = ln.all_construction_robots or 0
       roboports = #(ln.cells or {})
-    else
-      -- Also check construction-radius (larger than logistic-radius) across force logistic networks
+    end
+    -- Also check construction-radius (larger than logistic-radius) across ALL own-force networks so an
+    -- overlapping 0-bot network never hides another network's active construction robots covering `pos`.
+    if (not covered) or bots == 0 then
       for _, net in pairs(force.logistic_networks[surface.name] or {}) do
         if net and net.valid then
-          for _, cell in ipairs(net.cells or {}) do
-            if cell and cell.valid and cell.is_in_construction_range(pos) then
-              covered = true
-              bots = math.max(bots, net.all_construction_robots or 0)
-              roboports = roboports + 1
-              break
+          local nbots = net.all_construction_robots or 0
+          local ncells = #(net.cells or {})
+          if (not covered) or nbots > bots then
+            for _, cell in ipairs(net.cells or {}) do
+              if cell and cell.valid and cell.is_in_construction_range(pos) then
+                covered = true
+                if nbots > bots or (nbots == bots and ncells > roboports) then
+                  bots = nbots
+                  roboports = ncells
+                end
+                break
+              end
             end
           end
         end
-        if covered then break end
       end
     end
   end)
@@ -195,6 +202,12 @@ if action == "deconstruct" then
     MCP.fx_area(surface, force, area, label, { r = 1.0, g = 0.35, b = 0.30, a = 0.92 }, 300)
   end
 
+  local zero_bots_warn = (not cancel) and ordered > 0 and covered and (bots == 0)
+  local decon_nudge = zero_bots_warn and string.format(
+    "WARNING: Marked %d target(s) for deconstruction inside a %d-roboport network with 0 construction-robots! Nothing will be deconstructed until you insert construction-robot(s) into a roboport (call logistic_networks() / ai_fetch_items(items=['construction-robot']) + ai_transfer) or mine manually via ai_mine!",
+    ordered, rports
+  ) or nil
+
   return {
     ok = true,
     action = cancel and "cancel_deconstruct" or "order_deconstruct",
@@ -208,10 +221,13 @@ if action == "deconstruct" then
       construction_robots = bots,
       roboport_cells = rports,
     },
+    empty_roboport_warning = zero_bots_warn or nil,
+    action_nudge = decon_nudge,
     note = cancel
       and "Cancelled deconstruction orders."
-      or (covered and "Marked for construction robots (fair-play Alt+D; zero instant removal)."
-        or "Marked for deconstruction (fair-play Alt+D). Note: area is currently outside construction roboport coverage; place a roboport + construction bots or mine manually with ai_mine."),
+      or (zero_bots_warn and string.format("Marked for deconstruction (fair-play Alt+D), BUT roboport network (%d roboports) has 0 construction-robots — insert bots into a roboport or mine manually with ai_mine!", rports)
+        or (covered and "Marked for construction robots (fair-play Alt+D; zero instant removal)."
+          or "Marked for deconstruction (fair-play Alt+D). Note: area is currently outside construction roboport coverage; place a roboport + construction bots or mine manually with ai_mine.")),
   }
 end
 
@@ -358,6 +374,12 @@ if action == "upgrade" then
     MCP.fx_area(surface, force, area, label, { r = 0.30, g = 0.96, b = 0.55, a = 0.92 }, 300)
   end
 
+  local zero_bots_warn = (not cancel) and ordered > 0 and covered and (bots == 0)
+  local up_nudge = zero_bots_warn and string.format(
+    "WARNING: Marked %d target(s) for upgrade inside a %d-roboport network with 0 construction-robots! Upgrades will sit pending until you insert construction-robot(s) into a roboport via ai_transfer or upgrade in-place via ai_place(replace_existing=true)!",
+    ordered, rports
+  ) or nil
+
   return {
     ok = true,
     action = cancel and "cancel_upgrade" or "order_upgrade",
@@ -371,10 +393,13 @@ if action == "upgrade" then
       construction_robots = bots,
       roboport_cells = rports,
     },
+    empty_roboport_warning = zero_bots_warn or nil,
+    action_nudge = up_nudge,
     note = cancel
       and "Cancelled upgrade orders."
-      or (covered and "Marked for construction robot upgrade (fair-play Alt+U; requires real replacement items in logistic storage)."
-        or "Marked for upgrade (fair-play Alt+U). Note: area is outside construction roboport coverage; place a roboport + construction bots + items in storage chests, or upgrade in-place with ai_place(replace_existing=true)."),
+      or (zero_bots_warn and string.format("Marked for upgrade (fair-play Alt+U), BUT roboport network (%d roboports) has 0 construction-robots — insert bots into a roboport or upgrade in-place with ai_place(replace_existing=true)!", rports)
+        or (covered and "Marked for construction robot upgrade (fair-play Alt+U; requires real replacement items in logistic storage)."
+          or "Marked for upgrade (fair-play Alt+U). Note: area is outside construction roboport coverage; place a roboport + construction bots + items in storage chests, or upgrade in-place with ai_place(replace_existing=true).")),
   }
 end
 
@@ -520,8 +545,21 @@ if action == "blueprint_plan" then
                   blocking_entities[#blocking_entities + 1] = { name = tile.name, type = "unbuildable-tile", x = MCP.round(x, 2), y = MCP.round(y, 2) }
                 end
               else
-                for _, ex in ipairs(hits) do
-                  if ex.valid and ex.type ~= "character" and ex.type ~= "resource" and ex.type ~= "corpse" and ex.type ~= "item-entity" and ex.type ~= "tree" and ex.type ~= "simple-entity" and ex.type ~= "entity-ghost" and math.abs(ex.position.x - x) < 1.1 and math.abs(ex.position.y - y) < 1.1 then
+                local bb = proto.collision_box
+                local ltx, lty = bb and bb.left_top.x or -0.45, bb and bb.left_top.y or -0.45
+                local rbx, rby = bb and bb.right_bottom.x or 0.45, bb and bb.right_bottom.y or 0.45
+                if dir == defines.direction.east then
+                  ltx, lty, rbx, rby = -rby, ltx, -lty, rbx
+                elseif dir == defines.direction.south then
+                  ltx, lty, rbx, rby = -rbx, -rby, -ltx, -lty
+                elseif dir == defines.direction.west then
+                  ltx, lty, rbx, rby = lty, -rbx, rby, -ltx
+                end
+                local blk_hits = surface.find_entities_filtered({
+                  area = { { x + ltx + 0.05, y + lty + 0.05 }, { x + rbx - 0.05, y + rby - 0.05 } },
+                })
+                for _, ex in ipairs(blk_hits) do
+                  if ex.valid and ex.type ~= "character" and ex.type ~= "resource" and ex.type ~= "corpse" and ex.type ~= "item-entity" and ex.type ~= "tree" and ex.type ~= "simple-entity" and ex.type ~= "entity-ghost" then
                     local bkey = string.format("ent:%.1f:%.1f", ex.position.x, ex.position.y)
                     if not seen_blk[bkey] then
                       seen_blk[bkey] = true

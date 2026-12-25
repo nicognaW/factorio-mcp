@@ -119,6 +119,10 @@ pub struct ProgressWatchdog {
     base_attack_count: i64,
     base_destroyed_count: i64,
     base_attack_samples: Vec<String>,
+
+    // Channel H3: High uncharted spawner pollution absorption (`audit_pollution` reporting >=5000/m outside charted chunks)
+    uncharted_pollution_absorb_1m: f64,
+    uncharted_pollution_since: Option<Instant>,
 }
 
 impl Default for ProgressWatchdog {
@@ -201,6 +205,8 @@ impl ProgressWatchdog {
             base_attack_count: 0,
             base_destroyed_count: 0,
             base_attack_samples: Vec::new(),
+            uncharted_pollution_absorb_1m: 0.0,
+            uncharted_pollution_since: None,
         }
     }
 
@@ -750,36 +756,46 @@ impl ProgressWatchdog {
                 self.recent_walks.push_back((now, d));
             }
         }
-        let prod_ops: u64 = match tool {
-            "ai_place" => {
-                if let Some(n) = val.get("placed_count").and_then(Value::as_u64) {
-                    n
-                } else if val.get("ok").and_then(Value::as_bool) == Some(false) {
-                    0
-                } else {
-                    1
+        let is_zero_bot_planner_order = matches!(
+            tool,
+            "ai_build_blueprint" | "ai_place_ghosts" | "ai_order_deconstruct" | "ai_order_upgrade"
+        ) && val.get("empty_roboport_warning").and_then(Value::as_bool) == Some(true);
+        let prod_ops: u64 = if is_zero_bot_planner_order {
+            // Issuing ghost blueprints / deconstruct / upgrade orders into a 0-construction-bot network
+            // creates NO physical progress on the map — do not let it reset spin-loop / empty-bot pressure!
+            0
+        } else {
+            match tool {
+                "ai_place" => {
+                    if let Some(n) = val.get("placed_count").and_then(Value::as_u64) {
+                        n
+                    } else if val.get("ok").and_then(Value::as_bool) == Some(false) {
+                        0
+                    } else {
+                        1
+                    }
                 }
-            }
-            "ai_build_blueprint" => {
-                val.get("placed_count").and_then(Value::as_u64).unwrap_or(0)
-                    + val.get("ghosts_placed").and_then(Value::as_u64).unwrap_or(0)
-                    + val.get("wires_connected").and_then(Value::as_u64).unwrap_or(0)
-            }
-            "ai_place_ghosts" => {
-                val.get("ghosts_placed").and_then(Value::as_u64).unwrap_or(0)
-                    + val.get("wires_connected").and_then(Value::as_u64).unwrap_or(0)
-            }
-            "ai_mine" | "ai_configure" | "ai_rotate" | "ai_wire" | "ai_repair" | "ai_transfer"
-            | "ai_flush_belt" | "ai_clear_area" | "ai_maintenance_sweep" | "ai_fetch_items"
-            | "ai_craft" | "ai_order_deconstruct" | "ai_order_upgrade" | "ai_research" => {
-                if val.get("ok").and_then(Value::as_bool) == Some(false) {
-                    0
-                } else {
-                    1
+                "ai_build_blueprint" => {
+                    val.get("placed_count").and_then(Value::as_u64).unwrap_or(0)
+                        + val.get("ghosts_placed").and_then(Value::as_u64).unwrap_or(0)
+                        + val.get("wires_connected").and_then(Value::as_u64).unwrap_or(0)
                 }
+                "ai_place_ghosts" => {
+                    val.get("ghosts_placed").and_then(Value::as_u64).unwrap_or(0)
+                        + val.get("wires_connected").and_then(Value::as_u64).unwrap_or(0)
+                }
+                "ai_mine" | "ai_configure" | "ai_rotate" | "ai_wire" | "ai_repair" | "ai_transfer"
+                | "ai_flush_belt" | "ai_clear_area" | "ai_maintenance_sweep" | "ai_fetch_items"
+                | "ai_craft" | "ai_order_deconstruct" | "ai_order_upgrade" | "ai_research" => {
+                    if val.get("ok").and_then(Value::as_bool) == Some(false) {
+                        0
+                    } else {
+                        1
+                    }
+                }
+                "code_mode" => val.get("calls_executed").and_then(Value::as_u64).unwrap_or(3).max(1),
+                _ => 0,
             }
-            "code_mode" => val.get("calls_executed").and_then(Value::as_u64).unwrap_or(3).max(1),
-            _ => 0,
         };
         if prod_ops > 0 {
             self.recent_ops.push_back((now, prod_ops));
@@ -1037,6 +1053,38 @@ impl ProgressWatchdog {
                 }
             }
             saw_foundation = true;
+        } else if matches!(
+            tool,
+            "ai_build_blueprint" | "ai_place_ghosts" | "ai_order_deconstruct" | "ai_order_upgrade"
+        ) {
+            if let Some(cov) = val.get("construction_coverage").filter(|v| v.is_object()) {
+                let covered = cov.get("covered").and_then(Value::as_bool).unwrap_or(false);
+                let cb = cov.get("construction_robots").and_then(Value::as_i64).unwrap_or(0);
+                let rp = cov.get("roboport_cells").and_then(Value::as_i64).unwrap_or(0);
+                if cb > 0 {
+                    self.last_construction_bots = Some(cb);
+                    self.empty_roboport_count = 0;
+                    self.empty_roboport_ghosts = 0;
+                    self.empty_roboport_since = None;
+                } else if covered
+                    && rp > 0
+                    && (val.get("empty_roboport_warning").and_then(Value::as_bool) == Some(true)
+                        || val.get("ghosts_placed").and_then(Value::as_i64).unwrap_or(0) > 0
+                        || val.get("ordered_count").and_then(Value::as_i64).unwrap_or(0) > 0)
+                {
+                    let delta = val
+                        .get("ghosts_placed")
+                        .or_else(|| val.get("ordered_count"))
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0);
+                    self.empty_roboport_count = self.empty_roboport_count.max(rp);
+                    self.last_known_ghosts = self.last_known_ghosts.saturating_add(delta).max(10);
+                    self.empty_roboport_ghosts = self.empty_roboport_ghosts.max(self.last_known_ghosts);
+                    if self.empty_roboport_since.is_none() {
+                        self.empty_roboport_since = Some(now);
+                    }
+                }
+            }
         }
         if saw_foundation {
             if !self.foundation_deficits.is_empty() || self.depleted_drills >= 15 {
@@ -1154,6 +1202,24 @@ impl ProgressWatchdog {
                     }
                 }
             }
+            let unch_abs = val
+                .get("uncharted_spawners_absorbing_pollution")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let abs_1m = val
+                .pointer("/pollution/spawner_absorption_1m")
+                .or_else(|| val.get("spawner_absorption_1m"))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            if unch_abs && abs_1m >= 5000.0 {
+                self.uncharted_pollution_absorb_1m = abs_1m;
+                if self.uncharted_pollution_since.is_none() {
+                    self.uncharted_pollution_since = Some(now);
+                }
+            } else {
+                self.uncharted_pollution_absorb_1m = 0.0;
+                self.uncharted_pollution_since = None;
+            }
         }
     }
 
@@ -1219,6 +1285,33 @@ impl ProgressWatchdog {
                 self.base_attack_count = 0;
                 self.base_destroyed_count = 0;
                 self.base_attack_samples.clear();
+            }
+        }
+
+        // Channel H3: High uncharted spawner pollution absorption (>=5000/m outside radar coverage)
+        if let Some(since) = self.uncharted_pollution_since
+            && self.uncharted_pollution_absorb_1m >= 5000.0
+        {
+            let secs = now.saturating_duration_since(since).as_secs();
+            let extreme = self.uncharted_pollution_absorb_1m >= 12000.0;
+            let lv = if (extreme && secs >= 180) || secs >= 420 {
+                PressureLevel::Escalated
+            } else if extreme || secs >= 120 {
+                PressureLevel::Warning
+            } else {
+                PressureLevel::None
+            };
+            if lv != PressureLevel::None {
+                level = level.max(lv);
+                blockers.push(format!(
+                    "UNCHARTED_POLLUTION_RAID_RISK ({:.0}/m absorbed by uncharted nests): place perimeter radar(s) on your outer edges to expose encroaching nests and fortify turrets before large waves strike!",
+                    self.uncharted_pollution_absorb_1m
+                ));
+                if required_action.is_none() {
+                    required_action = Some(
+                        "Place radar(s) along outer polluted perimeter edges (with turret cover) to reveal uncharted spawners absorbing pollution before raids hit.".into(),
+                    );
+                }
             }
         }
 
@@ -1660,7 +1753,7 @@ impl ProgressWatchdog {
             && eff_ghosts >= 10
         {
             let secs = now.saturating_duration_since(since).as_secs();
-            let severe_empty_grid = self.empty_roboport_count >= 8 && eff_ghosts >= 20;
+            let severe_empty_grid = self.empty_roboport_count >= 8 && eff_ghosts >= 10;
             let lv = if (severe_empty_grid && secs >= 120)
                 || (secs >= 240 && eff_ghosts >= 50)
                 || (secs >= 300 && eff_ghosts >= 30)
@@ -2665,5 +2758,52 @@ mod tests {
         assert_eq!(p_tur["level"], "ESCALATED");
         assert!(p_tur["required_action"].as_str().unwrap().contains("(42,-18)"));
         assert!(p_tur["required_action"].as_str().unwrap().contains("ai_maintenance_sweep"));
+    }
+
+    #[test]
+    fn zero_bot_planner_orders_arm_empty_roboport_and_uncharted_pollution_escalates() {
+        let t0 = Instant::now();
+        let mut wd = ProgressWatchdog::new_at(t0);
+        // Ordering deconstruction into a 30-roboport network with 0 construction bots must arm Channel G
+        // AND must not reset calls_since_physical_work.
+        wd.observe(
+            "ai_order_deconstruct",
+            &json!({
+                "ok": true,
+                "ordered_count": 6,
+                "empty_roboport_warning": true,
+                "construction_coverage": {"covered": true, "construction_robots": 0, "roboport_cells": 30}
+            }),
+            t0,
+        );
+        assert_eq!(wd.empty_roboport_count, 30);
+        assert!(wd.calls_since_physical_work >= 1);
+        let p_emp = wd
+            .maybe_pressure("ai_status", t0 + Duration::from_secs(50))
+            .expect("expected EMPTY_ROBOPORT_NETWORK from 0-bot ai_order_deconstruct");
+        assert!(p_emp["blockers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b.as_str().unwrap().contains("EMPTY_ROBOPORT_NETWORK")));
+
+        // High uncharted spawner pollution absorption (>=12000/m) surfaces immediate Warning and Escalated at 3m
+        let mut wd2 = ProgressWatchdog::new_at(t0);
+        wd2.observe(
+            "audit_pollution",
+            &json!({
+                "uncharted_spawners_absorbing_pollution": true,
+                "pollution": {"spawner_absorption_1m": 15064.7}
+            }),
+            t0,
+        );
+        let p_pol = wd2
+            .maybe_pressure("ai_status", t0 + Duration::from_secs(185))
+            .expect("expected ESCALATED UNCHARTED_POLLUTION_RAID_RISK at 185s");
+        assert_eq!(p_pol["level"], "ESCALATED");
+        assert!(p_pol["blockers"][0]
+            .as_str()
+            .unwrap()
+            .contains("UNCHARTED_POLLUTION_RAID_RISK"));
     }
 }

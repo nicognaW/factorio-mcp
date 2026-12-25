@@ -179,6 +179,14 @@ local function tc_accepts(tc_entry, iname)
   return false
 end
 
+-- Pre-cached lane item maps keyed by entity unit_number (or tile key) so Pass 2 cross-tile
+-- checks and `belt_run_accepts_foreign` never re-query `get_transport_line`/`get_contents`!
+local lane_items_by_key = {}
+local all_items_by_key = {}
+local function belt_cache_key(be)
+  return be.unit_number or tkey(math.floor(be.position.x), math.floor(be.position.y))
+end
+
 -- Check whether a starved consumer's 2-lane belt (1 empty lane + 1 occupied lane) is simply a
 -- clean shared/dual-lane belt with an `empty_supply_lane` rather than foreign contamination:
 -- returns true if EITHER (a) every item in `foreign_map` is legitimately accepted by another
@@ -208,24 +216,25 @@ local function belt_run_accepts_foreign(start_e, foreign_map, self_tc)
 
   local function belt_carries_accepted(be)
     if not self_tc or not be or not be.valid then return false end
-    local found = false
+    local cached_all = all_items_by_key[belt_cache_key(be)]
+    if cached_all ~= nil then
+      for iname, cnt in pairs(cached_all) do
+        if cnt > 0 and tc_accepts(self_tc, iname) then return true end
+      end
+      return false
+    end
     local ml = (be.type == "splitter") and 4 or 2
     for li = 1, ml do
-      pcall(function()
-        local line = be.get_transport_line(li)
-        if line and line.valid and #line > 0 then
-          local lm = MCP.contents(line)
-          if lm then
-            for iname, cnt in pairs(lm) do
-              if cnt > 0 and tc_accepts(self_tc, iname) then
-                found = true
-                return
-              end
-            end
+      local line = be.get_transport_line(li)
+      if line and line.valid and #line > 0 then
+        local raw_c = line.get_contents()
+        for idx = 1, #raw_c do
+          local entry = raw_c[idx]
+          if entry.name and (entry.count or 0) > 0 and tc_accepts(self_tc, entry.name) then
+            return true
           end
         end
-      end)
-      if found then return true end
+      end
     end
     return false
   end
@@ -233,29 +242,31 @@ local function belt_run_accepts_foreign(start_e, foreign_map, self_tc)
   local visited = {}
   local q = { start_e }
   local qh = 1
-  visited[start_e.unit_number or tkey(math.floor(start_e.position.x), math.floor(start_e.position.y))] = true
+  visited[belt_cache_key(start_e)] = true
   while qh <= #q and qh <= 64 do
     local cur = q[qh]; qh = qh + 1
     if cur and cur.valid then
-      local cx, cy = math.floor(cur.position.x), math.floor(cur.position.y)
+      local cur_pos = cur.position
+      local cx, cy = math.floor(cur_pos.x), math.floor(cur_pos.y)
       if cur ~= start_e and (mark_tile(cx, cy) or belt_carries_accepted(cur)) then return true end
       local cdx, cdy = dir_delta(cur.direction)
       local nexts = {}
-      if cur.type == "underground-belt" then
-        local btg, nb = nil, nil
-        pcall(function() btg = cur.belt_to_ground_type; nb = cur.underground_belt_neighbour end)
+      local ctype = cur.type
+      if ctype == "underground-belt" then
+        local btg = cur.belt_to_ground_type
+        local nb = cur.underground_belt_neighbour
         if btg == "input" and nb and nb.valid then
           nexts[#nexts + 1] = nb
         elseif btg == "output" and (cdx ~= 0 or cdy ~= 0) then
           local nxt = by_tile[tkey(cx + cdx, cy + cdy)]
           if nxt and nxt.valid then nexts[#nexts + 1] = nxt end
         end
-      elseif cur.type == "transport-belt" and (cdx ~= 0 or cdy ~= 0) then
+      elseif ctype == "transport-belt" and (cdx ~= 0 or cdy ~= 0) then
         local nxt = by_tile[tkey(cx + cdx, cy + cdy)]
         if nxt and nxt.valid and nxt.direction ~= opp_dir(cur.direction) then
           nexts[#nexts + 1] = nxt
         end
-      elseif cur.type == "splitter" and (cdx ~= 0 or cdy ~= 0) then
+      elseif ctype == "splitter" and (cdx ~= 0 or cdy ~= 0) then
         local bb = cur.bounding_box
         local x0, y0 = math.floor(bb.left_top.x + 0.05), math.floor(bb.left_top.y + 0.05)
         local x1, y1 = math.ceil(bb.right_bottom.x - 0.05) - 1, math.ceil(bb.right_bottom.y - 0.05) - 1
@@ -268,8 +279,9 @@ local function belt_run_accepts_foreign(start_e, foreign_map, self_tc)
           end
         end
       end
-      for _, nx in ipairs(nexts) do
-        local nk = nx.unit_number or tkey(math.floor(nx.position.x), math.floor(nx.position.y))
+      for ni = 1, #nexts do
+        local nx = nexts[ni]
+        local nk = belt_cache_key(nx)
         if not visited[nk] then
           visited[nk] = true
           q[#q + 1] = nx
@@ -281,22 +293,23 @@ local function belt_run_accepts_foreign(start_e, foreign_map, self_tc)
   local uvis = {}
   local uq = { start_e }
   local uqh = 1
-  uvis[start_e.unit_number or tkey(math.floor(start_e.position.x), math.floor(start_e.position.y))] = true
+  uvis[belt_cache_key(start_e)] = true
   local CARD = { { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 } }
   while uqh <= #uq and uqh <= 64 do
     local cur = uq[uqh]; uqh = uqh + 1
     if cur and cur.valid then
-      local cx, cy = math.floor(cur.position.x), math.floor(cur.position.y)
+      local cur_pos = cur.position
+      local cx, cy = math.floor(cur_pos.x), math.floor(cur_pos.y)
       if cur ~= start_e and (mark_tile(cx, cy) or belt_carries_accepted(cur)) then return true end
       local prevs = {}
-      if cur.type == "underground-belt" then
-        local btg, nb = nil, nil
-        pcall(function() btg = cur.belt_to_ground_type; nb = cur.underground_belt_neighbour end)
-        if btg == "output" and nb and nb.valid then
-          prevs[#prevs + 1] = nb
+      local ctype = cur.type
+      if ctype == "underground-belt" then
+        if cur.belt_to_ground_type == "output" then
+          local nb = cur.underground_belt_neighbour
+          if nb and nb.valid then prevs[#prevs + 1] = nb end
         end
       end
-      if cur.type == "splitter" then
+      if ctype == "splitter" then
         local bb = cur.bounding_box
         local x0, y0 = math.floor(bb.left_top.x + 0.05), math.floor(bb.left_top.y + 0.05)
         local x1, y1 = math.ceil(bb.right_bottom.x - 0.05) - 1, math.ceil(bb.right_bottom.y - 0.05) - 1
@@ -310,25 +323,26 @@ local function belt_run_accepts_foreign(start_e, foreign_map, self_tc)
           end
         end
       else
-        for _, d in ipairs(CARD) do
+        for di = 1, 4 do
+          local d = CARD[di]
           local px, py = cx + d[1], cy + d[2]
           local pe = by_tile[tkey(px, py)]
           if pe and pe.valid and pe ~= cur then
             local pdx, pdy = dir_delta(pe.direction)
             if px + pdx == cx and py + pdy == cy then
-              local ok_in = (pe.type == "transport-belt" or pe.type == "splitter")
-              if not ok_in and pe.type == "underground-belt" then
-                local pbtg = nil
-                pcall(function() pbtg = pe.belt_to_ground_type end)
-                ok_in = (pbtg == "output")
+              local pty = pe.type
+              local ok_in = (pty == "transport-belt" or pty == "splitter")
+              if not ok_in and pty == "underground-belt" then
+                ok_in = (pe.belt_to_ground_type == "output")
               end
               if ok_in then prevs[#prevs + 1] = pe end
             end
           end
         end
       end
-      for _, pr in ipairs(prevs) do
-        local pk = pr.unit_number or tkey(math.floor(pr.position.x), math.floor(pr.position.y))
+      for pi = 1, #prevs do
+        local pr = prevs[pi]
+        local pk = belt_cache_key(pr)
         if not uvis[pk] then
           uvis[pk] = true
           uq[#uq + 1] = pr
@@ -339,6 +353,11 @@ local function belt_run_accepts_foreign(start_e, foreign_map, self_tc)
 
   return rem_count == 0
 end
+
+-- Pass 1: single-pass O(N) transport-line scan (populates `lane_items_by_key` & `all_items_by_key`
+-- so cross-tile lane checks and consumer-mismatch BFS reuse cached data with ZERO duplicate engine calls!)
+local loaded_transport_belts = {}
+local starved_candidates = {}
 for i = 1, #belts do
   if only_mixed and #contaminated >= sample_limit then
     early_stopped = true
@@ -346,16 +365,19 @@ for i = 1, #belts do
   end
   scanned_count = scanned_count + 1
   local e = belts[i]
-  local pos = MCP.P(e.position)
-  local tx, ty = math.floor(e.position.x), math.floor(e.position.y)
-  local dx, dy = dir_delta(e.direction)
+  local ep = e.position
+  local tx, ty = math.floor(ep.x), math.floor(ep.y)
+  local edir = e.direction
+  local etype = e.type
+  local dx, dy = dir_delta(edir)
+  local bkey = e.unit_number or tkey(tx, ty)
 
   -- 1) Check lane homogeneity & item totals on transport lines 1 (left) and 2 (right)
   --    Fast closure-free O(1) `#line > 0` skip avoids allocating closures/tables for empty belt lines!
   local total_items = 0
-  local all_items = {}
-  local lane_items = {}
-  local max_lines = (e.type == "splitter") and 4 or 2
+  local all_items = nil
+  local lane_items = nil
+  local max_lines = (etype == "splitter") and 4 or 2
   for li = 1, max_lines do
     local line = e.get_transport_line(li)
     if line and line.valid and #line > 0 then
@@ -369,15 +391,18 @@ for i = 1, #belts do
         if iname and cnt > 0 then
           if not lmap[iname] then distinct = distinct + 1 end
           lmap[iname] = (lmap[iname] or 0) + cnt
+          if not all_items then all_items = {} end
           all_items[iname] = (all_items[iname] or 0) + cnt
           total_items = total_items + cnt
         end
       end
       if distinct > 0 then
+        if not lane_items then lane_items = {} end
         lane_items[li] = lmap
         if distinct >= 2 then
           contaminated_total = contaminated_total + 1
           if #contaminated < sample_limit then
+            local pos = MCP.P(ep)
             contaminated[#contaminated + 1] = {
               unit_number = e.unit_number,
               name = e.name,
@@ -385,7 +410,7 @@ for i = 1, #belts do
               y = pos.y,
               position = pos,
               flush_pos = pos,
-              direction = MCP.dir(e.direction),
+              direction = MCP.dir(edir),
               lane = (li % 2 == 1) and "left" or "right",
               line_index = li,
               items = lmap,
@@ -395,125 +420,44 @@ for i = 1, #belts do
       end
     end
   end
-  -- Cross-tile same-lane check: catch mixed items spaced >0.5 tiles apart on two consecutive same-direction belts!
-  if total_items > 0 and e.type == "transport-belt" and (dx ~= 0 or dy ~= 0) then
-    local front = by_tile[tkey(tx + dx, ty + dy)]
-    if front and front.valid and front.type == "transport-belt" and front.direction == e.direction then
-      for li = 1, 2 do
-        local cur_m = lane_items[li]
-        if cur_m then
-          local fl = front.get_transport_line(li)
-          if fl and fl.valid and #fl > 0 then
-            local fraw = fl.get_contents()
-            if #fraw > 0 then
-              local diff_found = false
-              for idx = 1, #fraw do
-                local fn = fraw[idx].name
-                if fn and (fraw[idx].count or 0) > 0 and not cur_m[fn] then
-                  diff_found = true
-                  break
-                end
-              end
-              if diff_found then
-                local combined = {}
-                for k, v in pairs(cur_m) do combined[k] = v end
-                for idx = 1, #fraw do
-                  local fn = fraw[idx].name
-                  local fc = fraw[idx].count or 0
-                  if fn and fc > 0 then combined[fn] = (combined[fn] or 0) + fc end
-                end
-                contaminated_total = contaminated_total + 1
-                if #contaminated < sample_limit then
-                  contaminated[#contaminated + 1] = {
-                    unit_number = e.unit_number,
-                    name = e.name,
-                    x = pos.x,
-                    y = pos.y,
-                    position = pos,
-                    flush_pos = pos,
-                    direction = MCP.dir(e.direction),
-                    lane = (li == 1) and "left" or "right",
-                    line_index = li,
-                    cross_tile = true,
-                    items = combined,
-                  }
-                end
-              end
-            end
-          end
-        end
-      end
+  if lane_items then
+    lane_items_by_key[bkey] = lane_items
+    all_items_by_key[bkey] = all_items
+    if etype == "transport-belt" and (dx ~= 0 or dy ~= 0) then
+      loaded_transport_belts[#loaded_transport_belts + 1] = { e = e, tx = tx, ty = ty, dx = dx, dy = dy, dir = edir, lane_items = lane_items }
     end
+  elseif not only_mixed then
+    all_items_by_key[bkey] = false
   end
 
   if only_mixed then goto continue_belt end
 
-  -- 1b) Universal consumer-belt mismatch: starved consumer picking from a belt carrying foreign items
-  --     (zero false positives on shared 2-lane belts: triggers ONLY when consumer is starved AND either
-  --     zero items on the belt are accepted by any consumer on this tile, or a starved lab's feeder belt
-  --     carries non-lab items — AND skips starved shared 2-lane belts where the consumer's partner lane
-  --     is simply empty while the occupied lane legitimately feeds another consumer on the same belt run!)
+  -- 1b) Defer consumer-belt mismatch BFS until Pass 2 (after all belts' lane_items are cached!)
   if total_items > 0 then
     local tc = tile_consumers[tkey(tx, ty)]
     if tc and tc.any_starved and (next(tc.accepted) ~= nil or tc.accepts_fuel) then
-      local foreign = {}
-      local accepted_present = false
-      for iname, cnt in pairs(all_items) do
-        if tc_accepts(tc, iname) then
-          accepted_present = true
-        else
-          foreign[iname] = cnt
-        end
-      end
-      if next(foreign) and ((not accepted_present) or tc.all_labs) then
-        local is_starved_shared_lane = false
-        if (not tc.all_labs) and (e.type == "transport-belt" or e.type == "underground-belt") then
-          local l1_has = (lane_items[1] ~= nil and next(lane_items[1]) ~= nil)
-          local l2_has = (lane_items[2] ~= nil and next(lane_items[2]) ~= nil)
-          if (l1_has ~= l2_has) and belt_run_accepts_foreign(e, foreign, tc) then
-            is_starved_shared_lane = true
-            starved_shared_lanes_filtered = starved_shared_lanes_filtered + 1
-          end
-        end
-        if not is_starved_shared_lane then
-          consumer_mismatch_total = consumer_mismatch_total + 1
-          if #consumer_mismatches < sample_limit then
-            consumer_mismatches[#consumer_mismatches + 1] = {
-              unit_number = e.unit_number,
-              name = e.name,
-              position = MCP.P(e.position),
-              direction = MCP.dir(e.direction),
-              foreign_items = foreign,
-              all_items = all_items,
-              consumer = tc.sample,
-            }
-          end
-        end
-      end
+      starved_candidates[#starved_candidates + 1] = { e = e, tc = tc, all_items = all_items, lane_items = lane_items }
     end
   end
 
   -- 2) Unpaired underground belts
   local is_ug_in_paired = false
-  if e.type == "underground-belt" then
-    local nb = nil
-    local btg = nil
-    pcall(function()
-      nb = e.underground_belt_neighbour
-      btg = e.belt_to_ground_type
-    end)
+  local btg_val = nil
+  if etype == "underground-belt" then
+    local nb = e.underground_belt_neighbour
+    btg_val = e.belt_to_ground_type
     if nb and nb.valid then
-      if btg == "input" then is_ug_in_paired = true end
+      if btg_val == "input" then is_ug_in_paired = true end
     else
       unpaired_total = unpaired_total + 1
       if #unpaired_ug < sample_limit then
         unpaired_ug[#unpaired_ug + 1] = {
           unit_number = e.unit_number,
           name = e.name,
-          position = MCP.P(e.position),
-          direction = MCP.dir(e.direction),
-          belt_to_ground_type = btg or "input",
-          expected_pair_type = (btg == "output") and "input" or "output",
+          position = MCP.P(ep),
+          direction = MCP.dir(edir),
+          belt_to_ground_type = btg_val or "input",
+          expected_pair_type = (btg_val == "output") and "input" or "output",
           has_items = total_items > 0,
           items = (total_items > 0) and all_items or nil,
         }
@@ -522,91 +466,141 @@ for i = 1, #belts do
   end
 
   -- 3) Head-on collisions, obstacle/1-tile gaps, and loaded dead-ends (for 1x1 belts & underground outputs)
-  if (e.type == "transport-belt" or (e.type == "underground-belt" and not is_ug_in_paired)) and (dx ~= 0 or dy ~= 0) then
-    local is_ug_in = (e.type == "underground-belt")
-    local btg = nil
-    if is_ug_in then pcall(function() btg = e.belt_to_ground_type end) end
-    if btg ~= "input" then
-      local fx, fy = tx + dx, ty + dy
-      local front = by_tile[tkey(fx, fy)]
-      if front and front.valid then
-        -- Head-on collision: front 1x1 transport-belt points directly back into us!
-        if front.type == "transport-belt" and front.direction == opp_dir(e.direction) then
-          local u1, u2 = e.unit_number or 0, front.unit_number or 0
-          local pk = (u1 < u2) and (tostring(u1) .. ":" .. tostring(u2)) or (tostring(u2) .. ":" .. tostring(u1))
-          if not seen_ho[pk] then
-            seen_ho[pk] = true
-            head_on_total = head_on_total + 1
-            if #head_on < sample_limit then
-              head_on[#head_on + 1] = {
-                a = { unit_number = e.unit_number, position = MCP.P(e.position), direction = MCP.dir(e.direction) },
-                b = { unit_number = front.unit_number, position = MCP.P(front.position), direction = MCP.dir(front.direction) },
-              }
-            end
+  if (etype == "transport-belt" or (etype == "underground-belt" and not is_ug_in_paired and btg_val ~= "input")) and (dx ~= 0 or dy ~= 0) then
+    local fx, fy = tx + dx, ty + dy
+    local front = by_tile[tkey(fx, fy)]
+    if front and front.valid then
+      -- Head-on collision: front 1x1 transport-belt points directly back into us!
+      if front.type == "transport-belt" and front.direction == opp_dir(edir) then
+        local u1, u2 = e.unit_number or 0, front.unit_number or 0
+        local pk = (u1 < u2) and (tostring(u1) .. ":" .. tostring(u2)) or (tostring(u2) .. ":" .. tostring(u1))
+        if not seen_ho[pk] then
+          seen_ho[pk] = true
+          head_on_total = head_on_total + 1
+          if #head_on < sample_limit then
+            head_on[#head_on + 1] = {
+              a = { unit_number = e.unit_number, position = MCP.P(ep), direction = MCP.dir(edir) },
+              b = { unit_number = front.unit_number, position = MCP.P(front.position), direction = MCP.dir(front.direction) },
+            }
           end
         end
-      else
-        -- Front tile has no belt: check if blocked by rock/tree, or 1-tile gap before a same-direction belt, or loaded dead-end!
-        local two_ahead = by_tile[tkey(tx + dx * 2, ty + dy * 2)]
-        local is_aligned_next = two_ahead and two_ahead.valid and two_ahead.direction == e.direction
-          and (two_ahead.type == "transport-belt" or two_ahead.type == "underground-belt")
-        local f_flt = { area = { { fx + 0.1, fy + 0.1 }, { fx + 0.9, fy + 0.9 } } }
-        if total_items == 0 and not is_aligned_next then
-          -- Fast typed query when an empty belt cannot be a 1-tile gap or loaded dead-end
-          f_flt.type = { "tree", "simple-entity" }
-          f_flt.limit = 1
-        end
-        local front_ents = surface.find_entities_filtered(f_flt)
-        local has_loader = false
-        local obs = nil
-        local has_other_building = false
-        for _, fe in ipairs(front_ents) do
-          if fe.valid then
-            if fe.type == "loader" or fe.type == "loader-1x1" then
-              has_loader = true
-            elseif (fe.type == "tree" or fe.type == "simple-entity")
-              and fe.prototype and fe.prototype.mineable_properties and fe.prototype.mineable_properties.minable
-            then
-              obs = fe
-            elseif fe.force == force and fe.type ~= "character" and fe.type ~= "entity-ghost" and fe.type ~= "tile-ghost" then
-              has_other_building = true
-            end
+      end
+    else
+      -- Front tile has no belt: check if blocked by rock/tree, or 1-tile gap before a same-direction belt, or loaded dead-end!
+      local two_ahead = by_tile[tkey(tx + dx * 2, ty + dy * 2)]
+      local is_aligned_next = two_ahead and two_ahead.valid and two_ahead.direction == edir
+        and (two_ahead.type == "transport-belt" or two_ahead.type == "underground-belt")
+      local f_flt = { area = { { fx + 0.1, fy + 0.1 }, { fx + 0.9, fy + 0.9 } } }
+      if total_items == 0 and not is_aligned_next then
+        -- Fast typed query when an empty belt cannot be a 1-tile gap or loaded dead-end
+        f_flt.type = { "tree", "simple-entity" }
+        f_flt.limit = 1
+      end
+      local front_ents = surface.find_entities_filtered(f_flt)
+      local has_loader = false
+      local obs = nil
+      local has_other_building = false
+      for fi = 1, #front_ents do
+        local fe = front_ents[fi]
+        if fe.valid then
+          local fty = fe.type
+          if fty == "loader" or fty == "loader-1x1" then
+            has_loader = true
+          elseif (fty == "tree" or fty == "simple-entity")
+            and fe.prototype and fe.prototype.mineable_properties and fe.prototype.mineable_properties.minable
+          then
+            obs = fe
+          elseif fe.force == force and fty ~= "character" and fty ~= "entity-ghost" and fty ~= "tile-ghost" then
+            has_other_building = true
           end
         end
-        if not has_loader then
-          if obs then
-            gaps_total = gaps_total + 1
-            if #obstacle_gaps < sample_limit then
-              obstacle_gaps[#obstacle_gaps + 1] = {
-                kind = "rock_or_tree_blocking",
-                belt_unit_number = e.unit_number,
-                belt_position = MCP.P(e.position),
-                direction = MCP.dir(e.direction),
-                gap_position = { x = fx + 0.5, y = fy + 0.5 },
-                obstacle = { name = obs.name, type = obs.type, position = MCP.P(obs.position) },
-              }
+      end
+      if not has_loader then
+        if obs then
+          gaps_total = gaps_total + 1
+          if #obstacle_gaps < sample_limit then
+            obstacle_gaps[#obstacle_gaps + 1] = {
+              kind = "rock_or_tree_blocking",
+              belt_unit_number = e.unit_number,
+              belt_position = MCP.P(ep),
+              direction = MCP.dir(edir),
+              gap_position = { x = fx + 0.5, y = fy + 0.5 },
+              obstacle = { name = obs.name, type = obs.type, position = MCP.P(obs.position) },
+            }
+          end
+        elseif is_aligned_next and not has_other_building then
+          gaps_total = gaps_total + 1
+          if #obstacle_gaps < sample_limit then
+            obstacle_gaps[#obstacle_gaps + 1] = {
+              kind = "one_tile_gap",
+              belt_unit_number = e.unit_number,
+              belt_position = MCP.P(ep),
+              direction = MCP.dir(edir),
+              gap_position = { x = fx + 0.5, y = fy + 0.5 },
+              next_belt_position = MCP.P(two_ahead.position),
+            }
+          end
+        elseif total_items > 0 and not pickup_tiles[tkey(tx, ty)] and not has_other_building then
+          dead_end_total = dead_end_total + 1
+          if #dead_ends < sample_limit then
+            dead_ends[#dead_ends + 1] = {
+              unit_number = e.unit_number,
+              name = e.name,
+              position = MCP.P(ep),
+              direction = MCP.dir(edir),
+              items = all_items,
+            }
+          end
+        end
+      end
+    end
+  end
+  ::continue_belt::
+end
+
+-- Pass 2a: Cross-tile same-lane homogeneity check in pure O(1) Lua table lookups (ZERO engine calls!)
+for i = 1, #loaded_transport_belts do
+  if only_mixed and #contaminated >= sample_limit then
+    early_stopped = true
+    break
+  end
+  local rec = loaded_transport_belts[i]
+  local front = by_tile[tkey(rec.tx + rec.dx, rec.ty + rec.dy)]
+  if front and front.valid and front.type == "transport-belt" and front.direction == rec.dir then
+    local flanes = lane_items_by_key[belt_cache_key(front)]
+    if flanes then
+      for li = 1, 2 do
+        local cur_m = rec.lane_items[li]
+        local fm = flanes[li]
+        if cur_m and fm then
+          local diff_found = false
+          for fn, fc in pairs(fm) do
+            if fc > 0 and not cur_m[fn] then
+              diff_found = true
+              break
             end
-          elseif is_aligned_next and not has_other_building then
-            gaps_total = gaps_total + 1
-            if #obstacle_gaps < sample_limit then
-              obstacle_gaps[#obstacle_gaps + 1] = {
-                kind = "one_tile_gap",
-                belt_unit_number = e.unit_number,
-                belt_position = MCP.P(e.position),
-                direction = MCP.dir(e.direction),
-                gap_position = { x = fx + 0.5, y = fy + 0.5 },
-                next_belt_position = MCP.P(two_ahead.position),
-              }
-            end
-          elseif total_items > 0 and not pickup_tiles[tkey(tx, ty)] and not has_other_building then
-            dead_end_total = dead_end_total + 1
-            if #dead_ends < sample_limit then
-              dead_ends[#dead_ends + 1] = {
-                unit_number = e.unit_number,
-                name = e.name,
+          end
+          if diff_found then
+            contaminated_total = contaminated_total + 1
+            if #contaminated < sample_limit then
+              local combined = {}
+              for k, v in pairs(cur_m) do combined[k] = v end
+              for fn, fc in pairs(fm) do
+                if fc > 0 then combined[fn] = (combined[fn] or 0) + fc end
+              end
+              local pos = MCP.P(rec.e.position)
+              contaminated[#contaminated + 1] = {
+                unit_number = rec.e.unit_number,
+                name = rec.e.name,
+                x = pos.x,
+                y = pos.y,
                 position = pos,
-                direction = MCP.dir(e.direction),
-                items = all_items,
+                flush_pos = pos,
+                direction = MCP.dir(rec.dir),
+                lane = (li == 1) and "left" or "right",
+                line_index = li,
+                cross_tile = true,
+                items = combined,
               }
             end
           end
@@ -614,7 +608,52 @@ for i = 1, #belts do
       end
     end
   end
-  ::continue_belt::
+end
+
+-- Pass 2b: Universal consumer-belt mismatch check using fully-cached `all_items_by_key`
+if not only_mixed then
+  for i = 1, #starved_candidates do
+    local sc = starved_candidates[i]
+    local e = sc.e
+    local tc = sc.tc
+    local all_items = sc.all_items
+    local lane_items = sc.lane_items
+    local foreign = {}
+    local accepted_present = false
+    for iname, cnt in pairs(all_items) do
+      if tc_accepts(tc, iname) then
+        accepted_present = true
+      else
+        foreign[iname] = cnt
+      end
+    end
+    if next(foreign) and ((not accepted_present) or tc.all_labs) then
+      local is_starved_shared_lane = false
+      local etype = e.type
+      if (not tc.all_labs) and (etype == "transport-belt" or etype == "underground-belt") then
+        local l1_has = (lane_items[1] ~= nil and next(lane_items[1]) ~= nil)
+        local l2_has = (lane_items[2] ~= nil and next(lane_items[2]) ~= nil)
+        if (l1_has ~= l2_has) and belt_run_accepts_foreign(e, foreign, tc) then
+          is_starved_shared_lane = true
+          starved_shared_lanes_filtered = starved_shared_lanes_filtered + 1
+        end
+      end
+      if not is_starved_shared_lane then
+        consumer_mismatch_total = consumer_mismatch_total + 1
+        if #consumer_mismatches < sample_limit then
+          consumer_mismatches[#consumer_mismatches + 1] = {
+            unit_number = e.unit_number,
+            name = e.name,
+            position = MCP.P(e.position),
+            direction = MCP.dir(e.direction),
+            foreign_items = foreign,
+            all_items = all_items,
+            consumer = tc.sample,
+          }
+        end
+      end
+    end
+  end
 end
 
 -- 4) Audit own-force underground-belt ghosts for unpaired / double-input ghost mistakes BEFORE bots finish building

@@ -87,6 +87,14 @@ struct ObsInner {
     stage_2d: Option<VisualPayload>,
     recent: VecDeque<StreamEvent>,
     telemetry: LiveTelemetryState,
+    last_event_id: u64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct PersistedObsTelemetry {
+    #[serde(default)]
+    last_event_id: u64,
+    telemetry: LiveTelemetryState,
 }
 
 impl ObsHub {
@@ -102,14 +110,24 @@ impl ObsHub {
         let cache_path = Self::telemetry_cache_path(&feed_path);
         let mut inner = ObsInner::default();
         // Hydrate last persisted telemetry baseline before replaying live-events.jsonl so an MCP
-        // hot-upgrade/restart with a freshly rotated/truncated feed NEVER zeroes out the OBS HUD.
-        if let Ok(raw) = std::fs::read_to_string(&cache_path)
-            && let Ok(saved) = serde_json::from_str::<LiveTelemetryState>(&raw)
-        {
-            inner.telemetry = saved;
+        // hot-upgrade/restart with a freshly rotated/truncated feed NEVER zeroes out the OBS HUD,
+        // while tracking `last_event_id` so already-counted events are NEVER double-counted on restart!
+        let mut hydrated_last_id: u64 = 0;
+        if let Ok(raw) = std::fs::read_to_string(&cache_path) {
+            if let Ok(saved) = serde_json::from_str::<PersistedObsTelemetry>(&raw) {
+                inner.telemetry = saved.telemetry;
+                hydrated_last_id = saved.last_event_id;
+                inner.last_event_id = saved.last_event_id;
+            } else if let Ok(saved_legacy) = serde_json::from_str::<LiveTelemetryState>(&raw) {
+                inner.telemetry = saved_legacy;
+            }
         }
         for ev in read_recent_events(&feed_path, MAX_HYDRATE_EVENTS) {
-            inner.ingest(ev);
+            if hydrated_last_id > 0 && ev.id <= hydrated_last_id {
+                inner.ingest_visual_only(ev);
+            } else {
+                inner.ingest(ev);
+            }
         }
         Arc::new(Self {
             filter_noise_default,
@@ -121,7 +139,7 @@ impl ObsHub {
     }
 
     fn ingest(&self, ev: StreamEvent) {
-        let mut maybe_persist: Option<LiveTelemetryState> = None;
+        let mut maybe_persist: Option<PersistedObsTelemetry> = None;
         if let Ok(mut g) = self.state.write() {
             g.ingest(ev.clone());
             let should_save = self
@@ -134,7 +152,10 @@ impl ObsHub {
                     || g.telemetry.power_mw.is_some()
                     || !g.telemetry.top_production.is_empty())
             {
-                maybe_persist = Some(g.telemetry.clone());
+                maybe_persist = Some(PersistedObsTelemetry {
+                    last_event_id: g.last_event_id,
+                    telemetry: g.telemetry.clone(),
+                });
             }
         }
         if let Some(snap) = maybe_persist {
@@ -194,8 +215,10 @@ impl ObsHub {
 }
 
 impl ObsInner {
-    fn ingest(&mut self, ev: StreamEvent) {
-        self.telemetry.apply_event(&ev);
+    fn ingest_visual_only(&mut self, ev: StreamEvent) {
+        if ev.id > self.last_event_id {
+            self.last_event_id = ev.id;
+        }
         if let Some(ref vis) = ev.visual {
             if matches!(
                 vis,
@@ -221,6 +244,11 @@ impl ObsInner {
             self.recent.push_front(ev.clone());
         }
         self.current = Some(ev);
+    }
+
+    fn ingest(&mut self, ev: StreamEvent) {
+        self.telemetry.apply_event(&ev);
+        self.ingest_visual_only(ev);
     }
 }
 
@@ -2319,7 +2347,8 @@ body.mode-hud .swim-pane, body.mode-card .swim-pane, body.mode-ticker .swim-pane
       const pw = Math.max(2, (p / maxR) * 100), cw = Math.max(2, (c / maxR) * 100);
       const def = net < -2;
       const ncls = def ? "neg" : net > 2 ? "pos" : "eq";
-      return `<div class="prow ${def ? "deficit" : ""}"><span class="pname">${esc(r.name)}</span><div class="pbars"><div class="pbar-bg"><div class="pbar-p" style="width:${pw.toFixed(1)}%"></div></div><div class="pbar-bg"><div class="pbar-c" style="width:${cw.toFixed(1)}%"></div></div></div><span class="prate">${Math.round(p)}/${Math.round(c)}</span><span class="pnet ${ncls}">${net >= 0 ? "+" : ""}${Math.round(net)}/m</span></div>`;
+      const label = (LANG !== "en" && r.name) ? (DEF_CN[String(r.name).toLowerCase()] || r.name) : r.name;
+      return `<div class="prow ${def ? "deficit" : ""}"><span class="pname">${esc(label)}</span><div class="pbars"><div class="pbar-bg"><div class="pbar-p" style="width:${pw.toFixed(1)}%"></div></div><div class="pbar-bg"><div class="pbar-c" style="width:${cw.toFixed(1)}%"></div></div></div><span class="prate">${Math.round(p)}/${Math.round(c)}</span><span class="pnet ${ncls}">${net >= 0 ? "+" : ""}${Math.round(net)}/m</span></div>`;
     }).join("") + `</div>`;
   }
 
@@ -2827,5 +2856,45 @@ mod tests {
         assert!(chunk.contains("event: init"));
 
         srv.stop();
+    }
+
+    #[test]
+    fn obs_hub_restart_hydration_does_not_double_count_persisted_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let feed_path = dir.path().join("live-events.jsonl");
+        let cache_path = ObsHub::telemetry_cache_path(&feed_path);
+
+        let ev1 = make_ev(100, "ai_place", "placed belt 1");
+        let ev2 = make_ev(101, "ai_place", "placed belt 2");
+        let ev3 = make_ev(102, "ai_place", "placed belt 3");
+        std::fs::write(
+            &feed_path,
+            format!(
+                "{}\n{}\n{}\n",
+                serde_json::to_string(&ev1).unwrap(),
+                serde_json::to_string(&ev2).unwrap(),
+                serde_json::to_string(&ev3).unwrap(),
+            ),
+        )
+        .unwrap();
+
+        let mut persisted_state = LiveTelemetryState::default();
+        persisted_state.total_events = 2;
+        persisted_state.total_calls = 2;
+        persisted_state.machines_total = Some(428);
+        persisted_state.machines_working = Some(79);
+        let persisted = PersistedObsTelemetry {
+            last_event_id: 101,
+            telemetry: persisted_state,
+        };
+        std::fs::write(&cache_path, serde_json::to_vec(&persisted).unwrap()).unwrap();
+
+        let hub = ObsHub::new(feed_path, true);
+        let snap = hub.snapshot(true);
+        // Only ev3 (id=102 > 101) should increment telemetry counters; ev1 & ev2 populate recent list without double-counting
+        assert_eq!(snap.telemetry.total_calls, 3);
+        assert_eq!(snap.telemetry.total_events, 3);
+        assert_eq!(snap.telemetry.machines_working, Some(79));
+        assert_eq!(snap.recent.len(), 3);
     }
 }

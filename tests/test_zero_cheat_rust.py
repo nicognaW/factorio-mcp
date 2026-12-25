@@ -9523,6 +9523,101 @@ async def test_v01015_fast_mixed_belt_scan_turret_feeder_and_stale_inspect_hint(
             await s.call("ai_spawn", agent_id="test_v01015", dismiss=True)
 
 
+@pytest.mark.anyio
+async def test_v01016_zero_bot_planner_honesty_fast_snapshot_and_two_pass_belt_audit(tmp_path):
+    """Live E2E test for v0.10.16:
+    1) ai_order_deconstruct and ai_place_ghosts inside a roboport network with 0 construction bots
+       return empty_roboport_warning=True and explicit action_nudge (zero false 'marked for robots' silence).
+    2) Deduplicated fast factory_snapshot still accurately reports unpowered inserters, empty turrets,
+       power networks, and nearest charted resources/water.
+    3) Two-pass O(N) audit_belt_network accurately catches both cross-tile mixed lanes and full-mode topology.
+    """
+    from mcp import Client
+
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        s = Session(client)
+        setup = json.loads(
+            _raw_rcon_exec(
+                '/silent-command local s=game.surfaces[1] local f=game.forces["player"] '
+                'local pos = s.find_non_colliding_position("rocket-silo", {-20, -20}, 64, 1) '
+                'if not pos then pos = {x=-20.5, y=-20.5} end '
+                'local bx, by = math.floor(pos.x) + 0.5, math.floor(pos.y) + 0.5 '
+                'local area = {{bx - 14, by - 14}, {bx + 14, by + 14}} '
+                'for _, e in pairs(s.find_entities_filtered{area=area, type={"tree","simple-entity","cliff"}}) do if e.valid then e.destroy() end end '
+                'f.chart(s, {{bx - 32, by - 32}, {bx + 32, by + 32}}) '
+                'local units = {} '
+                'local rp = s.create_entity{name="roboport", position={bx, by}, force=f} '
+                'local box = s.create_entity{name="iron-chest", position={bx + 5, by}, force=f} '
+                'local ins = s.create_entity{name="inserter", position={bx + 6, by}, direction=defines.direction.west, force=f} '
+                'local tur = s.create_entity{name="gun-turret", position={bx + 8, by}, force=f} '
+                'local b1 = s.create_entity{name="transport-belt", position={bx + 4, by + 4}, direction=defines.direction.east, force=f} '
+                'local b2 = s.create_entity{name="transport-belt", position={bx + 5, by + 4}, direction=defines.direction.east, force=f} '
+                'b1.get_transport_line(1).insert_at(0.25, {name="iron-plate", count=1}) '
+                'b2.get_transport_line(1).insert_at(0.75, {name="coal", count=1}) '
+                'units[#units+1] = rp.unit_number; units[#units+1] = box.unit_number '
+                'units[#units+1] = ins.unit_number; units[#units+1] = tur.unit_number '
+                'units[#units+1] = b1.unit_number; units[#units+1] = b2.unit_number '
+                'rcon.print(helpers.table_to_json({bx=bx, by=by, units=units, box_u=box.unit_number}))'
+            )
+        )
+        bx, by = setup["bx"], setup["by"]
+        rcon_units = list(setup["units"])
+        area_box = {"left_top": {"x": bx - 6, "y": by - 6}, "right_bottom": {"x": bx + 12, "y": by + 10}}
+        try:
+            await s.call("ai_spawn", agent_id="test_v01016", name="巡检v01016", position={"x": bx - 4.0, "y": by})
+
+            # 1) ai_order_deconstruct in a 0-bot roboport network must set empty_roboport_warning & action_nudge
+            dec = await s.call("ai_order_deconstruct", unit_numbers=[setup["box_u"]])
+            assert dec.get("ok") is True and dec.get("ordered_count") == 1, f"decon failed: {dec}"
+            assert dec.get("empty_roboport_warning") is True, f"expected empty_roboport_warning on 0-bot decon: {dec}"
+            assert "0 construction-robots" in (dec.get("action_nudge") or ""), f"expected 0-bot nudge: {dec}"
+            await s.call("ai_order_deconstruct", unit_numbers=[setup["box_u"]], cancel=True)
+
+            # 2) ai_place_ghosts in a 0-bot roboport network must also set empty_roboport_warning & construction_coverage
+            bp = await s.call(
+                "blueprint_create",
+                label="v01016_ghost",
+                entities=[{"name": "wooden-chest", "x": 0.5, "y": 0.5}],
+            )
+            gh = await s.call(
+                "ai_place_ghosts",
+                blueprint_string=bp["blueprint_string"],
+                x=bx + 5.0,
+                y=by - 4.0,
+            )
+            assert gh.get("ok") is True and gh.get("ghosts_placed", 0) >= 1, f"place_ghosts failed: {gh}"
+            assert gh.get("empty_roboport_warning") is True, f"expected empty_roboport_warning on 0-bot ghosts: {gh}"
+            assert (gh.get("construction_coverage") or {}).get("construction_robots") == 0
+
+            # 3) Fast deduplicated factory_snapshot preserves unpowered inserters, empty turrets, and resources
+            snap = await s.call("factory_snapshot", agent_id="test_v01016", area=area_box, fresh=True)
+            fac = snap.get("factory") or {}
+            assert fac.get("unpowered_inserters_count", 0) >= 1, f"expected unpowered inserter in fast snapshot: {fac}"
+            assert fac.get("empty_turrets_count", 0) >= 1, f"expected empty turret in fast snapshot: {fac}"
+            assert isinstance(snap.get("nearest_resources"), dict), f"missing nearest_resources: {snap}"
+
+            # 4) Two-pass O(N) audit_belt_network catches cross-tile mixed lane in full mode
+            aud = await s.call("audit_belt_network", area=area_box, fresh=True)
+            assert (aud.get("summary") or {}).get("contaminated_lanes", 0) >= 1, (
+                f"expected cross-tile mixed lane in full two-pass audit_belt_network: {aud}"
+            )
+        finally:
+            if rcon_units:
+                id_set = ",".join(f"[{u}]=true" for u in rcon_units)
+                _raw_rcon_exec(
+                    f'/silent-command local s=game.surfaces[1] local kill={{{id_set}}} '
+                    'for _, e in pairs(s.find_entities_filtered{force="player"}) do '
+                    'if e.valid and e.unit_number and kill[e.unit_number] then e.destroy() end end'
+                )
+            _raw_rcon_exec(
+                f'/silent-command local s=game.surfaces[1] '
+                f'for _, e in pairs(s.find_entities_filtered{{area={{{{{bx-8},{by-8}}},{{{bx+12},{by+10}}}}}, type="entity-ghost"}}) do '
+                'if e.valid then e.destroy() end end'
+            )
+            await s.call("ai_spawn", agent_id="test_v01016", dismiss=True)
+
+
+
 
 
 

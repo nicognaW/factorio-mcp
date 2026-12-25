@@ -901,7 +901,7 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
             if let Some(top) = items.first() {
                 metrics.push((
                     "主产线".into(),
-                    format!("{} +{:.0}/m", top.name, top.produced_per_min),
+                    format!("{} +{:.0}/m", localize_entity_name(&top.name), top.produced_per_min),
                 ));
             }
             metrics.push((
@@ -918,7 +918,7 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
             } else if let Some(top) = items.first() {
                 format!(
                     "产能快照：{} +{:.0}/m（消耗 {:.0}/m），共追踪 {} 种物品（{duration_ms} ms）",
-                    top.name,
+                    localize_entity_name(&top.name),
                     top.produced_per_min,
                     top.consumed_per_min,
                     v["item_count"].as_u64().unwrap_or(items.len() as u64)
@@ -1857,7 +1857,21 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
                     format!("蓝图「{lbl}」施工完成（实建 {placed} / 虚影 {ghosts}，{duration_ms} ms）")
                 }
             } else if blocked > 0 {
-                format!("蓝图「{lbl}」受阻未落点（{blocked} 处被障碍/地形阻挡，{duration_ms} ms）")
+                let first_blk = v
+                    .pointer("/blocking_entities/0")
+                    .or_else(|| v.pointer("/obstacles/0"))
+                    .and_then(|b| {
+                        let nm = b.get("name").and_then(Value::as_str).map(localize_entity_name)?;
+                        match (b.get("x").and_then(Value::as_f64), b.get("y").and_then(Value::as_f64)) {
+                            (Some(x), Some(y)) => Some(format!("如 ({x:.0},{y:.0}) {nm}")),
+                            _ => Some(format!("如 {nm}")),
+                        }
+                    });
+                if let Some(blk_hint) = first_blk {
+                    format!("蓝图「{lbl}」受阻未落点（{blocked} 处被障碍/地形阻挡，{blk_hint}，{duration_ms} ms）")
+                } else {
+                    format!("蓝图「{lbl}」受阻未落点（{blocked} 处被障碍/地形阻挡，{duration_ms} ms）")
+                }
             } else {
                 format!("蓝图「{lbl}」核验完成（均已就位，无需补建，{duration_ms} ms）")
             };
@@ -3242,6 +3256,7 @@ pub fn sanitize_obs_hud_text(raw: &str) -> String {
         .replace("为北东", "为东北")
         .replace("处理器前端", "处理器上游")
         .replace("取料插件", "取料机械臂")
+        .replace("指令平台电网", "指令平台网格")
         .replace("交流电供电", "高级电路供料")
         .replace("交流电排", "高级电路产线")
         .replace("交流电条", "高级电路产线")
@@ -3407,6 +3422,9 @@ pub fn sanitize_obs_hud_text(raw: &str) -> String {
         || s.contains("审阅方")
         || s.contains("通知评论员")
         || s.contains("评论员")
+        || s.contains("守卫拦下")
+        || s.contains("批评者标记")
+        || s.contains("哪段代码发出的")
         || s.contains("记录位置")
         || s.contains("误报失败")
         || s.contains("副本用错")
@@ -4289,5 +4307,10 @@ mod tests {
         let patch = ev_ps.telemetry.as_ref().expect("expected telemetry patch for sort=deficit");
         assert_eq!(patch.top_production.as_ref().unwrap()[0].name, "coal");
         assert_eq!(patch.deficits.as_ref().unwrap()[0], "lubricant -30/m");
+        assert!(ev_ps.narration.contains("铁板"), "expected localized narration: {}", ev_ps.narration);
+
+        // Verify `指令平台电网` mistranslation and guardrail/critic code-debug leak are sanitized
+        assert_eq!(sanitize_obs_hud_text("P52G 仅用虚影扩建机器人指令平台电网"), "P52G 仅用虚影扩建机器人指令平台网格");
+        assert_eq!(sanitize_obs_hud_text("守卫拦下了批评者标记的那段步行路线，正在追查是哪段代码发出的请求"), "工厂自动化巡检");
     }
 }
