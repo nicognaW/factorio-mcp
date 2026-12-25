@@ -103,7 +103,8 @@ pub fn specs() -> Vec<ToolSpec> {
                     "name": { "description": "entity prototype name(s)" },
                     "type": { "description": "entity type(s), e.g. assembling-machine, inserter, resource" },
                     "force": { "type": "string", "description": "force filter (e.g. 'player', 'enemy', 'neutral'). In fair-play mode, 'enemy' and 'neutral' are supported and strictly gated by charted/visible fog-of-war (force='enemy' automatically includes enemy units/spawners/worms)." },
-                    "limit": { "type": "integer", "default": 200, "description": "max entities returned" },
+                    "limit": { "type": "integer", "default": 200, "description": "max entities returned (1..2000; when truncated=true, check `total`, `next_offset`, and `truncation_warning` — unlisted entities are NOT missing)" },
+                    "offset": { "type": "integer", "default": 0, "description": "pagination offset into matched entities (use `next_offset` from a truncated response)" },
                     "details": { "type": "boolean", "default": false, "description": "add recipe/status/amount/health per entity" },
                     "fields": {
                         "type": "array",

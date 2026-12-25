@@ -4293,6 +4293,67 @@ pub async fn dispatch(
             let auto_walk = bool_or(&args, "auto_walk", true);
             let hud_note = str_opt(&args, "hud").map(ToOwned::to_owned);
             svc.ai_agent_active.store(true, Ordering::Relaxed);
+
+            async fn exec_one_wire(
+                svc: &FactorioService,
+                agent_id: &str,
+                mut call_args: Map<String, Value>,
+                auto_walk: bool,
+                hud_note: Option<&str>,
+            ) -> Result<Value> {
+                let mut res = svc.snip("ai_agent", call_args.clone(), None).await?;
+                if !auto_walk {
+                    return Ok(res);
+                }
+                match res.get("reason").and_then(Value::as_str) {
+                    Some("out_of_reach") => {
+                        if let (Some(tx), Some(ty)) = (
+                            res.pointer("/target_position/x").and_then(Value::as_f64),
+                            res.pointer("/target_position/y").and_then(Value::as_f64),
+                        ) {
+                            let wk = walk_loop(
+                                svc,
+                                agent_id,
+                                tx,
+                                ty,
+                                6.0,
+                                auto_walk_timeout_for(&res),
+                                hud_note,
+                            )
+                            .await?;
+                            res = svc.snip("ai_agent", call_args, None).await?;
+                            attach_walk_failure(&mut res, &wk);
+                        }
+                    }
+                    Some("out_of_reach_two_leg") => {
+                        // Fair-play two-leg walk for long-span electric poles (e.g. big-electric-pole
+                        // up to 32 tiles apart): physically visit pole 1, then walk to pole 2 and finish wire!
+                        if let (Some(x1), Some(y1), Some(x2), Some(y2)) = (
+                            res.pointer("/first_position/x").and_then(Value::as_f64),
+                            res.pointer("/first_position/y").and_then(Value::as_f64),
+                            res.pointer("/second_position/x").and_then(Value::as_f64),
+                            res.pointer("/second_position/y").and_then(Value::as_f64),
+                        ) {
+                            let t_budget = auto_walk_timeout_for(&res);
+                            let wk1 = walk_loop(svc, agent_id, x1, y1, 7.5, t_budget, hud_note).await?;
+                            let leg1_ok = wk1.get("arrived").and_then(Value::as_bool) == Some(true);
+                            if !leg1_ok {
+                                attach_walk_failure(&mut res, &wk1);
+                                return Ok(res);
+                            }
+                            let span = res.get("span_tiles").and_then(Value::as_f64).unwrap_or(32.0);
+                            let t_leg2 = ((span / 4.0) + 12.0).clamp(15.0, 45.0);
+                            let wk2 = walk_loop(svc, agent_id, x2, y2, 7.5, t_leg2, hud_note).await?;
+                            call_args.insert("touched_first_end".into(), json!(true));
+                            res = svc.snip("ai_agent", call_args, None).await?;
+                            attach_walk_failure(&mut res, &wk2);
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(res)
+            }
+
             if let Some(arr) = args.get("connections").and_then(Value::as_array) {
                 if arr.is_empty() {
                     return Err(Error::Tool("connections array cannot be empty".into()));
@@ -4312,17 +4373,7 @@ pub async fn dispatch(
                     if let Some(ref h) = hud_note {
                         call_args.entry("hud").or_insert_with(|| json!(h));
                     }
-                    let mut res = svc.snip("ai_agent", call_args.clone(), None).await?;
-                    if res.get("reason").and_then(Value::as_str) == Some("out_of_reach") && auto_walk {
-                        if let (Some(tx), Some(ty)) = (
-                            res.pointer("/target_position/x").and_then(Value::as_f64),
-                            res.pointer("/target_position/y").and_then(Value::as_f64),
-                        ) {
-                            let wk = walk_loop(svc, &agent_id, tx, ty, 6.0, auto_walk_timeout_for(&res), hud_note.as_deref()).await?;
-                            res = svc.snip("ai_agent", call_args, None).await?;
-                            attach_walk_failure(&mut res, &wk);
-                        }
-                    }
+                    let mut res = exec_one_wire(svc, &agent_id, call_args, auto_walk, hud_note.as_deref()).await?;
                     if res.get("ok").and_then(Value::as_bool) == Some(true) {
                         ok_list.push(res);
                     } else {
@@ -4344,18 +4395,7 @@ pub async fn dispatch(
             } else {
                 args.insert("action".into(), json!("wire"));
                 args.insert("agent_id".into(), json!(agent_id.clone()));
-                let mut res = svc.snip("ai_agent", args.clone(), None).await?;
-                if res.get("reason").and_then(Value::as_str) == Some("out_of_reach") && auto_walk {
-                    if let (Some(tx), Some(ty)) = (
-                        res.pointer("/target_position/x").and_then(Value::as_f64),
-                        res.pointer("/target_position/y").and_then(Value::as_f64),
-                    ) {
-                        let wk = walk_loop(svc, &agent_id, tx, ty, 6.0, auto_walk_timeout_for(&res), hud_note.as_deref()).await?;
-                        res = svc.snip("ai_agent", args, None).await?;
-                        attach_walk_failure(&mut res, &wk);
-                    }
-                }
-                res
+                exec_one_wire(svc, &agent_id, args, auto_walk, hud_note.as_deref()).await?
             }
         }
         "ai_build_blueprint" => {

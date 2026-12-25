@@ -124,18 +124,49 @@ if args._stream_fx and area then
     MCP.fx_area(surface, force, area, "[AI] 实体检索", { r = 0.35, g = 0.85, b = 1.0, a = 0.65 }, 72)
   end
 end
-local limit = args.limit or 200
+local limit = math.max(1, math.min(2000, math.floor(tonumber(args.limit) or 200)))
+local offset = math.max(0, math.floor(tonumber(args.offset) or 0))
+local need_end = offset + limit
+local COUNT_CAP = 10000
 local visible_ents
+local total_visible = nil
+local areas_scanned = nil
+local per_area_counts = nil
+
+-- Fast chunk-cached visibility check for fair-play mode
+local charted_chunk_cache = {}
+local function can_see_fast(e)
+  if not fair then return true end
+  local f = e.force
+  if f == force then
+    local p = e.position
+    local ck = math.floor(p.x / 32) .. "," .. math.floor(p.y / 32)
+    local cv = charted_chunk_cache[ck]
+    if cv == nil then
+      cv = MCP.is_charted(surface, force, p.x, p.y)
+      charted_chunk_cache[ck] = cv
+    end
+    return cv
+  end
+  return MCP.can_see(surface, force, e)
+end
+
 if batch_areas then
   visible_ents = {}
+  per_area_counts = {}
+  areas_scanned = 0
   local seen_uid, seen_anon = {}, {}
+  local matched_total = 0
+  local hit_count_cap = false
   for ai = 1, #batch_areas do
+    areas_scanned = ai
     filter.area = batch_areas[ai]
     filter.limit = nil
     local chunk_ents = surface.find_entities_filtered(filter)
+    local area_cnt = 0
     for ei = 1, #chunk_ents do
       local e = chunk_ents[ei]
-      if not fair or MCP.can_see(surface, force, e) then
+      if can_see_fast(e) then
         local uid = e.unit_number
         local dup = false
         if uid then
@@ -146,43 +177,71 @@ if batch_areas then
           if seen_anon[ak] then dup = true else seen_anon[ak] = true end
         end
         if not dup then
-          visible_ents[#visible_ents + 1] = e
-          if #visible_ents > limit and args.count_total ~= true then break end
+          area_cnt = area_cnt + 1
+          matched_total = matched_total + 1
+          if matched_total > offset and #visible_ents < limit then
+            visible_ents[#visible_ents + 1] = e
+          end
+          if matched_total >= COUNT_CAP and args.count_total ~= true then
+            hit_count_cap = true
+            break
+          end
         end
       end
     end
-    if #visible_ents > limit and args.count_total ~= true then break end
+    per_area_counts[ai] = area_cnt
+    if hit_count_cap then break end
+  end
+  if not hit_count_cap then
+    total_visible = matched_total
   end
 else
-  if not fair then
-    -- fetch limit+1 so we know if truncated without always doing a full-surface count
-    filter.limit = limit + 1
+  if not fair and area == nil and args.count_total ~= true then
+    -- fetch need_end+1 so we know if truncated without always doing a full-surface count
+    filter.limit = need_end + 1
   end
   local ents = surface.find_entities_filtered(filter)
-  visible_ents = ents
+  visible_ents = {}
+  local matched_total = 0
+  local hit_count_cap = false
   if fair then
-    visible_ents = {}
+    local exact_scan_ok = (area ~= nil) or (args.count_total == true) or (#ents <= 20000)
     for i = 1, #ents do
       local e = ents[i]
-      if MCP.can_see(surface, force, e) then
-        visible_ents[#visible_ents + 1] = e
-        if #visible_ents > limit and area == nil and args.count_total ~= true then break end
+      if can_see_fast(e) then
+        matched_total = matched_total + 1
+        if matched_total > offset and #visible_ents < limit then
+          visible_ents[#visible_ents + 1] = e
+        end
+        if not exact_scan_ok and matched_total > need_end then
+          hit_count_cap = true
+          break
+        end
       end
+    end
+    if not hit_count_cap then
+      total_visible = matched_total
+    end
+  else
+    matched_total = #ents
+    for i = offset + 1, math.min(#ents, need_end) do
+      visible_ents[#visible_ents + 1] = ents[i]
+    end
+    if area ~= nil or args.count_total == true then
+      if filter.limit ~= nil and #ents > need_end then
+        filter.limit = nil
+        total_visible = surface.count_entities_filtered(filter)
+      else
+        total_visible = #ents
+      end
+    elseif #ents <= need_end then
+      total_visible = #ents
     end
   end
 end
-local truncated = #visible_ents > limit
-local total
-if not truncated then
-  total = #visible_ents
-elseif batch_areas then
-  if args.count_total == true then total = #visible_ents end
-elseif fair then
-  if area ~= nil or args.count_total == true then total = #visible_ents end
-elseif area ~= nil or args.count_total == true then
-  filter.limit = nil
-  total = surface.count_entities_filtered(filter)
-end
+local truncated = (total_visible ~= nil and total_visible > offset + #visible_ents)
+  or (total_visible == nil and #visible_ents >= limit)
+local total = total_visible
 
 local want_field = nil
 local want_details = args.details == true
@@ -352,4 +411,30 @@ for i = 1, n do
   local sk = (e.type == "entity-ghost") and ("ghost:" .. e.ghost_name) or e.name
   summary[sk] = (summary[sk] or 0) + 1
 end
-return { surface = surface.name, total = total, returned = #out, truncated = truncated, areas_queried = batch_areas and #batch_areas or nil, counts_in_returned = summary, entities = MCP.arr(out) }
+local truncation_warning = nil
+if truncated then
+  local tot_str = total and tostring(total) or (tostring(offset + #out) .. "+")
+  local area_tail = (batch_areas and areas_scanned and areas_scanned < #batch_areas)
+    and string.format(" (stopped after %d/%d areas)", areas_scanned, #batch_areas)
+    or ""
+  truncation_warning = string.format(
+    "RESULTS TRUNCATED: returned %d of %s matching entities (limit=%d, offset=%d)%s. Unlisted entities are NOT missing! Narrow `area`/`name`/`type`, raise `limit` (up to 2000), or paginate with `offset=%d` instead of falling back to 1-by-1 inspect_entity.",
+    #out, tot_str, limit, offset, area_tail, offset + #out
+  )
+end
+return {
+  surface = surface.name,
+  total = total,
+  returned = #out,
+  limit = limit,
+  offset = (offset > 0) and offset or nil,
+  truncated = truncated,
+  has_more = truncated or nil,
+  next_offset = truncated and (offset + #out) or nil,
+  truncation_warning = truncation_warning,
+  areas_queried = batch_areas and #batch_areas or nil,
+  areas_scanned = batch_areas and areas_scanned or nil,
+  per_area_counts = (batch_areas and truncated and per_area_counts) and MCP.arr(per_area_counts) or nil,
+  counts_in_returned = summary,
+  entities = MCP.arr(out),
+}

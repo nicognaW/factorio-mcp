@@ -464,6 +464,7 @@ local function add_consumer(comp, dt, ins_pos)
     status = MCP.status_name(dt),
     starved = is_starved,
     expected_items = MCP.arr(expected),
+    _expected_list = expected,
     accepts_fuel = acc_fuel or nil,
     accepts_ammo = acc_ammo or nil,
     _exp_set = exp_set,
@@ -720,6 +721,19 @@ for cid = 1, cid_count do
       if not matched and (has_known_prod or #stray_items > 0) then
         -- Check whether the belt only has stray/foreign items with zero real upstream supply for this consumer
         if #miswired < sample_limit then
+          local exp_labels = {}
+          local raw_exp = (type(con._expected_list) == "table") and con._expected_list
+            or ((type(con.expected_items) == "table") and con.expected_items or nil)
+          if raw_exp then
+            for _, ei in ipairs(raw_exp) do
+              if type(ei) == "string" and ei ~= "" then exp_labels[#exp_labels + 1] = ei end
+            end
+          end
+          if con.accepts_fuel then exp_labels[#exp_labels + 1] = "fuel" end
+          if con.accepts_ammo then exp_labels[#exp_labels + 1] = "ammo" end
+          local exp_desc = (#exp_labels > 0) and table.concat(exp_labels, "/") or "compatible items"
+          local prod_desc = (type(all_prod_items) == "table" and #all_prod_items > 0)
+            and table.concat(all_prod_items, "/") or "incompatible items"
           miswired[#miswired + 1] = {
             unit_number = con.unit_number,
             name = con.name,
@@ -732,7 +746,7 @@ for cid = 1, cid_count do
             line_produced_items = MCP.arr(all_prod_items),
             reason = has_known_prod
               and string.format("Consumer expects %s, but upstream producers on this belt line only output %s",
-                table.concat(con.expected_items, "/"), table.concat(all_prod_items, "/"))
+                exp_desc, prod_desc)
               or "Consumer is tapped onto a belt line with 0 active upstream producers (only stray/orphan items present)",
           }
         end

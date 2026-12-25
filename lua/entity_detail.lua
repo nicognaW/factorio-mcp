@@ -28,7 +28,8 @@ local function serialize_entity(e, spec)
     local rec = e.get_recipe()
     if rec and rec.ingredients and #rec.ingredients > 0 then
       local inp = nil
-      pcall(function() inp = e.get_inventory(defines.inventory.assembling_machine_input) end)
+      local inp_idx = defines.inventory.crafter_input or defines.inventory.assembling_machine_input
+      pcall(function() if inp_idx then inp = e.get_inventory(inp_idx) end end)
       local fluid_have = {}
       pcall(function()
         for i = 1, (e.fluids_count or 0) do

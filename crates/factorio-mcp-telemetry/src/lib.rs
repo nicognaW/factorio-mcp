@@ -445,16 +445,40 @@ pub fn classify_swimlane_event(ev: &StreamEvent) -> u8 {
     {
         return 2;
     }
-    if matches!(ev.tool.as_str(), "ai_place" | "ai_build_blueprint" | "ai_place_ghosts") {
+    if matches!(
+        ev.tool.as_str(),
+        "ai_place"
+            | "ai_build_blueprint"
+            | "ai_place_ghosts"
+            | "ai_hud"
+            | "inspect_entity"
+            | "verify_entities"
+            | "ai_transfer"
+            | "ai_fetch_items"
+            | "ai_order_deconstruct"
+            | "ai_order_upgrade"
+    ) {
         let is_defense_text = |s: &str| {
             s.contains("炮塔")
+                || s.contains("枪塔")
+                || s.contains("激光塔")
+                || s.contains("火焰塔")
+                || s.contains("防线")
+                || s.contains("守卫")
+                || s.contains("补防")
                 || s.contains("石墙")
                 || s.contains("城门")
                 || s.contains("地雷")
+                || s.contains("弹匣")
+                || s.contains("维修包")
                 || s.contains("gun-turret")
                 || s.contains("laser-turret")
                 || s.contains("flamethrower-turret")
+                || s.contains("ammo-turret")
                 || s.contains("stone-wall")
+                || s.contains("firearm-magazine")
+                || s.contains("piercing-rounds-magazine")
+                || s.contains("repair-pack")
         };
         if is_defense_text(&ev.narration)
             || ev.metrics.iter().any(|(k, v)| is_defense_text(k) || is_defense_text(v))
@@ -1679,5 +1703,41 @@ mod tests {
         assert_eq!(st.missions.len(), 2, "duplicate ✓ P52G + P52G： must collapse to 1 row");
         assert_eq!(st.missions[0].title, "P109C 清理煤堵采矿机");
         assert_eq!(st.missions[1].title, "P52G 机器人指令平台扩建");
+    }
+
+    #[test]
+    fn defense_swimlane_captures_turret_inspections_and_defense_missions() {
+        let mk_ev = |tool: &str, narration: &str| StreamEvent {
+            id: 1,
+            timestamp: "10:39:00".into(),
+            phase: StreamPhase::Finished,
+            source: "mcp".into(),
+            tool: tool.into(),
+            category: "主控任务".into(),
+            narration: narration.into(),
+            duration_ms: 60,
+            visual_kind: None,
+            visual_text: None,
+            visual: None,
+            blueprint_string: None,
+            metrics: Vec::new(),
+            telemetry: None,
+        };
+        assert_eq!(
+            classify_swimlane_event(&mk_ev("ai_hud", "主控任务：P112 原油田炮塔防线补强（60 ms）")),
+            4
+        );
+        assert_eq!(
+            classify_swimlane_event(&mk_ev("inspect_entity", "深度检查 机枪炮塔 (66, -37)（84 ms）")),
+            4
+        );
+        assert_eq!(
+            classify_swimlane_event(&mk_ev("ai_fetch_items", "取货 黄弹匣 ×50 + 维修包 ×20")),
+            4
+        );
+        assert_eq!(
+            classify_swimlane_event(&mk_ev("inspect_entity", "深度检查 组装机 (10, 10)")),
+            0
+        );
     }
 }

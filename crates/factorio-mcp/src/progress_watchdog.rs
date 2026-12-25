@@ -60,6 +60,7 @@ pub struct ProgressWatchdog {
     // Rocket / Space-Age progression state
     silo_researched: bool,
     silo_count: i64,
+    silo_ready_in_assembler: Option<String>,
     rocket_parts_total: i64,
     space_platforms_count: i64,
     rocket_next_milestone: Option<String>,
@@ -74,6 +75,7 @@ pub struct ProgressWatchdog {
     no_fuel_boiler_samples: Vec<String>,
     power_sat_pct: f64,
     boiler_fuel_deficit: Option<String>,
+    disconnected_power_bridge_cmd: Option<String>,
     empty_turrets: i64,
     empty_turret_sample: Option<String>,
     low_ammo_unfed_turrets: i64,
@@ -90,6 +92,7 @@ pub struct ProgressWatchdog {
     calls_since_physical_work: u64,
     consecutive_empty_inspects: u64,
     consecutive_noop_blueprints: u64,
+    consecutive_ai_status_polls: u64,
 
     // Channel F: Core raw-material foundation deficit tracker (iron/copper/ore/coal/steel + depleted drills)
     foundation_deficits: Vec<String>,
@@ -158,6 +161,7 @@ impl ProgressWatchdog {
             next_science_pack: None,
             silo_researched: false,
             silo_count: 0,
+            silo_ready_in_assembler: None,
             rocket_parts_total: 0,
             space_platforms_count: 0,
             rocket_next_milestone: None,
@@ -170,6 +174,7 @@ impl ProgressWatchdog {
             no_fuel_boiler_samples: Vec::new(),
             power_sat_pct: 100.0,
             boiler_fuel_deficit: None,
+            disconnected_power_bridge_cmd: None,
             empty_turrets: 0,
             empty_turret_sample: None,
             low_ammo_unfed_turrets: 0,
@@ -184,6 +189,7 @@ impl ProgressWatchdog {
             calls_since_physical_work: 0,
             consecutive_empty_inspects: 0,
             consecutive_noop_blueprints: 0,
+            consecutive_ai_status_polls: 0,
             foundation_deficits: Vec::new(),
             severe_foundation_deficit: false,
             top_foundation_deficit_item: None,
@@ -458,6 +464,14 @@ impl ProgressWatchdog {
 
                 self.silo_researched = true;
                 self.silo_count = silo_cnt;
+                self.silo_ready_in_assembler = rp
+                    .get("silo_ready_in_assembler")
+                    .and_then(|sr| {
+                        let u = sr.get("unit_number").and_then(Value::as_i64)?;
+                        let x = sr.pointer("/position/x").and_then(Value::as_f64)?;
+                        let y = sr.pointer("/position/y").and_then(Value::as_f64)?;
+                        Some(format!("unit_number={u} at ({x:.1},{y:.1})"))
+                    });
                 self.rocket_parts_total = parts_sum;
                 self.space_platforms_count = plat_cnt;
                 self.rocket_next_milestone = milestone.clone();
@@ -558,6 +572,10 @@ impl ProgressWatchdog {
                         let c = d.get("cons_1m").and_then(Value::as_f64).unwrap_or(0.0);
                         Some(format!("{it} {p:.0}/{c:.0}/m"))
                     });
+                self.disconnected_power_bridge_cmd = val
+                    .pointer("/disconnected_bridges/0/exact_fix_cmd")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
             }
             "factory_health_check" => {
                 saw_survival = true;
@@ -681,7 +699,8 @@ impl ProgressWatchdog {
                     .and_then(Value::as_i64)
                     .unwrap_or(0);
                 if let Some(sat) = val
-                    .pointer("/economy/power/min_satisfaction")
+                    .pointer("/economy/power/primary_network_satisfaction")
+                    .or_else(|| val.pointer("/economy/power/min_satisfaction"))
                     .and_then(Value::as_f64)
                 {
                     self.power_sat_pct = (sat * 100.0).clamp(0.0, 100.0);
@@ -805,8 +824,14 @@ impl ProgressWatchdog {
             self.calls_since_physical_work = 0;
             self.consecutive_empty_inspects = 0;
             self.consecutive_noop_blueprints = 0;
+            self.consecutive_ai_status_polls = 0;
         } else if !Self::is_non_counting_meta_tool(tool) {
             self.calls_since_physical_work = self.calls_since_physical_work.saturating_add(1);
+            if tool == "ai_status" {
+                self.consecutive_ai_status_polls = self.consecutive_ai_status_polls.saturating_add(1);
+            } else {
+                self.consecutive_ai_status_polls = 0;
+            }
             if tool == "inspect_entity" {
                 let total_cnt = val.get("count").and_then(Value::as_u64).unwrap_or(1);
                 let found_cnt = val.get("found_count").and_then(Value::as_u64);
@@ -1380,13 +1405,18 @@ impl ProgressWatchdog {
                         parts.push(format!("{} off-network damaged (bots cannot reach)", self.off_network_damaged));
                     }
                 }
+                if let Some(ref bridge_cmd) = self.disconnected_power_bridge_cmd {
+                    parts.push(format!("disconnected power grid -> {bridge_cmd}"));
+                }
                 let msg = format!(
                     "P0_SURVIVAL_STALLED ({}m unresolved): {} — fix fuel/power/ammo BEFORE side-quests!",
                     secs / 60,
                     parts.join(", ")
                 );
                 if required_action.is_none() {
-                    required_action = Some(if self.no_fuel_boilers > 0 || self.boiler_fuel_deficit.is_some() {
+                    required_action = Some(if let Some(ref bridge_cmd) = self.disconnected_power_bridge_cmd {
+                        format!("Reconnect disconnected power grid in ONE call: {bridge_cmd}")
+                    } else if self.no_fuel_boilers > 0 || self.boiler_fuel_deficit.is_some() {
                         if self.no_fuel_boiler_samples.is_empty() {
                             "Restore boiler coal supply / expand coal mining IMMEDIATELY: check power_networks() boiler_health.low_fuel_samples + diagnose_product(item='coal'), refuel boilers and expand coal drills before side-quests!".into()
                         } else {
@@ -1602,7 +1632,12 @@ impl ProgressWatchdog {
             let secs = now.saturating_duration_since(since).as_secs();
             let calls = self.calls_since_rocket_progress;
             let zero_silos = self.silo_count == 0;
-            let lv = if (zero_silos && (secs >= 480 || calls >= 60)) || secs >= 900 || calls >= 80 {
+            let ready_in_asm = self.silo_ready_in_assembler.is_some();
+            let lv = if ready_in_asm
+                || (zero_silos && (secs >= 480 || calls >= 60))
+                || secs >= 900
+                || calls >= 80
+            {
                 PressureLevel::Critical
             } else if (zero_silos && (secs >= 240 || calls >= 35)) || secs >= 480 || calls >= 45 {
                 PressureLevel::Escalated
@@ -1844,6 +1879,25 @@ impl ProgressWatchdog {
             if required_action.is_none() {
                 required_action = Some(
                     "Set up ai_personal_logistics (once logistic-robotics is unlocked) or fetch full zone BOM + building staples in ONE ai_fetch_items(round_to_stacks=true) call and execute the whole zone in ONE batched code_mode script."
+                        .into(),
+                );
+            }
+        }
+
+        if self.consecutive_ai_status_polls >= 5 {
+            let lv = if self.consecutive_ai_status_polls >= 10 {
+                PressureLevel::Escalated
+            } else {
+                PressureLevel::Warning
+            };
+            level = level.max(lv);
+            blockers.push(format!(
+                "AI_STATUS_POLL_LOOP ({} consecutive ai_status polls with 0 physical actions): STOP busy-polling ai_status while walking/crafting — use ai_walk_to(wait=true) or ai_wait(until=['walk','craft'], timeout_secs=30) instead!",
+                self.consecutive_ai_status_polls
+            ));
+            if required_action.is_none() {
+                required_action = Some(
+                    "Replace repeated ai_status polling with ai_walk_to(wait=true) or ai_wait(until=['walk','craft'], timeout_secs=30), then batch your work in code_mode."
                         .into(),
                 );
             }
@@ -2805,5 +2859,65 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("UNCHARTED_POLLUTION_RAID_RISK"));
+    }
+
+    #[test]
+    fn escalates_immediately_for_silo_in_assembler_power_bridge_and_ai_status_poll_loop() {
+        let t0 = Instant::now();
+        // 1) Finished rocket-silo sitting inside an assembler triggers immediate CRITICAL!
+        let mut wd = ProgressWatchdog::new_at(t0);
+        wd.observe(
+            "factory_snapshot",
+            &json!({
+                "rocket_progression": {
+                    "silo_researched": true,
+                    "silo_count": 0,
+                    "silo_ready_in_assembler": {"unit_number": 777, "position": {"x": 12.5, "y": -8.5}},
+                    "next_milestone": "PLACE_ROCKET_SILO",
+                    "executable_next_step": "Call ai_transfer(unit_number=777, take={'rocket-silo': 1}) NOW!"
+                }
+            }),
+            t0,
+        );
+        let p_silo = wd
+            .maybe_pressure("ai_status", t0 + Duration::from_secs(1))
+            .expect("expected immediate CRITICAL when finished rocket-silo sits in assembler");
+        assert_eq!(p_silo["level"], "CRITICAL");
+        assert!(p_silo["required_action"].as_str().unwrap().contains("777"));
+
+        // 2) Power bridge exact fix command surfaced in Channel A
+        let mut wd2 = ProgressWatchdog::new_at(t0);
+        wd2.observe(
+            "power_networks",
+            &json!({
+                "no_fuel_boiler_count": 3,
+                "primary_network_satisfaction": 1.0,
+                "disconnected_bridges": [
+                    {"exact_fix_cmd": "ai_wire(wire='copper', from_unit=101, to_unit=202)"}
+                ]
+            }),
+            t0,
+        );
+        let p_pw = wd2
+            .maybe_pressure("ai_status", t0 + Duration::from_secs(95))
+            .expect("expected ESCALATED power bridge directive");
+        assert!(p_pw["required_action"]
+            .as_str()
+            .unwrap()
+            .contains("ai_wire(wire='copper', from_unit=101, to_unit=202)"));
+
+        // 3) 6 consecutive ai_status polls trigger AI_STATUS_POLL_LOOP
+        let mut wd3 = ProgressWatchdog::new_at(t0);
+        for i in 0..6 {
+            wd3.observe("ai_status", &json!({"walking": true}), t0 + Duration::from_secs(i));
+        }
+        let p_poll = wd3
+            .maybe_pressure("ai_status", t0 + Duration::from_secs(7))
+            .expect("expected AI_STATUS_POLL_LOOP warning");
+        assert!(p_poll["blockers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b.as_str().unwrap().contains("AI_STATUS_POLL_LOOP")));
     }
 }

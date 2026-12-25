@@ -971,8 +971,12 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
                 .or_else(|| v["active_min_satisfaction"].as_f64())
                 .unwrap_or(1.0);
             let sat_pct = (sat_ratio * 100.0).clamp(0.0, 100.0);
-            let load_pct = v["active_max_load_pct"].as_f64();
-            let headroom_pct = v["min_headroom_pct"].as_f64();
+            let load_pct = v["primary_network_load_pct"]
+                .as_f64()
+                .or_else(|| v["active_max_load_pct"].as_f64());
+            let headroom_pct = v["primary_network_headroom_pct"]
+                .as_f64()
+                .or_else(|| v["min_headroom_pct"].as_f64());
             let stalled_boilers = v
                 .get("no_fuel_boiler_count")
                 .and_then(Value::as_i64)
@@ -1304,7 +1308,10 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
                 .or_else(|| v.pointer("/economy/power/production_watts").and_then(Value::as_f64).map(|w| w / 1e6));
             let pw_cons_mw = v.pointer("/economy/power/cons_kw").and_then(Value::as_f64).map(|kw| kw / 1000.0);
             let pw_max_mw = v.pointer("/economy/power/max_production_kw").and_then(Value::as_f64).map(|kw| kw / 1000.0);
-            let pw_load = v.pointer("/economy/power/max_generator_load_pct").and_then(Value::as_f64);
+            let pw_load = v
+                .pointer("/economy/power/primary_generator_load_pct")
+                .or_else(|| v.pointer("/economy/power/max_generator_load_pct"))
+                .and_then(Value::as_f64);
             let pw_sat = v
                 .pointer("/economy/power/primary_network_satisfaction")
                 .or_else(|| v.pointer("/economy/power/min_satisfaction"))
@@ -1314,7 +1321,7 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
 
             metrics.push(("运行中".into(), format!("{working}/{total}")));
             if let (Some(rn), Some(rp)) = (&res_name, res_pct) {
-                metrics.push(("科研".into(), format!("{rn} {rp:.0}%")));
+                metrics.push(("科研".into(), format!("{rn} {:.0}%", rp.floor())));
             }
             if let Some(mw) = pw_mw {
                 metrics.push(("发电".into(), format_power_mw(mw)));
@@ -1414,7 +1421,7 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
                 ..Default::default()
             };
             (
-                format!("工厂体检完成：运行 {working} 台，停机 {stalled} 台，受损 {damaged} 处"),
+                format!("工厂体检完成：运行 {working} 台，停机 {stalled} 台，受损 {damaged} 处（{duration_ms} ms）"),
                 Some("health".into()),
                 None,
                 Some(VisualPayload::Health(HealthVisual {
@@ -1662,9 +1669,9 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
             metrics.push(("耗时".into(), format!("{duration_ms} ms")));
             (
                 if let Some(ref mt) = mission_title {
-                    format!("主控任务：{mt}")
+                    format!("主控任务：{mt}（{duration_ms} ms）")
                 } else {
-                    format!("AI 状态切换：{st}")
+                    format!("AI 状态切换：{st}（{duration_ms} ms）")
                 },
                 None,
                 None,
@@ -3097,7 +3104,7 @@ pub fn localize_entity_name(slug: &str) -> String {
         "concrete" => "混凝土",
         "refined-concrete" => "钢筋混凝土",
         "landfill" => "填海材料",
-        "solid-fuel" => "固体燃料",
+        "solid-fuel" | "solid" => "固体燃料",
         "explosives" => "炸药",
         "cliff-explosives" => "悬崖炸药",
         "wooden-chest" => "木箱",
@@ -3351,6 +3358,7 @@ pub fn sanitize_obs_hud_text(raw: &str) -> String {
         .replace("车道", "带道")
         .replace("二号造物台", "二号组装机")
         .replace("二号制造机", "二号组装机")
+        .replace("机器人港口", "机器人指令平台")
         .replace("建筑单元", "建造机器人")
         .replace("齿轮种子", "齿轮补料")
         .replace("插电机", "机械臂")
@@ -4368,5 +4376,43 @@ mod tests {
         // Verify `指令平台电网` mistranslation and guardrail/critic code-debug leak are sanitized
         assert_eq!(sanitize_obs_hud_text("P52G 仅用虚影扩建机器人指令平台电网"), "P52G 仅用虚影扩建机器人指令平台网格");
         assert_eq!(sanitize_obs_hud_text("守卫拦下了批评者标记的那段步行路线，正在追查是哪段代码发出的请求"), "工厂自动化巡检");
+
+        // Verify v0.10.18: power_networks prefers primary_network_load_pct over tiny secondary subnet active_max_load_pct
+        let pw_out = ToolOutput::Json(serde_json::json!({
+            "surface": "nauvis",
+            "active_network_count": 2,
+            "primary_network_satisfaction": 1.0,
+            "primary_network_load_pct": 29.0,
+            "primary_network_headroom_pct": 71.0,
+            "active_max_load_pct": 81.0,
+            "min_headroom_pct": 19.0,
+            "networks": [
+                {"network_id": 1, "production_watts": 9_470_000.0, "consumption_watts": 9_470_000.0, "max_production_watts": 32_600_000.0, "generator_load_pct": 29.0},
+                {"network_id": 2, "production_watts": 50_000.0, "consumption_watts": 50_000.0, "max_production_watts": 61_000.0, "generator_load_pct": 81.0}
+            ]
+        }));
+        let ev_pw = build_finish_event("mcp", "power_networks", &Map::new(), 44, &Ok(pw_out));
+        assert_eq!(ev_pw.telemetry.as_ref().and_then(|t| t.power_load_pct), Some(29.0));
+
+        // Verify ai_hud & factory_health_check narrations include duration ms
+        let hud_out = ToolOutput::Json(serde_json::json!({
+            "ok": true,
+            "hud": {"state": "thinking", "text": "推进发射井"}
+        }));
+        let ev_hud = build_finish_event("mcp", "ai_hud", &Map::new(), 37, &Ok(hud_out));
+        assert!(ev_hud.narration.contains("37 ms"), "narration={}", ev_hud.narration);
+
+        let fh_out = ToolOutput::Json(serde_json::json!({
+            "surface": "nauvis",
+            "machines": {"total": 433, "working": 81, "stalled": 352, "no_fuel_boilers": 1},
+            "construction_backlog": {"ghosts": 163},
+            "damaged": {"total": 5},
+            "power_warnings": []
+        }));
+        let ev_fh = build_finish_event("mcp", "factory_health_check", &Map::new(), 188, &Ok(fh_out));
+        assert!(ev_fh.narration.contains("188 ms"), "narration={}", ev_fh.narration);
+
+        assert_eq!(localize_entity_name("solid"), "固体燃料");
+        assert_eq!(sanitize_obs_hud_text("接通远方机器人港口供电"), "接通远方机器人指令平台供电");
     }
 }

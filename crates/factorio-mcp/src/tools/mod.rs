@@ -1005,7 +1005,7 @@ impl FactorioService {
                 _ if is_short_inspect => Some(explicit_max_age_secs.unwrap_or(6)),
                 _ if is_short_find_entities => Some(explicit_max_age_secs.unwrap_or(4)),
                 "alerts" => Some(explicit_max_age_secs.unwrap_or(4)),
-                "find_build_site" => Some(explicit_max_age_secs.unwrap_or(5)),
+                "find_build_site" => Some(explicit_max_age_secs.unwrap_or(12)),
                 _ if is_noop_blueprint_cacheable => Some(explicit_max_age_secs.unwrap_or(4)),
                 "research_status" => {
                     let is_tech_query = map.contains_key("technology") || map.contains_key("technologies");
@@ -1090,6 +1090,7 @@ impl FactorioService {
             || is_bounded_resource_scan
             || is_obstacle_scan
             || is_large_batch_inspect
+            || is_short_build_site_or_alerts
         {
             let g = self.heavy_scan_gate.lock().await;
             if let (Some(ck), Some(ttl)) = (cache_key.as_ref(), cache_ttl_secs)
@@ -1484,6 +1485,40 @@ impl FactorioService {
                 && let Ok(mut wd) = self.progress_watchdog.lock()
                 && let Some(pressure) = wd.maybe_pressure(name, Instant::now())
             {
+                // Promote ESCALATED / CRITICAL watchdog directives into `action_nudge` on key read/status tools
+                // so external orchestrators that only inspect `action_nudge` (ignoring `_progress_pressure`) still see it!
+                let lv = pressure.get("level").and_then(Value::as_str).unwrap_or("");
+                let req = pressure.get("required_action").and_then(Value::as_str).unwrap_or("");
+                if matches!(lv, "ESCALATED" | "CRITICAL")
+                    && !req.is_empty()
+                    && matches!(
+                        name,
+                        "ai_status"
+                            | "find_entities"
+                            | "inspect_entity"
+                            | "research_status"
+                            | "factory_snapshot"
+                            | "factory_health_check"
+                            | "power_networks"
+                            | "production_stats"
+                            | "logistic_networks"
+                            | "alerts"
+                    )
+                {
+                    let tag = if lv == "CRITICAL" { "[WATCHDOG CRITICAL]" } else { "[WATCHDOG]" };
+                    let existing = obj
+                        .get("action_nudge")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned);
+                    let merged = match existing {
+                        Some(ex) if ex.contains(req) => ex,
+                        Some(ex) => format!("{ex} | {tag} {req}"),
+                        None => format!("{tag} {req}"),
+                    };
+                    obj.insert("action_nudge".into(), json!(merged));
+                }
                 obj.insert("_progress_pressure".into(), pressure);
             }
             if name == "code_mode" {

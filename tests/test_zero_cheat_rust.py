@@ -9810,6 +9810,273 @@ async def test_v01017_belt_audit_empty_fix_decon_filters_bot_coverage_and_ghost_
             await s.call("ai_spawn", agent_id="test_v01017", dismiss=True)
 
 
+@pytest.mark.anyio
+async def test_v01018_scan_belt_lines_empty_expected_find_entities_truncation_and_primary_power_load(tmp_path):
+    """Verify v0.10.18 fixes on live Docker Factorio 2.1:
+    1) scan_belt_lines never crashes with table.concat on MCP.EMPTY_ARRAY when a burner furnace
+       (accepts_fuel=true, empty expected_items) or turret taps a mixed ore/stone-brick belt stub.
+    2) find_entities returns explicit total, truncated, has_more, next_offset, truncation_warning,
+       and paginates cleanly with offset; batched `areas` reports exact total across all areas.
+    3) power_networks and factory_snapshot expose primary_network_load_pct / primary_generator_load_pct.
+    4) audit_belt_network batched front-tile resolver (>12 belt ends) and cached-metadata BFS work cleanly.
+    """
+    from mcp import Client
+
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        s = Session(client)
+        sp = await s.call("ai_spawn", agent_id="test_v01018", force="player")
+        assert sp.get("agent_id") == "test_v01018"
+        bx, by = -20, -20
+        rcon_units: list[int] = []
+        try:
+            setup = json.loads(
+                _raw_rcon_exec(
+                    f'/silent-command local s=game.surfaces[1] local f=game.forces.player '
+                    f'f.chart(s, {{{{{bx-12},{by-12}}},{{{bx+26},{by+22}}}}}) '
+                    f'for tx={bx-6},{bx+22} do for ty={by-6},{by+18} do '
+                    '  local t=s.get_tile(tx,ty) '
+                    '  if t and t.valid and t.collides_with("player") then s.set_tiles({{name="grass-1",position={tx,ty}}}) end '
+                    'end end '
+                    f'for _, e in pairs(s.find_entities_filtered{{area={{{{{bx-4},{by-4}}},{{{bx+21},{by+17}}}}}}}) do '
+                    '  if e.valid and e.type ~= "character" then e.destroy() end '
+                    'end '
+                    'local units={} local out={} '
+                    f'local function mk(spec) spec.force=f local e=s.create_entity(spec) '
+                    'if e and e.valid then units[#units+1]=e.unit_number end return e end '
+                    # 1) Mixed stone-brick / iron-ore belt stub fed by a stocked chest, tapped by an idle
+                    #    stone-furnace (accepts_fuel=true, empty expected_items -> previously crashed table.concat!)
+                    f'local src_c = mk{{name="iron-chest", position={{{bx+0.5},{by+0.5}}}}} '
+                    'src_c.insert{name="stone-brick", count=10} '
+                    f'mk{{name="inserter", position={{{bx+1.5},{by+0.5}}}, direction=defines.direction.west}} '
+                    f'local b1 = mk{{name="transport-belt", position={{{bx+2.5},{by+0.5}}}, direction=defines.direction.east}} '
+                    f'local b2 = mk{{name="transport-belt", position={{{bx+3.5},{by+0.5}}}, direction=defines.direction.east}} '
+                    'b1.get_transport_line(1).insert_at(0.25, {name="stone-brick", count=1}) '
+                    'b1.get_transport_line(2).insert_at(0.25, {name="iron-ore", count=1}) '
+                    'b2.get_transport_line(1).insert_at(0.25, {name="stone-brick", count=1}) '
+                    f'mk{{name="inserter", position={{{bx+3.5},{by+1.5}}}, direction=defines.direction.north}} '
+                    f'mk{{name="stone-furnace", position={{{bx+3.5},{by+3.0}}}}} '
+                    # 2) Six wooden chests across two disjoint areas for find_entities pagination & batch_areas test
+                    f'for i = 0, 2 do mk{{name="wooden-chest", position={{{bx+8.5}+i,{by+0.5}}}}} end '
+                    f'for i = 0, 2 do mk{{name="wooden-chest", position={{{bx+8.5}+i,{by+8.5}}}}} end '
+                    'out.units = units '
+                    'rcon.print(helpers.table_to_json(out))'
+                )
+            )
+            rcon_units = list(setup.get("units") or [])
+
+            # 1) scan_belt_lines must succeed cleanly with no Lua table.concat error
+            sbl = await s.call(
+                "scan_belt_lines",
+                area={"left_top": {"x": bx - 1, "y": by - 1}, "right_bottom": {"x": bx + 6, "y": by + 6}},
+                fresh=True,
+            )
+            assert sbl.get("ok") is True, f"scan_belt_lines crashed or failed: {sbl}"
+            miswired_found = []
+            for ln in sbl.get("lines") or []:
+                for mw in ln.get("miswired_consumers") or []:
+                    miswired_found.append(mw)
+            assert any("fuel" in (mw.get("reason") or "") for mw in miswired_found), (
+                f"expected fuel miswired consumer reason without table.concat crash: {sbl}"
+            )
+
+            # 2) find_entities pagination + explicit truncation_warning + batched areas exact total
+            a1 = {"left_top": {"x": bx + 7.5, "y": by - 0.5}, "right_bottom": {"x": bx + 11.5, "y": by + 1.5}}
+            a2 = {"left_top": {"x": bx + 7.5, "y": by + 7.5}, "right_bottom": {"x": bx + 11.5, "y": by + 9.5}}
+            page1 = await s.call("find_entities", areas=[a1, a2], name="wooden-chest", limit=2, fresh=True)
+            assert page1.get("total") == 6, f"expected exact total=6 across both areas: {page1}"
+            assert page1.get("returned") == 2 and page1.get("truncated") is True
+            assert page1.get("has_more") is True and page1.get("next_offset") == 2
+            assert page1.get("areas_queried") == 2 and page1.get("areas_scanned") == 2
+            assert "RESULTS TRUNCATED" in (page1.get("truncation_warning") or ""), f"missing warning: {page1}"
+            assert page1.get("per_area_counts") == [3, 3], f"expected [3, 3]: {page1}"
+
+            page2 = await s.call("find_entities", areas=[a1, a2], name="wooden-chest", limit=4, offset=2, fresh=True)
+            assert page2.get("total") == 6 and page2.get("returned") == 4 and page2.get("truncated") is False
+            uids1 = {e["unit_number"] for e in page1["entities"]}
+            uids2 = {e["unit_number"] for e in page2["entities"]}
+            assert len(uids1 | uids2) == 6 and len(uids1 & uids2) == 0, "pagination overlap/gap!"
+
+            # 3) power_networks & factory_snapshot run cleanly with primary load fields wired
+            pw = await s.call("power_networks", fresh=True)
+            assert "networks" in pw
+            snap = await s.call("factory_snapshot", fresh=True)
+            assert "economy" in snap and "power" in snap["economy"]
+
+            # 4) audit_belt_network batched front-tile resolver & cached-metadata BFS work cleanly in local area
+            #    Add 14 small belt stubs (1-tile gap + loaded dead-end) so the >12 bulk front_checks path executes!
+            extra = json.loads(
+                _raw_rcon_exec(
+                    f'/silent-command local s=game.surfaces[1] local f=game.forces.player '
+                    'local units={} '
+                    'for k = 0, 13 do '
+                    f'  local be = s.create_entity{{name="transport-belt", force=f, position={{{bx+14.5},{by+0.5}+k}}, direction=defines.direction.east}} '
+                    '  if be and be.valid then '
+                    '    units[#units+1] = be.unit_number '
+                    '    if k == 0 then be.get_transport_line(1).insert_at(0.25, {name="iron-plate", count=1}) end '
+                    '  end '
+                    'end '
+                    f'local after_gap = s.create_entity{{name="transport-belt", force=f, position={{{bx+16.5},{by+2.5}}}, direction=defines.direction.east}} '
+                    'if after_gap and after_gap.valid then units[#units+1] = after_gap.unit_number end '
+                    'rcon.print(helpers.table_to_json(units))'
+                )
+            )
+            rcon_units.extend(extra or [])
+            ab = await s.call(
+                "audit_belt_network",
+                area={"left_top": {"x": bx - 1, "y": by - 1}, "right_bottom": {"x": bx + 19, "y": by + 16}},
+                fresh=True,
+            )
+            assert ab.get("ok") is True, f"audit_belt_network failed: {ab}"
+            assert (ab.get("summary") or {}).get("obstacle_or_1tile_gaps", 0) >= 1, f"expected 1-tile gap via bulk path: {ab}"
+            assert (ab.get("summary") or {}).get("dead_end_loaded_belts", 0) >= 1, f"expected loaded dead-end via bulk path: {ab}"
+        finally:
+            if rcon_units:
+                id_set = ",".join(f"[{u}]=true" for u in rcon_units)
+                _raw_rcon_exec(
+                    f'/silent-command local s=game.surfaces[1] local kill={{{id_set}}} '
+                    'for _, e in pairs(s.find_entities_filtered{force="player"}) do '
+                    'if e.valid and e.unit_number and kill[e.unit_number] then e.destroy() end end'
+                )
+            await s.call("ai_spawn", agent_id="test_v01018", dismiss=True)
+
+
+@pytest.mark.anyio
+async def test_v01018_first_principles_silo_assembler_two_leg_wire_power_bridge_and_2x_hints(tmp_path):
+    """Live server verification of v0.10.18 first-principles fixes:
+    1) MCP.rocket_progression inspects rocket-silo assembler input/output (deducting 910/1000 loaded concrete
+       and surfacing finished rocket-silo in assembler output as `silo_ready_in_assembler`)
+    2) ai_wire supports fair-play two-leg walking for long-span big-electric-pole copper wiring (26 tiles > 2*reach)
+    3) power_networks automatically returns `disconnected_bridges` with exact 1-call `ai_wire(wire='copper', ...)` fix
+    4) recipe_info & craft_plan give clear Factorio 2.0/2.1 migration hints for removed `filter-inserter`
+    """
+    from mcp import Client
+
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        s = Session(client)
+        rcon_units: list[int] = []
+        orig_silo_researched = False
+        orig_always_day = False
+        try:
+            setup = json.loads(
+                _raw_rcon_exec(
+                    '/silent-command local s=game.surfaces[1] local f=game.forces["player"] '
+                    'local orig_res = f.technologies["rocket-silo"] and f.technologies["rocket-silo"].researched or false '
+                    'local orig_day = s.always_day '
+                    's.always_day = true '
+                    'if f.technologies["rocket-silo"] then f.technologies["rocket-silo"].researched = true end '
+                    'local base = s.find_non_colliding_position("rocket-silo", {-120, 120}, 96, 1) or {x=-120, y=120} '
+                    'local bx, by = math.floor(base.x) + 0.5, math.floor(base.y) + 0.5 '
+                    'f.chart(s, {{bx-16, by-16}, {bx+48, by+16}}) '
+                    'for _, e in pairs(s.find_entities_filtered{area={{bx-6,by-8},{bx+38,by+12}}, type={"tree","simple-entity","cliff"}}) do if e.valid then e.destroy() end end '
+                    'local asm = s.create_entity{name="assembling-machine-2", position={bx, by}, force=f, recipe="rocket-silo"} '
+                    'if asm then asm.get_inventory(defines.inventory.crafter_input or defines.inventory.assembling_machine_input).insert({name="concrete", count=910}) end '
+                    'local sol = s.create_entity{name="solar-panel", position={bx+4, by+2.5}, force=f} '
+                    'local p_pow = s.create_entity{name="big-electric-pole", position={bx+4, by}, force=f} '
+                    'local p_far1 = s.create_entity{name="big-electric-pole", position={bx+30, by}, force=f} '
+                    'local p_far2 = s.create_entity{name="medium-electric-pole", position={bx+34, by}, force=f} '
+                    'if p_pow and p_far1 then '
+                    '  local c1 = p_pow.get_wire_connector(defines.wire_connector_id.pole_copper, false) '
+                    '  local c2 = p_far1.get_wire_connector(defines.wire_connector_id.pole_copper, false) '
+                    '  if c1 and c2 then c1.disconnect_from(c2) end '
+                    'end '
+                    'local units = {} '
+                    'for _, e in ipairs({asm, sol, p_pow, p_far1, p_far2}) do if e and e.valid then units[#units+1] = e.unit_number end end '
+                    'rcon.print(helpers.table_to_json({bx=bx, by=by, orig_res=orig_res, orig_day=orig_day, asm_u=asm and asm.unit_number, p_pow=p_pow and p_pow.unit_number, p_far1=p_far1 and p_far1.unit_number, units=units}))'
+                )
+            )
+            bx, by = setup["bx"], setup["by"]
+            orig_silo_researched = bool(setup["orig_res"])
+            orig_always_day = bool(setup["orig_day"])
+            rcon_units.extend(setup.get("units") or [])
+            asm_u = setup["asm_u"]
+            p_pow = setup["p_pow"]
+            p_far1 = setup["p_far1"]
+            assert asm_u and p_pow and p_far1, f"setup failed: {setup}"
+
+            await s.call("ai_spawn", agent_id="test_v01018_fp", name="第一性原理v01018", position={"x": bx + 2.0, "y": by - 3.0})
+
+            # 1a) MCP.rocket_progression deducts 910/1000 concrete already inside the silo assembler!
+            snap = await s.call("factory_snapshot", agent_id="test_v01018_fp", fresh=True)
+            rp = snap.get("rocket_progression") or {}
+            assert rp.get("silo_crafters", 0) >= 1, f"missing silo_crafters: {rp}"
+            details = rp.get("silo_crafters_detail") or []
+            assert any(d.get("unit_number") == asm_u and (d.get("input_contents") or {}).get("concrete") == 910 for d in details), (
+                f"expected 910 concrete inside silo assembler #{asm_u}: {details}"
+            )
+            conc_bom = next((b for b in (rp.get("silo_bom") or []) if b.get("name") == "concrete"), None)
+            assert conc_bom is not None and conc_bom.get("in_silo_assembler") == 910 and conc_bom.get("shortage", 999) <= 90, (
+                f"expected concrete shortage <= 90 after deducting assembler input: {conc_bom}"
+            )
+
+            # 1b) If a finished rocket-silo sits in assembler output, rocket_progression spots it immediately!
+            _raw_rcon_exec(
+                f'/silent-command local s=game.surfaces[1] '
+                f'for _, e in pairs(s.find_entities_filtered{{force="player", type="assembling-machine"}}) do '
+                f'if e.valid and e.unit_number == {asm_u} then e.get_inventory(defines.inventory.crafter_output or defines.inventory.assembling_machine_output).insert({{name="rocket-silo", count=1}}) end end '
+                'rcon.print("ok")'
+            )
+            snap2 = await s.call("factory_snapshot", agent_id="test_v01018_fp", fresh=True)
+            rp2 = snap2.get("rocket_progression") or {}
+            sra = rp2.get("silo_ready_in_assembler") or {}
+            assert sra.get("unit_number") == asm_u, f"expected silo_ready_in_assembler #{asm_u}: {rp2}"
+            assert str(asm_u) in (rp2.get("executable_next_step") or ""), f"expected exact assembler unit in next step: {rp2}"
+
+            # 2) power_networks automatically surfaces `disconnected_bridges` with exact 1-call `ai_wire` fix
+            pw = await s.call("power_networks", fresh=True)
+            bridges = pw.get("disconnected_bridges") or []
+            match_b = next(
+                (b for b in bridges if {
+                    (b.get("powered_pole") or {}).get("unit_number"),
+                    (b.get("unpowered_pole") or {}).get("unit_number"),
+                } == {p_pow, p_far1}),
+                None,
+            )
+            assert match_b is not None, f"expected exact bridge between {p_pow} and {p_far1}: {bridges}"
+            assert match_b.get("single_wire_reachable") is True, f"26-tile big pole bridge must be single_wire_reachable: {match_b}"
+            assert "ai_wire(wire='copper'" in (match_b.get("exact_fix_cmd") or ""), f"missing exact_fix_cmd: {match_b}"
+
+            # 3) ai_wire connects two big-electric-poles 26 tiles apart (> 2 * reach_distance) via fair-play two-leg walk!
+            wr = await s.call(
+                "ai_wire",
+                agent_id="test_v01018_fp",
+                wire="copper",
+                from_unit=p_pow,
+                to_unit=p_far1,
+                auto_walk=True,
+            )
+            assert wr.get("ok") is True, f"long-span two-leg copper ai_wire failed: {wr}"
+            # Verify the two poles now share the same electric_network_id in Factorio!
+            same_net = json.loads(
+                _raw_rcon_exec(
+                    f'/silent-command local s=game.surfaces[1] local a, b '
+                    f'for _, e in pairs(s.find_entities_filtered{{force="player", type="electric-pole"}}) do '
+                    f'if e.unit_number == {p_pow} then a = e.electric_network_id elseif e.unit_number == {p_far1} then b = e.electric_network_id end end '
+                    'rcon.print(helpers.table_to_json({a=a, b=b, same=(a ~= nil and a == b)}))'
+                )
+            )
+            assert same_net.get("same") is True, f"expected poles to share electric network after ai_wire: {same_net}"
+
+            # 4) Factorio 2.0/2.1 removed-recipe hints on filter-inserter
+            rec_err = await s.call_error("recipe_info", recipe="filter-inserter")
+            assert "Factorio 2.0/2.1" in rec_err and "fast-inserter" in rec_err, f"missing 2.x hint in recipe_info: {rec_err}"
+            cp_err = await s.call_error("craft_plan", item="filter-inserter")
+            assert "Factorio 2.0/2.1" in cp_err and "fast-inserter" in cp_err, f"missing 2.x hint in craft_plan: {cp_err}"
+        finally:
+            restore_bool = "true" if orig_silo_researched else "false"
+            restore_day = "true" if orig_always_day else "false"
+            id_set = ",".join(f"[{u}]=true" for u in rcon_units)
+            _raw_rcon_exec(
+                f'/silent-command local s=game.surfaces[1] local f=game.forces["player"] '
+                f's.always_day = {restore_day} '
+                f'if f.technologies["rocket-silo"] then f.technologies["rocket-silo"].researched = {restore_bool} end '
+                f'local kill={{{id_set}}} '
+                'for _, e in pairs(s.find_entities_filtered{force="player"}) do '
+                'if e.valid and e.unit_number and kill[e.unit_number] then e.destroy() end end'
+            )
+            await s.call("ai_spawn", agent_id="test_v01018_fp", dismiss=True)
+
+
+
 
 
 

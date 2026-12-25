@@ -105,6 +105,8 @@ local function summarize_stats(st, net_obj, id, sample_pole, is_global)
 end
 
 local nets = {}
+local poles_by_nid = {}
+local pole_counts_by_nid = {}
 if surface.has_global_electric_network then
   local st = surface.global_electric_network_statistics
   local gnet
@@ -112,6 +114,7 @@ if surface.has_global_electric_network then
   nets[1] = summarize_stats(st, gnet, 0, nil, true)
 else
   local poles = surface.find_entities_filtered({ type = "electric-pole", force = force })
+  local fair_p = (args._fair_play == true)
   -- Factorio 2.1: LuaEntity.electric_network_id is 1-based while LuaElectricSubNetwork.id is 0-based!
   -- Keep the two ID namespaces strictly separate so consecutive network IDs never collide and drop a grid.
   local seen_sub = {}
@@ -119,6 +122,23 @@ else
   for i = 1, #poles do
     local p = poles[i]
     local id = p.electric_network_id
+    if id then
+      pole_counts_by_nid[id] = (pole_counts_by_nid[id] or 0) + 1
+      local plist = poles_by_nid[id]
+      if not plist then plist = {}; poles_by_nid[id] = plist end
+      if #plist < 250 and (not fair_p or MCP.can_see(surface, force, p)) then
+        local mwd = 7.5
+        pcall(function() mwd = p.prototype.get_max_wire_distance(p.quality) or 7.5 end)
+        local pos = p.position
+        plist[#plist + 1] = {
+          name = p.name,
+          unit_number = p.unit_number,
+          x = pos.x,
+          y = pos.y,
+          mwd = mwd,
+        }
+      end
+    end
     if id and not seen_pole[id] then
       seen_pole[id] = true
       local sub_id, parent_net
@@ -348,9 +368,12 @@ local unlinked_islands = 0
 local unpowered_fragments = {}
 local active_min_sat = nil
 local primary_sat = nil
+local primary_load_pct = nil
+local primary_cons_w = nil
 local fallback_unpowered_sat = nil
 local active_max_load_pct = nil
 local high_load_nets = {}
+local primary_high_load = false
 for i = 1, total_nets do
   local n = nets[i]
   if n.is_unlinked_island then
@@ -367,26 +390,40 @@ for i = 1, total_nets do
     fallback_unpowered_sat = 0.0
   else
     active_nets = active_nets + 1
-    if (n.consumption_watts or 0) > 0 then
+    local cw = n.consumption_watts or 0
+    if cw > 0 then
       local sat = n.last_tick and n.last_tick.consumption_satisfaction
       if sat == nil then
-        sat = math.min(1.0, (n.production_watts or 0) / n.consumption_watts)
+        sat = math.min(1.0, (n.production_watts or 0) / cw)
       end
       local sat_r = MCP.round(sat, 3)
-      if primary_sat == nil then primary_sat = sat_r end
+      local is_primary = (primary_sat == nil)
+      if is_primary then
+        primary_sat = sat_r
+        primary_cons_w = cw
+      end
       if active_min_sat == nil or sat_r < active_min_sat then
         active_min_sat = sat_r
       end
       local gload = n.generator_load_pct
       if gload ~= nil then
+        if is_primary then
+          primary_load_pct = gload
+        end
         if active_max_load_pct == nil or gload > active_max_load_pct then
           active_max_load_pct = gload
         end
         if gload >= 85 then
+          local is_secondary_tiny = (not is_primary) and (primary_cons_w ~= nil and primary_cons_w > 0 and cw < primary_cons_w * 0.10)
+          if not is_secondary_tiny then
+            primary_high_load = true
+          end
           high_load_nets[#high_load_nets + 1] = {
             network_id = n.network_id,
             generator_load_pct = gload,
+            consumption_watts = cw,
             consumption_satisfaction = sat_r,
+            is_secondary_subnet = is_secondary_tiny or nil,
             sample_pole = n.sample_pole,
           }
         end
@@ -401,6 +438,112 @@ local out = nets
 if total_nets > net_limit then
   out = {}
   for i = 1, net_limit do out[i] = nets[i] end
+end
+
+-- Always-on O(1)-extra-scan exact bridge finder: whenever disconnected unpowered grids exist alongside
+-- powered grids, compute exact shortest pole pairs & copy-pasteable `ai_wire` / `ai_place` / `plan_pole_route`
+-- commands so the agent NEVER wastes 50 inspect_entity calls hunting for ONE missing copper wire!
+local disconnected_bridges = {}
+if not surface.has_global_electric_network and total_nets >= 2 then
+  pcall(function()
+    local powered_pts = {}
+    local unpowered_nets = {}
+    for i = 1, total_nets do
+      local n = nets[i]
+      local nid = n.network_id
+      local has_gen = (not n.is_unpowered_fragment)
+        and ((n.production_watts or 0) > 0 or (n.max_production_watts or 0) > 0)
+      local pts = nid and poles_by_nid[nid] or nil
+      if has_gen and pts then
+        for _, pt in ipairs(pts) do
+          if #powered_pts < 600 then
+            powered_pts[#powered_pts + 1] = {
+              network_id = nid, name = pt.name, unit_number = pt.unit_number,
+              x = pt.x, y = pt.y, mwd = pt.mwd,
+            }
+          end
+        end
+      elseif (n.is_unpowered_fragment or (n.is_unlinked_island and (pole_counts_by_nid[nid] or 0) >= 2)) and pts and #pts > 0 then
+        unpowered_nets[#unpowered_nets + 1] = {
+          network_id = nid,
+          pole_count = pole_counts_by_nid[nid] or #pts,
+          is_unpowered_fragment = n.is_unpowered_fragment == true,
+          pts = pts,
+        }
+      end
+    end
+    if #powered_pts > 0 and #unpowered_nets > 0 then
+      for _, un in ipairs(unpowered_nets) do
+        local best_d2, best_p, best_u = 1e18, nil, nil
+        for _, up in ipairs(un.pts) do
+          for _, pp in ipairs(powered_pts) do
+            local dx, dy = up.x - pp.x, up.y - pp.y
+            local d2 = dx * dx + dy * dy
+            if d2 < best_d2 then
+              best_d2 = d2
+              best_p, best_u = pp, up
+            end
+          end
+        end
+        if best_p and best_u then
+          local dist = MCP.round(math.sqrt(best_d2), 2)
+          local wire_reach = MCP.round(math.min(best_p.mwd or 7.5, best_u.mwd or 7.5), 2)
+          local single_ok = (dist <= wire_reach)
+          local mx = MCP.round((best_p.x + best_u.x) * 0.5, 1)
+          local my = MCP.round((best_p.y + best_u.y) * 0.5, 1)
+          local fix_cmd
+          if single_ok and best_p.unit_number and best_u.unit_number then
+            fix_cmd = string.format(
+              "ai_wire(wire='copper', from_unit=%d, to_unit=%d)",
+              best_p.unit_number, best_u.unit_number
+            )
+          elseif dist <= wire_reach * 1.95 then
+            fix_cmd = string.format(
+              "ai_place(name='medium-electric-pole', x=%.1f, y=%.1f)",
+              mx, my
+            )
+          else
+            fix_cmd = string.format(
+              "plan_pole_route(from={x=%.1f, y=%.1f}, to={x=%.1f, y=%.1f})",
+              best_p.x, best_p.y, best_u.x, best_u.y
+            )
+          end
+          disconnected_bridges[#disconnected_bridges + 1] = {
+            unpowered_network_id = un.network_id,
+            unpowered_pole_count = un.pole_count,
+            is_unpowered_fragment = un.is_unpowered_fragment,
+            powered_pole = {
+              network_id = best_p.network_id,
+              name = best_p.name,
+              unit_number = best_p.unit_number,
+              position = MCP.P({ x = best_p.x, y = best_p.y }),
+            },
+            unpowered_pole = {
+              network_id = un.network_id,
+              name = best_u.name,
+              unit_number = best_u.unit_number,
+              position = MCP.P({ x = best_u.x, y = best_u.y }),
+            },
+            distance = dist,
+            max_wire_distance = wire_reach,
+            single_wire_reachable = single_ok,
+            midpoint = { x = mx, y = my },
+            exact_fix_cmd = fix_cmd,
+          }
+        end
+      end
+      table.sort(disconnected_bridges, function(a, b)
+        if a.single_wire_reachable ~= b.single_wire_reachable then return a.single_wire_reachable end
+        if a.unpowered_pole_count ~= b.unpowered_pole_count then return a.unpowered_pole_count > b.unpowered_pole_count end
+        return a.distance < b.distance
+      end)
+      if #disconnected_bridges > 6 then
+        local trimmed = {}
+        for i = 1, 6 do trimmed[i] = disconnected_bridges[i] end
+        disconnected_bridges = trimmed
+      end
+    end
+  end)
 end
 
 -- Optional spatial power layout & bridge analysis (bounded by area/radius or include_layout=true)
@@ -588,8 +731,15 @@ elseif stalled_boiler_count > 0 then
     stalled_boiler_count, boiler_total_count, no_fuel_boiler_count, low_fuel_boiler_count, boiler_fuel_items_total
   )
 elseif #high_load_nets > 0 then
-  local ftail = (#fuel_supply_deficits > 0) and string.format(" AND boiler fuel '%s' is in deficit (%.1f/m prod < %.1f/m cons; %d/%d boilers low <5 fuel, stored=%d)!", fuel_supply_deficits[1].item, fuel_supply_deficits[1].prod_1m, fuel_supply_deficits[1].cons_1m, low_fuel_boiler_count, boiler_total_count, boiler_fuel_items_total) or ""
-  power_nudge = string.format("POWER HEADROOM LOW (generator load %.0f%% >= 85%%, headroom %.0f%%)%s Expand power generation now before adding new factory load!", active_max_load_pct or 85, math.max(0, 100 - (active_max_load_pct or 85)), ftail)
+  if primary_high_load then
+    local ftail = (#fuel_supply_deficits > 0) and string.format(" AND boiler fuel '%s' is in deficit (%.1f/m prod < %.1f/m cons; %d/%d boilers low <5 fuel, stored=%d)!", fuel_supply_deficits[1].item, fuel_supply_deficits[1].prod_1m, fuel_supply_deficits[1].cons_1m, low_fuel_boiler_count, boiler_total_count, boiler_fuel_items_total) or ""
+    local show_load = primary_load_pct or active_max_load_pct or 85
+    power_nudge = string.format("POWER HEADROOM LOW (generator load %.0f%% >= 85%%, headroom %.0f%%)%s Expand power generation now before adding new factory load!", show_load, math.max(0, 100 - show_load), ftail)
+  else
+    local sn = high_load_nets[1]
+    local p_info = primary_load_pct and string.format(" (primary grid is healthy at %.0f%% load / %.0f%% headroom)", primary_load_pct, math.max(0, 100 - primary_load_pct)) or ""
+    power_nudge = string.format("SECONDARY SUBNET HIGH LOAD: isolated network #%s is at %.0f%% load%s — bridge it into the main grid or expand its local generation.", tostring(sn.network_id), sn.generator_load_pct or 85, p_info)
+  end
 elseif #fuel_supply_deficits > 0 then
   local fd = fuel_supply_deficits[1]
   local phys = (low_fuel_boiler_count > 0)
@@ -600,6 +750,15 @@ elseif low_fuel_boiler_count > 0 and boiler_total_count > 0 then
   power_nudge = string.format("BOILER FUEL LOW: %d/%d boiler(s) have <5 fuel items (min=%d, total stored=%d) -> inspect coal belt/inserters feeding boilers before capacity drops!", low_fuel_boiler_count, boiler_total_count, min_boiler_fuel_items or 0, boiler_fuel_items_total)
 elseif stalled_generator_count > 0 then
   power_nudge = string.format("POWER CAPACITY STALLED: %d generator(s) idle/starved -> inspect upstream boilers/pipes now instead of idling.", stalled_generator_count)
+elseif #disconnected_bridges > 0 then
+  local b1 = disconnected_bridges[1]
+  power_nudge = string.format(
+    "DISCONNECTED POWER GRID (%d unpowered pole(s), gap %.1f tiles%s): fix in ONE call -> %s",
+    b1.unpowered_pole_count or 1,
+    b1.distance or 0,
+    b1.single_wire_reachable and ", DIRECT COPPER WIRE REACHABLE!" or "",
+    tostring(b1.exact_fix_cmd)
+  )
 elseif #unpowered_fragments > 0 then
   power_nudge = string.format("DISCONNECTED POWER FRAGMENT: %d isolated pole fragment(s) have 0 generators -> reconnect with plan_pole_route(only_unpowered=true).", #unpowered_fragments)
 end
@@ -620,6 +779,8 @@ return {
   network_count = total_nets,
   active_network_count = active_nets,
   primary_network_satisfaction = primary_sat,
+  primary_network_load_pct = primary_load_pct,
+  primary_network_headroom_pct = (primary_load_pct ~= nil) and MCP.round(math.max(0, 100 - primary_load_pct), 1) or nil,
   active_min_satisfaction = active_min_sat,
   min_satisfaction = active_min_sat,
   active_max_load_pct = active_max_load_pct,
@@ -633,6 +794,7 @@ return {
   stalled_boilers = (#stalled_boilers > 0) and MCP.arr(stalled_boilers) or nil,
   unlinked_island_count = (unlinked_islands > 0) and unlinked_islands or nil,
   unpowered_fragments = (#unpowered_fragments > 0) and MCP.arr(unpowered_fragments) or nil,
+  disconnected_bridges = (#disconnected_bridges > 0) and MCP.arr(disconnected_bridges) or nil,
   action_nudge = power_nudge,
   truncated = total_nets > #out or nil,
   networks = MCP.arr(out),

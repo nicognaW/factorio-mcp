@@ -288,7 +288,7 @@ local function sanitize_hud_text(raw)
   s = s:gsub("干线车道", "主干传送带"):gsub("主干车道", "主干传送带"):gsub("传送车道", "传送带")
   s = s:gsub("科研车道", "科研传送带"):gsub("实验室车道", "实验室传送带"):gsub("铁板车道", "铁板传送带")
   s = s:gsub("单车道", "单侧带道"):gsub("双车道", "双侧带道"):gsub("车道", "带道")
-  s = s:gsub("二号造物台", "二号组装机"):gsub("二号制造机", "二号组装机")
+  s = s:gsub("二号造物台", "二号组装机"):gsub("二号制造机", "二号组装机"):gsub("机器人港口", "机器人指令平台")
   s = s:gsub("建筑单元", "建造机器人"):gsub("齿轮种子", "齿轮补料")
   s = s:gsub("插电机", "机械臂"):gsub("插入机", "机械臂"):gsub("插入器", "机械臂")
   s = s:gsub("装弹插件", "装弹机械臂"):gsub("弹药箱插件", "弹药箱机械臂"):gsub("段的插件", "段的机械臂")
@@ -4154,7 +4154,7 @@ if action == "place" then
       local function is_potential_blocker(e)
         if not e.valid then return false end
         local et = e.type
-        if et == "resource" or et == "corpse" or et == "item-entity" or et == "particle-source" or et == "smoke-with-trigger" or et == "highlight-box" then
+        if et == "resource" or et == "corpse" or et == "fish" or et == "item-entity" or et == "particle-source" or et == "smoke-with-trigger" or et == "highlight-box" then
           return false
         end
         if et == "entity-ghost" and e.force == force and e.ghost_name == name then
@@ -6966,7 +6966,8 @@ if action == "configure" then
       if r.ingredients and #r.ingredients > 0 then
         local ings, miss = {}, {}
         local inp = nil
-        pcall(function() inp = target.get_inventory(defines.inventory.assembling_machine_input) end)
+        local inp_idx = defines.inventory.crafter_input or defines.inventory.assembling_machine_input
+        pcall(function() if inp_idx then inp = target.get_inventory(inp_idx) end end)
         local fluid_have = {}
         pcall(function()
           for i = 1, (target.fluids_count or 0) do
@@ -7220,27 +7221,86 @@ if action == "wire" then
     return { ok = false, reason = "unexplored_fog_of_war" }
   end
 
-  -- Enforce real character reach to the closer/midpoint of the two entities (with auto_walk support)
+  -- Enforce real character reach (with fair-play two-leg walk support for long-span electric poles
+  -- such as big-electric-pole up to 32 tiles apart, where no single point is within 10 tiles of both ends!)
   local rd = 10
   pcall(function() rd = c.reach_distance end)
+  local span = math.sqrt((e1.position.x - e2.position.x)^2 + (e1.position.y - e2.position.y)^2)
+  if wire_kind == "copper" and op == "connect" then
+    local mwd1, mwd2 = nil, nil
+    pcall(function() mwd1 = e1.prototype.get_max_wire_distance(e1.quality) end)
+    pcall(function() mwd2 = e2.prototype.get_max_wire_distance(e2.quality) end)
+    if mwd1 and mwd2 then
+      local max_span = math.min(mwd1, mwd2)
+      if span > max_span + 0.25 then
+        local mx = MCP.round((e1.position.x + e2.position.x) * 0.5, 1)
+        local my = MCP.round((e1.position.y + e2.position.y) * 0.5, 1)
+        return {
+          ok = false,
+          reason = "exceeds_max_wire_distance",
+          wire = wire_kind,
+          distance_between_entities = MCP.round(span, 2),
+          max_wire_distance = MCP.round(max_span, 2),
+          midpoint = { x = mx, y = my },
+          hint = string.format(
+            "Poles are %.1f tiles apart (max copper reach %.1f). Place an intermediate pole near (%.1f, %.1f) or use plan_pole_route.",
+            span, max_span, mx, my
+          ),
+        }
+      end
+    end
+  end
+
   local d1 = math.sqrt((e1.position.x - c.position.x)^2 + (e1.position.y - c.position.y)^2)
   local d2 = math.sqrt((e2.position.x - c.position.x)^2 + (e2.position.y - c.position.y)^2)
   local far_ent = (d1 >= d2) and e1 or e2
   local far_d = math.max(d1, d2)
-  if far_d > rd + 1.5 then
-    local mid_x = (e1.position.x + e2.position.x) * 0.5
-    local mid_y = (e1.position.y + e2.position.y) * 0.5
-    local target_p = (math.sqrt((e1.position.x - e2.position.x)^2 + (e1.position.y - e2.position.y)^2) <= rd * 1.6)
-      and { x = MCP.round(mid_x, 2), y = MCP.round(mid_y, 2) }
-      or MCP.P(far_ent.position)
-    return {
-      ok = false,
-      reason = "out_of_reach",
-      target_position = target_p,
-      agent_position = MCP.P(c.position),
-      distance = MCP.round(far_d, 2),
-      reach_distance = MCP.round(rd, 2),
-    }
+  local near_d = math.min(d1, d2)
+  if span <= rd * 1.8 then
+    if far_d > rd + 1.5 then
+      local mid_x = (e1.position.x + e2.position.x) * 0.5
+      local mid_y = (e1.position.y + e2.position.y) * 0.5
+      local target_p = (span <= rd * 1.6)
+        and { x = MCP.round(mid_x, 2), y = MCP.round(mid_y, 2) }
+        or MCP.P(far_ent.position)
+      return {
+        ok = false,
+        reason = "out_of_reach",
+        target_position = target_p,
+        agent_position = MCP.P(c.position),
+        distance = MCP.round(far_d, 2),
+        reach_distance = MCP.round(rd, 2),
+      }
+    end
+  else
+    -- Long-span wire (e.g. big-electric-pole 20..32 tiles apart): fair-play requires touching pole 1
+    -- within reach_distance, then walking to pole 2 within reach_distance (just like a human player!).
+    if args.touched_first_end == true then
+      if near_d > rd + 1.5 then
+        return {
+          ok = false,
+          reason = "out_of_reach",
+          target_position = MCP.P((d1 <= d2) and e1.position or e2.position),
+          agent_position = MCP.P(c.position),
+          distance = MCP.round(near_d, 2),
+          reach_distance = MCP.round(rd, 2),
+        }
+      end
+    else
+      local first_e = (d1 <= d2) and e1 or e2
+      local second_e = (d1 <= d2) and e2 or e1
+      return {
+        ok = false,
+        reason = "out_of_reach_two_leg",
+        first_position = MCP.P(first_e.position),
+        second_position = MCP.P(second_e.position),
+        target_position = MCP.P(first_e.position),
+        agent_position = MCP.P(c.position),
+        distance = MCP.round(math.max(d1, d2), 2),
+        span_tiles = MCP.round(span, 2),
+        reach_distance = MCP.round(rd, 2),
+      }
+    end
   end
 
   local function get_connector(ent, side_hint)

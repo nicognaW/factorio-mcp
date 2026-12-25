@@ -341,15 +341,19 @@ pcall(function()
           end
           local sat = (rt_sat ~= nil) and rt_sat or (g < c_w and (g / c_w) or 1.0)
           local sat_r = MCP.round(sat, 2)
+          local load_pct = (rt_load ~= nil) and MCP.round(rt_load * 100, 1) or nil
           if primary_cons_w == nil or c_w > primary_cons_w then
             primary_cons_w = c_w
             primary_sat = sat_r
+            if load_pct ~= nil then
+              power_summary.primary_generator_load_pct = load_pct
+              power_summary.primary_headroom_pct = MCP.round(math.max(0, 100 - load_pct), 1)
+            end
           end
           if active_min_sat == nil or sat_r < active_min_sat then
             active_min_sat = sat_r
           end
-          if rt_load ~= nil then
-            local load_pct = MCP.round(rt_load * 100, 1)
+          if load_pct ~= nil then
             if power_summary.max_generator_load_pct == nil or load_pct > power_summary.max_generator_load_pct then
               power_summary.max_generator_load_pct = load_pct
               power_summary.min_headroom_pct = MCP.round(math.max(0, 100 - load_pct), 1)
@@ -876,7 +880,7 @@ if mixed_belts_count > 0 then
     "MIXED-BELT WARNING: %d mixed-lane belt cluster(s) (%d tile(s)) detected (e.g. [%s] at %.1f, %.1f) — NEVER share one belt lane across different items! Stop upstream leak first, then flush in-place with ai_flush_belt(unit_number=%s, keep_items=[...])!",
     mixed_belts_count,
     mixed_belts_tiles,
-    table.concat(first_mb.items or {}, " + "),
+    (type(first_mb.items) == "table" and #first_mb.items > 0) and table.concat(first_mb.items, " + ") or "mixed items",
     first_mb.belt_position.x, first_mb.belt_position.y,
     tostring(first_mb.belt_unit_number)
   )

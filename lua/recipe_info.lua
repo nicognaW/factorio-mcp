@@ -117,9 +117,21 @@ local function compute_machine_rates(p, speed)
   }
 end
 
+local REMOVED_2X_RECIPES = {
+  ["filter-inserter"] = "Removed in Factorio 2.0/2.1: ALL inserters now have native filters! Use 'fast-inserter' (or 'inserter') and set filters via ai_configure(filters=[...]).",
+  ["stack-filter-inserter"] = "Removed in Factorio 2.0/2.1: use 'bulk-inserter' with ai_configure(filters=[...]).",
+  ["rocket-control-unit"] = "Removed in Factorio 2.0/2.1: 'rocket-part' now uses processing-unit + low-density-structure + rocket-fuel directly.",
+}
+
 local function inspect_recipe(rname)
   local p = prototypes.recipe[rname]
-  if not p then return nil, "unknown recipe " .. tostring(rname) end
+  if not p then
+    local hint = REMOVED_2X_RECIPES[tostring(rname)]
+    if hint then
+      return nil, "unknown recipe '" .. tostring(rname) .. "' — " .. hint
+    end
+    return nil, "unknown recipe " .. tostring(rname)
+  end
   local cats = MCP.recipe_categories(p)
   local rec = { name = p.name, categories = cats, energy_seconds = p.energy, ingredients = format_list(p.ingredients), products = format_list(p.products) }
   pcall(function() rec.main_product = p.main_product and p.main_product.name end)

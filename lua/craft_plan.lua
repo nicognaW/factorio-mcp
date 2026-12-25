@@ -85,9 +85,21 @@ if target_tech then
   out.tech_chain = MCP.arr(build_tech_chain(target_tech))
 end
 
+local REMOVED_2X_RECIPES = {
+  ["filter-inserter"] = "Removed in Factorio 2.0/2.1: ALL inserters support native filters! Plan 'fast-inserter' (or 'inserter') and configure filters via ai_configure(filters=[...]).",
+  ["stack-filter-inserter"] = "Removed in Factorio 2.0/2.1: plan 'bulk-inserter' with ai_configure(filters=[...]).",
+  ["rocket-control-unit"] = "Removed in Factorio 2.0/2.1: 'rocket-part' now uses processing-unit + low-density-structure + rocket-fuel directly.",
+}
+
 if target then
   local root_rec = find_recipe_for(target)
-  if not root_rec then MCP.err("no recipe found for '" .. tostring(target) .. "'") end
+  if not root_rec then
+    local hint = REMOVED_2X_RECIPES[tostring(target)]
+    if hint then
+      MCP.err("no recipe found for '" .. tostring(target) .. "' — " .. hint)
+    end
+    MCP.err("no recipe found for '" .. tostring(target) .. "'")
+  end
 
   -- Mutable copy of backpack to deduct already-owned intermediates/raws accurately
   local avail = {}

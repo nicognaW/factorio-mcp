@@ -179,10 +179,11 @@ local function tc_accepts(tc_entry, iname)
   return false
 end
 
--- Pre-cached lane item maps keyed by entity unit_number (or tile key) so Pass 2 cross-tile
--- checks and `belt_run_accepts_foreign` never re-query `get_transport_line`/`get_contents`!
+-- Pre-cached lane item maps & belt metadata keyed by entity unit_number (or tile key) so Pass 2
+-- cross-tile checks and `belt_run_accepts_foreign` never re-query Factorio LuaEntity properties!
 local lane_items_by_key = {}
 local all_items_by_key = {}
+local bmeta = {}
 local function belt_cache_key(be)
   return be.unit_number or tkey(math.floor(be.position.x), math.floor(be.position.y))
 end
@@ -193,14 +194,29 @@ end
 -- consumer on the same belt run (64-hop downstream + upstream BFS, traversing undergrounds and
 -- splitters), OR (b) any tile upstream/downstream on the same belt run carries an item accepted
 -- by `self_tc` (proving the empty partner lane genuinely supplies this consumer and simply ran dry).
+local bfs_walks_used = 0
+local BFS_WALK_BUDGET = 96
+local bfs_foreign_ok_cache = {}
 local function belt_run_accepts_foreign(start_e, foreign_map, self_tc)
   local remaining = {}
   local rem_count = 0
+  local fkeys = {}
   for iname, _ in pairs(foreign_map) do
     remaining[iname] = true
     rem_count = rem_count + 1
+    fkeys[#fkeys + 1] = iname
   end
   if rem_count == 0 then return true end
+  table.sort(fkeys)
+  local fsig = table.concat(fkeys, ",")
+  local start_k = belt_cache_key(start_e)
+  if bfs_foreign_ok_cache[start_k .. "|" .. fsig] then
+    return true
+  end
+  if bfs_walks_used >= BFS_WALK_BUDGET then
+    return false
+  end
+  bfs_walks_used = bfs_walks_used + 1
 
   local function mark_tile(mx, my)
     local tc_e = tile_consumers[tkey(mx, my)]
@@ -214,9 +230,9 @@ local function belt_run_accepts_foreign(start_e, foreign_map, self_tc)
     return rem_count == 0
   end
 
-  local function belt_carries_accepted(be)
-    if not self_tc or not be or not be.valid then return false end
-    local cached_all = all_items_by_key[belt_cache_key(be)]
+  local function belt_carries_accepted(bk)
+    if not self_tc then return false end
+    local cached_all = all_items_by_key[bk]
     if cached_all ~= nil then
       if cached_all == false then return false end
       for iname, cnt in pairs(cached_all) do
@@ -224,102 +240,99 @@ local function belt_run_accepts_foreign(start_e, foreign_map, self_tc)
       end
       return false
     end
-    local ml = (be.type == "splitter") and 4 or 2
-    for li = 1, ml do
-      local line = be.get_transport_line(li)
-      if line and line.valid and #line > 0 then
-        local raw_c = line.get_contents()
-        for idx = 1, #raw_c do
-          local entry = raw_c[idx]
-          if entry.name and (entry.count or 0) > 0 and tc_accepts(self_tc, entry.name) then
-            return true
-          end
-        end
-      end
-    end
     return false
   end
 
   local visited = {}
-  local q = { start_e }
+  local q = { start_k }
   local qh = 1
-  visited[belt_cache_key(start_e)] = true
+  visited[start_k] = true
   while qh <= #q and qh <= 64 do
-    local cur = q[qh]; qh = qh + 1
-    if cur and cur.valid then
-      local cur_pos = cur.position
-      local cx, cy = math.floor(cur_pos.x), math.floor(cur_pos.y)
-      if cur ~= start_e and (mark_tile(cx, cy) or belt_carries_accepted(cur)) then return true end
-      local cdx, cdy = dir_delta(cur.direction)
-      local nexts = {}
-      local ctype = cur.type
+    local ck = q[qh]; qh = qh + 1
+    local m = bmeta[ck]
+    if m then
+      local cx, cy = m.tx, m.ty
+      if ck ~= start_k then
+        if mark_tile(cx, cy) then
+          for vk, _ in pairs(visited) do bfs_foreign_ok_cache[vk .. "|" .. fsig] = true end
+          return true
+        end
+        if belt_carries_accepted(ck) then return true end
+      end
+      local cdx, cdy = m.dx, m.dy
+      local ctype = m.etype
       if ctype == "underground-belt" then
-        local btg = cur.belt_to_ground_type
-        local nb = cur.underground_belt_neighbour
-        if btg == "input" and nb and nb.valid then
-          nexts[#nexts + 1] = nb
-        elseif btg == "output" and (cdx ~= 0 or cdy ~= 0) then
+        if m.btg == "input" and m.nb_key then
+          if not visited[m.nb_key] then visited[m.nb_key] = true; q[#q + 1] = m.nb_key end
+        elseif m.btg == "output" and (cdx ~= 0 or cdy ~= 0) then
           local nxt = by_tile[tkey(cx + cdx, cy + cdy)]
-          if nxt and nxt.valid then nexts[#nexts + 1] = nxt end
+          if nxt then
+            local nk = belt_cache_key(nxt)
+            if not visited[nk] then visited[nk] = true; q[#q + 1] = nk end
+          end
         end
       elseif ctype == "transport-belt" and (cdx ~= 0 or cdy ~= 0) then
         local nxt = by_tile[tkey(cx + cdx, cy + cdy)]
-        if nxt and nxt.valid and nxt.direction ~= opp_dir(cur.direction) then
-          nexts[#nexts + 1] = nxt
-        end
-      elseif ctype == "splitter" and (cdx ~= 0 or cdy ~= 0) then
-        local bb = cur.bounding_box
-        local x0, y0 = math.floor(bb.left_top.x + 0.05), math.floor(bb.left_top.y + 0.05)
-        local x1, y1 = math.ceil(bb.right_bottom.x - 0.05) - 1, math.ceil(bb.right_bottom.y - 0.05) - 1
-        for sty = y0, y1 do
-          for stx = x0, x1 do
-            local nxt = by_tile[tkey(stx + cdx, sty + cdy)]
-            if nxt and nxt.valid and nxt ~= cur and nxt.direction ~= opp_dir(cur.direction) then
-              nexts[#nexts + 1] = nxt
-            end
+        if nxt then
+          local nk = belt_cache_key(nxt)
+          local nm = bmeta[nk]
+          if nm and nm.dir ~= opp_dir(m.dir) and not visited[nk] then
+            visited[nk] = true; q[#q + 1] = nk
           end
         end
-      end
-      for ni = 1, #nexts do
-        local nx = nexts[ni]
-        local nk = belt_cache_key(nx)
-        if not visited[nk] then
-          visited[nk] = true
-          q[#q + 1] = nx
+      elseif ctype == "splitter" and (cdx ~= 0 or cdy ~= 0) then
+        for sty = m.y0, m.y1 do
+          for stx = m.x0, m.x1 do
+            local nxt = by_tile[tkey(stx + cdx, sty + cdy)]
+            if nxt then
+              local nk = belt_cache_key(nxt)
+              if nk ~= ck and not visited[nk] then
+                local nm = bmeta[nk]
+                if nm and nm.dir ~= opp_dir(m.dir) then
+                  visited[nk] = true; q[#q + 1] = nk
+                end
+              end
+            end
+          end
         end
       end
     end
   end
 
   local uvis = {}
-  local uq = { start_e }
+  local uq = { start_k }
   local uqh = 1
-  uvis[belt_cache_key(start_e)] = true
+  uvis[start_k] = true
   local CARD = { { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 } }
   while uqh <= #uq and uqh <= 64 do
-    local cur = uq[uqh]; uqh = uqh + 1
-    if cur and cur.valid then
-      local cur_pos = cur.position
-      local cx, cy = math.floor(cur_pos.x), math.floor(cur_pos.y)
-      if cur ~= start_e and (mark_tile(cx, cy) or belt_carries_accepted(cur)) then return true end
-      local prevs = {}
-      local ctype = cur.type
-      if ctype == "underground-belt" then
-        if cur.belt_to_ground_type == "output" then
-          local nb = cur.underground_belt_neighbour
-          if nb and nb.valid then prevs[#prevs + 1] = nb end
+    local ck = uq[uqh]; uqh = uqh + 1
+    local m = bmeta[ck]
+    if m then
+      local cx, cy = m.tx, m.ty
+      if ck ~= start_k then
+        if mark_tile(cx, cy) then
+          for vk, _ in pairs(uvis) do bfs_foreign_ok_cache[vk .. "|" .. fsig] = true end
+          return true
         end
+        if belt_carries_accepted(ck) then return true end
+      end
+      local ctype = m.etype
+      if ctype == "underground-belt" and m.btg == "output" and m.nb_key then
+        if not uvis[m.nb_key] then uvis[m.nb_key] = true; uq[#uq + 1] = m.nb_key end
       end
       if ctype == "splitter" then
-        local bb = cur.bounding_box
-        local x0, y0 = math.floor(bb.left_top.x + 0.05), math.floor(bb.left_top.y + 0.05)
-        local x1, y1 = math.ceil(bb.right_bottom.x - 0.05) - 1, math.ceil(bb.right_bottom.y - 0.05) - 1
-        local sdx, sdy = dir_delta(cur.direction)
-        for sty = y0, y1 do
-          for stx = x0, x1 do
+        local sdx, sdy = m.dx, m.dy
+        for sty = m.y0, m.y1 do
+          for stx = m.x0, m.x1 do
             local pe = by_tile[tkey(stx - sdx, sty - sdy)]
-            if pe and pe.valid and pe ~= cur and pe.direction == cur.direction then
-              prevs[#prevs + 1] = pe
+            if pe then
+              local pk = belt_cache_key(pe)
+              if pk ~= ck and not uvis[pk] then
+                local pm = bmeta[pk]
+                if pm and pm.dir == m.dir then
+                  uvis[pk] = true; uq[#uq + 1] = pk
+                end
+              end
             end
           end
         end
@@ -328,25 +341,22 @@ local function belt_run_accepts_foreign(start_e, foreign_map, self_tc)
           local d = CARD[di]
           local px, py = cx + d[1], cy + d[2]
           local pe = by_tile[tkey(px, py)]
-          if pe and pe.valid and pe ~= cur then
-            local pdx, pdy = dir_delta(pe.direction)
-            if px + pdx == cx and py + pdy == cy then
-              local pty = pe.type
-              local ok_in = (pty == "transport-belt" or pty == "splitter")
-              if not ok_in and pty == "underground-belt" then
-                ok_in = (pe.belt_to_ground_type == "output")
+          if pe then
+            local pk = belt_cache_key(pe)
+            if pk ~= ck and not uvis[pk] then
+              local pm = bmeta[pk]
+              if pm and px + pm.dx == cx and py + pm.dy == cy then
+                local pty = pm.etype
+                local ok_in = (pty == "transport-belt" or pty == "splitter")
+                if not ok_in and pty == "underground-belt" then
+                  ok_in = (pm.btg == "output")
+                end
+                if ok_in then
+                  uvis[pk] = true; uq[#uq + 1] = pk
+                end
               end
-              if ok_in then prevs[#prevs + 1] = pe end
             end
           end
-        end
-      end
-      for pi = 1, #prevs do
-        local pr = prevs[pi]
-        local pk = belt_cache_key(pr)
-        if not uvis[pk] then
-          uvis[pk] = true
-          uq[#uq + 1] = pr
         end
       end
     end
@@ -355,10 +365,12 @@ local function belt_run_accepts_foreign(start_e, foreign_map, self_tc)
   return rem_count == 0
 end
 
--- Pass 1: single-pass O(N) transport-line scan (populates `lane_items_by_key` & `all_items_by_key`
--- so cross-tile lane checks and consumer-mismatch BFS reuse cached data with ZERO duplicate engine calls!)
+-- Pass 1: single-pass O(N) transport-line scan (populates `lane_items_by_key`, `all_items_by_key`,
+-- and `bmeta` so cross-tile checks and consumer-mismatch BFS reuse cached data with ZERO duplicate engine calls!)
 local loaded_transport_belts = {}
 local starved_candidates = {}
+local front_checks = {}
+local fc_min_x, fc_min_y, fc_max_x, fc_max_y = nil, nil, nil, nil
 for i = 1, #belts do
   if only_mixed and #contaminated >= sample_limit then
     early_stopped = true
@@ -441,13 +453,16 @@ for i = 1, #belts do
     end
   end
 
-  -- 2) Unpaired underground belts
+  -- 2) Unpaired underground belts & cache lightweight metadata for Pass 2b BFS
   local is_ug_in_paired = false
   local btg_val = nil
+  local nb_key = nil
+  local sx0, sy0, sx1, sy1 = tx, ty, tx, ty
   if etype == "underground-belt" then
     local nb = e.underground_belt_neighbour
     btg_val = e.belt_to_ground_type
     if nb and nb.valid then
+      nb_key = belt_cache_key(nb)
       if btg_val == "input" then is_ug_in_paired = true end
     else
       unpaired_total = unpaired_total + 1
@@ -464,7 +479,18 @@ for i = 1, #belts do
         }
       end
     end
+  elseif etype == "splitter" then
+    local bb = e.bounding_box
+    sx0, sy0 = math.floor(bb.left_top.x + 0.05), math.floor(bb.left_top.y + 0.05)
+    sx1, sy1 = math.ceil(bb.right_bottom.x - 0.05) - 1, math.ceil(bb.right_bottom.y - 0.05) - 1
+    if sx1 < sx0 then sx1 = sx0 end
+    if sy1 < sy0 then sy1 = sy0 end
   end
+  bmeta[bkey] = {
+    tx = tx, ty = ty, dir = edir, dx = dx, dy = dy,
+    etype = etype, btg = btg_val, nb_key = nb_key,
+    x0 = sx0, y0 = sy0, x1 = sx1, y1 = sy1,
+  }
 
   -- 3) Head-on collisions, obstacle/1-tile gaps, and loaded dead-ends (for 1x1 belts & underground outputs)
   if (etype == "transport-belt" or (etype == "underground-belt" and not is_ug_in_paired and btg_val ~= "input")) and (dx ~= 0 or dy ~= 0) then
@@ -487,20 +513,41 @@ for i = 1, #belts do
         end
       end
     else
-      -- Front tile has no belt: check if blocked by rock/tree, or 1-tile gap before a same-direction belt, or loaded dead-end!
+      -- Defer front-tile obstacle/1-tile-gap/dead-end resolution so large factories do at most 2 bulk
+      -- spatial queries instead of 1,000+ per-tile `surface.find_entities_filtered` calls!
       local two_ahead = by_tile[tkey(tx + dx * 2, ty + dy * 2)]
       local is_aligned_next = two_ahead and two_ahead.valid and two_ahead.direction == edir
         and (two_ahead.type == "transport-belt" or two_ahead.type == "underground-belt")
-      local f_flt = { area = { { fx + 0.1, fy + 0.1 }, { fx + 0.9, fy + 0.9 } } }
-      if total_items == 0 and not is_aligned_next then
-        -- Fast typed query when an empty belt cannot be a 1-tile gap or loaded dead-end
+      front_checks[#front_checks + 1] = {
+        e = e, ep = ep, tx = tx, ty = ty, fx = fx, fy = fy, edir = edir,
+        total_items = total_items, all_items = all_items,
+        is_aligned_next = is_aligned_next, two_ahead = two_ahead,
+      }
+      if fc_min_x == nil then
+        fc_min_x, fc_min_y, fc_max_x, fc_max_y = fx, fy, fx, fy
+      else
+        if fx < fc_min_x then fc_min_x = fx end
+        if fy < fc_min_y then fc_min_y = fy end
+        if fx > fc_max_x then fc_max_x = fx end
+        if fy > fc_max_y then fc_max_y = fy end
+      end
+    end
+  end
+  ::continue_belt::
+end
+
+-- Pass 1b: Batch-resolve belt-end front tiles (obstacle/1-tile-gap/loaded dead-end) in O(1) per tile
+if not only_mixed and #front_checks > 0 then
+  if #front_checks <= 12 then
+    for i = 1, #front_checks do
+      local fc = front_checks[i]
+      local f_flt = { area = { { fc.fx + 0.1, fc.fy + 0.1 }, { fc.fx + 0.9, fc.fy + 0.9 } } }
+      if fc.total_items == 0 and not fc.is_aligned_next then
         f_flt.type = { "tree", "simple-entity" }
         f_flt.limit = 1
       end
       local front_ents = surface.find_entities_filtered(f_flt)
-      local has_loader = false
-      local obs = nil
-      local has_other_building = false
+      local has_loader, obs, has_other_building = false, nil, false
       for fi = 1, #front_ents do
         local fe = front_ents[fi]
         if fe.valid then
@@ -522,41 +569,144 @@ for i = 1, #belts do
           if #obstacle_gaps < sample_limit then
             obstacle_gaps[#obstacle_gaps + 1] = {
               kind = "rock_or_tree_blocking",
-              belt_unit_number = e.unit_number,
-              belt_position = MCP.P(ep),
-              direction = MCP.dir(edir),
-              gap_position = { x = fx + 0.5, y = fy + 0.5 },
+              belt_unit_number = fc.e.unit_number,
+              belt_position = MCP.P(fc.ep),
+              direction = MCP.dir(fc.edir),
+              gap_position = { x = fc.fx + 0.5, y = fc.fy + 0.5 },
               obstacle = { name = obs.name, type = obs.type, position = MCP.P(obs.position) },
             }
           end
-        elseif is_aligned_next and not has_other_building then
+        elseif fc.is_aligned_next and not has_other_building then
           gaps_total = gaps_total + 1
           if #obstacle_gaps < sample_limit then
             obstacle_gaps[#obstacle_gaps + 1] = {
               kind = "one_tile_gap",
-              belt_unit_number = e.unit_number,
-              belt_position = MCP.P(ep),
-              direction = MCP.dir(edir),
-              gap_position = { x = fx + 0.5, y = fy + 0.5 },
-              next_belt_position = MCP.P(two_ahead.position),
+              belt_unit_number = fc.e.unit_number,
+              belt_position = MCP.P(fc.ep),
+              direction = MCP.dir(fc.edir),
+              gap_position = { x = fc.fx + 0.5, y = fc.fy + 0.5 },
+              next_belt_position = MCP.P(fc.two_ahead.position),
             }
           end
-        elseif total_items > 0 and not pickup_tiles[tkey(tx, ty)] and not has_other_building then
+        elseif fc.total_items > 0 and not pickup_tiles[tkey(fc.tx, fc.ty)] and not has_other_building then
           dead_end_total = dead_end_total + 1
           if #dead_ends < sample_limit then
             dead_ends[#dead_ends + 1] = {
-              unit_number = e.unit_number,
-              name = e.name,
-              position = MCP.P(ep),
-              direction = MCP.dir(edir),
-              items = all_items,
+              unit_number = fc.e.unit_number,
+              name = fc.e.name,
+              position = MCP.P(fc.ep),
+              direction = MCP.dir(fc.edir),
+              items = fc.all_items,
+            }
+          end
+        end
+      end
+    end
+  else
+    local fc_tiles = {}
+    for i = 1, #front_checks do
+      fc_tiles[tkey(front_checks[i].fx, front_checks[i].fy)] = true
+    end
+    local fc_area = { { fc_min_x, fc_min_y }, { fc_max_x + 1, fc_max_y + 1 } }
+    local obs_by_tile = {}
+    local loader_by_tile = {}
+    local bldg_by_tile = {}
+    local obs_list = surface.find_entities_filtered({ area = fc_area, type = { "tree", "simple-entity" } })
+    for i = 1, #obs_list do
+      local fe = obs_list[i]
+      if fe.valid then
+        local bb = fe.bounding_box
+        local ox0, oy0 = math.floor(bb.left_top.x + 0.05), math.floor(bb.left_top.y + 0.05)
+        local ox1, oy1 = math.ceil(bb.right_bottom.x - 0.05) - 1, math.ceil(bb.right_bottom.y - 0.05) - 1
+        if ox1 < ox0 then ox1 = ox0 end
+        if oy1 < oy0 then oy1 = oy0 end
+        local hits_fc = false
+        for oy = oy0, oy1 do
+          for ox = ox0, ox1 do
+            if fc_tiles[tkey(ox, oy)] then hits_fc = true; break end
+          end
+          if hits_fc then break end
+        end
+        if hits_fc and fe.prototype and fe.prototype.mineable_properties and fe.prototype.mineable_properties.minable then
+          for oy = oy0, oy1 do
+            for ox = ox0, ox1 do
+              local k = tkey(ox, oy)
+              if fc_tiles[k] and not obs_by_tile[k] then obs_by_tile[k] = fe end
+            end
+          end
+        end
+      end
+    end
+    local own_list = surface.find_entities_filtered({ area = fc_area, force = force })
+    for i = 1, #own_list do
+      local fe = own_list[i]
+      if fe.valid then
+        local fty = fe.type
+        if fty ~= "transport-belt" and fty ~= "underground-belt" and fty ~= "splitter"
+          and fty ~= "character" and fty ~= "entity-ghost" and fty ~= "tile-ghost"
+        then
+          local bb = fe.bounding_box
+          local ox0, oy0 = math.floor(bb.left_top.x + 0.05), math.floor(bb.left_top.y + 0.05)
+          local ox1, oy1 = math.ceil(bb.right_bottom.x - 0.05) - 1, math.ceil(bb.right_bottom.y - 0.05) - 1
+          if ox1 < ox0 then ox1 = ox0 end
+          if oy1 < oy0 then oy1 = oy0 end
+          local is_ld = (fty == "loader" or fty == "loader-1x1")
+          for oy = oy0, oy1 do
+            for ox = ox0, ox1 do
+              local k = tkey(ox, oy)
+              if fc_tiles[k] then
+                if is_ld then loader_by_tile[k] = true else bldg_by_tile[k] = true end
+              end
+            end
+          end
+        end
+      end
+    end
+    for i = 1, #front_checks do
+      local fc = front_checks[i]
+      local fk = tkey(fc.fx, fc.fy)
+      if not loader_by_tile[fk] then
+        local obs = obs_by_tile[fk]
+        local has_other_building = bldg_by_tile[fk] == true
+        if obs then
+          gaps_total = gaps_total + 1
+          if #obstacle_gaps < sample_limit then
+            obstacle_gaps[#obstacle_gaps + 1] = {
+              kind = "rock_or_tree_blocking",
+              belt_unit_number = fc.e.unit_number,
+              belt_position = MCP.P(fc.ep),
+              direction = MCP.dir(fc.edir),
+              gap_position = { x = fc.fx + 0.5, y = fc.fy + 0.5 },
+              obstacle = { name = obs.name, type = obs.type, position = MCP.P(obs.position) },
+            }
+          end
+        elseif fc.is_aligned_next and not has_other_building then
+          gaps_total = gaps_total + 1
+          if #obstacle_gaps < sample_limit then
+            obstacle_gaps[#obstacle_gaps + 1] = {
+              kind = "one_tile_gap",
+              belt_unit_number = fc.e.unit_number,
+              belt_position = MCP.P(fc.ep),
+              direction = MCP.dir(fc.edir),
+              gap_position = { x = fc.fx + 0.5, y = fc.fy + 0.5 },
+              next_belt_position = MCP.P(fc.two_ahead.position),
+            }
+          end
+        elseif fc.total_items > 0 and not pickup_tiles[tkey(fc.tx, fc.ty)] and not has_other_building then
+          dead_end_total = dead_end_total + 1
+          if #dead_ends < sample_limit then
+            dead_ends[#dead_ends + 1] = {
+              unit_number = fc.e.unit_number,
+              name = fc.e.name,
+              position = MCP.P(fc.ep),
+              direction = MCP.dir(fc.edir),
+              items = fc.all_items,
             }
           end
         end
       end
     end
   end
-  ::continue_belt::
 end
 
 -- Pass 2a: Cross-tile same-lane homogeneity check in pure O(1) Lua table lookups (ZERO engine calls!)
