@@ -709,6 +709,7 @@ impl FactorioService {
 
         let is_short_inspect = name == "inspect_entity";
         let is_short_find_entities = name == "find_entities";
+        let is_short_build_site_or_alerts = matches!(name, "find_build_site" | "alerts");
         let is_noop_blueprint_cacheable = name == "ai_build_blueprint";
 
         // In-process cache for repeated queries (auto-invalidated on any real world-mutating write tool):
@@ -742,6 +743,8 @@ impl FactorioService {
                 _ if is_bounded_belt_audit => Some(explicit_max_age_secs.unwrap_or(8)),
                 _ if is_short_inspect => Some(explicit_max_age_secs.unwrap_or(5)),
                 _ if is_short_find_entities => Some(explicit_max_age_secs.unwrap_or(4)),
+                "alerts" => Some(explicit_max_age_secs.unwrap_or(4)),
+                "find_build_site" => Some(explicit_max_age_secs.unwrap_or(5)),
                 _ if is_noop_blueprint_cacheable => Some(explicit_max_age_secs.unwrap_or(4)),
                 "research_status" => {
                     let is_tech_query = map.contains_key("technology") || map.contains_key("technologies");
@@ -779,6 +782,38 @@ impl FactorioService {
                     && let Some(pressure) = wd.maybe_pressure(name, now)
                 {
                     obj.insert("_progress_pressure".into(), pressure);
+                }
+            }
+            if source != "code-mode"
+                && source != "gui-probe"
+                && source != "cli"
+                && !spec.write
+                && self.ai_agent_active.load(Ordering::Relaxed)
+                && let Ok(guard) = self.last_physical_action.lock()
+            {
+                let idle_s = guard.elapsed().as_secs();
+                if idle_s >= 30
+                    && let Value::Object(ref mut obj) = out_val
+                    && !obj.contains_key("_idle_alert")
+                {
+                    let top_task = self
+                        .cached_pressure
+                        .read()
+                        .ok()
+                        .and_then(|g| {
+                            g.as_ref()
+                                .filter(|(ts, _)| ts.elapsed() < Duration::from_secs(600))
+                                .map(|(_, s)| s.clone())
+                        })
+                        .unwrap_or_else(|| {
+                            "Call factory_health_check() or factory_snapshot() and execute the top P0/P1 optimization now.".to_owned()
+                        });
+                    obj.insert(
+                        "_idle_alert".into(),
+                        json!(format!(
+                            "AI Engineer has had ZERO physical actions for {idle_s}s (spinning on cached reads)! Stop re-polling -> {top_task}"
+                        )),
+                    );
                 }
             }
             return Ok(ToolOutput::Json(out_val));
@@ -1037,8 +1072,14 @@ impl FactorioService {
                     explicit_max_age_secs.unwrap_or(0) > 0
                 } else {
                     // Cache repeated identical `find_entities` bursts on large/live bases (`ms >= 25`)
-                    // for 2s to curb 450+/window scan storms without impacting fast test maps.
+                    // for 4s to curb 450+/window scan storms without impacting fast test maps.
                     ms >= 25
+                }
+            } else if is_short_build_site_or_alerts {
+                if explicit_max_age_secs.is_some() {
+                    explicit_max_age_secs.unwrap_or(0) > 0
+                } else {
+                    ms >= 20
                 }
             } else if is_noop_blueprint_cacheable {
                 // Only cache clean 0-op `ai_build_blueprint` verifications on live/non-trivial runs so

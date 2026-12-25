@@ -610,6 +610,25 @@ local function inspect_one(spec, default_allow_missing, is_batch, draw_fx, unit_
   if not e or not e.valid then
     if allow_missing then
       local pos = spec.position or (spec.x ~= nil and spec.y ~= nil and { x = spec.x, y = spec.y } or nil)
+      local ghost_at_pos, remnant_at_pos = nil, nil
+      if pos and pos.x ~= nil and pos.y ~= nil then
+        pcall(function()
+          local surf = MCP.surface(eff_args)
+          local f = MCP.force(eff_args)
+          if not args._fair_play or MCP.is_charted(surf, f, pos.x, pos.y) then
+            local near = surf.find_entities_filtered({ position = pos, radius = spec.radius or 0.75, type = { "entity-ghost", "corpse" }, limit = 4 })
+            for _, ne in ipairs(near) do
+              if ne.valid then
+                if not ghost_at_pos and ne.type == "entity-ghost" and ne.force == f then
+                  ghost_at_pos = { ghost_name = ne.ghost_name, position = MCP.P(ne.position) }
+                elseif not remnant_at_pos and ne.type == "corpse" and type(ne.name) == "string" and ne.name:sub(-9) == "-remnants" then
+                  remnant_at_pos = { name = ne.name, entity_guess = ne.name:sub(1, #ne.name - 9), position = MCP.P(ne.position) }
+                end
+              end
+            end
+          end
+        end)
+      end
       return {
         ok = false,
         found = false,
@@ -618,6 +637,8 @@ local function inspect_one(spec, default_allow_missing, is_batch, draw_fx, unit_
         unit_number = spec.unit_number,
         name = spec.name,
         position = pos and MCP.P(pos) or nil,
+        ghost_at_position = ghost_at_pos,
+        remnant_at_position = remnant_at_pos,
       }, false
     end
     MCP.err("entity not found")
@@ -673,10 +694,18 @@ if type(args.targets) == "table" then
     end
     results[#results + 1] = res
   end
+  local stale_hint = nil
+  if missing_n > 0 and (found_n == 0 or missing_n >= found_n) then
+    stale_hint = string.format(
+      "STALE_TARGETS (%d/%d not found): these coordinates or unit_numbers no longer match live entities (deconstructed, destroyed, or still ghosts — check ghost_at_position/remnant_at_position). Refresh ONCE with find_entities(area=...) instead of re-probing empty coordinates!",
+      missing_n, #results
+    )
+  end
   return {
     count = #results,
     found_count = found_n,
     missing_count = missing_n,
+    stale_targets_hint = stale_hint,
     results = MCP.arr(results),
   }
 end

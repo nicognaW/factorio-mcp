@@ -9429,6 +9429,101 @@ async def test_v01014_blueprint_btg_splitter_ghost_belt_audit_and_inspect128(tmp
             await s.call("ai_spawn", agent_id="test_v01014", dismiss=True)
 
 
+@pytest.mark.anyio
+async def test_v01015_fast_mixed_belt_scan_turret_feeder_and_stale_inspect_hint(tmp_path):
+    """Live E2E test for v0.10.15:
+    1) Closure-free 2-pass MCP.scan_mixed_belt_lanes (in factory_health_check) and audit_belt_network
+       both accurately detect cross-tile same-lane mixed belts.
+    2) factory_health_check O(1) fed_turret_ids distinguishes fed vs unfed low-ammo turrets.
+    3) inspect_entity returns ghost_at_position on ghost tiles and stale_targets_hint on mostly-missing batches.
+    """
+    from mcp import Client
+
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        s = Session(client)
+        setup = json.loads(
+            _raw_rcon_exec(
+                '/silent-command local s=game.surfaces[1] local f=game.forces["player"] '
+                'local pos = s.find_non_colliding_position("rocket-silo", {12, 12}, 48, 1) '
+                'if not pos then pos = {x=12.5, y=12.5} end '
+                'local bx, by = math.floor(pos.x) + 0.5, math.floor(pos.y) + 0.5 '
+                'local area = {{bx - 12, by - 12}, {bx + 12, by + 12}} '
+                'for _, e in pairs(s.find_entities_filtered{area=area, type={"tree","simple-entity","cliff"}}) do if e.valid then e.destroy() end end '
+                'f.chart(s, {{bx - 24, by - 24}, {bx + 24, by + 24}}) '
+                'local units = {} '
+                'local b1 = s.create_entity{name="transport-belt", position={bx, by}, direction=defines.direction.east, force=f} '
+                'local b2 = s.create_entity{name="transport-belt", position={bx + 1, by}, direction=defines.direction.east, force=f} '
+                'b1.get_transport_line(1).insert_at(0.25, {name="iron-plate", count=1}) '
+                'b2.get_transport_line(1).insert_at(0.75, {name="copper-plate", count=1}) '
+                'units[#units+1] = b1.unit_number; units[#units+1] = b2.unit_number '
+                'local t_fed = s.create_entity{name="gun-turret", position={bx, by + 4}, force=f} '
+                't_fed.get_inventory(defines.inventory.turret_ammo).insert{name="firearm-magazine", count=3} '
+                'local ins = s.create_entity{name="inserter", position={bx - 1, by + 4}, direction=defines.direction.west, force=f} '
+                'local t_unfed = s.create_entity{name="gun-turret", position={bx + 5, by + 4}, force=f} '
+                't_unfed.get_inventory(defines.inventory.turret_ammo).insert{name="firearm-magazine", count=2} '
+                'local g1 = s.create_entity{name="entity-ghost", inner_name="steel-chest", position={bx + 4, by}, force=f} '
+                'units[#units+1] = t_fed.unit_number; units[#units+1] = ins.unit_number; units[#units+1] = t_unfed.unit_number '
+                'rcon.print(helpers.table_to_json({bx=bx, by=by, units=units, t_fed=t_fed.unit_number, t_unfed=t_unfed.unit_number}))'
+            )
+        )
+        bx, by = setup["bx"], setup["by"]
+        rcon_units = list(setup["units"])
+        area_box = {"left_top": {"x": bx - 8, "y": by - 6}, "right_bottom": {"x": bx + 10, "y": by + 10}}
+        try:
+            await s.call("ai_spawn", agent_id="test_v01015", name="巡检v01015", position={"x": bx - 3.0, "y": by})
+            # 1) Fast closure-free factory_health_check catches cross-tile mixed belt + fed/unfed low-ammo turrets
+            fh = await s.call("factory_health_check", area=area_box, fresh=True)
+            cb = fh.get("contaminated_belts") or {}
+            assert cb.get("total", 0) >= 1, f"expected cross-tile mixed belt caught in factory_health_check: {fh}"
+            la = fh.get("low_ammo_turrets") or {}
+            assert la.get("total", 0) == 2 and la.get("unfed_total", 0) == 1, (
+                f"expected 2 low-ammo turrets (1 fed, 1 unfed), got: {la}"
+            )
+            samples_by_u = {row["unit_number"]: row for row in la.get("samples") or []}
+            assert samples_by_u[setup["t_fed"]]["has_feeder_inserter"] is True
+            assert samples_by_u[setup["t_unfed"]]["has_feeder_inserter"] is False
+
+            # 2) Fast closure-free audit_belt_network catches cross-tile mixed belt
+            aud = await s.call("audit_belt_network", area=area_box, only_mixed_lanes=True, fresh=True)
+            assert (aud.get("summary") or {}).get("contaminated_lanes", 0) >= 1, (
+                f"expected cross-tile mixed lane in audit_belt_network: {aud}"
+            )
+
+            # 3) inspect_entity reports ghost_at_position (when querying name='steel-chest' on a ghost) & stale_targets_hint
+            insp = await s.call(
+                "inspect_entity",
+                targets=[
+                    {"x": bx, "y": by},
+                    {"x": bx + 4, "y": by, "name": "steel-chest"},
+                    {"x": bx + 7, "y": by - 4},
+                    {"x": bx + 8, "y": by - 4},
+                ],
+                allow_missing=True,
+                fresh=True,
+            )
+            assert insp.get("found_count") == 1 and insp.get("missing_count") == 3, f"unexpected counts: {insp}"
+            assert "STALE_TARGETS" in (insp.get("stale_targets_hint") or ""), f"missing stale_targets_hint: {insp}"
+            ghost_res = insp["results"][1]
+            assert (ghost_res.get("ghost_at_position") or {}).get("ghost_name") == "steel-chest", (
+                f"expected ghost_at_position steel-chest: {ghost_res}"
+            )
+        finally:
+            if rcon_units:
+                id_set = ",".join(f"[{u}]=true" for u in rcon_units)
+                _raw_rcon_exec(
+                    f'/silent-command local s=game.surfaces[1] local kill={{{id_set}}} '
+                    'for _, e in pairs(s.find_entities_filtered{force="player"}) do '
+                    'if e.valid and e.unit_number and kill[e.unit_number] then e.destroy() end end'
+                )
+            _raw_rcon_exec(
+                f'/silent-command local s=game.surfaces[1] '
+                f'for _, e in pairs(s.find_entities_filtered{{area={{{{{bx-8},{by-6}}},{{{bx+10},{by+10}}}}}, type="entity-ghost"}}) do '
+                'if e.valid then e.destroy() end end'
+            )
+            await s.call("ai_spawn", agent_id="test_v01015", dismiss=True)
+
+
+
 
 
 

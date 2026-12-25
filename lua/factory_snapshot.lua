@@ -309,7 +309,8 @@ pcall(function()
         if rt_max_prod ~= nil then
           local no_acc = ((rt_acc or 0) == 0)
           local dead_gen = (g == 0 and (rt_sat == nil or rt_sat == 0))
-          zero_supply = no_acc and (rt_max_prod == 0 or dead_gen)
+          local decaying_dead_fragment = ((rt_sat == 0) and ((rt_load or 0) == 0) and g < 50000)
+          zero_supply = no_acc and (rt_max_prod == 0 or dead_gen or decaying_dead_fragment)
         else
           zero_supply = (g == 0) and ((rt_acc or 0) == 0)
         end

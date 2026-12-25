@@ -33,11 +33,24 @@ local unpowered_by_net = {}
 local contaminated_belts = {}
 local seen_contam_belt = {}
 local starved_scanned = 0
+local starved_cap = (total_machines > 200) and 32 or 48
+local starved_per_bucket = {}
 local starved_ing_counts = {}
 local starved_ing_recipes = {}
 local backed_up_by_product = {}
 local fx_stalled = {}
 local fx_x1, fx_y1, fx_x2, fx_y2 = nil, nil, nil, nil
+local charted_chunks = {}
+local function is_charted_fast(px, py)
+  local cx, cy = math.floor(px / 32), math.floor(py / 32)
+  local ck = cx * 100000 + cy
+  local v = charted_chunks[ck]
+  if v == nil then
+    v = MCP.is_charted(s, f, px, py) == true
+    charted_chunks[ck] = v
+  end
+  return v
+end
 
 local STATUS_CN = {
   no_fuel = "缺燃料",
@@ -185,7 +198,11 @@ for _, e in pairs(ents) do
     local is_backed_up_status = (sname == "full_output" or sname == "not_enough_space_in_output" or sname == "waiting_for_space_in_destination")
     local starved_diag = nil
     local rec = nil
-    if need_sample or (is_starved_status and starved_scanned < 48) or is_backed_up_status then
+    local need_starved_scan = false
+    if is_starved_status and starved_scanned < starved_cap then
+      need_starved_scan = true
+    end
+    if need_sample or need_starved_scan or is_backed_up_status then
       local rok, r = pcall(function() return e.get_recipe() end)
       if rok and r then
         rec = r.name
@@ -203,40 +220,45 @@ for _, e in pairs(ents) do
         end
       end
     end
-    if is_starved_status and starved_scanned < 48 then
-      starved_scanned = starved_scanned + 1
-      local do_trace = (#contaminated_belts < 4)
-      starved_diag = MCP.diagnose_starved_machine(s, f, e, do_trace)
-      if starved_diag then
-        if not rec and starved_diag.recipe then rec = starved_diag.recipe end
-        if starved_diag.missing_ingredients then
-          for _, mi in ipairs(starved_diag.missing_ingredients) do
-            starved_ing_counts[mi] = (starved_ing_counts[mi] or 0) + 1
-            if rec then
-              starved_ing_recipes[mi] = starved_ing_recipes[mi] or {}
-              starved_ing_recipes[mi][rec] = true
+    if need_starved_scan then
+      local bkey = (rec or e.name) .. ":" .. sname
+      local bcnt = starved_per_bucket[bkey] or 0
+      if need_sample or bcnt < 4 then
+        starved_per_bucket[bkey] = bcnt + 1
+        starved_scanned = starved_scanned + 1
+        local do_trace = (#contaminated_belts < 4)
+        starved_diag = MCP.diagnose_starved_machine(s, f, e, do_trace)
+        if starved_diag then
+          if not rec and starved_diag.recipe then rec = starved_diag.recipe end
+          if starved_diag.missing_ingredients then
+            for _, mi in ipairs(starved_diag.missing_ingredients) do
+              starved_ing_counts[mi] = (starved_ing_counts[mi] or 0) + 1
+              if rec then
+                starved_ing_recipes[mi] = starved_ing_recipes[mi] or {}
+                starved_ing_recipes[mi][rec] = true
+              end
             end
           end
-        end
-        if starved_diag.contaminated_belts then
-          for _, cb in ipairs(starved_diag.contaminated_belts) do
-            local key = cb.belt_unit_number or (tostring(cb.belt_position.x) .. "," .. tostring(cb.belt_position.y))
-            if not seen_contam_belt[key] and #contaminated_belts < max_samples then
-              seen_contam_belt[key] = true
-              contaminated_belts[#contaminated_belts + 1] = {
-                machine = e.name,
-                machine_unit_number = e.unit_number,
-                machine_position = MCP.P(e.position),
-                recipe = rec,
-                missing_ingredients = starved_diag.missing_ingredients,
-                belt_name = cb.belt_name,
-                belt_unit_number = cb.belt_unit_number,
-                belt_position = cb.belt_position,
-                unexpected_items = cb.unexpected_items,
-                mixed_lanes = cb.mixed_lanes,
-                fuel_flooded_both_lanes = cb.fuel_flooded_both_lanes,
-                upstream_sources = cb.upstream_sources,
-              }
+          if starved_diag.contaminated_belts then
+            for _, cb in ipairs(starved_diag.contaminated_belts) do
+              local key = cb.belt_unit_number or (tostring(cb.belt_position.x) .. "," .. tostring(cb.belt_position.y))
+              if not seen_contam_belt[key] and #contaminated_belts < max_samples then
+                seen_contam_belt[key] = true
+                contaminated_belts[#contaminated_belts + 1] = {
+                  machine = e.name,
+                  machine_unit_number = e.unit_number,
+                  machine_position = MCP.P(e.position),
+                  recipe = rec,
+                  missing_ingredients = starved_diag.missing_ingredients,
+                  belt_name = cb.belt_name,
+                  belt_unit_number = cb.belt_unit_number,
+                  belt_position = cb.belt_position,
+                  unexpected_items = cb.unexpected_items,
+                  mixed_lanes = cb.mixed_lanes,
+                  fuel_flooded_both_lanes = cb.fuel_flooded_both_lanes,
+                  upstream_sources = cb.upstream_sources,
+                }
+              end
             end
           end
         end
@@ -365,7 +387,7 @@ pcall(function()
   for _, e in pairs(s.find_entities_filtered(rem_flt)) do
     if e.valid and type(e.name) == "string" and e.name:sub(-9) == "-remnants" then
       local ep = e.position
-      if ep and (not fair or MCP.is_charted(s, f, ep.x, ep.y)) then
+      if ep and (not fair or is_charted_fast(ep.x, ep.y)) then
         remnants_total = remnants_total + 1
         if #remnants_samples < max_samples then
           local guess = e.name:sub(1, #e.name - 9)
@@ -516,7 +538,8 @@ for _, pole in pairs(poles) do
       end
       local no_acc = ((rt_acc or 0) == 0)
       local dead_gen = (prod == 0 and (rt_sat == nil or rt_sat == 0))
-      local zero_supply = no_acc and (((rt_max_prod or 0) == 0) or dead_gen)
+      local decaying_dead_fragment = ((rt_sat == 0) and ((rt_load or 0) == 0) and (prod * 60) < 50000)
+      local zero_supply = no_acc and (((rt_max_prod or 0) == 0) or dead_gen or decaying_dead_fragment)
       if cons > 0 and not zero_supply then
         if rt_load ~= nil and rt_load > max_rt_load then max_rt_load = rt_load end
         local sat = (rt_sat ~= nil) and rt_sat or (prod / cons)
@@ -695,12 +718,15 @@ local jammed_total = 0
 local jammed_samples = {}
 local unpowered_ins_total = 0
 local unpowered_ins_samples = {}
+local fed_turret_ids = {}
 pcall(function()
   local ins_flt = { force = f, type = "inserter" }
   if area then ins_flt.area = area end
   local inserters = s.find_entities_filtered(ins_flt)
-  for _, ins in ipairs(inserters) do
-    if ins.status == defines.entity_status.no_power then
+  local st_no_power = defines.entity_status.no_power
+  for i = 1, #inserters do
+    local ins = inserters[i]
+    if ins.status == st_no_power then
       unpowered_ins_total = unpowered_ins_total + 1
       if #unpowered_ins_samples < max_samples then
         unpowered_ins_samples[#unpowered_ins_samples + 1] = {
@@ -716,10 +742,12 @@ pcall(function()
         fx_stalled[#fx_stalled + 1] = { e = ins, status = "no_power", cn = "断电机械臂", x = p.x, y = p.y }
       end
     end
-    local has_both_targets = false
-    pcall(function()
-      has_both_targets = (ins.pickup_target ~= nil and ins.pickup_target.valid and ins.drop_target ~= nil and ins.drop_target.valid)
-    end)
+    local pt = ins.pickup_target
+    local dt = ins.drop_target
+    if dt and dt.valid and dt.type == "ammo-turret" and dt.unit_number then
+      fed_turret_ids[dt.unit_number] = true
+    end
+    local has_both_targets = (pt ~= nil and pt.valid and dt ~= nil and dt.valid)
     local info = (not has_both_targets) and MCP.inspect_inserter_targets(s, f, ins) or nil
     if info and info.issue then
       dangling_total = dangling_total + 1
@@ -744,9 +772,8 @@ pcall(function()
         fx_stalled[#fx_stalled + 1] = { e = ins, status = "dangling_inserter", cn = "悬空机械臂", x = p.x, y = p.y }
       end
     end
-    local hs_valid = false
-    pcall(function() hs_valid = ins.held_stack and ins.held_stack.valid_for_read == true end)
-    local jam = hs_valid and MCP.inspect_inserter_jam(ins) or nil
+    local hs = ins.held_stack
+    local jam = (hs and hs.valid_for_read) and MCP.inspect_inserter_jam(ins) or nil
     if jam then
       jammed_total = jammed_total + 1
       if #jammed_samples < max_samples then
@@ -812,21 +839,24 @@ pcall(function()
       end
     elseif ammo_cnt < low_ammo_threshold then
       low_ammo_total = low_ammo_total + 1
-      local has_feeder = false
-      pcall(function()
-        local tp = t.position
-        local near_ins = s.find_entities_filtered({
-          force = f,
-          type = "inserter",
-          area = { { tp.x - 3.0, tp.y - 3.0 }, { tp.x + 3.0, tp.y + 3.0 } },
-        })
-        for _, ins in ipairs(near_ins) do
-          if ins.valid and ins.drop_target == t then
-            has_feeder = true
-            break
+      local has_feeder = (t.unit_number ~= nil and fed_turret_ids[t.unit_number] == true)
+      if not has_feeder and area then
+        -- Bounded area scan edge case: inserter might sit just outside `area` feeding a turret on the border
+        pcall(function()
+          local tp = t.position
+          local near_ins = s.find_entities_filtered({
+            force = f,
+            type = "inserter",
+            area = { { tp.x - 3.0, tp.y - 3.0 }, { tp.x + 3.0, tp.y + 3.0 } },
+          })
+          for _, ins in ipairs(near_ins) do
+            if ins.valid and ins.drop_target == t then
+              has_feeder = true
+              break
+            end
           end
-        end
-      end)
+        end)
+      end
       if not has_feeder then low_ammo_unfed_total = low_ammo_unfed_total + 1 end
       low_ammo_all[#low_ammo_all + 1] = {
         e = t,
@@ -877,7 +907,7 @@ if empty_turrets_total > 0 or low_ammo_unfed_total > 0 or remnants_total > 0 or 
     local need_ammo_check = (empty_turrets_total > 0 or low_ammo_unfed_total > 0)
     local need_spare_check = (remnants_total > 0 or damaged_total > 0)
     for _, ch in ipairs(chests) do
-      if ch.valid and MCP.is_charted(s, f, ch.position.x, ch.position.y) then
+      if ch.valid and is_charted_fast(ch.position.x, ch.position.y) then
         local inv = ch.get_inventory(defines.inventory.chest)
         if inv and inv.valid then
           if need_ammo_check then
@@ -974,7 +1004,7 @@ pcall(function()
     [defines.direction.west] = { -1, 0 },
   }
   for _, ug in ipairs(ugs) do
-    if ug.valid and MCP.is_charted(s, f, ug.position.x, ug.position.y) then
+    if ug.valid and is_charted_fast(ug.position.x, ug.position.y) then
       local nb = nil
       pcall(function() nb = ug.underground_belt_neighbour end)
       if not nb or not nb.valid then
@@ -1099,7 +1129,7 @@ pcall(function()
         if re.valid then
           local rp = re.position
           local rkey = cl.ore .. ":" .. math.floor(rp.x) .. "," .. math.floor(rp.y)
-          if not seen_res[rkey] and MCP.is_charted(s, f, rp.x, rp.y) then
+          if not seen_res[rkey] and is_charted_fast(rp.x, rp.y) then
             seen_res[rkey] = true
             rem = rem + (re.amount or 0)
             tiles = tiles + 1

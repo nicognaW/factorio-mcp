@@ -22,9 +22,22 @@ local by_tile = {}
 local function tkey(tx, ty) return tx * 100000 + ty end
 
 local MAX_SCAN = 12000
+local charted_chunks = {}
+local function can_see_own(e)
+  if not fair then return true end
+  local ep = e.position
+  local cx, cy = math.floor(ep.x / 32), math.floor(ep.y / 32)
+  local ck = cx * 100000 + cy
+  local v = charted_chunks[ck]
+  if v == nil then
+    v = MCP.is_charted(surface, force, ep.x, ep.y) == true
+    charted_chunks[ck] = v
+  end
+  return v
+end
 local function add_belt(e)
   if #belts >= MAX_SCAN then return end
-  if e.valid and (not fair or MCP.can_see(surface, force, e)) then
+  if e.valid and can_see_own(e) then
     belts[#belts + 1] = e
     if not only_mixed or e.type == "transport-belt" then
       local bb = e.bounding_box
@@ -338,25 +351,30 @@ for i = 1, #belts do
   local dx, dy = dir_delta(e.direction)
 
   -- 1) Check lane homogeneity & item totals on transport lines 1 (left) and 2 (right)
-  --    Fast O(1) `#line > 0` skip avoids allocating Lua tables for empty belt lines!
+  --    Fast closure-free O(1) `#line > 0` skip avoids allocating closures/tables for empty belt lines!
   local total_items = 0
   local all_items = {}
   local lane_items = {}
   local max_lines = (e.type == "splitter") and 4 or 2
   for li = 1, max_lines do
-    pcall(function()
-      local line = e.get_transport_line(li)
-      if line and line.valid and #line > 0 then
-        local lmap = MCP.contents(line) or {}
-        lane_items[li] = lmap
-        local distinct = 0
-        for iname, cnt in pairs(lmap) do
-          if cnt > 0 then
-            distinct = distinct + 1
-            all_items[iname] = (all_items[iname] or 0) + cnt
-            total_items = total_items + cnt
-          end
+    local line = e.get_transport_line(li)
+    if line and line.valid and #line > 0 then
+      local raw_c = line.get_contents()
+      local lmap = {}
+      local distinct = 0
+      for idx = 1, #raw_c do
+        local entry = raw_c[idx]
+        local iname = entry.name
+        local cnt = entry.count or 0
+        if iname and cnt > 0 then
+          if not lmap[iname] then distinct = distinct + 1 end
+          lmap[iname] = (lmap[iname] or 0) + cnt
+          all_items[iname] = (all_items[iname] or 0) + cnt
+          total_items = total_items + cnt
         end
+      end
+      if distinct > 0 then
+        lane_items[li] = lmap
         if distinct >= 2 then
           contaminated_total = contaminated_total + 1
           if #contaminated < sample_limit then
@@ -375,7 +393,7 @@ for i = 1, #belts do
           end
         end
       end
-    end)
+    end
   end
   -- Cross-tile same-lane check: catch mixed items spaced >0.5 tiles apart on two consecutive same-direction belts!
   if total_items > 0 and e.type == "transport-belt" and (dx ~= 0 or dy ~= 0) then
@@ -383,40 +401,46 @@ for i = 1, #belts do
     if front and front.valid and front.type == "transport-belt" and front.direction == e.direction then
       for li = 1, 2 do
         local cur_m = lane_items[li]
-        if cur_m and next(cur_m) then
-          pcall(function()
-            local fl = front.get_transport_line(li)
-            if fl and fl.valid and #fl > 0 then
-              local fm = MCP.contents(fl)
-              if fm and next(fm) then
-                local combined = {}
-                local dist_c = 0
-                for k, v in pairs(cur_m) do combined[k] = (combined[k] or 0) + v; dist_c = dist_c + 1 end
-                for k, v in pairs(fm) do
-                  if not combined[k] then dist_c = dist_c + 1 end
-                  combined[k] = (combined[k] or 0) + v
+        if cur_m then
+          local fl = front.get_transport_line(li)
+          if fl and fl.valid and #fl > 0 then
+            local fraw = fl.get_contents()
+            if #fraw > 0 then
+              local diff_found = false
+              for idx = 1, #fraw do
+                local fn = fraw[idx].name
+                if fn and (fraw[idx].count or 0) > 0 and not cur_m[fn] then
+                  diff_found = true
+                  break
                 end
-                if dist_c >= 2 then
-                  contaminated_total = contaminated_total + 1
-                  if #contaminated < sample_limit then
-                    contaminated[#contaminated + 1] = {
-                      unit_number = e.unit_number,
-                      name = e.name,
-                      x = pos.x,
-                      y = pos.y,
-                      position = pos,
-                      flush_pos = pos,
-                      direction = MCP.dir(e.direction),
-                      lane = (li == 1) and "left" or "right",
-                      line_index = li,
-                      cross_tile = true,
-                      items = combined,
-                    }
-                  end
+              end
+              if diff_found then
+                local combined = {}
+                for k, v in pairs(cur_m) do combined[k] = v end
+                for idx = 1, #fraw do
+                  local fn = fraw[idx].name
+                  local fc = fraw[idx].count or 0
+                  if fn and fc > 0 then combined[fn] = (combined[fn] or 0) + fc end
+                end
+                contaminated_total = contaminated_total + 1
+                if #contaminated < sample_limit then
+                  contaminated[#contaminated + 1] = {
+                    unit_number = e.unit_number,
+                    name = e.name,
+                    x = pos.x,
+                    y = pos.y,
+                    position = pos,
+                    flush_pos = pos,
+                    direction = MCP.dir(e.direction),
+                    lane = (li == 1) and "left" or "right",
+                    line_index = li,
+                    cross_tile = true,
+                    items = combined,
+                  }
                 end
               end
             end
-          end)
+          end
         end
       end
     end

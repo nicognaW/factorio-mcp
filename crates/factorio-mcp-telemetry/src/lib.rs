@@ -628,24 +628,45 @@ fn push_ring<T>(q: &mut VecDeque<T>, val: T, max_len: usize) {
     q.push_back(val);
 }
 
-/// Derive a canonical deduplication key for a mission item title so repeated or slightly reworded
-/// updates for the same task code (e.g. `✓ P52G ...` / `P52G ...`) overwrite in place instead of duplicating.
-pub fn mission_dedupe_key(title: &str) -> String {
-    let trimmed = title.trim();
-    if let Some(first) = trimmed.split_whitespace().next() {
-        let code = first.trim_matches(|c: char| "✓✗▶•·:-：()[]".contains(c));
-        let looks_task_code = code.len() >= 2
-            && code.len() <= 12
-            && code.bytes().next().is_some_and(|b| b.is_ascii_uppercase())
-            && code.bytes().any(|b| b.is_ascii_digit())
-            && code
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-        if looks_task_code {
-            return format!("code:{}", code.to_ascii_uppercase());
-        }
+/// Strip leading status glyphs/bullets and whitespace from a mission title (e.g. `✓ P52G ...` -> `P52G ...`).
+pub fn strip_leading_mission_glyphs(title: &str) -> &str {
+    title.trim_start_matches(|c: char| c.is_whitespace() || "✓✗✔✕▶▸►•·●○◉◈-—–:：()[]【】".contains(c))
+}
+
+/// Extract a leading task code token (e.g. `P52G` from `✓ P52G 扩建`, `P52G：扩建`, `[P52G] 扩建`).
+fn extract_mission_task_code(title: &str) -> Option<(String, &str)> {
+    let rest = strip_leading_mission_glyphs(title);
+    if rest.is_empty() {
+        return None;
     }
-    trimmed.to_owned()
+    let end = rest
+        .char_indices()
+        .find(|&(_, c)| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+        .map(|(idx, _)| idx)
+        .unwrap_or(rest.len());
+    let code = rest[..end].trim_matches(|c: char| c == '-' || c == '_');
+    let looks_task_code = code.len() >= 2
+        && code.len() <= 12
+        && code.bytes().next().is_some_and(|b| b.is_ascii_uppercase())
+        && code.bytes().any(|b| b.is_ascii_digit())
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if looks_task_code {
+        let body = rest[end..].trim_start_matches(|c: char| c.is_whitespace() || ":：-—–()[]【】·•".contains(c));
+        Some((code.to_ascii_uppercase(), body))
+    } else {
+        None
+    }
+}
+
+/// Derive a canonical deduplication key for a mission item title so repeated or slightly reworded
+/// updates for the same task code (e.g. `✓ P52G ...` / `▶ P52G ...` / `P52G：...`) overwrite in place instead of duplicating.
+pub fn mission_dedupe_key(title: &str) -> String {
+    if let Some((code, _)) = extract_mission_task_code(title) {
+        return format!("code:{code}");
+    }
+    strip_leading_mission_glyphs(title).trim().to_owned()
 }
 
 /// Detect titles that explicitly describe a paused, suspended, blocked, or still-retrying task
@@ -670,23 +691,12 @@ pub fn looks_paused_or_retrying_title(title: &str) -> bool {
         || low.contains("blocked")
 }
 
-/// Strip a leading task code (`P0D`, `P95C`, etc.) to inspect the human body text of a mission title.
+/// Strip a leading task code (`P0D`, `P95C`, `✓ P52G：`, etc.) to inspect the human body text of a mission title.
 fn mission_body_text(title: &str) -> &str {
-    let trimmed = title.trim();
-    if let Some((first, rest)) = trimmed.split_once(char::is_whitespace) {
-        let code = first.trim_matches(|c: char| "✓✗▶•·:-：()[]".contains(c));
-        let looks_task_code = code.len() >= 2
-            && code.len() <= 12
-            && code.bytes().next().is_some_and(|b| b.is_ascii_uppercase())
-            && code.bytes().any(|b| b.is_ascii_digit())
-            && code
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-        if looks_task_code {
-            return rest.trim();
-        }
+    if let Some((_, body)) = extract_mission_task_code(title) {
+        return body.trim();
     }
-    trimmed
+    strip_leading_mission_glyphs(title).trim()
 }
 
 impl LiveTelemetryState {
@@ -1051,6 +1061,10 @@ impl LiveTelemetryState {
             let mut next: Vec<MissionItem> = Vec::with_capacity(full_tasks.len().min(24));
             for item in full_tasks.iter().take(24) {
                 let mut cloned = item.clone();
+                let stripped = strip_leading_mission_glyphs(&cloned.title).trim();
+                if !stripped.is_empty() {
+                    cloned.title = stripped.to_owned();
+                }
                 if cloned.started_at.is_empty() {
                     cloned.started_at = timestamp.to_owned();
                 }
@@ -1147,7 +1161,7 @@ impl LiveTelemetryState {
         }
 
         if let Some(ref title) = upd.title {
-            let clean = title.trim();
+            let clean = strip_leading_mission_glyphs(title).trim();
             if !clean.is_empty() {
                 let had_full_tasks = upd.tasks.is_some();
                 let mut new_status = upd.status.unwrap_or(MissionStatus::InProgress);
@@ -1630,5 +1644,40 @@ mod tests {
         assert_eq!(st.research_pct, Some(71.2));
         assert_eq!(st.power_mw, Some(9.42));
         assert_eq!(st.machines_total, Some(448));
+    }
+
+    #[test]
+    fn mission_dedupe_normalizes_leading_glyphs_and_cjk_colon() {
+        assert_eq!(mission_dedupe_key("✓ P52G 机器人指令平台扩建"), "code:P52G");
+        assert_eq!(mission_dedupe_key("▶ P52G：机器人指令平台扩建"), "code:P52G");
+        assert_eq!(mission_dedupe_key("[P52G] 机器人指令平台扩建"), "code:P52G");
+        assert_eq!(mission_dedupe_key("P52G 机器人指令平台扩建"), "code:P52G");
+
+        let mut st = LiveTelemetryState::default();
+        let mk = |id: &str, title: &str, status: MissionStatus| MissionItem {
+            id: id.into(),
+            title: title.into(),
+            category: "主控任务".into(),
+            status,
+            detail: None,
+            progress_pct: None,
+            started_at: String::new(),
+            updated_at: None,
+            ops_count: 0,
+        };
+        st.apply_mission_update(
+            &MissionUpdate {
+                tasks: Some(vec![
+                    mk("1", "✓ P52G 机器人指令平台扩建", MissionStatus::Done),
+                    mk("2", "P52G：仅用幽灵蓝图扩建", MissionStatus::Done),
+                    mk("3", "▶ P109C 清理煤堵采矿机", MissionStatus::InProgress),
+                ]),
+                ..Default::default()
+            },
+            "08:36:00",
+        );
+        assert_eq!(st.missions.len(), 2, "duplicate ✓ P52G + P52G： must collapse to 1 row");
+        assert_eq!(st.missions[0].title, "P109C 清理煤堵采矿机");
+        assert_eq!(st.missions[1].title, "P52G 机器人指令平台扩建");
     }
 }

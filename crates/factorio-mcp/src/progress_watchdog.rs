@@ -75,6 +75,8 @@ pub struct ProgressWatchdog {
     power_sat_pct: f64,
     boiler_fuel_deficit: Option<String>,
     empty_turrets: i64,
+    empty_turret_sample: Option<String>,
+    low_ammo_unfed_turrets: i64,
     off_network_damaged: i64,
     off_network_damaged_sample: Option<String>,
     p0_crisis_since: Option<Instant>,
@@ -165,6 +167,8 @@ impl ProgressWatchdog {
             power_sat_pct: 100.0,
             boiler_fuel_deficit: None,
             empty_turrets: 0,
+            empty_turret_sample: None,
+            low_ammo_unfed_turrets: 0,
             off_network_damaged: 0,
             off_network_damaged_sample: None,
             p0_crisis_since: None,
@@ -567,6 +571,16 @@ impl ProgressWatchdog {
                     .pointer("/empty_turrets/total")
                     .and_then(Value::as_i64)
                     .unwrap_or(0);
+                self.empty_turret_sample = if self.empty_turrets > 0 {
+                    val.pointer("/empty_turrets/samples/0/position")
+                        .and_then(|p| Some(format!("({:.0},{:.0})", p.get("x")?.as_f64()?, p.get("y")?.as_f64()?)))
+                } else {
+                    None
+                };
+                self.low_ammo_unfed_turrets = val
+                    .pointer("/low_ammo_turrets/unfed_total")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
                 self.off_network_damaged = val
                     .pointer("/damaged/off_network_total")
                     .and_then(Value::as_i64)
@@ -778,9 +792,14 @@ impl ProgressWatchdog {
         } else if !Self::is_non_counting_meta_tool(tool) {
             self.calls_since_physical_work = self.calls_since_physical_work.saturating_add(1);
             if tool == "inspect_entity" {
-                let is_empty = val.get("found_count").and_then(Value::as_u64) == Some(0)
-                    || val.get("found").and_then(Value::as_bool) == Some(false);
-                if is_empty {
+                let total_cnt = val.get("count").and_then(Value::as_u64).unwrap_or(1);
+                let found_cnt = val.get("found_count").and_then(Value::as_u64);
+                let missing_cnt = val.get("missing_count").and_then(Value::as_u64).unwrap_or(0);
+                let is_empty_or_mostly_missing = found_cnt == Some(0)
+                    || val.get("found").and_then(Value::as_bool) == Some(false)
+                    || (missing_cnt > 0
+                        && found_cnt.is_some_and(|fc| fc * 2 < total_cnt));
+                if is_empty_or_mostly_missing {
                     self.consecutive_empty_inspects = self.consecutive_empty_inspects.saturating_add(1);
                 } else {
                     self.consecutive_empty_inspects = 0;
@@ -862,7 +881,11 @@ impl ProgressWatchdog {
                         .and_then(|r| r.get("count").and_then(Value::as_i64))
                 })
                 .unwrap_or(0);
-            if let Some(g) = val.pointer("/backlog/ghosts").and_then(Value::as_i64) {
+            if let Some(g) = val
+                .pointer("/construction_backlog/ghosts")
+                .or_else(|| val.pointer("/backlog/ghosts"))
+                .and_then(Value::as_i64)
+            {
                 self.last_known_ghosts = g;
             }
             if let Some(ern) = val.get("empty_roboport_network").filter(|v| v.is_object()) {
@@ -1202,9 +1225,10 @@ impl ProgressWatchdog {
         // Channel A: Persistent P0 survival crisis (boilers out of fuel / brownout / empty turrets)
         if let Some(since) = self.p0_crisis_since {
             let secs = now.saturating_duration_since(since).as_secs();
-            let severe_fuel_crisis = self.no_fuel_boilers >= 3
-                || (self.no_fuel_boilers > 0 && self.boiler_fuel_deficit.is_some());
-            let lv = if severe_fuel_crisis {
+            let severe_fuel_or_defense_crisis = self.no_fuel_boilers >= 3
+                || (self.no_fuel_boilers > 0 && self.boiler_fuel_deficit.is_some())
+                || self.empty_turrets >= 5;
+            let lv = if severe_fuel_or_defense_crisis {
                 if secs >= 240 {
                     PressureLevel::Critical
                 } else if secs >= 90 {
@@ -1244,7 +1268,17 @@ impl ProgressWatchdog {
                     parts.push(format!("boiler fuel deficit ({fd})"));
                 }
                 if self.empty_turrets > 0 {
-                    parts.push(format!("{} empty turret(s)", self.empty_turrets));
+                    let loc = self
+                        .empty_turret_sample
+                        .as_deref()
+                        .map(|p| format!(" (e.g. {p})"))
+                        .unwrap_or_default();
+                    let low_tail = if self.low_ammo_unfed_turrets > 0 {
+                        format!(" + {} unfed low-ammo turret(s)", self.low_ammo_unfed_turrets)
+                    } else {
+                        String::new()
+                    };
+                    parts.push(format!("{} empty turret(s){loc}{low_tail}", self.empty_turrets));
                 }
                 if self.off_network_damaged > 0 {
                     if let Some(ref smp) = self.off_network_damaged_sample {
@@ -1269,7 +1303,12 @@ impl ProgressWatchdog {
                             )
                         }
                     } else if self.empty_turrets > 0 {
-                        "Restock empty turrets immediately via ai_maintenance_sweep(min_turret_ammo=10).".into()
+                        let loc = self
+                            .empty_turret_sample
+                            .as_deref()
+                            .map(|p| format!(" starting near {p}"))
+                            .unwrap_or_default();
+                        format!("Restock {} empty turret(s){loc} immediately via ai_fetch_items(items=['firearm-magazine']) + ai_maintenance_sweep(min_turret_ammo=10)!", self.empty_turrets)
                     } else if self.off_network_damaged > 0 {
                         let loc = self
                             .off_network_damaged_sample
@@ -1728,11 +1767,11 @@ impl ProgressWatchdog {
             || self.consecutive_empty_inspects >= 3
             || self.consecutive_noop_blueprints >= 3
         {
-            let lv = if self.calls_since_physical_work >= 60
-                || (no_work_secs >= 360 && self.calls_since_physical_work >= 20)
+            let lv = if self.calls_since_physical_work >= 45
+                || (no_work_secs >= 300 && self.calls_since_physical_work >= 20)
             {
                 PressureLevel::Critical
-            } else if self.calls_since_physical_work >= 35
+            } else if self.calls_since_physical_work >= 25
                 || (no_work_secs >= 180 && self.calls_since_physical_work >= 12)
                 || self.consecutive_empty_inspects >= 5
                 || self.consecutive_noop_blueprints >= 5
@@ -1743,7 +1782,7 @@ impl ProgressWatchdog {
             };
             level = level.max(lv);
             let extra = if self.consecutive_empty_inspects >= 3 {
-                format!(" (including {} consecutive empty 0/N inspect_entity probes)", self.consecutive_empty_inspects)
+                format!(" (including {} consecutive empty 0/N inspect_entity or mostly-missing probes — refresh coords ONCE via find_entities!)", self.consecutive_empty_inspects)
             } else if self.consecutive_noop_blueprints >= 3 {
                 format!(" (including {} consecutive 0-op ai_build_blueprint re-verifications)", self.consecutive_noop_blueprints)
             } else if no_work_secs >= 180 {
@@ -2582,5 +2621,49 @@ mod tests {
             .maybe_pressure("ai_status", t0 + Duration::from_secs(305))
             .expect("expected ESCALATED at 5m for iron-plate 0/m total collapse");
         assert_eq!(p_esc["level"], "ESCALATED");
+    }
+
+    #[test]
+    fn partial_empty_inspects_empty_turrets_fast_escalation_and_construction_backlog_ghosts() {
+        let t0 = Instant::now();
+        let mut wd = ProgressWatchdog::new_at(t0);
+        // 3 consecutive mostly-missing inspect_entity calls (1/8, 0/1, 1/8) trigger READ_ONLY_SPIN_LOOP
+        for i in 0..3 {
+            wd.observe(
+                "inspect_entity",
+                &json!({"count": 8, "found_count": 1, "missing_count": 7}),
+                t0 + Duration::from_secs(i),
+            );
+        }
+        let p_spin = wd
+            .maybe_pressure("inspect_entity", t0 + Duration::from_secs(5))
+            .expect("expected READ_ONLY_SPIN_LOOP on repeated 1/8 partial empty inspects");
+        assert!(p_spin["blockers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b.as_str().unwrap().contains("READ_ONLY_SPIN_LOOP")));
+
+        // factory_health_check construction_backlog.ghosts + >=5 empty turrets accelerate Channel A
+        let mut wd2 = ProgressWatchdog::new_at(t0);
+        wd2.observe(
+            "factory_health_check",
+            &json!({
+                "construction_backlog": {"ghosts": 155},
+                "empty_turrets": {
+                    "total": 9,
+                    "samples": [{"position": {"x": 42.0, "y": -18.0}}]
+                },
+                "low_ammo_turrets": {"total": 15, "unfed_total": 11}
+            }),
+            t0,
+        );
+        assert_eq!(wd2.last_known_ghosts, 155);
+        let p_tur = wd2
+            .maybe_pressure("ai_status", t0 + Duration::from_secs(95))
+            .expect("expected ESCALATED at 95s for 9 empty turrets");
+        assert_eq!(p_tur["level"], "ESCALATED");
+        assert!(p_tur["required_action"].as_str().unwrap().contains("(42,-18)"));
+        assert!(p_tur["required_action"].as_str().unwrap().contains("ai_maintenance_sweep"));
     }
 }

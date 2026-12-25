@@ -2114,49 +2114,125 @@ function MCP.scan_mixed_belt_lanes(surface, force, area, max_clusters)
     end
   end
 
-  for _, b in ipairs(belts) do
+  -- Fast closure-free 2-pass scan: O(1) `#tl == 0` empty-line skip, per-chunk charted cache,
+  -- and O(1) tile hash map for cross-tile straight-through checks (zero C++ belt_neighbours / double get_contents!).
+  local charted_chunks = {}
+  local function chunk_charted(px, py)
+    local cx, cy = math.floor(px / 32), math.floor(py / 32)
+    local ck = cx * 100000 + cy
+    local v = charted_chunks[ck]
+    if v == nil then
+      v = MCP.is_charted(surface, force, px, py) == true
+      charted_chunks[ck] = v
+    end
+    return v
+  end
+
+  local by_tile = {}
+  local lane1_item = {}
+  local lane1_cnt = {}
+  local lane2_item = {}
+  local lane2_cnt = {}
+  local single_belts = {}
+  local single_n = 0
+
+  local function tkey(tx, ty) return tx * 100000 + ty end
+
+  for i = 1, #belts do
+    local b = belts[i]
     if b.valid then
       local bp = b.position
-      if MCP.is_charted(surface, force, bp.x, bp.y) then
-        local max_li = (b.type == "splitter") and 4 or 2
+      if chunk_charted(bp.x, bp.y) then
+        local btype = b.type
+        local is_tb = (btype == "transport-belt")
+        local tk = is_tb and tkey(math.floor(bp.x), math.floor(bp.y)) or nil
+        if tk then by_tile[tk] = b end
+        local max_li = (btype == "splitter") and 4 or 2
         local flagged_tile = false
+        local l1_it, l1_c, l2_it, l2_c = nil, nil, nil, nil
         for li = 1, max_li do
-          local ok, tl = pcall(function() return b.get_transport_line(li) end)
-          if ok and tl and tl.valid then
-            local c = MCP.contents(tl)
-            if c and next(c) then
-              local keys = _sorted_item_keys(c)
-              if #keys >= 2 then
-                find_or_add_cluster(b, li, keys, c, "same_tile_mixed_lane")
-                flagged_tile = true
-                break
-              elseif #keys == 1 and b.type == "transport-belt" and li <= 2 then
-                -- Sparse cross-tile same-lane check against straight-through downstream neighbour
-                local item_a = keys[1]
-                local ok_bn, bn = pcall(function() return b.belt_neighbours end)
-                if ok_bn and bn and bn.outputs then
-                  for _, front in ipairs(bn.outputs) do
-                    if front and front.valid and front.type == "transport-belt" and front.direction == b.direction then
-                      local ok_fl, fl = pcall(function() return front.get_transport_line(li) end)
-                      if ok_fl and fl and fl.valid then
-                        local fc = MCP.contents(fl)
-                        if fc and next(fc) then
-                          local fkeys = _sorted_item_keys(fc)
-                          if #fkeys == 1 and fkeys[1] ~= item_a then
-                            local pair = (item_a < fkeys[1]) and { item_a, fkeys[1] } or { fkeys[1], item_a }
-                            local merged = { [item_a] = c[item_a], [fkeys[1]] = fc[fkeys[1]] }
-                            find_or_add_cluster(b, li, pair, merged, "cross_tile_mixed_lane")
-                            flagged_tile = true
-                            break
-                          end
-                        end
-                      end
-                    end
-                  end
+          local tl = b.get_transport_line(li)
+          if tl and tl.valid and #tl > 0 then
+            local raw_c = tl.get_contents()
+            local first_name, first_cnt = nil, 0
+            local multi = false
+            for idx = 1, #raw_c do
+              local entry = raw_c[idx]
+              local nm = entry.name
+              local cnt = entry.count or 0
+              if nm and cnt > 0 then
+                if first_name == nil then
+                  first_name = nm
+                  first_cnt = cnt
+                elseif nm == first_name then
+                  first_cnt = first_cnt + cnt
+                else
+                  multi = true
+                  break
                 end
-                if flagged_tile then break end
               end
             end
+            if multi then
+              local c = {}
+              for idx = 1, #raw_c do
+                local entry = raw_c[idx]
+                local nm = entry.name
+                local cnt = entry.count or 0
+                if nm and cnt > 0 then c[nm] = (c[nm] or 0) + cnt end
+              end
+              local keys = _sorted_item_keys(c)
+              find_or_add_cluster(b, li, keys, c, "same_tile_mixed_lane")
+              flagged_tile = true
+              break
+            elseif first_name ~= nil and is_tb then
+              if li == 1 then
+                l1_it, l1_c = first_name, first_cnt
+              elseif li == 2 then
+                l2_it, l2_c = first_name, first_cnt
+              end
+            end
+          end
+        end
+        if not flagged_tile and is_tb and (l1_it ~= nil or l2_it ~= nil) then
+          lane1_item[tk] = l1_it
+          lane1_cnt[tk] = l1_c
+          lane2_item[tk] = l2_it
+          lane2_cnt[tk] = l2_c
+          single_n = single_n + 1
+          single_belts[single_n] = b
+        end
+      end
+    end
+  end
+
+  -- Pass 2: O(1) straight-through cross-tile lane mismatch check (zero extra C++ calls!)
+  local dn, de, ds, dw = defines.direction.north, defines.direction.east, defines.direction.south, defines.direction.west
+  for i = 1, single_n do
+    local b = single_belts[i]
+    local d = b.direction
+    local dx, dy = 0, 0
+    if d == dn then dy = -1
+    elseif d == de then dx = 1
+    elseif d == ds then dy = 1
+    elseif d == dw then dx = -1 end
+    if dx ~= 0 or dy ~= 0 then
+      local bp = b.position
+      local tx, ty = math.floor(bp.x), math.floor(bp.y)
+      local ftk = tkey(tx + dx, ty + dy)
+      local front = by_tile[ftk]
+      if front and front.direction == d then
+        local tk = tkey(tx, ty)
+        local a1 = lane1_item[tk]
+        local b1 = a1 and lane1_item[ftk] or nil
+        if b1 and b1 ~= a1 then
+          local pair = (a1 < b1) and { a1, b1 } or { b1, a1 }
+          find_or_add_cluster(b, 1, pair, { [a1] = lane1_cnt[tk] or 1, [b1] = lane1_cnt[ftk] or 1 }, "cross_tile_mixed_lane")
+        else
+          local a2 = lane2_item[tk]
+          local b2 = a2 and lane2_item[ftk] or nil
+          if b2 and b2 ~= a2 then
+            local pair = (a2 < b2) and { a2, b2 } or { b2, a2 }
+            find_or_add_cluster(b, 2, pair, { [a2] = lane2_cnt[tk] or 1, [b2] = lane2_cnt[ftk] or 1 }, "cross_tile_mixed_lane")
           end
         end
       end

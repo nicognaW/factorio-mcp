@@ -2450,8 +2450,10 @@ fn overlay_top_strip(t: &LiveTelemetryState, glass: bool) -> El {
         ("停机".into(), stalled.max(0) as f64, rgb("#f59e0b")),
         ("虚影".into(), ghosts.max(0) as f64, rgb("#38bdf8")),
     ];
-    let health_sub = if let Some(first_def) = t.deficits.first() {
-        format!("↓ {}", localize_deficit_cn(first_def))
+    let sorted_deficits = collect_sorted_deficits(t);
+    let has_deficit = !sorted_deficits.is_empty();
+    let health_sub = if let Some((slug, val)) = sorted_deficits.first() {
+        format!("↓ {} {:.0}/m", fmt_item_short_zh(slug), val)
     } else {
         format!("运转 {work}/{tot} · 平衡")
     };
@@ -2499,7 +2501,7 @@ fn overlay_top_strip(t: &LiveTelemetryState, glass: bool) -> El {
                 .child(
                     text(health_sub)
                         .font(TextStyle::new(9.0, 600.0).lh(11.5).mono())
-                        .color(if !t.deficits.is_empty() {
+                        .color(if has_deficit {
                             rgb("#fca5a5")
                         } else {
                             rgb("#6ee7b7")
@@ -2517,6 +2519,31 @@ fn overlay_top_strip(t: &LiveTelemetryState, glass: bool) -> El {
         .child(mission_card)
         .child(power_capsule)
         .child(factory_capsule)
+}
+
+/// Unified sorted deficit list (`<= -2.0/m`) across items, fluids, and top-bar `deficits`
+/// so the top-bar factory capsule and bottom swimlane pills always agree.
+fn collect_sorted_deficits(t: &LiveTelemetryState) -> Vec<(String, f64)> {
+    let mut out: Vec<(String, f64)> = t
+        .top_production
+        .iter()
+        .chain(t.top_fluids.iter())
+        .filter(|r| r.net_per_min <= -2.0)
+        .map(|r| (r.name.clone(), r.net_per_min))
+        .collect();
+    for def in &t.deficits {
+        if let Some((slug, rest)) = def.split_once(' ') {
+            let num_str = rest.trim().trim_end_matches("/m").trim();
+            if let Ok(val) = num_str.parse::<f64>()
+                && val <= -2.0
+                && !out.iter().any(|(n, _)| n.eq_ignore_ascii_case(slug))
+            {
+                out.push((slug.to_owned(), val));
+            }
+        }
+    }
+    out.sort_by(|a, b| a.1.total_cmp(&b.1));
+    out
 }
 
 fn overlay_p0_strip(t: &LiveTelemetryState, glass: bool) -> El {
@@ -2578,33 +2605,15 @@ fn overlay_swimlane_pod(t: &LiveTelemetryState, glass: bool) -> El {
         .map(|m| format!("下步: {}", m.title))
         .unwrap_or_else(|| format!("MCP 可用率 {:.1}% · 协同 {} 次", t.success_rate_pct(), t.total_calls));
 
-    // Prioritize the worst negative deficits (across items, fluids, and top-bar deficits) so bottom
-    // swimlane pills stay aligned with the top-bar worst deficit readout and never show `0/m` over real surplus.
-    let mut chip_entries: Vec<(String, f64)> = t
-        .top_production
-        .iter()
-        .chain(t.top_fluids.iter())
-        .filter(|r| r.net_per_min < -0.5)
-        .map(|r| (r.name.clone(), r.net_per_min))
-        .collect();
-    for def in &t.deficits {
-        if let Some((slug, rest)) = def.split_once(' ') {
-            let num_str = rest.trim().trim_end_matches("/m").trim();
-            if let Ok(val) = num_str.parse::<f64>()
-                && val < -0.5
-                && !chip_entries.iter().any(|(n, _)| n.eq_ignore_ascii_case(slug))
-            {
-                chip_entries.push((slug.to_owned(), val));
-            }
-        }
-    }
-    chip_entries.sort_by(|a, b| a.1.total_cmp(&b.1));
+    // Prioritize the worst negative deficits (across items, fluids, and top-bar deficits) using the
+    // exact same <= -2/m helper as the top bar so all 3 panels agree and never show `0/m` as green/red.
+    let mut chip_entries = collect_sorted_deficits(t);
     chip_entries.truncate(2);
     if chip_entries.len() < 2 {
         let mut surplus: Vec<&factorio_mcp_telemetry::ProductionRow> = t
             .top_production
             .iter()
-            .filter(|r| r.net_per_min > 0.5 && !chip_entries.iter().any(|(n, _)| n.eq_ignore_ascii_case(&r.name)))
+            .filter(|r| r.net_per_min >= 1.0 && !chip_entries.iter().any(|(n, _)| n.eq_ignore_ascii_case(&r.name)))
             .collect();
         surplus.sort_by(|a, b| b.net_per_min.total_cmp(&a.net_per_min));
         for r in surplus {
@@ -2616,7 +2625,9 @@ fn overlay_swimlane_pod(t: &LiveTelemetryState, glass: bool) -> El {
     }
     if chip_entries.len() < 2 {
         for r in &t.top_production {
-            if !chip_entries.iter().any(|(n, _)| n.eq_ignore_ascii_case(&r.name)) {
+            if r.net_per_min.abs() >= 1.0
+                && !chip_entries.iter().any(|(n, _)| n.eq_ignore_ascii_case(&r.name))
+            {
                 chip_entries.push((r.name.clone(), r.net_per_min));
                 if chip_entries.len() >= 2 {
                     break;

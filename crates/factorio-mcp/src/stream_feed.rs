@@ -885,7 +885,7 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
             let mut deficit_rows: Vec<&ProductionRow> = items
                 .iter()
                 .chain(fluids.iter())
-                .filter(|r| r.net_per_min < -5.0)
+                .filter(|r| r.net_per_min <= -2.0)
                 .collect();
             deficit_rows.sort_by(|a, b| a.net_per_min.total_cmp(&b.net_per_min));
             let mut deficits = Vec::new();
@@ -1269,7 +1269,7 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
             let top_items = parse_prod_rows(v.pointer("/economy/top_items_1m").and_then(Value::as_array), 8);
             let mut snap_def_rows: Vec<&ProductionRow> = top_items
                 .iter()
-                .filter(|r| r.net_per_min < -5.0)
+                .filter(|r| r.net_per_min <= -2.0)
                 .collect();
             snap_def_rows.sort_by(|a, b| a.net_per_min.total_cmp(&b.net_per_min));
             let snap_deficits: Vec<String> = snap_def_rows
@@ -2065,19 +2065,29 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
                     }
                 });
             let truncated = v.get("truncated").and_then(Value::as_bool).unwrap_or(false);
+            let is_fast_mixed = v.get("fast_path").and_then(Value::as_str) == Some("only_mixed_lanes");
             let scanned = v.get("belts_scanned").and_then(Value::as_u64).unwrap_or(0);
             let total = v.get("belts_total").and_then(Value::as_u64).unwrap_or(scanned);
+            let scope_tag = if args.contains_key("position") || (args.contains_key("x") && args.contains_key("y")) {
+                format!("（局部@{}）", pos_label(args))
+            } else if args.contains_key("area") {
+                "（局部区域）".to_owned()
+            } else {
+                String::new()
+            };
             metrics.push(("异常".into(), format!("{issues} 处")));
             metrics.push(("耗时".into(), format!("{duration_ms} ms")));
             let extra = if unpaired_ug > 0 {
                 format!("，含未配对地下带 {unpaired_ug} 处")
+            } else if truncated && total > 0 && is_fast_mixed {
+                format!("，快扫命中上限（扫 {scanned}/{total}）")
             } else if truncated && total > 0 {
                 format!("，仅扫 {scanned}/{total}")
             } else {
                 String::new()
             };
             (
-                format!("传送带体检完成：检出 {issues} 处异常{extra}（{duration_ms} ms）"),
+                format!("传送带体检完成{scope_tag}：检出 {issues} 处异常{extra}（{duration_ms} ms）"),
                 None,
                 None,
                 None,

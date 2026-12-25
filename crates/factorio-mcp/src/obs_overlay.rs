@@ -2366,14 +2366,20 @@ body.mode-hud .swim-pane, body.mode-card .swim-pane, body.mode-ticker .swim-pane
     }
   }
 
+  function stripMissionGlyphs(title) {
+    return String(title || "").replace(/^[\s✓✗✔✕▶▸►•·●○◉◈\-—–:：()\[\]【】]+/, "").trim();
+  }
+
   function missionDedupeKey(title) {
-    const trimmed = String(title || "").trim();
-    const first = trimmed.split(/\s+/)[0] || "";
-    const code = first.replace(/^[✓✗▶•·:\-：()\[\]]+|[✓✗▶•·:\-：()\[\]]+$/g, "");
-    if (/^[A-Z][A-Za-z0-9\-_]{1,11}$/.test(code) && /\d/.test(code)) {
-      return "code:" + code.toUpperCase();
+    const rest = stripMissionGlyphs(title);
+    const m = rest.match(/^([A-Za-z0-9\-_]+)/);
+    if (m) {
+      const code = m[1].replace(/^[\-_]+|[\-_]+$/g, "");
+      if (/^[A-Z][A-Za-z0-9\-_]{1,11}$/.test(code) && /\d/.test(code)) {
+        return "code:" + code.toUpperCase();
+      }
     }
-    return trimmed;
+    return rest;
   }
 
   function looksPausedOrRetrying(title) {
@@ -2393,6 +2399,8 @@ body.mode-hud .swim-pane, body.mode-card .swim-pane, body.mode-ticker .swim-pane
       const next = [];
       for (const item of upd.tasks.slice(0, 24)) {
         const cloned = Object.assign({}, item);
+        const strippedTitle = stripMissionGlyphs(cloned.title);
+        if (strippedTitle) cloned.title = strippedTitle;
         if (!cloned.started_at) cloned.started_at = ts || "";
         if (cloned.status === "done" && looksPausedOrRetrying(cloned.title)) {
           cloned.status = "blocked";
@@ -2419,7 +2427,7 @@ body.mode-hud .swim-pane, body.mode-card .swim-pane, body.mode-ticker .swim-pane
       next.sort((a, b) => (rank[a.status] ?? 9) - (rank[b.status] ?? 9));
       telemetry.missions = next;
     }
-    const clean = typeof upd.title === "string" ? upd.title.trim() : "";
+    const clean = typeof upd.title === "string" ? stripMissionGlyphs(upd.title) : "";
     if (clean) {
       let newStatus = upd.status || "in_progress";
       if (newStatus === "done" && looksPausedOrRetrying(clean)) newStatus = "blocked";
