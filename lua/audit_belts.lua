@@ -218,6 +218,7 @@ local function belt_run_accepts_foreign(start_e, foreign_map, self_tc)
     if not self_tc or not be or not be.valid then return false end
     local cached_all = all_items_by_key[belt_cache_key(be)]
     if cached_all ~= nil then
+      if cached_all == false then return false end
       for iname, cnt in pairs(cached_all) do
         if cnt > 0 and tc_accepts(self_tc, iname) then return true end
       end

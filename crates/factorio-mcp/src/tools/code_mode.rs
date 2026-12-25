@@ -33,7 +33,7 @@ pub fn specs() -> Vec<ToolSpec> {
                       Runs a sandboxed Rhai script (up to 64 SDK calls, 120s timeout) obeying fog-of-war, real inventory, reach, and --read-only.\n\
                       Available SDK functions:\n\
                       - `snapshot()` (1-tick executive decision briefing), `find_build_site(opts)`, `craft_plan(item, count)`\n\
-                      - High-level Planners & Root-Cause Diagnostics: `plan_belt_route(opts)`, `plan_pipe_route(opts)`, `plan_pole_route(opts)`, `plan_mining_outpost(opts)`, `scan_area_obstacles(opts)`, `diagnose_product(item)`, `diagnose_stalled_machines(opts)`, `trace_item_flow(item)` / `trace_item_flow(item, opts)`, `audit_belt_network(opts)`, `scan_belt_lines(opts)`, `audit_pipe_network(opts)`, `audit_pollution(opts)`, `inspect_rail_network(opts)`\n\
+                      - High-level Planners & Root-Cause Diagnostics: `plan_belt_route(opts)`, `plan_pipe_route(opts)`, `plan_pole_route(opts)`, `plan_mining_outpost(opts)`, `scan_area_obstacles(opts)`, `check_bot_coverage(opts)`, `get_ghost_progress(order_id | opts)`, `diagnose_product(item)`, `diagnose_stalled_machines(opts)`, `trace_item_flow(item)` / `trace_item_flow(item, opts)`, `audit_belt_network(opts)`, `scan_belt_lines(opts)`, `audit_pipe_network(opts)`, `audit_pollution(opts)`, `inspect_rail_network(opts)`\n\
                       - `status()`, `players()`, `surfaces()`, `health()`, `health_area(x, y, r)`\n\
                       - `render_map(x, y, r)`, `find_entities(opts)`, `verify_entities(expected)` / `verify_entities_opts(expected, opts)`, `find_resources(opts)`, `inspect(unit_number)`\n\
                       - `production(opts)`, `power()`, `logistics()`, `recipe(name)`, `recipes(name_list)`\n\
@@ -1024,6 +1024,24 @@ pub async fn dispatch(svc: &FactorioService, name: &str, args: Map<String, Value
             let inv = invoke.clone();
             engine.register_fn("scan_area_obstacles", move |opts: RhaiMap| {
                 inv("scan_area_obstacles", dyn_to_json(&Dynamic::from_map(opts)))
+            });
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("check_bot_coverage", move |opts: RhaiMap| {
+                inv("check_bot_coverage", dyn_to_json(&Dynamic::from_map(opts)))
+            });
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("get_ghost_progress", move |order_id: &str| {
+                inv("get_ghost_progress", json!({ "order_id": order_id }))
+            });
+        }
+        {
+            let inv = invoke.clone();
+            engine.register_fn("get_ghost_progress", move |opts: RhaiMap| {
+                inv("get_ghost_progress", dyn_to_json(&Dynamic::from_map(opts)))
             });
         }
         {

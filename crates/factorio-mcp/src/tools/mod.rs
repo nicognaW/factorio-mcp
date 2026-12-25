@@ -10,7 +10,7 @@ pub mod mods_control;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -82,8 +82,8 @@ MINIMIZE COMMUTING — WALKING IS SLOW (~9 tiles/s; 90 tiles = 10s wasted!):
     `plan_pole_route` (minimal pole cover + grid bridge for unpowered machines), `plan_mining_outpost` (compact double-row drill array with `exclude_mixed_ore_tiles`, incremental patch packing + `patch_coverage_pct`, and fluid-well `pumpjack` manifolds), `scan_area_obstacles(area, padding=6)` (1-call TSP-sorted tree/rock/cliff/water survey) + `ai_clear_area(area, padding=6)` (single uninterrupted hybrid robot Alt+D + TSP walk+mine clear).
   * Fair-Play Character Combat & Equipment: `ai_equip` (equip armor/weapons/ammo/grid modules from backpack, or `auto_equip=true`), `ai_use_item` (eat `raw-fish` / throw `grenade`/`poison-capsule`/`defender-capsule` within real range & cooldown), `ai_shoot` (native `shooting_state` with `retreat_hp` guard & auto-reload).
   * End-to-End Bottleneck & Physical Flow Tracers: `diagnose_product(item)` pinpoints the #1 upstream root cause with exact per-ingredient `feed_status` (`no_feed_connected` + `nearest_source`, `inserter_misoriented_or_unpowered`, `same_lane_contamination`, `empty_supply_lane`); `diagnose_stalled_machines(area?)` summarizes ALL stalled/0-per-min mall & intermediate assemblers in one call; `trace_item_flow(item, target_pos?)` traces producer -> output inserters -> multi-hop belts/splitters/undergrounds/hijacking inserters -> inventory hotspots & exact first broken hop; `scan_belt_lines(position?|area?|anomalies_only=true)` traces whole connected belt lines to verify real `upstream_producers` vs `stray_or_orphan_item`, `miswired_consumer`, and `dead_feeder_line`!
-  * Fair-Play Robot Planners & Blueprint Builder: `ai_order_deconstruct` (Alt+D), `ai_order_upgrade` (Alt+U),
-    `ai_build_blueprint` (auto robots if covered, else TSP backpack build with `upgrade_map`).
+  * Fair-Play Robot Planners & Blueprint Builder: `ai_order_deconstruct` (Alt+D; supports `only_depleted_drills` + `include_dead_tails=true` & `only_redundant_interior=true` whole-region cleanup), `ai_order_upgrade` (Alt+U),
+    `ai_build_blueprint` (auto robots if covered, else TSP backpack build with `upgrade_map`; supports `fire_and_forget=true` returning `order_id` for decoupled `get_ghost_progress`), `check_bot_coverage` (<1ms zero-RCON cached roboport coverage index), and `get_ghost_progress(order_id | area)`.
   * Automation, Circuit & Train Controls: `ai_fetch_items` (mall auto-procurement with `round_to_stacks=true`), `ai_personal_logistics` (Factorio 2.1 native character personal logistic requests & auto-trash once `logistic-robotics` is unlocked — eliminates 95% of manual mall runs!), `ai_maintenance_sweep` (1-call P0/P1 patrol),
     `ai_wire` (Alt+R/Alt+G) + `ai_configure` (bar/recipe/filters/splitter/circuit + `connect_to_logistic_network`/`logistic_condition` mall throttling + `constant`/`arithmetic`/`decider`/`selector` combinator parameters + assembler `circuit_set_recipe`/`circuit_read_ingredients` + Factorio 2.0 `train-stop` name/limit/priority/circuits, locomotive `schedule`/`train_group`/`interrupts`/`manual_mode`/`couple`, and `cargo-wagon` `slot_filters`), `ai_wait(until_events=['any_p0','research_done'])`.
 
@@ -249,6 +249,37 @@ pub struct LogEvent {
     pub summary: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CachedRoboportCell {
+    pub x: f64,
+    pub y: f64,
+    pub name: String,
+    pub unit_number: Option<u64>,
+    pub logistic_radius: f64,
+    pub construction_radius: f64,
+    pub construction_robots: u64,
+    pub logistic_robots: u64,
+    pub network_id: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct RoboportCellCacheEntry {
+    pub fetched_at: Instant,
+    pub cells: Vec<CachedRoboportCell>,
+}
+
+#[derive(Debug, Clone)]
+pub struct GhostOrderRecord {
+    pub order_id: String,
+    pub surface: String,
+    pub left_top: (f64, f64),
+    pub right_bottom: (f64, f64),
+    pub expected_total: u64,
+    pub ghosts_placed: u64,
+    pub already_built: u64,
+    pub created_at: Instant,
+}
+
 pub struct FactorioService {
     pub host: String,
     pub port: u16,
@@ -267,6 +298,11 @@ pub struct FactorioService {
     cached_mods: Arc<RwLock<Option<HashSet<String>>>>,
     cached_game_version: Arc<RwLock<Option<u64>>>,
     static_cache: Arc<RwLock<HashMap<String, (Instant, Value)>>>,
+    /// Zero-RCON roboport coverage index keyed by surface name (60s TTL, busted on roboport/bot edits).
+    roboport_coverage_cache: Arc<RwLock<HashMap<String, RoboportCellCacheEntry>>>,
+    /// Fire-and-forget ghost build orders keyed by `order_id` (keeps newest 64 orders).
+    ghost_orders: Arc<RwLock<HashMap<String, GhostOrderRecord>>>,
+    ghost_order_seq: Arc<AtomicU64>,
     /// Serializes & paces uncached full-map read-only scans (`factory_health_check`, `factory_snapshot`,
     /// `audit_belt_network`, `trace_item_flow`, `diagnose_product`) so concurrent agents coalesce on the
     /// short TTL cache and never pile back-to-back heavy Lua sweeps into consecutive lockstep game ticks.
@@ -331,6 +367,9 @@ impl FactorioService {
             cached_mods: Arc::new(RwLock::new(None)),
             cached_game_version: Arc::new(RwLock::new(None)),
             static_cache: Arc::new(RwLock::new(HashMap::new())),
+            roboport_coverage_cache: Arc::new(RwLock::new(HashMap::new())),
+            ghost_orders: Arc::new(RwLock::new(HashMap::new())),
+            ghost_order_seq: Arc::new(AtomicU64::new(0)),
             heavy_scan_gate: Arc::new(tokio::sync::Mutex::new(None)),
             ai_agent_active: Arc::new(AtomicBool::new(false)),
             default_agent_id: "ai".to_owned(),
@@ -390,6 +429,9 @@ impl FactorioService {
             cached_mods: self.cached_mods.clone(),
             cached_game_version: self.cached_game_version.clone(),
             static_cache: self.static_cache.clone(),
+            roboport_coverage_cache: self.roboport_coverage_cache.clone(),
+            ghost_orders: self.ghost_orders.clone(),
+            ghost_order_seq: self.ghost_order_seq.clone(),
             heavy_scan_gate: self.heavy_scan_gate.clone(),
             ai_agent_active: self.ai_agent_active.clone(),
             default_agent_id: self.default_agent_id.clone(),
@@ -400,6 +442,219 @@ impl FactorioService {
             progress_watchdog: self.progress_watchdog.clone(),
             specs: self.specs.clone(),
         }
+    }
+
+    pub fn record_ghost_order(
+        &self,
+        surface: String,
+        left_top: (f64, f64),
+        right_bottom: (f64, f64),
+        expected_total: u64,
+        ghosts_placed: u64,
+        already_built: u64,
+    ) -> String {
+        let seq = self.ghost_order_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let order_id = format!("gh-{seq}");
+        let rec = GhostOrderRecord {
+            order_id: order_id.clone(),
+            surface,
+            left_top,
+            right_bottom,
+            expected_total,
+            ghosts_placed,
+            already_built,
+            created_at: Instant::now(),
+        };
+        if let Ok(mut g) = self.ghost_orders.write() {
+            if g.len() >= 64
+                && let Some(oldest_key) = g
+                    .iter()
+                    .min_by_key(|(_, v)| v.created_at)
+                    .map(|(k, _)| k.clone())
+            {
+                g.remove(&oldest_key);
+            }
+            g.insert(order_id.clone(), rec);
+        }
+        order_id
+    }
+
+    pub fn get_ghost_order(&self, order_id: &str) -> Option<GhostOrderRecord> {
+        self.ghost_orders
+            .read()
+            .ok()
+            .and_then(|g| g.get(order_id).cloned())
+    }
+
+    /// Zero-RCON cached roboport coverage check (`60s` TTL per surface, invalidated on roboport/bot edits).
+    pub async fn check_bot_coverage_cached(&self, args: Map<String, Value>) -> Result<Value> {
+        let surface = args
+            .get("surface")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("nauvis")
+            .to_owned();
+        let fresh = args.get("fresh").and_then(Value::as_bool).unwrap_or(false);
+
+        let (left_top, right_bottom, is_area) = if let Some(area) = args.get("area") {
+            let (lt, rb) = if let Some(arr) = area.as_array()
+                && arr.len() >= 2
+            {
+                let p0 = &arr[0];
+                let p1 = &arr[1];
+                let x1 = p0.get("x").or_else(|| p0.get(0)).and_then(Value::as_f64);
+                let y1 = p0.get("y").or_else(|| p0.get(1)).and_then(Value::as_f64);
+                let x2 = p1.get("x").or_else(|| p1.get(0)).and_then(Value::as_f64);
+                let y2 = p1.get("y").or_else(|| p1.get(1)).and_then(Value::as_f64);
+                match (x1, y1, x2, y2) {
+                    (Some(a), Some(b), Some(c), Some(d)) => ((a.min(c), b.min(d)), (a.max(c), b.max(d))),
+                    _ => return Err(Error::Tool("invalid `area` array format".into())),
+                }
+            } else if let (Some(lt), Some(rb)) = (area.get("left_top"), area.get("right_bottom")) {
+                let x1 = lt.get("x").and_then(Value::as_f64);
+                let y1 = lt.get("y").and_then(Value::as_f64);
+                let x2 = rb.get("x").and_then(Value::as_f64);
+                let y2 = rb.get("y").and_then(Value::as_f64);
+                match (x1, y1, x2, y2) {
+                    (Some(a), Some(b), Some(c), Some(d)) => ((a.min(c), b.min(d)), (a.max(c), b.max(d))),
+                    _ => return Err(Error::Tool("invalid `area` object format".into())),
+                }
+            } else {
+                return Err(Error::Tool("invalid `area` format".into()));
+            };
+            (lt, rb, true)
+        } else {
+            let px = args
+                .get("position")
+                .and_then(|p| p.get("x"))
+                .or_else(|| args.get("x"))
+                .and_then(Value::as_f64);
+            let py = args
+                .get("position")
+                .and_then(|p| p.get("y"))
+                .or_else(|| args.get("y"))
+                .and_then(Value::as_f64);
+            let (Some(x), Some(y)) = (px, py) else {
+                return Err(Error::Tool(
+                    "check_bot_coverage requires `area` or `position` (`x`+`y`)".into(),
+                ));
+            };
+            let r = args.get("radius").and_then(Value::as_f64).unwrap_or(0.0).max(0.0);
+            ((x - r, y - r), (x + r, y + r), r > 0.0)
+        };
+
+        let mut cache_hit = false;
+        let mut cache_age_secs = 0.0f64;
+        let cells: Vec<CachedRoboportCell> = if !fresh
+            && let Ok(guard) = self.roboport_coverage_cache.read()
+            && let Some(entry) = guard.get(&surface)
+            && entry.fetched_at.elapsed() < Duration::from_secs(60)
+        {
+            cache_hit = true;
+            cache_age_secs = (entry.fetched_at.elapsed().as_secs_f64() * 100.0).round() / 100.0;
+            entry.cells.clone()
+        } else {
+            let mut lua_args = Map::new();
+            lua_args.insert("action".into(), json!("roboport_cells"));
+            lua_args.insert("surface".into(), json!(surface.clone()));
+            let raw = self.snip("ai_robot_orders", lua_args, None).await?;
+            let parsed: Vec<CachedRoboportCell> = raw
+                .get("cells")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| serde_json::from_value::<CachedRoboportCell>(v.clone()).ok())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Ok(mut guard) = self.roboport_coverage_cache.write() {
+                guard.insert(
+                    surface.clone(),
+                    RoboportCellCacheEntry {
+                        fetched_at: Instant::now(),
+                        cells: parsed.clone(),
+                    },
+                );
+            }
+            parsed
+        };
+
+        let cx = (left_top.0 + right_bottom.0) * 0.5;
+        let cy = (left_top.1 + right_bottom.1) * 0.5;
+        let point_coverage = |px: f64, py: f64| -> (bool, bool, u64, u64, usize) {
+            let mut covered = false;
+            let mut logi_covered = false;
+            let mut best_cbots = 0u64;
+            let mut best_lbots = 0u64;
+            let mut covering_cells = 0usize;
+            for c in &cells {
+                if c.construction_radius > 0.0
+                    && (px - c.x).abs() <= c.construction_radius
+                    && (py - c.y).abs() <= c.construction_radius
+                {
+                    covered = true;
+                    covering_cells += 1;
+                    if c.construction_robots > best_cbots {
+                        best_cbots = c.construction_robots;
+                    }
+                    if c.logistic_robots > best_lbots {
+                        best_lbots = c.logistic_robots;
+                    }
+                }
+                if c.logistic_radius > 0.0
+                    && (px - c.x).abs() <= c.logistic_radius
+                    && (py - c.y).abs() <= c.logistic_radius
+                {
+                    logi_covered = true;
+                }
+            }
+            (covered, logi_covered, best_cbots, best_lbots, covering_cells)
+        };
+
+        let (center_cov, logi_cov, cbots, lbots, cov_cells) = point_coverage(cx, cy);
+        let corners_cov = if is_area {
+            point_coverage(left_top.0, left_top.1).0
+                && point_coverage(right_bottom.0, left_top.1).0
+                && point_coverage(left_top.0, right_bottom.1).0
+                && point_coverage(right_bottom.0, right_bottom.1).0
+        } else {
+            center_cov
+        };
+        let nearest = cells
+            .iter()
+            .min_by(|a, b| {
+                let da = (a.x - cx).hypot(a.y - cy);
+                let db = (b.x - cx).hypot(b.y - cy);
+                da.total_cmp(&db)
+            })
+            .map(|c| {
+                let dist = ((c.x - cx).hypot(c.y - cy) * 10.0).round() / 10.0;
+                json!({
+                    "name": c.name,
+                    "unit_number": c.unit_number,
+                    "position": { "x": c.x, "y": c.y },
+                    "distance": dist,
+                    "construction_radius": c.construction_radius,
+                    "construction_robots": c.construction_robots,
+                })
+            });
+
+        Ok(json!({
+            "ok": true,
+            "surface": surface,
+            "covered": center_cov && corners_cov,
+            "center_covered": center_cov,
+            "corners_covered": corners_cov,
+            "logistic_covered": logi_cov,
+            "construction_robots": cbots,
+            "logistic_robots": lbots,
+            "covering_cells": cov_cells,
+            "total_cached_cells": cells.len(),
+            "nearest_roboport": nearest,
+            "center": { "x": (cx * 100.0).round() / 100.0, "y": (cy * 100.0).round() / 100.0 },
+            "cache_hit": cache_hit,
+            "cache_age_secs": cache_age_secs,
+        }))
     }
 
     pub fn is_offline_safe(name: &str) -> bool {
@@ -701,30 +956,35 @@ impl FactorioService {
                 | "trains"
                 | "find_resources"
         ) && !map.contains_key("area")
-            && !map.contains_key("position")
-            && map.get("include_coverage").and_then(Value::as_bool) != Some(true);
+            && !map.contains_key("position");
 
         let is_bounded_resource_scan = name == "find_resources"
             && (map.contains_key("area") || map.contains_key("position"));
+        let is_obstacle_scan = name == "scan_area_obstacles";
 
         let is_short_inspect = name == "inspect_entity";
+        let is_large_batch_inspect = is_short_inspect
+            && map
+                .get("targets")
+                .or_else(|| map.get("positions"))
+                .and_then(Value::as_array)
+                .is_some_and(|a| a.len() >= 8);
         let is_short_find_entities = name == "find_entities";
         let is_short_build_site_or_alerts = matches!(name, "find_build_site" | "alerts");
         let is_noop_blueprint_cacheable = name == "ai_build_blueprint";
 
         // In-process cache for repeated queries (auto-invalidated on any real world-mutating write tool):
         // - 30s TTL for static prototype/recipe lookups (`recipe_info`, `search_prototypes`)
+        // - 180s TTL for `find_resources` (resource tile coordinates never move; busted on `ai_mine`/`ai_clear_area`)
+        // - 60s TTL for `scan_area_obstacles` (busted on `ai_mine`/`ai_clear_area`/`ai_order_deconstruct`/`ai_place`/`ai_build_blueprint`)
         // - Adaptive TTL for unbounded full-map scans on large bases (`ms >= 100` or large entity/belt counts,
         //   or explicit `max_age_secs`): 15s for `factory_health_check`, 12s for belt/pipe/pollution/rail audits,
         //   8s for `factory_snapshot`/`trace_item_flow`/`diagnose_*` — eliminates MP lockstep frame hitches
         //   while keeping small bases instant & fresh (bypass anytime with `fresh=true`)
-        // - 15–20s TTL for `research_status` (busted immediately by `ai_research` / writes), 10s for `trains`,
-        //   and 5s TTL + single-flight coalescing for high-frequency polling (`production_stats`,
-        //   `power_networks`, `logistic_networks`, `count_entities`, bounded `audit_belt_network`)
-        // - 4s short TTL for repeated identical `inspect_entity` polls (`ms >= 20`), 2s short TTL for
-        //   identical `find_entities` storms on large/live bases (`ms >= 25`), and 4s cooldown cache for
-        //   clean 0-op `ai_build_blueprint` re-verifications (all entities already built/ghosted, 0 failures,
-        //   0 missing items) — always busted immediately by real world-mutating writes.
+        // - 15–45s TTL for `research_status` (busted immediately by `ai_research`/`ai_transfer`), 30s for `trains`,
+        //   and 10–15s TTL + single-flight coalescing for `production_stats`, `power_networks`, `logistic_networks`
+        // - 6s short TTL (+ single-flight on >=8 batch targets) for repeated identical `inspect_entity` polls,
+        //   4s short TTL for identical `find_entities` storms, and 4s cooldown cache for clean 0-op `ai_build_blueprint`.
         let default_heavy_ttl = match name {
             "factory_health_check" => 15,
             "audit_belt_network"
@@ -741,20 +1001,23 @@ impl FactorioService {
                 "recipe_info" | "search_prototypes" => Some(30),
                 _ if is_heavy_full_scan => Some(explicit_max_age_secs.unwrap_or(default_heavy_ttl)),
                 _ if is_bounded_belt_audit => Some(explicit_max_age_secs.unwrap_or(8)),
-                _ if is_short_inspect => Some(explicit_max_age_secs.unwrap_or(5)),
+                _ if is_obstacle_scan => Some(explicit_max_age_secs.unwrap_or(60)),
+                _ if is_short_inspect => Some(explicit_max_age_secs.unwrap_or(6)),
                 _ if is_short_find_entities => Some(explicit_max_age_secs.unwrap_or(4)),
                 "alerts" => Some(explicit_max_age_secs.unwrap_or(4)),
                 "find_build_site" => Some(explicit_max_age_secs.unwrap_or(5)),
                 _ if is_noop_blueprint_cacheable => Some(explicit_max_age_secs.unwrap_or(4)),
                 "research_status" => {
                     let is_tech_query = map.contains_key("technology") || map.contains_key("technologies");
-                    Some(explicit_max_age_secs.unwrap_or(if is_tech_query { 20 } else { 15 }))
+                    Some(explicit_max_age_secs.unwrap_or(if is_tech_query { 45 } else { 15 }))
                 }
                 "trains" => Some(explicit_max_age_secs.unwrap_or(30)),
-                "find_resources" => Some(explicit_max_age_secs.unwrap_or(15)),
-                "production_stats"
-                | "power_networks"
-                | "logistic_networks" => Some(explicit_max_age_secs.unwrap_or(8)),
+                "find_resources" => Some(explicit_max_age_secs.unwrap_or(180)),
+                "logistic_networks" => {
+                    let inc_cov = map.get("include_coverage").and_then(Value::as_bool) == Some(true);
+                    Some(explicit_max_age_secs.unwrap_or(if inc_cov { 15 } else { 10 }))
+                }
+                "production_stats" | "power_networks" => Some(explicit_max_age_secs.unwrap_or(10)),
                 "count_entities" => Some(explicit_max_age_secs.unwrap_or(5)),
                 _ => explicit_max_age_secs,
             }
@@ -825,6 +1088,8 @@ impl FactorioService {
             || is_coalesced_summary
             || is_bounded_belt_audit
             || is_bounded_resource_scan
+            || is_obstacle_scan
+            || is_large_batch_inspect
         {
             let g = self.heavy_scan_gate.lock().await;
             if let (Some(ck), Some(ttl)) = (cache_key.as_ref(), cache_ttl_secs)
@@ -978,13 +1243,34 @@ impl FactorioService {
             {
                 *g = Some((Instant::now(), directive.to_owned()));
             }
+            if mutated_world {
+                let busts_roboports = match name {
+                    "ai_build_blueprint" => {
+                        val.get("placed_count").and_then(Value::as_u64).unwrap_or(0) > 0
+                    }
+                    "ai_place"
+                    | "ai_mine"
+                    | "ai_order_deconstruct"
+                    | "ai_order_upgrade"
+                    | "ai_transfer"
+                    | "ai_maintenance_sweep"
+                    | "place_from_inventory" => true,
+                    _ => false,
+                };
+                if busts_roboports
+                    && let Ok(mut rg) = self.roboport_coverage_cache.write()
+                {
+                    rg.clear();
+                }
+            }
             if mutated_world
                 && let Ok(mut guard) = self.static_cache.write()
             {
                 // Invalidate short-lived state caches whenever a real world-mutating write tool succeeds
                 // (never bust caches on cosmetic `ai_hud`/`ai_camera`/`memo_*`/`ai_wait` OR 0-op blueprint/place verifications!).
-                // Preserve `research_status:*` across unrelated non-research/non-transfer writes (e.g. turret/belt edits)
-                // and `trains:*` across non-rail edits so repeated read storms still coalesce cleanly (bust anytime via `fresh=true`).
+                // Preserve `research_status:*` across unrelated non-research/non-transfer writes (e.g. turret/belt edits),
+                // `trains:*` across non-rail edits, `find_resources:*` across non-mining edits, and `scan_area_obstacles:*`
+                // across non-obstacle-changing writes (bust anytime via `fresh=true`).
                 let busts_research = matches!(name, "ai_research" | "ai_transfer" | "ai_maintenance_sweep");
                 let busts_trains = matches!(
                     name,
@@ -997,12 +1283,23 @@ impl FactorioService {
                         | "ai_order_upgrade"
                 );
                 let busts_resources = matches!(name, "ai_mine" | "ai_clear_area");
+                let busts_obstacles = matches!(
+                    name,
+                    "ai_mine"
+                        | "ai_clear_area"
+                        | "ai_order_deconstruct"
+                        | "ai_place"
+                        | "ai_build_blueprint"
+                        | "ai_place_ghosts"
+                        | "place_from_inventory"
+                );
                 guard.retain(|k, _| {
                     k.starts_with("recipe_info:")
                         || k.starts_with("search_prototypes:")
                         || (!busts_research && k.starts_with("research_status:"))
                         || (!busts_trains && k.starts_with("trains:"))
                         || (!busts_resources && k.starts_with("find_resources:"))
+                        || (!busts_obstacles && k.starts_with("scan_area_obstacles:"))
                 });
             }
             let should_store_cache = if is_heavy_full_scan {
@@ -1057,7 +1354,15 @@ impl FactorioService {
                 if explicit_max_age_secs.is_some() {
                     explicit_max_age_secs.unwrap_or(0) > 0
                 } else {
-                    ms >= 20
+                    let patches = val.get("patch_count").and_then(Value::as_u64).unwrap_or(0);
+                    ms >= 5 || patches > 0
+                }
+            } else if is_obstacle_scan {
+                if explicit_max_age_secs.is_some() {
+                    explicit_max_age_secs.unwrap_or(0) > 0
+                } else {
+                    let obs_cnt = val.get("total").and_then(Value::as_u64).unwrap_or(0);
+                    ms >= 10 || obs_cnt > 0
                 }
             } else if is_short_inspect {
                 if explicit_max_age_secs.is_some() {
@@ -1065,7 +1370,7 @@ impl FactorioService {
                 } else {
                     // Cache repeated identical `inspect_entity` polls on large/live bases (`ms >= 20`)
                     // while keeping fast tiny test maps 100% real-time; any real write invalidates immediately.
-                    ms >= 20
+                    ms >= 20 || is_large_batch_inspect
                 }
             } else if is_short_find_entities {
                 if explicit_max_age_secs.is_some() {
@@ -1089,9 +1394,8 @@ impl FactorioService {
                 if explicit_max_age_secs.is_some() {
                     explicit_max_age_secs.unwrap_or(0) > 0
                 } else {
-                    // Populate the summary cache on real factories (scan cost >= 55ms, mature save
-                    // with >= 15 researched techs, tech lookup / trains on busy server, or >= 2 roboports) so
-                    // high-frequency `research_status`, `trains`, and `logistic_networks` polling coalesces cleanly.
+                    // Populate the summary cache on real factories & all static tech/resource queries so
+                    // high-frequency `research_status`, `find_resources`, `trains`, and `logistic_networks` polling coalesces cleanly.
                     let researched_cnt = val
                         .get("researched_count")
                         .and_then(Value::as_u64)
@@ -1104,15 +1408,16 @@ impl FactorioService {
                         .get("item_count")
                         .and_then(Value::as_u64)
                         .unwrap_or(0);
+                    let patches_cnt = val.get("patch_count").and_then(Value::as_u64).unwrap_or(0);
                     let is_tech_lookup = name == "research_status"
                         && (val.get("technology").is_some() || val.get("technologies").is_some());
                     let is_trains_live = name == "trains" && ms >= 25;
-                    let is_resources_live = name == "find_resources" && ms >= 20;
+                    let is_resources_live = name == "find_resources" && (ms >= 5 || patches_cnt > 0);
                     ms >= 35
                         || researched_cnt >= 15
                         || roboports_cnt >= 2
                         || item_cnt >= 10
-                        || (is_tech_lookup && ms >= 25)
+                        || is_tech_lookup
                         || is_trains_live
                         || is_resources_live
                 }

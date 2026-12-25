@@ -790,7 +790,10 @@ pub fn specs() -> Vec<ToolSpec> {
             description: "Strictly fair-play deconstruction planner (equivalent to Alt+D in Factorio): marks own-force buildings \
                           or charted trees/rocks/cliffs with `order_deconstruction` (or cancels with `cancel=true`). \
                           ZERO instant removal — real construction robots (with storage chests) or `ai_mine` must physically remove them. \
-                          Supports convenience filters `only_depleted_drills=true`, `only_dangling_inserters=true`, `trees_and_rocks_only=true`.",
+                          Supports convenience filters `only_depleted_drills=true` (optionally with `include_dead_tails=true` to also \
+                          mark strictly dead ore-only tail belts downstream), `only_redundant_interior=true` (straight interior pipes \
+                          between paired `pipe-to-ground` and straight interior belts between paired `underground-belt`, skipping branches/junctions), \
+                          `only_dangling_inserters=true`, and `trees_and_rocks_only=true`.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -802,6 +805,8 @@ pub fn specs() -> Vec<ToolSpec> {
                     "types": { "type": "array", "items": { "type": "string" } },
                     "exclude_names": { "type": "array", "items": { "type": "string" } },
                     "only_depleted_drills": { "type": "boolean", "default": false },
+                    "include_dead_tails": { "type": "boolean", "default": false, "description": "When paired with `only_depleted_drills=true`, also walk downstream from each depleted drill's drop tile and mark strictly dead ore-only tail belts (stopping at any live drill, unmarked upstream belt, live inserter, splitter, or non-ore item)." },
+                    "only_redundant_interior": { "type": "boolean", "default": false, "description": "Across `area` (up to 128x128), mark strictly redundant straight interior `pipe` tiles between paired `pipe-to-ground` and straight interior `transport-belt` tiles between paired `underground-belt` (skipping perpendicular junctions, machine ports, side-loads, and inserter tiles)." },
                     "only_dangling_inserters": { "type": "boolean", "default": false },
                     "trees_and_rocks_only": { "type": "boolean", "default": false },
                     "include_trees_and_rocks": { "type": "boolean", "default": false },
@@ -867,6 +872,7 @@ pub fn specs() -> Vec<ToolSpec> {
                     "direction": { "description": "Optional blueprint rotation: north/east/south/west or 0/4/8/12." },
                     "upgrade_map": { "type": "object", "description": "Optional global prototype upgrade map, e.g. {\"assembling-machine-1\": \"assembling-machine-2\"}." },
                     "mode": { "type": "string", "enum": ["auto", "hand", "ghosts"], "default": "auto" },
+                    "fire_and_forget": { "type": "boolean", "default": false, "description": "In ghost mode, stamp ghosts and immediately return an `order_id` + `area` for decoupled verification via `get_ghost_progress(order_id)`." },
                     "clear_obstacles": { "type": "boolean", "default": true, "description": "Automatically hand-mine blocking trees/rocks in hand mode." },
                     "replace_existing": { "type": "boolean", "default": false },
                     "max_entities": { "type": "integer", "default": 64 },
@@ -4354,6 +4360,7 @@ pub async fn dispatch(
         }
         "ai_build_blueprint" => {
             let mode = str_opt(&args, "mode").unwrap_or("auto");
+            let fire_and_forget = bool_or(&args, "fire_and_forget", false);
             let clear_obstacles = bool_or(&args, "clear_obstacles", true);
             let replace_existing = bool_or(&args, "replace_existing", false);
             let max_entities = args.get("max_entities").and_then(Value::as_u64).unwrap_or(64).clamp(1, 200) as usize;
@@ -4545,7 +4552,7 @@ pub async fn dispatch(
             let covered = plan.pointer("/construction_coverage/covered").and_then(Value::as_bool).unwrap_or(false);
             let bots = plan.pointer("/construction_coverage/construction_robots").and_then(Value::as_u64).unwrap_or(0);
 
-            if mode == "ghosts" || (mode == "auto" && covered && bots > 0) {
+            if mode == "ghosts" || (mode == "auto" && covered && (bots > 0 || fire_and_forget)) {
                 // Delegate cleanly to construction robots via fair-play ghosts only!
                 let has_bp_str = bp_str_opt.is_some();
                 let final_bp = if let Some(s) = bp_str_opt {
@@ -4623,9 +4630,42 @@ pub async fn dispatch(
                 let already_g = plan.get("already_ghosted").and_then(Value::as_u64).unwrap_or(0);
                 let blocked_cnt = total_req.saturating_sub(already_b.saturating_add(already_g).saturating_add(placed_gh));
                 let is_fully_blocked = blocked_cnt > 0 && placed_gh == 0 && wires_conn == 0;
+                let area_val = plan.get("area").cloned();
+                let order_id = if (fire_and_forget || placed_gh > 0 || already_g > 0)
+                    && let Some(ref av) = area_val
+                    && let (Some(lx), Some(ly), Some(rx), Some(ry)) = (
+                        av.pointer("/left_top/x").and_then(Value::as_f64),
+                        av.pointer("/left_top/y").and_then(Value::as_f64),
+                        av.pointer("/right_bottom/x").and_then(Value::as_f64),
+                        av.pointer("/right_bottom/y").and_then(Value::as_f64),
+                    )
+                {
+                    let surf = args
+                        .get("surface")
+                        .and_then(Value::as_str)
+                        .unwrap_or("nauvis")
+                        .to_owned();
+                    Some(svc.record_ghost_order(
+                        surf,
+                        (lx, ly),
+                        (rx, ry),
+                        total_req,
+                        placed_gh,
+                        already_b,
+                    ))
+                } else {
+                    None
+                };
+                let mode_used = if fire_and_forget {
+                    "ghosts_fire_and_forget"
+                } else if clear_obstacles {
+                    "ghosts_forced_for_construction_robots"
+                } else {
+                    "ghosts_for_construction_robots"
+                };
                 let mut out = json!({
                     "ok": gh.get("ok").and_then(Value::as_bool).unwrap_or(false) && !is_fully_blocked,
-                    "mode_used": if clear_obstacles { "ghosts_forced_for_construction_robots" } else { "ghosts_for_construction_robots" },
+                    "mode_used": mode_used,
                     "total_requested": plan.get("total_requested"),
                     "ghosts_placed": gh.get("ghosts_placed"),
                     "already_built": plan.get("already_built"),
@@ -4633,6 +4673,21 @@ pub async fn dispatch(
                     "bom": plan.get("bom"),
                     "construction_coverage": plan.get("construction_coverage"),
                 });
+                if let Some(ref av) = area_val && let Some(obj) = out.as_object_mut() {
+                    obj.insert("area".into(), av.clone());
+                }
+                if let Some(ref oid) = order_id && let Some(obj) = out.as_object_mut() {
+                    obj.insert("order_id".into(), json!(oid));
+                    if fire_and_forget {
+                        obj.insert("fire_and_forget".into(), json!(true));
+                        obj.insert(
+                            "verify_hint".into(),
+                            json!(format!(
+                                "Ghosts stamped asynchronously — move straight to the next module and call get_ghost_progress(order_id='{oid}') later to verify completion."
+                            )),
+                        );
+                    }
+                }
                 if decon_belts > 0 && let Some(obj) = out.as_object_mut() {
                     obj.insert("deconstruct_belts_ordered".into(), json!(decon_belts));
                 }

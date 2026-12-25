@@ -90,10 +90,12 @@ async def test_zero_cheat_tool_surface_and_guards(tmp_path):
         tool_list = (await client.list_tools()).tools
         assert tool_list[0].name == "code_mode", f"expected code_mode first, got {tool_list[0].name}"
         tools = {t.name for t in tool_list}
-        assert len(tools) == 102, f"expected 102 fair-play tools, got {len(tools)}: {sorted(tools)}"
+        assert len(tools) == 104, f"expected 104 fair-play tools, got {len(tools)}: {sorted(tools)}"
         assert "verify_entities" in tools
         assert "scan_belt_lines" in tools
         assert "ai_personal_logistics" in tools
+        assert "check_bot_coverage" in tools
+        assert "get_ghost_progress" in tools
         assert {
             "factory_snapshot",
             "find_build_site",
@@ -605,7 +607,7 @@ async def test_read_only_mode_drops_helmod_writes(tmp_path):
 
     async with Client(_params(tmp_path, read_only=True)) as client:
         tools = {t.name for t in (await client.list_tools()).tools}
-        assert len(tools) == 63
+        assert len(tools) == 65
         assert "scan_belt_lines" in tools
         assert "trace_item_flow" in tools
         assert "plan_belt_route" in tools
@@ -652,7 +654,7 @@ async def test_strict_code_mode_enforces_script_batching(tmp_path):
         tool_list = (await client.list_tools()).tools
         assert tool_list[0].name == "code_mode"
         tools = {t.name for t in tool_list}
-        assert len(tools) == 92, f"expected 92 tools in strict-code-mode, got {len(tools)}"
+        assert len(tools) == 94, f"expected 94 tools in strict-code-mode, got {len(tools)}"
         for hidden in ("ai_walk_to", "ai_mine", "ai_craft", "ai_place", "ai_rotate", "ai_configure", "ai_repair", "ai_transfer", "ai_pickup", "place_from_inventory"):
             assert hidden not in tools
         assert {"code_mode", "factory_snapshot", "find_build_site", "craft_plan", "ai_spawn", "ai_status", "ai_hud"} <= tools
@@ -9615,6 +9617,198 @@ async def test_v01016_zero_bot_planner_honesty_fast_snapshot_and_two_pass_belt_a
                 'if e.valid then e.destroy() end end'
             )
             await s.call("ai_spawn", agent_id="test_v01016", dismiss=True)
+
+
+@pytest.mark.anyio
+async def test_v01017_belt_audit_empty_fix_decon_filters_bot_coverage_and_ghost_progress(tmp_path):
+    """Verify v0.10.17 fixes:
+    1) audit_belt_network no longer crashes with pairs(boolean) when consumer-mismatch BFS visits an empty belt;
+    2) ai_order_deconstruct(only_redundant_interior=True) marks straight interior pipes/belts between paired undergrounds
+       while skipping perpendicular pipe branches & crossing belts;
+    3) ai_order_deconstruct(only_depleted_drills=True, include_dead_tails=True) marks depleted drills and strictly dead
+       ore-only tail belts while stopping at live upstream branches;
+    4) check_bot_coverage zero-RCON cache + ai_build_blueprint(fire_and_forget=True) + get_ghost_progress(order_id).
+    """
+    from mcp import Client
+
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        s = Session(client)
+        setup = json.loads(
+            _raw_rcon_exec(
+                '/silent-command local s=game.surfaces[1] local f=game.forces["player"] '
+                'local bx, by = -20, -20 '
+                'f.chart(s, {{bx-16, by-16}, {bx+24, by+24}}) '
+                'for tx=bx-10, bx+20 do for ty=by-10, by+22 do '
+                '  local t = s.get_tile(tx, ty) '
+                '  if t and t.valid and t.collides_with("player") then s.set_tiles({{name="grass-1", position={tx, ty}}}) end '
+                'end end '
+                'for _, e in pairs(s.find_entities_filtered{area={{bx-10, by-10}, {bx+20, by+22}}}) do '
+                '  if e.valid and e.type ~= "character" then e.destroy() end '
+                'end '
+                'local units = {} '
+                'local function rec(e) if e and e.valid and e.unit_number then units[#units+1]=e.unit_number end return e end '
+                # Power source so assembler status is no_ingredients (not no_power)
+                'rec(s.create_entity{name="electric-energy-interface", position={bx-4.5, by-5.5}, force=f}) '
+                'rec(s.create_entity{name="substation", position={bx-1.5, by-5.5}, force=f}) '
+                # (1) Starved assembler + foreign 1-lane dead-end belt (mb1) fed by empty upstream belt (mb2)
+                #     so copper-plate stays on mb1 and upstream BFS visits empty mb2 (reproduces audit_belts.lua:190 pairs(false))
+                'local asm = rec(s.create_entity{name="assembling-machine-2", position={bx+1.5, by-5.5}, force=f, recipe="iron-gear-wheel"}) '
+                'local ins = rec(s.create_entity{name="inserter", position={bx+1.5, by-3.5}, direction=defines.direction.south, force=f}) '
+                'local mb2 = rec(s.create_entity{name="transport-belt", position={bx+0.5, by-2.5}, direction=defines.direction.east, force=f}) '
+                'local mb1 = rec(s.create_entity{name="transport-belt", position={bx+1.5, by-2.5}, direction=defines.direction.east, force=f}) '
+                'mb1.get_transport_line(1).insert_at(0.75, {name="copper-plate", count=1}) '
+                # (2a) Redundant interior pipes between paired pipe-to-ground (clean span)
+                'rec(s.create_entity{name="pipe-to-ground", position={bx+0.5, by+0.5}, direction=defines.direction.west, force=f}) '
+                'local rp1 = rec(s.create_entity{name="pipe", position={bx+1.5, by+0.5}, force=f}) '
+                'local rp2 = rec(s.create_entity{name="pipe", position={bx+2.5, by+0.5}, force=f}) '
+                'local rp3 = rec(s.create_entity{name="pipe", position={bx+3.5, by+0.5}, force=f}) '
+                'rec(s.create_entity{name="pipe-to-ground", position={bx+4.5, by+0.5}, direction=defines.direction.east, force=f}) '
+                # (2b) Branched interior pipes between paired pipe-to-ground (must NOT be marked)
+                'rec(s.create_entity{name="pipe-to-ground", position={bx+0.5, by+3.5}, direction=defines.direction.west, force=f}) '
+                'local bp1 = rec(s.create_entity{name="pipe", position={bx+1.5, by+3.5}, force=f}) '
+                'local bp2 = rec(s.create_entity{name="pipe", position={bx+2.5, by+3.5}, force=f}) '
+                'local bp3 = rec(s.create_entity{name="pipe", position={bx+3.5, by+3.5}, force=f}) '
+                'local bp_branch = rec(s.create_entity{name="pipe", position={bx+2.5, by+4.5}, force=f}) '
+                'rec(s.create_entity{name="pipe-to-ground", position={bx+4.5, by+3.5}, direction=defines.direction.east, force=f}) '
+                # (2c) Redundant interior belts between paired underground-belts (clean span)
+                'rec(s.create_entity{name="underground-belt", position={bx+0.5, by+6.5}, direction=defines.direction.east, type="input", force=f}) '
+                'local rb1 = rec(s.create_entity{name="transport-belt", position={bx+1.5, by+6.5}, direction=defines.direction.east, force=f}) '
+                'local rb2 = rec(s.create_entity{name="transport-belt", position={bx+2.5, by+6.5}, direction=defines.direction.east, force=f}) '
+                'local rb3 = rec(s.create_entity{name="transport-belt", position={bx+3.5, by+6.5}, direction=defines.direction.east, force=f}) '
+                'rec(s.create_entity{name="underground-belt", position={bx+4.5, by+6.5}, direction=defines.direction.east, type="output", force=f}) '
+                # (2d) Crossing perpendicular belt between paired underground-belts (must NOT be marked)
+                'rec(s.create_entity{name="underground-belt", position={bx+0.5, by+9.5}, direction=defines.direction.east, type="input", force=f}) '
+                'local cross_b = rec(s.create_entity{name="transport-belt", position={bx+2.5, by+9.5}, direction=defines.direction.south, force=f}) '
+                'rec(s.create_entity{name="underground-belt", position={bx+4.5, by+9.5}, direction=defines.direction.east, type="output", force=f}) '
+                # (3) Depleted drill (powered, zero ore under it) + 3 dead ore tail belts + 4th belt with live side-branch input
+                'for _, res in pairs(s.find_entities_filtered{area={{bx-2, by+11}, {bx+6, by+18}}, type="resource"}) do if res.valid then res.destroy() end end '
+                'rec(s.create_entity{name="electric-energy-interface", position={bx-3.5, by+14.5}, force=f}) '
+                'rec(s.create_entity{name="substation", position={bx-1.5, by+14.5}, force=f}) '
+                'local dr = rec(s.create_entity{name="electric-mining-drill", position={bx+1.5, by+14.5}, direction=defines.direction.east, force=f}) '
+                'local dt1 = rec(s.create_entity{name="transport-belt", position={bx+3.5, by+14.5}, direction=defines.direction.east, force=f}) '
+                'local dt2 = rec(s.create_entity{name="transport-belt", position={bx+4.5, by+14.5}, direction=defines.direction.east, force=f}) '
+                'local dt3 = rec(s.create_entity{name="transport-belt", position={bx+5.5, by+14.5}, direction=defines.direction.east, force=f}) '
+                'local dt4_live = rec(s.create_entity{name="transport-belt", position={bx+6.5, by+14.5}, direction=defines.direction.east, force=f}) '
+                'local live_side = rec(s.create_entity{name="transport-belt", position={bx+6.5, by+13.5}, direction=defines.direction.south, force=f}) '
+                'dt1.get_transport_line(1).insert_at(0.25, {name="iron-ore", count=1}) '
+                # (4) Roboport covering the zone for check_bot_coverage + fire_and_forget ghost progress
+                'local rport = rec(s.create_entity{name="roboport", position={bx+12.0, by+2.0}, force=f}) '
+                'rcon.print(helpers.table_to_json({bx=bx, by=by, units=units, '
+                'rp1=rp1.unit_number, bp2=bp2.unit_number, rb1=rb1.unit_number, cross_b=cross_b.unit_number, '
+                'dt1=dt1.unit_number, dt3=dt3.unit_number, dt4_live=dt4_live.unit_number}))'
+            )
+        )
+        bx, by = setup["bx"], setup["by"]
+        rcon_units = list(setup["units"])
+        area_all = {"left_top": {"x": bx - 4, "y": by - 8}, "right_bottom": {"x": bx + 16, "y": by + 18}}
+        try:
+            await s.call("ai_spawn", agent_id="test_v01017", name="巡检v01017", position={"x": bx + 2.0, "y": by + 2.0})
+            await asyncio.sleep(0.25)
+            # 1) audit_belt_network must NOT crash with pairs(boolean) on empty connected belt
+            aud = await s.call("audit_belt_network", area=area_all, fresh=True)
+            assert aud.get("ok") is True, f"audit_belt_network crashed on empty belt: {aud}"
+            assert (aud.get("summary") or {}).get("consumer_belt_mismatches", 0) >= 1, (
+                f"expected consumer_belt_mismatch without crash: {aud}"
+            )
+
+            # 2) only_redundant_interior=True marks 3 clean interior pipes + 3 clean interior belts,
+            #    while protecting branched pipes & crossing belt
+            dec_int = await s.call(
+                "ai_order_deconstruct",
+                area={"left_top": {"x": bx - 1, "y": by - 1}, "right_bottom": {"x": bx + 6, "y": by + 11}},
+                only_redundant_interior=True,
+            )
+            assert dec_int.get("ok") is True, f"only_redundant_interior failed: {dec_int}"
+            assert dec_int.get("redundant_interior_pipes_ordered") == 3, f"expected 3 redundant pipes: {dec_int}"
+            assert dec_int.get("redundant_interior_belts_ordered") == 3, f"expected 3 redundant belts: {dec_int}"
+            decon_check = json.loads(
+                _raw_rcon_exec(
+                    f'/silent-command local s=game.surfaces[1] local out={{}} '
+                    f'for _, u in ipairs({{{setup["rp1"]},{setup["bp2"]},{setup["rb1"]},{setup["cross_b"]}}}) do '
+                    '  for _, e in pairs(s.find_entities_filtered{force="player"}) do '
+                    '    if e.valid and e.unit_number == u then out[tostring(u)] = e.to_be_deconstructed() end '
+                    '  end '
+                    'end rcon.print(helpers.table_to_json(out))'
+                )
+            )
+            assert decon_check[str(setup["rp1"])] is True
+            assert decon_check[str(setup["bp2"])] is False, "branched interior pipe must NOT be marked"
+            assert decon_check[str(setup["rb1"])] is True
+            assert decon_check[str(setup["cross_b"])] is False, "crossing belt must NOT be marked"
+
+            # 3) only_depleted_drills=True + include_dead_tails=True marks drill + 3 dead tail belts,
+            #    stopping before dt4_live (which has live_side feeding into it)
+            dec_tail = await s.call(
+                "ai_order_deconstruct",
+                area={"left_top": {"x": bx - 1, "y": by + 12}, "right_bottom": {"x": bx + 10, "y": by + 17}},
+                only_depleted_drills=True,
+                include_dead_tails=True,
+            )
+            assert dec_tail.get("ok") is True, f"include_dead_tails failed: {dec_tail}"
+            assert dec_tail.get("dead_tail_belts_ordered") == 3, f"expected 3 dead tail belts: {dec_tail}"
+            tail_check = json.loads(
+                _raw_rcon_exec(
+                    f'/silent-command local s=game.surfaces[1] local out={{}} '
+                    f'for _, u in ipairs({{{setup["dt1"]},{setup["dt3"]},{setup["dt4_live"]}}}) do '
+                    '  for _, e in pairs(s.find_entities_filtered{force="player"}) do '
+                    '    if e.valid and e.unit_number == u then out[tostring(u)] = e.to_be_deconstructed() end '
+                    '  end '
+                    'end rcon.print(helpers.table_to_json(out))'
+                )
+            )
+            assert tail_check[str(setup["dt1"])] is True
+            assert tail_check[str(setup["dt3"])] is True
+            assert tail_check[str(setup["dt4_live"])] is False, "belt with live upstream side-branch must NOT be marked"
+
+            # 4) check_bot_coverage zero-RCON cache + ai_build_blueprint(fire_and_forget=True) + get_ghost_progress
+            cov1 = await s.call("check_bot_coverage", position={"x": bx + 12.0, "y": by + 2.0}, fresh=True)
+            assert cov1.get("ok") is True and cov1.get("covered") is True and cov1.get("cache_hit") is False, f"cov1: {cov1}"
+            cov2 = await s.call("check_bot_coverage", position={"x": bx + 12.0, "y": by + 2.0})
+            assert cov2.get("ok") is True and cov2.get("covered") is True and cov2.get("cache_hit") is True, f"cov2 expected cache hit: {cov2}"
+
+            ff = await s.call(
+                "ai_build_blueprint",
+                mode="ghosts",
+                fire_and_forget=True,
+                entities=[
+                    {"name": "wooden-chest", "x": bx + 14.5, "y": by + 6.5},
+                    {"name": "wooden-chest", "x": bx + 15.5, "y": by + 6.5},
+                ],
+            )
+            assert ff.get("ok") is True and ff.get("fire_and_forget") is True, f"fire_and_forget failed: {ff}"
+            oid = ff.get("order_id")
+            assert isinstance(oid, str) and oid.startswith("gh-"), f"expected order_id: {ff}"
+            assert ff.get("ghosts_placed", 0) == 2, f"expected 2 ghosts placed: {ff}"
+
+            prog = await s.call("get_ghost_progress", order_id=oid)
+            assert prog.get("ok") is True and prog.get("order_id") == oid, f"get_ghost_progress failed: {prog}"
+            assert prog.get("remaining_ghosts") == 2 and prog.get("completed") is False
+            assert prog.get("stalled") is True and prog.get("alert"), f"expected stall alert on 0-bot network: {prog}"
+
+            # Also verify Rhai code_mode SDK exposes check_bot_coverage & get_ghost_progress
+            cm = await s.call(
+                "code_mode",
+                title="v0.10.17 coverage & ghost progress",
+                script=f'let c = check_bot_coverage(#{{ x: {bx + 12.0}, y: {by + 2.0} }}); '
+                       f'let p = get_ghost_progress("{oid}"); '
+                       '#{ covered: c.covered, hit: c.cache_hit, rem: p.remaining_ghosts }',
+            )
+            assert cm.get("ok") is True and cm["result"]["covered"] is True and cm["result"]["rem"] == 2
+        finally:
+            if rcon_units:
+                id_set = ",".join(f"[{u}]=true" for u in rcon_units)
+                _raw_rcon_exec(
+                    f'/silent-command local s=game.surfaces[1] local kill={{{id_set}}} '
+                    'for _, e in pairs(s.find_entities_filtered{force="player"}) do '
+                    'if e.valid and e.unit_number and kill[e.unit_number] then e.destroy() end end'
+                )
+            _raw_rcon_exec(
+                f'/silent-command local s=game.surfaces[1] '
+                f'for _, e in pairs(s.find_entities_filtered{{area={{{{{bx-10},{by-10}}},{{{bx+20},{by+22}}}}}, type="entity-ghost"}}) do '
+                'if e.valid then e.destroy() end end'
+            )
+            await s.call("ai_spawn", agent_id="test_v01017", dismiss=True)
+
 
 
 

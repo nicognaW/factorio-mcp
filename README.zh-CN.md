@@ -12,7 +12,7 @@
 
 [English](README.md) · **简体中文**
 
-[核心特性](#核心特性) · [界面预览](#桌面工作台与直播演出看板) · [快速上手](#快速上手) · [工具清单 (102)](#工具清单共-102-个公平模式工具) · [技术架构](#技术架构) · [开发与测试](#开发与测试)
+[核心特性](#核心特性) · [界面预览](#桌面工作台与直播演出看板) · [快速上手](#快速上手) · [工具清单 (104)](#工具清单共-104-个公平模式工具) · [技术架构](#技术架构) · [开发与测试](#开发与测试)
 
 <br />
 
@@ -221,12 +221,12 @@ cp -r skills/factorio-autonomous-engineer ~/.claude/skills/
 
 ---
 
-## 工具清单（共 102 个公平模式工具）
+## 工具清单（共 104 个公平模式工具）
 
-标注 `✏️` 的工具执行公平模式写入（AI 工程师行动、背包直出建造或 Helmod 产线表），开启 `--read-only` 时不会注册（剩余 63 个工具）；开启 `--offline` 时硬保证 0 RCON / 0 `/sc`（保留 13 个纯离线工具，含内置已验证黑盒蓝图库）。
+标注 `✏️` 的工具执行公平模式写入（AI 工程师行动、背包直出建造或 Helmod 产线表），开启 `--read-only` 时不会注册（剩余 65 个工具）；开启 `--offline` 时硬保证 0 RCON / 0 `/sc`（保留 13 个纯离线工具，含内置已验证黑盒蓝图库）。
 
 <details open>
-<summary><b>独立 AI 工程师分身 · 全自主纯观战模式（39 个）</b></summary>
+<summary><b>独立 AI 工程师分身 · 全自主纯观战模式（41 个）</b></summary>
 
 | 工具名 | 功能说明 |
 | :--- | :--- |
@@ -250,9 +250,11 @@ cp -r skills/factorio-autonomous-engineer ~/.claude/skills/
 | `✏️ ai_transfer` | 在触达距离内往己方熔炉/矿机/箱子塞入燃料或原料，或取出成品进 AI 背包 |
 | `✏️ ai_research` | 开始、排队、紧接当前科研插队（`op="insert_next"`）或清空科技研发，支持 `auto_prereqs=true` 自动补齐前置科技链与批量 `technologies` 入队（仍由实验室消耗真实科技包研发） |
 | `✏️ ai_place_ghosts` | 在已探索区域仅放置蓝图虚影（等价于 `Ctrl+V`，绝不瞬建，由机器人或真实背包建造） |
-| `✏️ ai_order_deconstruct` | 公平模拟 `Alt+D` 红图拆除标记（仅打标记交由真实工程机器人拆除，零瞬拆；支持一键筛矿尽电钻、悬空臂、树石与取消标记） |
+| `✏️ ai_order_deconstruct` | 公平模拟 `Alt+D` 红图拆除标记（仅打标记交由真实工程机器人拆除，零瞬拆；支持矿尽电钻+`include_dead_tails` 废弃尾带、`only_redundant_interior` 冗余直管/直带、悬空臂、树石与取消标记） |
 | `✏️ ai_order_upgrade` | 公平模拟 `Alt+U` 绿图升级标记（仅打标记交由真实工程机器人消耗物流库存升级，支持单规则与多规则 `mapping`/`upgrade_map`） |
-| `✏️ ai_build_blueprint` | 整块蓝图混合公平建造器：工程机器人覆盖区自动下虚影，其余按 TSP 最短路径幂等续建、自动清树石并支持全局 `upgrade_map` 升阶映射 |
+| `✏️ ai_build_blueprint` | 整块蓝图混合公平建造器：工程机器人覆盖区自动下虚影（支持 `fire_and_forget=true` 异步返回 `order_id`），其余按 TSP 最短路径幂等续建、自动清树石并支持全局 `upgrade_map` 升阶映射 |
+| `check_bot_coverage` | 只读零 RCON 缓存机器人指令塔覆区索引（60 秒缓存，建/拆指令塔自动失效），`<1ms` 极速校验任意坐标或区域的建造/物流网络覆盖 |
+| `get_ghost_progress` | 只读解耦蓝图虚影进度核验器（支持 `order_id` 或 `area`），返回剩余虚影数、完工百分比、网络缺料清单、障碍数与停滞告警 |
 | `✏️ ai_fetch_items` | 公平商城一键配货：按目标物品清单或蓝图 BOM 扣除背包存量后，扫描已探索箱子（默认 `skip_feeder_chests=true` 自动保护产线/防线专用喂料箱，并支持 `exclude_unit_numbers`/`exclude_positions`）沿最短 TSP 路径步行取齐真实物资 |
 | `✏️ ai_personal_logistics` | 公平模式 Factorio 2.1 角色个人物流请求与自动回收槽配置（`get`/`set`/`remove`/`clear`/`trash_items`，需已解锁 `logistic-robotics`，由真实物流机器人自动补货与清运杂物） |
 | `✏️ ai_maintenance_sweep` | 一键 P0/P1 全厂公平急救巡检：按优先级步行补煤缺燃料锅炉、补弹空炮塔、修战损建筑、清卡料机械臂、原地吸除混带杂物 |

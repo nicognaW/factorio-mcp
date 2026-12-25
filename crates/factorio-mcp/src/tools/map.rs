@@ -982,6 +982,56 @@ pub fn specs() -> Vec<ToolSpec> {
             destructive_hint: false,
             example_args: r#"{"area": {"left_top": {"x": -40, "y": -20}, "right_bottom": {"x": 0, "y": 10}}, "padding": 6}"#,
         },
+        ToolSpec {
+            name: "check_bot_coverage",
+            title: "Zero-RCON cached roboport coverage check",
+            category: ToolCategory::Map,
+            description: "Fast read-only construction & logistic roboport coverage check backed by an in-memory 60s \
+                          roboport cell index (auto-invalidated on roboport/bot edits; pass `fresh=true` to bypass). \
+                          After first populate, answers `area` or `position` checks in <1ms with ZERO RCON calls!",
+            input_schema: obj_schema(
+                json!({
+                    "area": area_prop(),
+                    "position": pos_prop(),
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "radius": { "type": "number", "default": 0, "description": "Optional half-size around position." },
+                    "fresh": { "type": "boolean", "default": false, "description": "Force live RCON refresh of roboport cells." },
+                    "surface": surface_prop()
+                }),
+                &[],
+            ),
+            write: false,
+            read_only_hint: true,
+            destructive_hint: false,
+            example_args: r#"{"area": {"left_top": {"x": -20, "y": -20}, "right_bottom": {"x": 20, "y": 20}}}"#,
+        },
+        ToolSpec {
+            name: "get_ghost_progress",
+            title: "Decoupled async ghost construction progress check",
+            category: ToolCategory::Map,
+            description: "Lightweight read-only verifier paired with `ai_build_blueprint(mode='ghosts', fire_and_forget=true)`: \
+                          pass `order_id` OR explicit `area`/`position`+`radius` to inspect `{remaining_ghosts, built_pct, completed, \
+                          stalled, missing_materials_in_network, obstacles_count, construction_coverage}` and only raise `alert` if \
+                          ghosts are stalled on missing logistic stock, 0 construction bots, or obstacles.",
+            input_schema: obj_schema(
+                json!({
+                    "order_id": { "type": "string", "description": "Order ID returned by `ai_build_blueprint(..., fire_and_forget=true)`." },
+                    "area": area_prop(),
+                    "position": pos_prop(),
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "radius": { "type": "number", "default": 24 },
+                    "expected_total": { "type": "integer", "description": "Optional total entity count for `built_pct` when querying by raw area." },
+                    "surface": surface_prop()
+                }),
+                &[],
+            ),
+            write: false,
+            read_only_hint: true,
+            destructive_hint: false,
+            example_args: r#"{"order_id": "gh-1"}"#,
+        },
     ]
 }
 
@@ -1285,6 +1335,49 @@ pub async fn dispatch(
             args.entry("agent_id")
                 .or_insert_with(|| json!(svc.default_agent_id));
             svc.snip("obstacles", args, None).await?
+        }
+        "check_bot_coverage" => svc.check_bot_coverage_cached(args).await?,
+        "get_ghost_progress" => {
+            let mut order_meta: Option<(String, f64, u64, u64)> = None;
+            if let Some(oid) = args
+                .get("order_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+            {
+                if let Some(rec) = svc.get_ghost_order(&oid) {
+                    args.entry("surface").or_insert_with(|| json!(rec.surface));
+                    args.entry("area").or_insert_with(|| {
+                        json!({
+                            "left_top": { "x": rec.left_top.0, "y": rec.left_top.1 },
+                            "right_bottom": { "x": rec.right_bottom.0, "y": rec.right_bottom.1 },
+                        })
+                    });
+                    args.entry("expected_total")
+                        .or_insert_with(|| json!(rec.expected_total));
+                    let elapsed = (rec.created_at.elapsed().as_secs_f64() * 10.0).round() / 10.0;
+                    order_meta = Some((oid, elapsed, rec.ghosts_placed, rec.already_built));
+                } else {
+                    return Ok(ToolOutput::Json(json!({
+                        "ok": false,
+                        "reason": "unknown_order_id",
+                        "order_id": oid,
+                        "hint": "Unknown or expired order_id — pass an explicit `area` or `position`+`radius`, or a valid `order_id` from `ai_build_blueprint`."
+                    })));
+                }
+            }
+            args.insert("action".into(), json!("ghost_progress"));
+            let mut res = svc.snip("ai_robot_orders", args, None).await?;
+            if let Some((oid, elapsed, placed, already_b)) = order_meta
+                && let Some(obj) = res.as_object_mut()
+            {
+                obj.insert("order_id".into(), json!(oid));
+                obj.insert("elapsed_secs".into(), json!(elapsed));
+                obj.insert("initial_ghosts_placed".into(), json!(placed));
+                obj.insert("initial_already_built".into(), json!(already_b));
+            }
+            res
         }
         _ => return Err(Error::Tool(format!("unknown map tool '{name}'"))),
     };

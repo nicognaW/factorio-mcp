@@ -622,6 +622,8 @@ fn narrate_start(tool: &str, args: &Map<String, Value>) -> (&'static str, String
         }
         "ai_shoot" => ("开火交战", "AI 工程师正在使用已装备武器与射程内敌对目标交战（含低血安全撤停）...".into()),
         "scan_area_obstacles" => ("障碍勘察", "正在单次扫描扩大边界内的树木、岩石、悬崖与水域并按最短路径排序...".into()),
+        "check_bot_coverage" => ("覆区快查", "正在查询机器人指令塔覆盖缓存索引...".into()),
+        "get_ghost_progress" => ("虚影验收", "正在核验蓝图虚影建造进度与物流网络备料状态...".into()),
         "ai_clear_area" => ("批量清障", "AI 工程师正在执行单程无中断清障（机器人红图拆除 / 区域外 TSP 连续砍挖）...".into()),
         "prepare_mp_rejoin" => ("多人重连准备", "正在安全卸载动态事件钩子以便无头多人服观战/渲染客户端无阻重连...".into()),
         "blueprint_catalog" => ("黑盒目录", "正在查阅内置已验证标准化黑盒蓝图库...".into()),
@@ -2032,10 +2034,20 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
         }
         "ai_order_deconstruct" => {
             let n = v.get("ordered_count").or_else(|| v.get("marked_count")).and_then(Value::as_u64).unwrap_or(0);
+            let red_p = v.get("redundant_interior_pipes_ordered").and_then(Value::as_u64).unwrap_or(0);
+            let red_b = v.get("redundant_interior_belts_ordered").and_then(Value::as_u64).unwrap_or(0);
+            let dead_t = v.get("dead_tail_belts_ordered").and_then(Value::as_u64).unwrap_or(0);
             metrics.push(("标记数".into(), format!("{n}")));
             metrics.push(("耗时".into(), format!("{duration_ms} ms")));
+            let extra = if red_p > 0 || red_b > 0 {
+                format!("（冗余直管 {red_p} / 冗余直带 {red_b}）")
+            } else if dead_t > 0 {
+                format!("（含废弃尾带 {dead_t} 格）")
+            } else {
+                String::new()
+            };
             (
-                format!("红图拆除标记完成：已标记 {n} 个目标等待机器人拆除（{duration_ms} ms）"),
+                format!("红图拆除标记完成：已标记 {n} 个目标等待机器人拆除{extra}（{duration_ms} ms）"),
                 None,
                 None,
                 None,
@@ -2348,6 +2360,50 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
             metrics.push(("耗时".into(), format!("{duration_ms} ms")));
             (
                 format!("障碍勘察完成：发现 {cnt} 处树木/岩石障碍（{duration_ms} ms）"),
+                None,
+                None,
+                None,
+                None,
+                metrics,
+                None,
+            )
+        }
+        "check_bot_coverage" => {
+            let cov = v.get("covered").and_then(Value::as_bool).unwrap_or(false);
+            let bots = v.get("construction_robots").and_then(Value::as_u64).unwrap_or(0);
+            let hit = v.get("cache_hit").and_then(Value::as_bool).unwrap_or(false);
+            metrics.push(("覆盖".into(), if cov { "已覆盖".into() } else { "未覆盖".into() }));
+            metrics.push(("建造机".into(), format!("{bots}")));
+            metrics.push(("耗时".into(), format!("{duration_ms} ms")));
+            let src = if hit { "缓存命中" } else { "实时刷新" };
+            (
+                format!(
+                    "机器人覆区查询（{src}）：{}，建造机 {bots} 台（{duration_ms} ms）",
+                    if cov { "区域已覆盖" } else { "区域未覆盖" }
+                ),
+                None,
+                None,
+                None,
+                None,
+                metrics,
+                None,
+            )
+        }
+        "get_ghost_progress" => {
+            let rem = v.get("remaining_ghosts").and_then(Value::as_u64).unwrap_or(0);
+            let stalled = v.get("stalled").and_then(Value::as_bool).unwrap_or(false);
+            let pct_s = v
+                .get("built_pct")
+                .and_then(Value::as_f64)
+                .map(|p| format!("，完工 {p:.0}%"))
+                .unwrap_or_default();
+            metrics.push(("剩余虚影".into(), format!("{rem}")));
+            metrics.push(("耗时".into(), format!("{duration_ms} ms")));
+            (
+                format!(
+                    "虚影进度核验：剩余 {rem} 个虚影{pct_s}{}（{duration_ms} ms）",
+                    if stalled { "，存在缺料/受阻停滞" } else if rem == 0 { "，已全部完工" } else { "，建造机施工中" }
+                ),
                 None,
                 None,
                 None,

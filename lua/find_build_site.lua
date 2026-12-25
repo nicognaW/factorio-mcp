@@ -185,7 +185,7 @@ if mode == "check" then
           local rx = bb and math.max(1.0, (bb.right_bottom.x - bb.left_top.x) * 0.6) or 1.0
           local ry = bb and math.max(1.0, (bb.right_bottom.y - bb.left_top.y) * 0.6) or 1.0
           for _, e in pairs(surface.find_entities_filtered({ area = { { x - rx, y - ry }, { x + rx, y + ry } } })) do
-            if e.valid and e.type ~= "resource" and (not fair or MCP.can_see(surface, force, e)) then
+            if e.valid and e.type ~= "resource" and e.type ~= "fish" and e.type ~= "corpse" and e.type ~= "item-entity" and (not fair or MCP.can_see(surface, force, e)) then
               local kind = classify_blocker(e)
               if kind == "natural_obstacle" then saw_natural = true
               elseif kind == "own_building" then saw_own = true end
