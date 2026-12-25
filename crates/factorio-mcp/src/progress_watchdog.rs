@@ -817,7 +817,18 @@ impl ProgressWatchdog {
                         .and_then(Value::as_f64)
                         .unwrap_or(0.0);
                     let net = it.get("net_per_min").and_then(Value::as_f64).unwrap_or(p - c);
-                    if net <= th {
+                    let total_collapse = matches!(nm, "iron-plate" | "copper-plate" | "coal")
+                        && p <= 5.0
+                        && c >= 10.0
+                        && net <= -5.0;
+                    if total_collapse {
+                        defs.push(format!("{nm} COLLAPSED ({p:.0} prod, {net:.0}/m)"));
+                        severe = true;
+                        if net - 100.0 < worst_net {
+                            worst_net = net - 100.0;
+                            worst_item = Some(nm.to_owned());
+                        }
+                    } else if net <= th {
                         defs.push(format!("{nm} {net:.0}/m"));
                         if net <= sev_thresh {
                             severe = true;
@@ -2545,5 +2556,31 @@ mod tests {
         assert_eq!(p3["level"], "CRITICAL");
         assert!(p3["blockers"][0].as_str().unwrap().contains("BASE_UNDER_ATTACK"));
         assert!(p3["blockers"][0].as_str().unwrap().contains("(-95,22)"));
+    }
+
+    #[test]
+    fn total_core_plate_collapse_escalates_even_below_30_net_deficit() {
+        let t0 = Instant::now();
+        let mut wd = ProgressWatchdog::new_at(t0);
+        wd.observe(
+            "production_stats",
+            &json!({
+                "items": [
+                    {"name": "iron-plate", "produced_per_min": 0.0, "consumed_per_min": 19.0, "net_per_min": -19.0},
+                    {"name": "coal", "produced_per_min": 90.0, "consumed_per_min": 66.0, "net_per_min": 24.0}
+                ]
+            }),
+            t0,
+        );
+        let p_warn = wd
+            .maybe_pressure("ai_status", t0 + Duration::from_secs(125))
+            .expect("expected WARNING at 2m for iron-plate 0/m total collapse");
+        assert_eq!(p_warn["level"], "WARNING");
+        assert!(p_warn["blockers"][0].as_str().unwrap().contains("iron-plate COLLAPSED"));
+        assert!(p_warn["required_action"].as_str().unwrap().contains("diagnose_product(item='iron-plate')"));
+        let p_esc = wd
+            .maybe_pressure("ai_status", t0 + Duration::from_secs(305))
+            .expect("expected ESCALATED at 5m for iron-plate 0/m total collapse");
+        assert_eq!(p_esc["level"], "ESCALATED");
     }
 }

@@ -4447,6 +4447,7 @@ pub async fn dispatch(
                         }
                         for k in [
                             "type",
+                            "belt_to_ground_type",
                             "recipe",
                             "quality",
                             "bar",
@@ -4595,11 +4596,27 @@ pub async fn dispatch(
                 if clear_obstacles {
                     gh_args.insert("clear_obstacles".into(), json!(true));
                 }
+                if let Some(rb) = args.get("replace_belt") {
+                    gh_args.insert("replace_belt".into(), rb.clone());
+                }
+                let belt_mods: Vec<Value> = raw_entities
+                    .iter()
+                    .filter(|e| {
+                        e.get("name").and_then(Value::as_str).is_some_and(|n| {
+                            n.contains("splitter") || n.contains("underground-belt")
+                        })
+                    })
+                    .cloned()
+                    .collect();
+                if !belt_mods.is_empty() {
+                    gh_args.insert("belt_modifier_targets".into(), Value::Array(belt_mods));
+                }
                 if let Some(d) = args.get("direction") {
                     gh_args.insert("direction".into(), d.clone());
                 }
                 let gh = svc.snip("ai_agent", gh_args, None).await?;
                 let placed_gh = gh.get("ghosts_placed").and_then(Value::as_u64).unwrap_or(0);
+                let decon_belts = gh.get("deconstruct_belts_ordered").and_then(Value::as_u64).unwrap_or(0);
                 let wires_conn = gh.get("wires_connected").and_then(Value::as_u64).unwrap_or(0);
                 let total_req = plan.get("total_requested").and_then(Value::as_u64).unwrap_or(0);
                 let already_b = plan.get("already_built").and_then(Value::as_u64).unwrap_or(0);
@@ -4616,6 +4633,9 @@ pub async fn dispatch(
                     "bom": plan.get("bom"),
                     "construction_coverage": plan.get("construction_coverage"),
                 });
+                if decon_belts > 0 && let Some(obj) = out.as_object_mut() {
+                    obj.insert("deconstruct_belts_ordered".into(), json!(decon_belts));
+                }
                 if is_fully_blocked && let Some(obj) = out.as_object_mut() {
                     obj.insert("reason".into(), json!("blueprint_blocked"));
                     obj.insert("blocked_count".into(), json!(blocked_cnt));

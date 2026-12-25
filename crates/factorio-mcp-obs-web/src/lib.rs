@@ -39,7 +39,7 @@ impl WebDeckState {
     }
 
     pub fn ingest_init(&mut self, wire: ObsInitWire) {
-        self.telemetry = wire.telemetry;
+        self.telemetry.merge_preserving_valid(wire.telemetry);
         if let Some(v) = wire.stage_2d {
             self.stage_2d = Some(v);
         } else if let Some(v) = wire.visual
@@ -65,7 +65,7 @@ impl WebDeckState {
     }
 
     pub fn ingest_telemetry(&mut self, telemetry: LiveTelemetryState) {
-        self.telemetry = telemetry;
+        self.telemetry.merge_preserving_valid(telemetry);
     }
 
     /// Populate rich realistic Factorio AI livestream telemetry for `?demo=1` preview.

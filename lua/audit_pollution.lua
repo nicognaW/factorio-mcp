@@ -279,13 +279,24 @@ pcall(function()
 end)
 
 local uncharted_absorbing = (spawner_absorb_1m > 0.5 and in_cloud_count == 0)
+local uncharted_attack_suspected = ((active_destroyed_count > 0 or active_attack_count > 0) and in_cloud_count == 0)
+local radar_recommendation = nil
 local hint = nil
 if active_destroyed_count > 0 or active_attack_count > 0 then
   local z1 = attack_zones[1]
   local ztxt = z1 and string.format(" near (%.0f, %.0f)", z1.position.x, z1.position.y) or ""
+  if uncharted_attack_suspected and z1 then
+    radar_recommendation = string.format(
+      "Place a radar near (%.0f, %.0f) to reveal uncharted spawners sending raids into this perimeter.",
+      z1.position.x, z1.position.y
+    )
+  end
+  local unch_tail = uncharted_attack_suspected
+    and " (uncharted outer nest(s) raiding — place perimeter radar toward attack zone!)"
+    or ""
   hint = string.format(
-    "ACTIVE BITER ATTACK IN PROGRESS: %d destroyed / %d under-attack alert(s)%s (charted spawners in cloud=%d, spawner pollution absorption=%.1f/m) — reinforce turrets/ammo immediately and DO NOT send unguarded construction bots into the killzone!",
-    active_destroyed_count, active_attack_count, ztxt, in_cloud_count, spawner_absorb_1m
+    "ACTIVE BITER ATTACK IN PROGRESS: %d destroyed / %d under-attack alert(s)%s (charted spawners in cloud=%d, spawner pollution absorption=%.1f/m)%s — reinforce turrets/ammo immediately and DO NOT send unguarded construction bots into the killzone!",
+    active_destroyed_count, active_attack_count, ztxt, in_cloud_count, spawner_absorb_1m, unch_tail
   )
 elseif in_cloud_count > 0 then
   local t1 = threatened[1]
@@ -334,6 +345,8 @@ return {
   spawners_in_cloud_count = in_cloud_count,
   spawners_near_cloud_count = near_cloud_count,
   uncharted_spawners_absorbing_pollution = uncharted_absorbing,
+  uncharted_attack_suspected = uncharted_attack_suspected or nil,
+  radar_recommendation = radar_recommendation,
   active_attack_alerts_count = active_attack_count + active_destroyed_count,
   active_destroyed_alerts_count = active_destroyed_count,
   active_attack_zones = (#attack_zones > 0) and MCP.arr(attack_zones) or nil,

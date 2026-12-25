@@ -694,10 +694,18 @@ impl FactorioService {
 
         let is_coalesced_summary = matches!(
             name,
-            "research_status" | "production_stats" | "power_networks" | "logistic_networks" | "trains"
+            "research_status"
+                | "production_stats"
+                | "power_networks"
+                | "logistic_networks"
+                | "trains"
+                | "find_resources"
         ) && !map.contains_key("area")
             && !map.contains_key("position")
             && map.get("include_coverage").and_then(Value::as_bool) != Some(true);
+
+        let is_bounded_resource_scan = name == "find_resources"
+            && (map.contains_key("area") || map.contains_key("position"));
 
         let is_short_inspect = name == "inspect_entity";
         let is_short_find_entities = name == "find_entities";
@@ -740,6 +748,7 @@ impl FactorioService {
                     Some(explicit_max_age_secs.unwrap_or(if is_tech_query { 20 } else { 15 }))
                 }
                 "trains" => Some(explicit_max_age_secs.unwrap_or(30)),
+                "find_resources" => Some(explicit_max_age_secs.unwrap_or(15)),
                 "production_stats"
                 | "power_networks"
                 | "logistic_networks" => Some(explicit_max_age_secs.unwrap_or(8)),
@@ -777,7 +786,11 @@ impl FactorioService {
 
         // Coalesce & pace concurrent unbounded full-map scans (and full summary / bounded belt scans) so multiple
         // agents / GUI pollers never pile heavy Lua sweeps into the same 16.7ms Factorio game tick.
-        let mut heavy_guard = if is_heavy_full_scan || is_coalesced_summary || is_bounded_belt_audit {
+        let mut heavy_guard = if is_heavy_full_scan
+            || is_coalesced_summary
+            || is_bounded_belt_audit
+            || is_bounded_resource_scan
+        {
             let g = self.heavy_scan_gate.lock().await;
             if let (Some(ck), Some(ttl)) = (cache_key.as_ref(), cache_ttl_secs)
                 && ttl > 0
@@ -935,7 +948,27 @@ impl FactorioService {
             {
                 // Invalidate short-lived state caches whenever a real world-mutating write tool succeeds
                 // (never bust caches on cosmetic `ai_hud`/`ai_camera`/`memo_*`/`ai_wait` OR 0-op blueprint/place verifications!).
-                guard.retain(|k, _| k.starts_with("recipe_info:") || k.starts_with("search_prototypes:"));
+                // Preserve `research_status:*` across unrelated non-research/non-transfer writes (e.g. turret/belt edits)
+                // and `trains:*` across non-rail edits so repeated read storms still coalesce cleanly (bust anytime via `fresh=true`).
+                let busts_research = matches!(name, "ai_research" | "ai_transfer" | "ai_maintenance_sweep");
+                let busts_trains = matches!(
+                    name,
+                    "ai_place"
+                        | "ai_build_blueprint"
+                        | "ai_place_ghosts"
+                        | "ai_configure"
+                        | "ai_mine"
+                        | "ai_order_deconstruct"
+                        | "ai_order_upgrade"
+                );
+                let busts_resources = matches!(name, "ai_mine" | "ai_clear_area");
+                guard.retain(|k, _| {
+                    k.starts_with("recipe_info:")
+                        || k.starts_with("search_prototypes:")
+                        || (!busts_research && k.starts_with("research_status:"))
+                        || (!busts_trains && k.starts_with("trains:"))
+                        || (!busts_resources && k.starts_with("find_resources:"))
+                });
             }
             let should_store_cache = if is_heavy_full_scan {
                 if explicit_max_age_secs.is_some() {
@@ -971,7 +1004,7 @@ impl FactorioService {
                         || machines_total >= 150
                         || belts_total >= 400
                         || entity_sum >= 500
-                        || (name == "audit_belt_network" && ms >= 40)
+                        || (name == "audit_belt_network" && ms >= 25)
                 }
             } else if is_bounded_belt_audit {
                 if explicit_max_age_secs.is_some() {
@@ -983,7 +1016,13 @@ impl FactorioService {
                         .or_else(|| val.get("belts_scanned"))
                         .and_then(Value::as_u64)
                         .unwrap_or(0);
-                    ms >= 35 || belts_total >= 20
+                    ms >= 20 || belts_total >= 10
+                }
+            } else if is_bounded_resource_scan {
+                if explicit_max_age_secs.is_some() {
+                    explicit_max_age_secs.unwrap_or(0) > 0
+                } else {
+                    ms >= 20
                 }
             } else if is_short_inspect {
                 if explicit_max_age_secs.is_some() {
@@ -1027,12 +1066,14 @@ impl FactorioService {
                     let is_tech_lookup = name == "research_status"
                         && (val.get("technology").is_some() || val.get("technologies").is_some());
                     let is_trains_live = name == "trains" && ms >= 25;
+                    let is_resources_live = name == "find_resources" && ms >= 20;
                     ms >= 35
                         || researched_cnt >= 15
                         || roboports_cnt >= 2
                         || item_cnt >= 10
                         || (is_tech_lookup && ms >= 25)
                         || is_trains_live
+                        || is_resources_live
                 }
             } else {
                 true
@@ -1185,6 +1226,7 @@ impl FactorioService {
                     + u("wires_connected")
                     + u("cleared_count")
                     + u("decon_span_count")
+                    + u("deconstruct_belts_ordered")
                     > 0
             }
             "ai_place" => {

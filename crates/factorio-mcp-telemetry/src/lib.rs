@@ -690,6 +690,140 @@ fn mission_body_text(title: &str) -> &str {
 }
 
 impl LiveTelemetryState {
+    /// Merge an incoming full snapshot (e.g. SSE `init` after an MCP server hot-upgrade/restart)
+    /// without wiping already-populated live factory metrics to `-.- MW / 0/0 / AI (-,-)` when the
+    /// restarted server starts with an empty or freshly rotated `live-events.jsonl`.
+    pub fn merge_preserving_valid(&mut self, incoming: LiveTelemetryState) {
+        let self_has_data = self.machines_total.is_some()
+            || self.power_mw.is_some()
+            || !self.top_production.is_empty()
+            || self.agent_x.is_some()
+            || self.research_name.is_some();
+        let incoming_is_empty = incoming.total_events == 0
+            && incoming.total_calls == 0
+            && incoming.machines_total.is_none()
+            && incoming.power_mw.is_none()
+            && incoming.top_production.is_empty()
+            && incoming.agent_x.is_none()
+            && incoming.research_name.is_none();
+        if self_has_data && incoming_is_empty {
+            return;
+        }
+        if !self_has_data {
+            *self = incoming;
+            return;
+        }
+        if incoming.total_events > 0 {
+            self.total_events = incoming.total_events;
+        }
+        if incoming.total_calls > 0 {
+            self.total_calls = incoming.total_calls;
+            self.failed_calls = incoming.failed_calls;
+        }
+        if incoming.last_tool.is_some() {
+            self.last_tool = incoming.last_tool;
+        }
+        if incoming.last_timestamp.is_some() {
+            self.last_timestamp = incoming.last_timestamp;
+        }
+        if incoming.last_duration_ms.is_some() {
+            self.last_duration_ms = incoming.last_duration_ms;
+        }
+        if !incoming.recent_latencies_ms.is_empty() {
+            self.recent_latencies_ms = incoming.recent_latencies_ms;
+        }
+        if !incoming.power_history_mw.is_empty() {
+            self.power_history_mw = incoming.power_history_mw;
+        }
+        if !incoming.active_ratio_history_pct.is_empty() {
+            self.active_ratio_history_pct = incoming.active_ratio_history_pct;
+        }
+        if !incoming.throughput_history_ipm.is_empty() {
+            self.throughput_history_ipm = incoming.throughput_history_ipm;
+        }
+        if incoming.game_version.is_some() {
+            self.game_version = incoming.game_version;
+        }
+        if incoming.play_time.is_some() {
+            self.play_time = incoming.play_time;
+        }
+        if incoming.surface.is_some() {
+            self.surface = incoming.surface;
+        }
+        if incoming.power_mw.is_some() {
+            self.power_mw = incoming.power_mw;
+            self.power_cons_mw = incoming.power_cons_mw.or(self.power_cons_mw);
+            self.power_max_mw = incoming.power_max_mw.or(self.power_max_mw);
+            self.power_sat_pct = incoming.power_sat_pct.or(self.power_sat_pct);
+            self.power_load_pct = incoming.power_load_pct.or(self.power_load_pct);
+            self.power_warnings = incoming.power_warnings;
+            self.stalled_boilers = incoming.stalled_boilers;
+        }
+        if incoming.research_name.is_some() {
+            self.research_name = incoming.research_name;
+            self.research_pct = incoming.research_pct.or(self.research_pct);
+            self.research_rate = incoming.research_rate.or(self.research_rate);
+        }
+        if incoming.research_done.is_some() {
+            self.research_done = incoming.research_done;
+        }
+        if incoming.research_total.is_some() {
+            self.research_total = incoming.research_total;
+        }
+        if !incoming.research_queue.is_empty() {
+            self.research_queue = incoming.research_queue;
+        }
+        if incoming.machines_total.is_some() {
+            self.machines_working = incoming.machines_working;
+            self.machines_total = incoming.machines_total;
+            self.machines_stalled = incoming.machines_stalled;
+            self.ghosts = incoming.ghosts.or(self.ghosts);
+            self.damaged = incoming.damaged.or(self.damaged);
+        }
+        if incoming.agent_x.is_some() {
+            self.agent_name = incoming.agent_name.or(self.agent_name.take());
+            self.agent_x = incoming.agent_x;
+            self.agent_y = incoming.agent_y;
+            self.agent_hp = incoming.agent_hp.or(self.agent_hp);
+            self.agent_max_hp = incoming.agent_max_hp.or(self.agent_max_hp);
+            self.agent_state = incoming.agent_state.or(self.agent_state.take());
+            self.agent_task = incoming.agent_task.or(self.agent_task.take());
+            self.inv_used = incoming.inv_used.or(self.inv_used);
+            self.inv_total = incoming.inv_total.or(self.inv_total);
+        }
+        if !incoming.top_backpack.is_empty() {
+            self.top_backpack = incoming.top_backpack;
+        }
+        if !incoming.top_production.is_empty() {
+            self.top_production = incoming.top_production;
+            self.deficits = incoming.deficits;
+        } else if !incoming.deficits.is_empty() {
+            self.deficits = incoming.deficits;
+        }
+        if !incoming.top_fluids.is_empty() {
+            self.top_fluids = incoming.top_fluids;
+        }
+        if !incoming.power_producers.is_empty() {
+            self.power_producers = incoming.power_producers;
+        }
+        if !incoming.power_consumers.is_empty() {
+            self.power_consumers = incoming.power_consumers;
+        }
+        if !incoming.health_issues.is_empty() {
+            self.health_issues = incoming.health_issues;
+        }
+        if incoming.alert_banner.is_some() {
+            self.alert_banner = incoming.alert_banner;
+            self.alert_source = incoming.alert_source;
+        }
+        if !incoming.missions.is_empty() {
+            self.missions = incoming.missions;
+        }
+        if !incoming.swimlanes.is_empty() {
+            self.swimlanes = incoming.swimlanes;
+        }
+    }
+
     pub fn apply_event(&mut self, ev: &StreamEvent) {
         self.total_events += 1;
         self.last_tool = Some(ev.tool.clone());
@@ -1462,5 +1596,39 @@ mod tests {
             .find(|m| m.title.contains("D179"))
             .expect("D179 still present");
         assert_eq!(d179_after.status, MissionStatus::Blocked);
+    }
+
+    #[test]
+    fn merge_preserving_valid_keeps_metrics_across_hot_upgrade_empty_init() {
+        let mut st = LiveTelemetryState::default();
+        st.total_calls = 420;
+        st.power_mw = Some(9.42);
+        st.machines_working = Some(120);
+        st.machines_total = Some(448);
+        st.agent_x = Some(9.5);
+        st.agent_y = Some(18.5);
+        st.research_name = Some("physical-projectile-damage-4".into());
+        st.research_pct = Some(67.9);
+        st.deficits = vec!["copper-plate -12/m".into()];
+
+        // Empty init snapshot from a freshly restarted OBS server must NOT wipe live metrics!
+        st.merge_preserving_valid(LiveTelemetryState::default());
+        assert_eq!(st.total_calls, 420);
+        assert_eq!(st.power_mw, Some(9.42));
+        assert_eq!(st.machines_working, Some(120));
+        assert_eq!(st.machines_total, Some(448));
+        assert_eq!(st.agent_x, Some(9.5));
+        assert_eq!(st.research_pct, Some(67.9));
+        assert_eq!(st.deficits, vec!["copper-plate -12/m"]);
+
+        // Partial incoming update (e.g. only new research_pct after restart) updates research without zeroing power/machines!
+        let mut partial = LiveTelemetryState::default();
+        partial.total_calls = 5;
+        partial.research_name = Some("physical-projectile-damage-4".into());
+        partial.research_pct = Some(71.2);
+        st.merge_preserving_valid(partial);
+        assert_eq!(st.research_pct, Some(71.2));
+        assert_eq!(st.power_mw, Some(9.42));
+        assert_eq!(st.machines_total, Some(448));
     }
 }

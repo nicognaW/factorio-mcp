@@ -9300,6 +9300,135 @@ async def test_v01013_hazard_roboports_place_guard_and_hud_fixes(tmp_path: Path)
             await s.call("ai_spawn", agent_id="test_v01013", dismiss=True)
 
 
+@pytest.mark.anyio
+async def test_v01014_blueprint_btg_splitter_ghost_belt_audit_and_inspect128(tmp_path: Path):
+    """Verify v0.10.14 fixes on live Factorio 2.1.28:
+    1) blueprint_create normalizes `belt_to_ground_type: 'output'` -> blueprint JSON `type: 'output'`.
+    2) ai_build_blueprint(mode='ghosts') placing a 2x1 splitter over existing straight transport-belts
+       fairly orders deconstruction on the overlapping plain belts and places the splitter ghost.
+    3) audit_belt_network detects unpaired/double-input underground-belt GHOSTS (and exposes total_issues),
+       and reports 0 ghost defects once paired properly with `belt_to_ground_type='output'`.
+    4) inspect_entity supports >64 targets (up to 128) cleanly.
+    5) ai_hud strips 2-word English debug tails like `分流器: the stamp...`.
+    """
+    from mcp import Client
+
+    async with Client(_params(tmp_path, read_only=False)) as client:
+        s = Session(client)
+        setup = json.loads(
+            _raw_rcon_exec(
+                '/silent-command local s=game.surfaces[1] local f=game.forces["player"] '
+                'local pos = s.find_non_colliding_position("rocket-silo", {60, -60}, 64, 1) '
+                'if not pos then pos = {x=60.5, y=-60.5} end '
+                'local bx, by = math.floor(pos.x) + 0.5, math.floor(pos.y) + 0.5 '
+                'local area = {{bx - 12, by - 12}, {bx + 12, by + 12}} '
+                'for _, e in pairs(s.find_entities_filtered{area=area, type={"tree","simple-entity","cliff"}}) do if e.valid then e.destroy() end end '
+                'f.chart(s, {{bx - 24, by - 24}, {bx + 24, by + 24}}) '
+                'local units = {} '
+                'for dy = 0, 1 do '
+                '  local b = s.create_entity{name="transport-belt", position={bx, by + dy}, direction=defines.direction.east, force=f} '
+                '  if b and b.valid then units[#units+1] = b.unit_number end '
+                'end '
+                'rcon.print(helpers.table_to_json({bx=bx, by=by, units=units}))'
+            )
+        )
+        bx, by = setup["bx"], setup["by"]
+        rcon_units = list(setup["units"])
+        area_box = {"left_top": {"x": bx - 10, "y": by - 10}, "right_bottom": {"x": bx + 10, "y": by + 10}}
+        try:
+            await s.call("ai_spawn", agent_id="test_v01014", name="巡检v01014", position={"x": bx - 4.0, "y": by})
+
+            # 1) blueprint_create normalizes `belt_to_ground_type: "output"` -> `"type": "output"`
+            bp_ug = await s.call(
+                "blueprint_create",
+                label="test_btg_norm",
+                entities=[
+                    {"name": "underground-belt", "x": 0.5, "y": 0.5, "direction": "east", "belt_to_ground_type": "input"},
+                    {"name": "underground-belt", "x": 3.5, "y": 0.5, "direction": "east", "belt_to_ground_type": "output"},
+                ],
+            )
+            dec = await s.call("blueprint_decode", blueprint_string=bp_ug["blueprint_string"], include_json=True)
+            dec_ents = dec["json"]["blueprint"]["entities"]
+            assert dec_ents[0].get("type") == "input" and dec_ents[1].get("type") == "output", (
+                f"expected normalized input/output types in blueprint: {dec_ents}"
+            )
+
+            # 2) ai_build_blueprint(mode="ghosts") stamps a 2x1 splitter over 2 existing east transport-belts!
+            sp_res = await s.call(
+                "ai_build_blueprint",
+                agent_id="test_v01014",
+                mode="ghosts",
+                entities=[{"name": "splitter", "x": bx, "y": by + 0.5, "direction": "east"}],
+            )
+            assert sp_res.get("ok") is True and sp_res.get("ghosts_placed", 0) >= 1, (
+                f"splitter ghost over plain transport-belts should succeed: {sp_res}"
+            )
+            assert sp_res.get("deconstruct_belts_ordered", 0) >= 1, (
+                f"expected overlapping plain belts to be marked for fair-play deconstruction: {sp_res}"
+            )
+
+            # 3) Double-input underground-belt ghosts are caught by audit_belt_network!
+            bad_ug = await s.call(
+                "ai_build_blueprint",
+                agent_id="test_v01014",
+                mode="ghosts",
+                entities=[
+                    {"name": "underground-belt", "x": bx + 4.0, "y": by, "direction": "east", "type": "input"},
+                    {"name": "underground-belt", "x": bx + 7.0, "y": by, "direction": "east", "type": "input"},
+                ],
+            )
+            assert bad_ug.get("ok") is True and bad_ug.get("ghosts_placed", 0) == 2, f"bad_ug failed: {bad_ug}"
+            aud_bad = await s.call("audit_belt_network", area=area_box, fresh=True)
+            assert (aud_bad.get("summary") or {}).get("unpaired_underground_ghosts", 0) >= 2, (
+                f"expected double-input ghosts flagged in audit_belt_network: {aud_bad}"
+            )
+            assert aud_bad.get("total_issues", 0) >= 2, f"expected top-level total_issues >= 2: {aud_bad}"
+
+            # Clear bad ghosts and stamp a properly paired input + output (via belt_to_ground_type) pair -> 0 ghost issues!
+            _raw_rcon_exec(
+                f'/silent-command local s=game.surfaces[1] '
+                f'for _, e in pairs(s.find_entities_filtered{{area={{{{{bx-10},{by-10}}},{{{bx+10},{by+10}}}}}, type="entity-ghost"}}) do '
+                'if e.valid then e.destroy() end end'
+            )
+            good_ug = await s.call(
+                "ai_build_blueprint",
+                agent_id="test_v01014",
+                mode="ghosts",
+                entities=[
+                    {"name": "underground-belt", "x": bx + 4.0, "y": by, "direction": "east", "belt_to_ground_type": "input"},
+                    {"name": "underground-belt", "x": bx + 7.0, "y": by, "direction": "east", "belt_to_ground_type": "output"},
+                ],
+            )
+            assert good_ug.get("ok") is True and good_ug.get("ghosts_placed", 0) == 2, f"good_ug failed: {good_ug}"
+            aud_good = await s.call("audit_belt_network", area=area_box, fresh=True)
+            assert (aud_good.get("summary") or {}).get("unpaired_underground_ghosts", 0) == 0, (
+                f"properly paired underground ghosts should have 0 ghost defects: {aud_good}"
+            )
+
+            # 4) inspect_entity supports >64 targets (e.g. 70 targets) without hitting old 64 cap
+            targets_70 = [{"x": bx + (i % 7), "y": by + (i // 7)} for i in range(70)]
+            insp70 = await s.call("inspect_entity", targets=targets_70, allow_missing=True, fresh=True)
+            assert insp70.get("count") == 70, f"expected 70 inspect_entity results: {insp70}"
+
+            # 5) ai_hud strips 2-word lowercase English debug tail like `分流器: the stamp...`
+            h_tail = await s.call("ai_hud", agent_id="test_v01014", state="working", text="分流器: the stamp failed")
+            assert (h_tail.get("hud") or {}).get("text") == "分流器", f"expected English tail stripped: {h_tail}"
+        finally:
+            if rcon_units:
+                id_set = ",".join(f"[{u}]=true" for u in rcon_units)
+                _raw_rcon_exec(
+                    f'/silent-command local s=game.surfaces[1] local kill={{{id_set}}} '
+                    'for _, e in pairs(s.find_entities_filtered{force="player"}) do '
+                    'if e.valid and e.unit_number and kill[e.unit_number] then e.destroy() end end'
+                )
+            _raw_rcon_exec(
+                f'/silent-command local s=game.surfaces[1] '
+                f'for _, e in pairs(s.find_entities_filtered{{area={{{{{bx-10},{by-10}}},{{{bx+10},{by+10}}}}}, type="entity-ghost"}}) do '
+                'if e.valid then e.destroy() end end'
+            )
+            await s.call("ai_spawn", agent_id="test_v01014", dismiss=True)
+
+
 
 
 

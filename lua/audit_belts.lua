@@ -21,10 +21,9 @@ local belts = {}
 local by_tile = {}
 local function tkey(tx, ty) return tx * 100000 + ty end
 
-local MAX_SCAN = 5000
-for i = 1, #raw do
-  if #belts >= MAX_SCAN then break end
-  local e = raw[i]
+local MAX_SCAN = 12000
+local function add_belt(e)
+  if #belts >= MAX_SCAN then return end
   if e.valid and (not fair or MCP.can_see(surface, force, e)) then
     belts[#belts + 1] = e
     if not only_mixed or e.type == "transport-belt" then
@@ -39,6 +38,27 @@ for i = 1, #raw do
         end
       end
     end
+  end
+end
+
+if #raw > MAX_SCAN then
+  -- Prioritize underground-belts and splitters first so topology-critical pairs are never truncated!
+  for i = 1, #raw do
+    local e = raw[i]
+    if e.valid and (e.type == "underground-belt" or e.type == "splitter") then
+      add_belt(e)
+    end
+  end
+  for i = 1, #raw do
+    if #belts >= MAX_SCAN then break end
+    local e = raw[i]
+    if e.valid and e.type == "transport-belt" then
+      add_belt(e)
+    end
+  end
+else
+  for i = 1, #raw do
+    add_belt(raw[i])
   end
 end
 
@@ -573,12 +593,119 @@ for i = 1, #belts do
   ::continue_belt::
 end
 
+-- 4) Audit own-force underground-belt ghosts for unpaired / double-input ghost mistakes BEFORE bots finish building
+local unpaired_ug_ghosts = {}
+local unpaired_ug_ghosts_total = 0
+if not only_mixed then
+  pcall(function()
+    local gflt = { force = force, type = "entity-ghost", ghost_type = "underground-belt" }
+    if area then gflt.area = area end
+    local graw = surface.find_entities_filtered(gflt)
+    if #graw > 0 then
+      local ghosts = {}
+      local by_name_dir = {}
+      for i = 1, #graw do
+        local g = graw[i]
+        if g.valid and (not fair or MCP.can_see(surface, force, g)) then
+          local btg = "input"
+          pcall(function() btg = g.belt_to_ground_type or "input" end)
+          local gname = g.ghost_name
+          local gdir = g.direction
+          local gpos = g.position
+          local proto = prototypes.entity[gname]
+          local max_d = 5
+          pcall(function()
+            if proto and proto.max_underground_distance then
+              max_d = proto.max_underground_distance
+            end
+          end)
+          local rec = {
+            entity = g,
+            name = gname,
+            direction = gdir,
+            btg = btg,
+            tx = math.floor(gpos.x),
+            ty = math.floor(gpos.y),
+            pos = MCP.P(gpos),
+            max_d = max_d,
+            is_ghost = true,
+          }
+          ghosts[#ghosts + 1] = rec
+          local k = gname .. ":" .. tostring(gdir)
+          by_name_dir[k] = by_name_dir[k] or {}
+          by_name_dir[k][#by_name_dir[k] + 1] = rec
+        end
+      end
+      -- Also include built underground-belts so a ghost paired with an already-built partner is NOT falsely flagged!
+      for i = 1, #belts do
+        local b = belts[i]
+        if b.valid and b.type == "underground-belt" then
+          local btg = "input"
+          pcall(function() btg = b.belt_to_ground_type or "input" end)
+          local k = b.name .. ":" .. tostring(b.direction)
+          if by_name_dir[k] then
+            by_name_dir[k][#by_name_dir[k] + 1] = {
+              entity = b,
+              name = b.name,
+              direction = b.direction,
+              btg = btg,
+              tx = math.floor(b.position.x),
+              ty = math.floor(b.position.y),
+              pos = MCP.P(b.position),
+              is_ghost = false,
+            }
+          end
+        end
+      end
+      for _, gr in ipairs(ghosts) do
+        local dx, dy = dir_delta(gr.direction)
+        local step_x = (gr.btg == "input") and dx or -dx
+        local step_y = (gr.btg == "input") and dy or -dy
+        local want_btg = (gr.btg == "input") and "output" or "input"
+        local k = gr.name .. ":" .. tostring(gr.direction)
+        local cands = by_name_dir[k] or {}
+        local best_d, best_cand = nil, nil
+        for _, cand in ipairs(cands) do
+          if cand ~= gr then
+            local rx = cand.tx - gr.tx
+            local ry = cand.ty - gr.ty
+            local along = rx * step_x + ry * step_y
+            local perp = math.abs(rx * step_y - ry * step_x)
+            if perp == 0 and along >= 1 and along <= gr.max_d then
+              if best_d == nil or along < best_d then
+                best_d = along
+                best_cand = cand
+              end
+            end
+          end
+        end
+        if not (best_cand and best_cand.btg == want_btg) then
+          unpaired_ug_ghosts_total = unpaired_ug_ghosts_total + 1
+          if #unpaired_ug_ghosts < sample_limit then
+            unpaired_ug_ghosts[#unpaired_ug_ghosts + 1] = {
+              name = gr.name,
+              position = gr.pos,
+              direction = MCP.dir(gr.direction),
+              belt_to_ground_type = gr.btg,
+              expected_pair_type = want_btg,
+              same_type_conflict_at = (best_cand and best_cand.btg == gr.btg) and best_cand.pos or nil,
+            }
+          end
+        end
+      end
+    end
+  end)
+end
+
 local hints = {}
 if head_on_total > 0 then
   hints[#hints + 1] = string.format("%d head-on belt collision(s) detected -> fix direction via ai_rotate!", head_on_total)
 end
 if unpaired_total > 0 then
   hints[#hints + 1] = string.format("%d unpaired underground-belt(s) -> place missing matching input/output pair or remove orphan.", unpaired_total)
+end
+if unpaired_ug_ghosts_total > 0 then
+  hints[#hints + 1] = string.format("%d unpaired underground-belt ghost(s) (e.g. double-input ghost pair) -> ensure blueprint uses type='output' (or belt_to_ground_type='output') on the exit hood!", unpaired_ug_ghosts_total)
 end
 if contaminated_total > 0 then
   hints[#hints + 1] = string.format("%d belt tile(s) have single-lane contamination (2+ item types in one lane) -> clean in-place with ai_flush_belt!", contaminated_total)
@@ -592,19 +719,24 @@ end
 if consumer_mismatch_total > 0 then
   hints[#hints + 1] = string.format("%d feeder belt tile(s) carry foreign items rejected by starved consumer(s) -> remove upstream source and flush in-place with ai_flush_belt!", consumer_mismatch_total)
 end
+if #raw > MAX_SCAN then
+  hints[#hints + 1] = string.format("Belt scan truncated at %d/%d entities -> pass area/position+radius to audit specific zones.", #belts, #raw)
+end
 
-local total_defects = head_on_total + unpaired_total + contaminated_total + gaps_total + consumer_mismatch_total
+local total_defects = head_on_total + unpaired_total + unpaired_ug_ghosts_total + contaminated_total + gaps_total + consumer_mismatch_total
 return {
   ok = true,
   surface = surface.name,
   fast_path = only_mixed and "only_mixed_lanes" or nil,
   belts_scanned = scanned_count,
-  belts_total = #belts,
+  belts_total = #raw,
   truncated = (#raw > MAX_SCAN or early_stopped) or nil,
   healthy = (total_defects == 0),
+  total_issues = total_defects,
   summary = {
     head_on_belts = head_on_total,
     unpaired_underground_belts = unpaired_total,
+    unpaired_underground_ghosts = (unpaired_ug_ghosts_total > 0) and unpaired_ug_ghosts_total or nil,
     contaminated_lanes = contaminated_total,
     obstacle_or_1tile_gaps = gaps_total,
     dead_end_loaded_belts = dead_end_total,
@@ -613,6 +745,7 @@ return {
   },
   head_on_belts = MCP.arr(head_on),
   unpaired_underground_belts = MCP.arr(unpaired_ug),
+  unpaired_underground_ghosts = (#unpaired_ug_ghosts > 0) and MCP.arr(unpaired_ug_ghosts) or nil,
   contaminated_lanes = MCP.arr(contaminated),
   obstacle_gaps = MCP.arr(obstacle_gaps),
   dead_end_loaded_belts = MCP.arr(dead_ends),

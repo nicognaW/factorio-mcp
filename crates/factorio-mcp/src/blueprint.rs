@@ -878,7 +878,19 @@ pub fn create_blueprint(entities: &[Value], opts: CreateBlueprintOpts<'_>) -> Re
         if direction != 0 {
             ent.insert("direction".into(), json!(direction));
         }
-        // Normalize friendly Factorio 2.0 train-stop / cargo-wagon aliases while preserving raw blueprint fields
+        // Normalize friendly Factorio 2.0 underground-belt/loader & train-stop/cargo-wagon aliases
+        if let Some(btg) = e
+            .remove("belt_to_ground_type")
+            .or_else(|| e.remove("underground_type"))
+            .or_else(|| e.remove("loader_type"))
+        {
+            if let Some(s) = btg.as_str() {
+                let low = s.trim().to_ascii_lowercase();
+                if low == "input" || low == "output" {
+                    e.entry("type".to_owned()).or_insert_with(|| json!(low));
+                }
+            }
+        }
         if let Some(sn) = e.remove("station_name").or_else(|| e.remove("backer_name")) {
             e.entry("station".to_owned()).or_insert(sn);
         }

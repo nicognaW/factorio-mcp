@@ -514,7 +514,9 @@ for _, pole in pairs(poles) do
           end
         end)
       end
-      local zero_supply = (prod == 0) and ((rt_max_prod or 0) == 0) and ((rt_acc or 0) == 0)
+      local no_acc = ((rt_acc or 0) == 0)
+      local dead_gen = (prod == 0 and (rt_sat == nil or rt_sat == 0))
+      local zero_supply = no_acc and (((rt_max_prod or 0) == 0) or dead_gen)
       if cons > 0 and not zero_supply then
         if rt_load ~= nil and rt_load > max_rt_load then max_rt_load = rt_load end
         local sat = (rt_sat ~= nil) and rt_sat or (prod / cons)

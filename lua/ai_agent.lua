@@ -281,6 +281,7 @@ local function sanitize_hud_text(raw)
   s = s:gsub("为北东", "为东北"):gsub("处理器前端", "处理器上游"):gsub("取料插件", "取料机械臂")
   s = s:gsub("交流电供电", "高级电路供料"):gsub("交流电排", "高级电路产线"):gsub("交流电条", "高级电路产线")
   s = s:gsub("停靠表", "工位坐标表"):gsub("停放位", "落点位")
+  s = s:gsub("磁铁上限", "弹药上限"):gsub("磁铁库存", "弹药库存"):gsub("磁铁储备", "弹药储备"):gsub("磁铁箱", "弹药箱"):gsub("磁铁供弹", "弹药供弹"):gsub("磁铁带", "弹药带"):gsub("磁铁补给", "弹药补给"):gsub("铁水", "铁板")
   s = s:gsub("进钢插件", "进钢机械臂"):gsub("进铁插件", "进铁机械臂"):gsub("进铜插件", "进铜机械臂"):gsub("进煤插件", "进煤机械臂"):gsub("进料插件", "进料机械臂")
   s = s:gsub("改拆插件", "改拆机械臂"):gsub("拆插件", "拆机械臂"):gsub("拆掉插件", "拆掉机械臂")
   s = s:gsub("商场", "商城"):gsub("家区", "主基地"):gsub("幽灵", "虚影"):gsub("鬼影", "虚影"):gsub("化工包", "化学科技包"):gsub("批准的冲洗", "传送带清杂")
@@ -423,30 +424,41 @@ local function sanitize_hud_text(raw)
     return "阶段施工任务"
   end
   s = MCP.localize_cn(s)
-  -- Strip leaked mid-sentence English debug tails (3+ consecutive ASCII words, e.g. `机器人指令平台 maker 2 short gears`)
+  -- Strip leaked mid-sentence English debug tails (3+ consecutive ASCII words, OR 2+ lowercase English words
+  -- such as `分流器: the stamp...`, while preserving short uppercase/code tokens like `MW`, `P0`, `J3`).
   do
     local toks = {}
     for tok in s:gmatch("%S+") do toks[#toks + 1] = tok end
-    local ascii_run, cut_at = 0, nil
+    local ascii_run, lower_run, cut_at = 0, 0, nil
     for i = 1, #toks do
       local tok = toks[i]
       local has_cjk = tok:find("[\128-\255]") ~= nil
       local has_alpha = tok:find("[A-Za-z]") ~= nil
+      local is_lower_word = (not has_cjk) and (tok:match("^[a-z][a-z_%-%.]*[%p]*$") ~= nil) and (#tok >= 2)
       local is_num = (not has_cjk) and (not has_alpha) and (tok:match("^[%d%.%-]+$") ~= nil)
       if (not has_cjk) and (has_alpha or (ascii_run > 0 and is_num)) then
         ascii_run = ascii_run + 1
+        if is_lower_word then
+          lower_run = lower_run + 1
+        else
+          lower_run = 0
+        end
         if ascii_run >= 3 then
           cut_at = i - ascii_run
+          break
+        elseif lower_run >= 2 then
+          cut_at = i - lower_run
           break
         end
       else
         ascii_run = 0
+        lower_run = 0
       end
     end
     if cut_at then
       local kept = {}
       for i = 1, cut_at do kept[#kept + 1] = toks[i] end
-      local pref = table.concat(kept, " "):gsub("[%s:%-,]+$", "")
+      local pref = table.concat(kept, " "):gsub("[%s:%-,：]+$", "")
       if pref:find("[\128-\255]") then
         s = pref
       else
@@ -8743,8 +8755,10 @@ if action == "place_ghosts" then
   end
   local inv = game.create_inventory(1)
   local decon_span_count = 0
+  local decon_belts_ordered = 0
   local wires_connected_delta = 0
   local do_clear_span = (args.clear_span ~= false)
+  local do_replace_belt = (args.replace_belt ~= false)
   local ok_imp, res_or_err = pcall(function()
     local st = inv[1]
     local rc = st.import_stack(bp_str)
@@ -8774,8 +8788,9 @@ if action == "place_ghosts" then
       return total
     end
     local wires_before = 0
+    local bents = nil
     pcall(function()
-      local bents = st.get_blueprint_entities()
+      bents = st.get_blueprint_entities()
       if bents and #bents > 0 then
         local max_span = 0
         for i = 1, #bents do
@@ -8801,6 +8816,162 @@ if action == "place_ghosts" then
       direction = dir,
       build_mode = bmode,
     })
+    local placed_total = ghosts and #ghosts or 0
+
+    -- Fair-play splitter/underground-belt ghost replacement over existing plain own-force `transport-belt`s:
+    -- Vanilla `normal`/`forced` build_blueprint refuses to place a 2x1 splitter ghost on top of existing
+    -- straight belts. When `replace_belt ~= false`, verify that a target splitter/underground-belt footprint
+    -- overlaps ONLY plain own-force `transport-belt`s (NEVER machines/inserters/chests/poles/splitters),
+    -- then issue native Factorio 2.x Ctrl+Shift+Click (`defines.build_mode.superforced`) on ONLY that single
+    -- verified entity so construction bots fairly deconstruct the old belts and build the new splitter/underground.
+    if do_replace_belt then
+      pcall(function()
+        local candidates = {}
+        if type(args.belt_modifier_targets) == "table" and #args.belt_modifier_targets > 0 then
+          for _, t in ipairs(args.belt_modifier_targets) do
+            if type(t) == "table" and t.name and t.x ~= nil and t.y ~= nil then
+              candidates[#candidates + 1] = t
+            end
+          end
+        elseif bents and #bents > 0 then
+          -- Fallback for direct `ai_place_ghosts` calls: compute centered world coords for splitter/underground entries
+          local minx, miny, maxx, maxy = math.huge, math.huge, -math.huge, -math.huge
+          for _, be in ipairs(bents) do
+            if be.position then
+              if be.position.x < minx then minx = be.position.x end
+              if be.position.y < miny then miny = be.position.y end
+              if be.position.x > maxx then maxx = be.position.x end
+              if be.position.y > maxy then maxy = be.position.y end
+            end
+          end
+          local bcx, bcy = (minx + maxx) * 0.5, (miny + maxy) * 0.5
+          local rsteps = math.floor(dir / 4) % 4
+          for _, be in ipairs(bents) do
+            local p = be.name and prototypes.entity[be.name]
+            if p and (p.type == "splitter" or p.type == "underground-belt") and be.position then
+              local rx, ry = be.position.x - bcx, be.position.y - bcy
+              if rsteps == 1 then rx, ry = -ry, rx
+              elseif rsteps == 2 then rx, ry = -rx, -ry
+              elseif rsteps == 3 then rx, ry = ry, -rx end
+              local bdir = ((be.direction or 0) + rsteps * 4) % 16
+              candidates[#candidates + 1] = {
+                name = be.name,
+                x = pos.x + rx,
+                y = pos.y + ry,
+                direction = bdir,
+                type = be.type,
+                input_priority = be.input_priority,
+                output_priority = be.output_priority,
+                filter = be.filter,
+                quality = be.quality,
+              }
+            end
+          end
+        end
+        local skip_bg = {
+          resource = true, corpse = true, ["character-corpse"] = true, ["item-entity"] = true,
+          ["particle-source"] = true, ["smoke-with-trigger"] = true, ["highlight-box"] = true,
+          ["flying-text"] = true, ["speech-bubble"] = true, ["deconstructible-tile-proxy"] = true,
+          ["item-request-proxy"] = true, ["tile-ghost"] = true, ["optimized-particle"] = true,
+          ["construction-robot"] = true, ["logistic-robot"] = true, ["combat-robot"] = true,
+          character = true, fire = true, sticker = true, projectile = true, stream = true, beam = true,
+        }
+        for _, cand in ipairs(candidates) do
+          local proto = cand.name and prototypes.entity[cand.name]
+          if proto and (proto.type == "splitter" or proto.type == "underground-belt") then
+            local cdir = defines.direction.north
+            if type(cand.direction) == "number" then cdir = math.floor(cand.direction) % 16
+            elseif type(cand.direction) == "string" then
+              local dd = defines.direction[string.lower(cand.direction)]
+              if dd ~= nil then cdir = dd end
+            end
+            local cx, cy = tonumber(cand.x), tonumber(cand.y)
+            if cx and cy then
+              local bb = proto.collision_box
+              local ltx, lty = bb and bb.left_top.x or -0.45, bb and bb.left_top.y or -0.45
+              local rbx, rby = bb and bb.right_bottom.x or 0.45, bb and bb.right_bottom.y or 0.45
+              if cdir == defines.direction.east then
+                ltx, lty, rbx, rby = -rby, ltx, -lty, rbx
+              elseif cdir == defines.direction.south then
+                ltx, lty, rbx, rby = -rbx, -rby, -ltx, -lty
+              elseif cdir == defines.direction.west then
+                ltx, lty, rbx, rby = lty, -rbx, rby, -ltx
+              end
+              local tw = proto.tile_width or math.max(1, math.ceil(rbx - ltx))
+              local th = proto.tile_height or math.max(1, math.ceil(rby - lty))
+              if cdir == defines.direction.east or cdir == defines.direction.west then tw, th = th, tw end
+              local sx = (tw % 2 == 1) and (math.floor(cx) + 0.5) or math.floor(cx + 0.5)
+              local sy = (th % 2 == 1) and (math.floor(cy) + 0.5) or math.floor(cy + 0.5)
+              -- Skip if target entity or its ghost is already present
+              local already = false
+              local plain_belts = {}
+              local has_foreign = false
+              local hits = surface.find_entities_filtered({
+                area = { { sx + ltx + 0.05, sy + lty + 0.05 }, { sx + rbx - 0.05, sy + rby - 0.05 } },
+              })
+              for _, h in ipairs(hits) do
+                if h.valid and not skip_bg[h.type] then
+                  if h.force == force and (h.name == cand.name or (h.type == "entity-ghost" and h.ghost_name == cand.name))
+                    and math.abs(h.position.x - sx) < 0.35 and math.abs(h.position.y - sy) < 0.35
+                  then
+                    already = true
+                    break
+                  elseif h.force == force and h.type == "transport-belt" then
+                    plain_belts[#plain_belts + 1] = h
+                  elseif h.force == force and h.type == "entity-ghost" and h.ghost_type == "transport-belt" then
+                    plain_belts[#plain_belts + 1] = h
+                  else
+                    has_foreign = true
+                    break
+                  end
+                end
+              end
+              if not already and not has_foreign and #plain_belts > 0 then
+                -- Strictly single-entity fair-play superforced blueprint over verified plain transport-belts only!
+                local sinv = game.create_inventory(1)
+                local ok_s, s_res = pcall(function()
+                  local sbp = sinv[1]
+                  sbp.set_stack("blueprint")
+                  local b_ent = {
+                    entity_number = 1,
+                    name = cand.name,
+                    position = { x = 0, y = 0 },
+                    direction = cdir,
+                  }
+                  if proto.type == "underground-belt" then
+                    local bt = cand.type or cand.belt_to_ground_type
+                    if bt == "input" or bt == "output" then b_ent.type = bt end
+                  elseif proto.type == "splitter" then
+                    if cand.input_priority then b_ent.input_priority = cand.input_priority end
+                    if cand.output_priority then b_ent.output_priority = cand.output_priority end
+                    if cand.filter then b_ent.filter = cand.filter end
+                  end
+                  if cand.quality then b_ent.quality = cand.quality end
+                  sbp.set_blueprint_entities({ b_ent })
+                  local sgh = sbp.build_blueprint({
+                    surface = surface,
+                    force = force,
+                    position = { x = sx, y = sy },
+                    direction = defines.direction.north,
+                    build_mode = defines.build_mode.superforced,
+                  })
+                  return sgh and #sgh or 0
+                end)
+                sinv.destroy()
+                if ok_s and type(s_res) == "number" and s_res > 0 then
+                  placed_total = placed_total + s_res
+                  for _, pb in ipairs(plain_belts) do
+                    if pb.valid and pb.to_be_deconstructed() then
+                      decon_belts_ordered = decon_belts_ordered + 1
+                    end
+                  end
+                end
+              end
+            end
+          end
+        end
+      end)
+    end
     if wire_area then
       local wires_after = count_wires_in_area(wire_area)
       if wires_after > wires_before then
@@ -8891,7 +9062,7 @@ if action == "place_ghosts" then
         end
       end)
     end
-    return ghosts and #ghosts or 0
+    return placed_total
   end)
   inv.destroy()
   if not ok_imp then
@@ -8925,6 +9096,7 @@ if action == "place_ghosts" then
     ghosts_placed = res_or_err,
     wires_connected = wires_connected_delta > 0 and wires_connected_delta or nil,
     deconstruct_span_count = decon_span_count > 0 and decon_span_count or nil,
+    deconstruct_belts_ordered = decon_belts_ordered > 0 and decon_belts_ordered or nil,
     surface = surface.name,
     position = MCP.P(pos),
     note = "Ghosts only (zero free items). Construction bots or ai_place must supply real items to build them.",

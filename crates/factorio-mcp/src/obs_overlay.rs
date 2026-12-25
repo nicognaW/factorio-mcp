@@ -73,6 +73,8 @@ pub struct ObsStateSnapshot {
 
 struct ObsHub {
     filter_noise_default: bool,
+    cache_path: PathBuf,
+    last_saved_at: RwLock<std::time::Instant>,
     state: RwLock<ObsInner>,
     tx: broadcast::Sender<StreamEvent>,
 }
@@ -88,22 +90,63 @@ struct ObsInner {
 }
 
 impl ObsHub {
+    fn telemetry_cache_path(feed_path: &std::path::Path) -> PathBuf {
+        feed_path
+            .parent()
+            .map(|p| p.join("obs-last-telemetry.json"))
+            .unwrap_or_else(|| PathBuf::from("obs-last-telemetry.json"))
+    }
+
     fn new(feed_path: PathBuf, filter_noise_default: bool) -> Arc<Self> {
         let (tx, _) = broadcast::channel(256);
+        let cache_path = Self::telemetry_cache_path(&feed_path);
         let mut inner = ObsInner::default();
+        // Hydrate last persisted telemetry baseline before replaying live-events.jsonl so an MCP
+        // hot-upgrade/restart with a freshly rotated/truncated feed NEVER zeroes out the OBS HUD.
+        if let Ok(raw) = std::fs::read_to_string(&cache_path)
+            && let Ok(saved) = serde_json::from_str::<LiveTelemetryState>(&raw)
+        {
+            inner.telemetry = saved;
+        }
         for ev in read_recent_events(&feed_path, MAX_HYDRATE_EVENTS) {
             inner.ingest(ev);
         }
         Arc::new(Self {
             filter_noise_default,
+            cache_path,
+            last_saved_at: RwLock::new(std::time::Instant::now() - Duration::from_secs(10)),
             state: RwLock::new(inner),
             tx,
         })
     }
 
     fn ingest(&self, ev: StreamEvent) {
+        let mut maybe_persist: Option<LiveTelemetryState> = None;
         if let Ok(mut g) = self.state.write() {
             g.ingest(ev.clone());
+            let should_save = self
+                .last_saved_at
+                .read()
+                .map(|t| t.elapsed() >= Duration::from_secs(5))
+                .unwrap_or(false);
+            if should_save
+                && (g.telemetry.machines_total.is_some()
+                    || g.telemetry.power_mw.is_some()
+                    || !g.telemetry.top_production.is_empty())
+            {
+                maybe_persist = Some(g.telemetry.clone());
+            }
+        }
+        if let Some(snap) = maybe_persist {
+            if let Ok(mut t) = self.last_saved_at.write() {
+                *t = std::time::Instant::now();
+            }
+            if let Ok(bytes) = serde_json::to_vec(&snap) {
+                let tmp = self.cache_path.with_extension("json.tmp");
+                if std::fs::write(&tmp, &bytes).is_ok() {
+                    let _ = std::fs::rename(&tmp, &self.cache_path);
+                }
+            }
         }
         let _ = self.tx.send(ev);
     }
@@ -2078,9 +2121,14 @@ body.mode-hud .swim-pane, body.mode-card .swim-pane, body.mode-ticker .swim-pane
     "iron-ore":"铁矿","copper-ore":"铜矿","coal":"煤炭","stone":"石矿","iron-plate":"铁板","copper-plate":"铜板",
     "steel-plate":"钢板","stone-brick":"石砖","copper-cable":"铜线","iron-gear-wheel":"铁齿轮","electronic-circuit":"绿板",
     "advanced-circuit":"红板","processing-unit":"蓝板","plastic-bar":"塑料","sulfur":"硫磺","battery":"电池",
-    "engine-unit":"内燃机","electric-engine-unit":"电动机","low-density-structure":"轻质结构","rocket-fuel":"火箭燃料",
+    "engine-unit":"内燃机","engin":"内燃机","electric-engine-unit":"电动机","flying-robot-frame":"机器人框架","construction-robot":"建造机器人","logistic-robot":"物流机器人",
+    "low-density-structure":"轻质结构","rocket-fuel":"火箭燃料","pipe":"管道","pipe-to-ground":"地下管","stone-wall":"石墙","iron-stick":"铁棍",
+    "transport-belt":"传送带","fast-transport-belt":"红带","express-transport-belt":"蓝带","underground-belt":"地下带","splitter":"分流器",
+    "inserter":"机械臂","fast-inserter":"高速臂","long-handed-inserter":"加长臂","bulk-inserter":"集装臂",
+    "firearm-magazine":"黄弹匣","piercing-rounds-magazine":"红弹匣","grenade":"手雷","repair-pack":"维修包",
+    "roboport":"指令塔","radar":"雷达","boiler":"锅炉","steam-engine":"蒸汽机","solar-panel":"太阳能","accumulator":"蓄电池","gun-turret":"机枪塔","laser-turret":"激光塔",
     "water":"水","steam":"蒸汽","solid-fuel":"固体燃料","concrete":"混凝土","refined-concrete":"钢筋混凝土","uranium-ore":"铀矿",
-    "crude-oil":"原油","crude":"原油","petroleum-gas":"石油气","petro":"石油气","light-oil":"轻油","light":"轻油","heavy-oil":"重油","heavy":"重油","sulfuric-acid":"硫酸","lubricant":"润滑油",
+    "crude-oil":"原油","crude":"原油","petroleum-gas":"石油气","petro":"石油气","light-oil":"轻油","light":"轻油","heavy-oil":"重油","heavy":"重油","sulfuric-acid":"硫酸","lubricant":"润滑油","lubri":"润滑油",
     "automation-science-pack":"红瓶","logistic-science-pack":"绿瓶","military-science-pack":"黑瓶","chemical-science-pack":"蓝瓶",
     "production-science-pack":"紫瓶","utility-science-pack":"黄瓶","space-science-pack":"白瓶"
   };
@@ -2520,6 +2568,22 @@ body.mode-hud .swim-pane, body.mode-card .swim-pane, body.mode-ticker .swim-pane
     renderStage();
   }
 
+  function mergeTelemetryPreservingValid(prev, next) {
+    if (!next || typeof next !== "object") return prev || {};
+    const prevHas = prev && (prev.machines_total != null || prev.power_mw != null || (prev.top_production && prev.top_production.length > 0) || prev.agent_x != null);
+    const nextEmpty = !next.total_events && !next.total_calls && next.machines_total == null && next.power_mw == null && !(next.top_production && next.top_production.length > 0) && next.agent_x == null;
+    if (prevHas && nextEmpty) return prev;
+    if (!prevHas) return next;
+    const out = Object.assign({}, prev);
+    for (const [k, v] of Object.entries(next)) {
+      if (v === null || v === undefined) continue;
+      if (Array.isArray(v) && v.length === 0 && Array.isArray(prev[k]) && prev[k].length > 0) continue;
+      if ((k === "total_events" || k === "total_calls" || k === "failed_calls") && v === 0 && (prev[k] || 0) > 0) continue;
+      out[k] = v;
+    }
+    return out;
+  }
+
   function connect() {
     if (es) { try { es.close(); } catch (_) {} }
     setConn("reconnecting", LANG === "en" ? "Connecting..." : "连接中...");
@@ -2530,10 +2594,10 @@ body.mode-hud .swim-pane, body.mode-card .swim-pane, body.mode-ticker .swim-pane
       try {
         const snap = JSON.parse(e.data);
         if (snap.version) $("ver").textContent = "v" + snap.version;
-        telemetry = snap.telemetry || {};
-        recent = snap.recent || [];
-        currentVisual = snap.visual || null;
-        stage2DVisual = snap.stage_2d || null;
+        telemetry = mergeTelemetryPreservingValid(telemetry, snap.telemetry || {});
+        if (snap.recent && snap.recent.length > 0) recent = snap.recent;
+        if (snap.visual) currentVisual = snap.visual;
+        if (snap.stage_2d) stage2DVisual = snap.stage_2d;
         if (recent[0] && recent[0].id > lastEventId) lastEventId = recent[0].id;
         renderTelemetry();
         renderCurrent(snap.current || recent[0]);
@@ -2545,7 +2609,7 @@ body.mode-hud .swim-pane, body.mode-card .swim-pane, body.mode-ticker .swim-pane
     es.addEventListener("activity", (e) => { try { applyEvent(JSON.parse(e.data)); } catch (_) {} });
     es.addEventListener("telemetry", (e) => {
       try {
-        telemetry = JSON.parse(e.data) || telemetry;
+        telemetry = mergeTelemetryPreservingValid(telemetry, JSON.parse(e.data));
         lastActivityMs = Date.now();
         renderTelemetry();
         renderCurrent(recent[0]);

@@ -926,12 +926,16 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
             } else {
                 format!("产能统计更新完成（{} ms）", duration_ms)
             };
-            let is_global_1m = window == "one_minute"
-                && args.get("names").is_none()
-                && args.get("sort").and_then(Value::as_str).unwrap_or("produced_per_min") == "produced_per_min";
+            let is_global_1m = window == "one_minute" && args.get("names").is_none();
+            let mut top_items_sorted = items.clone();
+            top_items_sorted.sort_by(|a, b| {
+                b.produced_per_min
+                    .total_cmp(&a.produced_per_min)
+                    .then_with(|| b.consumed_per_min.total_cmp(&a.consumed_per_min))
+            });
             let patch = is_global_1m.then(|| LiveTelemetryPatch {
                 surface: Some(surf.clone()),
-                top_production: Some(items.clone()),
+                top_production: Some(top_items_sorted.clone()),
                 top_fluids: Some(fluids.clone()),
                 deficits: Some(deficits.clone()),
                 alert_banner: alert.clone(),
@@ -946,7 +950,7 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
                     VisualPayload::Production(ProductionVisual {
                         surface: surf,
                         window,
-                        items,
+                        items: top_items_sorted,
                         fluids,
                         deficits,
                         alert,
@@ -1556,13 +1560,13 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
                     format!("AI 工程师{why}（{duration_ms} ms）")
                 }
             } else if valid_pos && dist > 0.15 {
-                format!("AI 工程师暂停在 ({px:.1}, {py:.1})，距目标还有 {dist:.1} 格")
+                format!("AI 工程师暂停在 ({px:.1}, {py:.1})，距目标还有 {dist:.1} 格（{duration_ms} ms）")
             } else if valid_pos {
-                format!("AI 工程师停靠在 ({px:.1}, {py:.1})，等待下一步指令")
+                format!("AI 工程师停靠在 ({px:.1}, {py:.1})，等待下一步指令（{duration_ms} ms）")
             } else if dist > 0.15 {
-                format!("AI 工程师暂停移动，距目标还有 {dist:.1} 格")
+                format!("AI 工程师暂停移动，距目标还有 {dist:.1} 格（{duration_ms} ms）")
             } else {
-                "AI 工程师暂停移动，等待下一步指令".to_owned()
+                format!("AI 工程师暂停移动，等待下一步指令（{duration_ms} ms）")
             };
             let pos_display = if valid_pos {
                 format!("({px:.1}, {py:.1})")
@@ -2042,11 +2046,38 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
             )
         }
         "audit_belt_network" => {
-            let issues = v.get("total_issues").or_else(|| v.get("mixed_lane_count")).and_then(Value::as_u64).unwrap_or(0);
+            let sum = v.get("summary").and_then(Value::as_object);
+            let sum_u64 = |k: &str| sum.and_then(|s| s.get(k)).and_then(Value::as_u64).unwrap_or(0);
+            let unpaired_ug = sum_u64("unpaired_underground_belts") + sum_u64("unpaired_underground_ghosts");
+            let summary_total = sum_u64("head_on_belts")
+                + unpaired_ug
+                + sum_u64("contaminated_lanes")
+                + sum_u64("obstacle_or_1tile_gaps")
+                + sum_u64("consumer_belt_mismatches");
+            let issues = v
+                .get("total_issues")
+                .and_then(Value::as_u64)
+                .unwrap_or_else(|| {
+                    if sum.is_some() {
+                        summary_total
+                    } else {
+                        v.get("mixed_lane_count").and_then(Value::as_u64).unwrap_or(0)
+                    }
+                });
+            let truncated = v.get("truncated").and_then(Value::as_bool).unwrap_or(false);
+            let scanned = v.get("belts_scanned").and_then(Value::as_u64).unwrap_or(0);
+            let total = v.get("belts_total").and_then(Value::as_u64).unwrap_or(scanned);
             metrics.push(("异常".into(), format!("{issues} 处")));
             metrics.push(("耗时".into(), format!("{duration_ms} ms")));
+            let extra = if unpaired_ug > 0 {
+                format!("，含未配对地下带 {unpaired_ug} 处")
+            } else if truncated && total > 0 {
+                format!("，仅扫 {scanned}/{total}")
+            } else {
+                String::new()
+            };
             (
-                format!("传送带体检完成：检出 {issues} 处异常（{duration_ms} ms）"),
+                format!("传送带体检完成：检出 {issues} 处异常{extra}（{duration_ms} ms）"),
                 None,
                 None,
                 None,
@@ -2113,8 +2144,13 @@ fn narrate_success(tool: &str, args: &Map<String, Value>, out: &ToolOutput, dura
                     .and_then(|p| Some(format!("({:.0},{:.0})", p.get("x")?.as_f64()?, p.get("y")?.as_f64()?)))
                     .unwrap_or_default();
                 let banner = format!("防线告警：发现 {active_destroyed} 处被毁 / {active_attack} 处受袭{loc}");
+                let nest_tail = if in_cloud > 0 {
+                    format!("已探明受激虫巢 {in_cloud} 处")
+                } else {
+                    "外围未探明虫巢来袭，建议向受袭方向补雷达/加固防线".to_owned()
+                };
                 (
-                    format!("污染防线告警：{active_destroyed} 处建筑被毁、{active_attack} 处正遭虫袭{loc}（已探明受激虫巢 {in_cloud} 处，{duration_ms} ms）"),
+                    format!("污染防线告警：{active_destroyed} 处建筑被毁、{active_attack} 处正遭虫袭{loc}（{nest_tail}，{duration_ms} ms）"),
                     Some(LiveTelemetryPatch {
                         alert_banner: Some(banner),
                         ..Default::default()
@@ -2973,7 +3009,7 @@ pub fn localize_entity_name(slug: &str) -> String {
         "light-oil" | "light" => "轻油",
         "heavy-oil" | "heavy" => "重油",
         "sulfuric-acid" => "硫酸",
-        "lubricant" => "润滑油",
+        "lubricant" | "lubri" => "润滑油",
         "water" => "水",
         "steam" => "蒸汽",
         "wood" => "木材",
@@ -3065,8 +3101,11 @@ pub fn localize_entity_name(slug: &str) -> String {
         "plastic-bar" => "塑料",
         "sulfur" => "硫磺",
         "battery" => "电池",
-        "engine-unit" => "内燃机",
+        "engine-unit" | "engin" => "内燃机",
         "electric-engine-unit" => "电动机",
+        "flying-robot-frame" => "机器人框架",
+        "grenade" => "手雷",
+        "iron-stick" => "铁棍",
         "low-density-structure" => "低密度结构",
         "rocket-fuel" => "火箭燃料",
         "firearm-magazine" => "标准弹匣",
@@ -3198,6 +3237,14 @@ pub fn sanitize_obs_hud_text(raw: &str) -> String {
         .replace("交流电条", "高级电路产线")
         .replace("停靠表", "工位坐标表")
         .replace("停放位", "落点位")
+        .replace("磁铁上限", "弹药上限")
+        .replace("磁铁库存", "弹药库存")
+        .replace("磁铁储备", "弹药储备")
+        .replace("磁铁箱", "弹药箱")
+        .replace("磁铁供弹", "弹药供弹")
+        .replace("磁铁带", "弹药带")
+        .replace("磁铁补给", "弹药补给")
+        .replace("铁水", "铁板")
         .replace("进钢插件", "进钢机械臂")
         .replace("进铁插件", "进铁机械臂")
         .replace("进铜插件", "进铜机械臂")
@@ -4165,7 +4212,36 @@ mod tests {
         let ev_ap = build_finish_event("mcp", "audit_pollution", &Map::new(), 68, &Ok(ap_out));
         assert!(ev_ap.narration.contains("12 处建筑被毁"), "narration={}", ev_ap.narration);
         assert!(ev_ap.narration.contains("(-95,22)"), "narration={}", ev_ap.narration);
+        assert!(ev_ap.narration.contains("外围未探明虫巢来袭"), "narration={}", ev_ap.narration);
         assert!(ev_ap.telemetry.as_ref().and_then(|t| t.alert_banner.as_ref()).is_some());
+
+        // Verify audit_belt_network sums real defects from summary & surfaces unpaired undergrounds
+        let ab_out = ToolOutput::Json(serde_json::json!({
+            "ok": true,
+            "belts_scanned": 5945,
+            "belts_total": 5945,
+            "total_issues": 3,
+            "summary": {
+                "head_on_belts": 0,
+                "unpaired_underground_belts": 1,
+                "unpaired_underground_ghosts": 2,
+                "contaminated_lanes": 0,
+                "obstacle_or_1tile_gaps": 0,
+                "consumer_belt_mismatches": 0
+            }
+        }));
+        let ev_ab = build_finish_event("mcp", "audit_belt_network", &Map::new(), 51, &Ok(ab_out));
+        assert!(ev_ab.narration.contains("检出 3 处异常"), "narration={}", ev_ab.narration);
+        assert!(ev_ab.narration.contains("含未配对地下带 3 处"), "narration={}", ev_ab.narration);
+
+        // Verify ai_walk_to fallback branch also includes duration
+        let walk_fallback_out = ToolOutput::Json(serde_json::json!({
+            "ok": true,
+            "arrived": false,
+            "position": {"x": 5.0, "y": 0.0}
+        }));
+        let ev_wf = build_finish_event("mcp", "ai_walk_to", &Map::new(), 63, &Ok(walk_fallback_out));
+        assert!(ev_wf.narration.contains("63 ms"), "narration={}", ev_wf.narration);
 
         // Verify logistic_networks surfaces hazard_roboports warning banner
         let ln_hz_out = ToolOutput::Json(serde_json::json!({
@@ -4177,5 +4253,31 @@ mod tests {
         let ev_hz = build_finish_event("mcp", "logistic_networks", &Map::new(), 112, &Ok(ln_hz_out));
         assert!(ev_hz.narration.contains("1 座指令塔覆盖敌区"), "narration={}", ev_hz.narration);
         assert!(ev_hz.telemetry.as_ref().and_then(|t| t.alert_banner.as_ref()).is_some());
+
+        // Verify `mag -> 磁铁` mistranslation & `铁水` are sanitized
+        assert_eq!(sanitize_obs_hud_text("收紧钢材与磁铁库存上限"), "收紧钢材与弹药库存上限");
+        assert_eq!(sanitize_obs_hud_text("磁铁上限收紧到300以下"), "弹药上限收紧到300以下");
+        assert_eq!(sanitize_obs_hud_text("给手雷机接通铁水"), "给手雷机接通铁板");
+
+        // Verify production_stats(sort="deficit") still refreshes global 1m telemetry so OBS never freezes
+        let mut def_args = Map::new();
+        def_args.insert("sort".into(), serde_json::json!("deficit"));
+        let ps_def = ToolOutput::Json(serde_json::json!({
+            "surface": "nauvis",
+            "window": "one_minute",
+            "item_count": 2,
+            "fluid_count": 1,
+            "items": [
+                {"name": "iron-plate", "produced_per_min": 0.0, "consumed_per_min": 19.0, "net_per_min": -19.0},
+                {"name": "coal", "produced_per_min": 90.0, "consumed_per_min": 66.0, "net_per_min": 24.0}
+            ],
+            "fluids": [
+                {"name": "lubricant", "produced_per_min": 0.0, "consumed_per_min": 30.0, "net_per_min": -30.0}
+            ]
+        }));
+        let ev_ps = build_finish_event("mcp", "production_stats", &def_args, 95, &Ok(ps_def));
+        let patch = ev_ps.telemetry.as_ref().expect("expected telemetry patch for sort=deficit");
+        assert_eq!(patch.top_production.as_ref().unwrap()[0].name, "coal");
+        assert_eq!(patch.deficits.as_ref().unwrap()[0], "lubricant -30/m");
     }
 }

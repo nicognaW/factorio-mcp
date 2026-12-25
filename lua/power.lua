@@ -92,7 +92,8 @@ local function summarize_stats(st, net_obj, id, sample_pole, is_global)
       local no_acc = ((lt.accumulator_energy_j or 0) == 0)
       local no_max = ((lt.maximum_production_watts or 0) == 0)
       local dead_gen = (ptot == 0 and (lt.consumption_satisfaction or 0) == 0)
-      zero_supply = no_acc and (no_max or dead_gen)
+      local decaying_dead_fragment = ((lt.consumption_satisfaction or 0) == 0 and (lt.production_satisfaction or 0) == 0 and ptot < 50000)
+      zero_supply = no_acc and (no_max or dead_gen or decaying_dead_fragment)
     else
       zero_supply = (ptot == 0)
     end
@@ -620,6 +621,7 @@ return {
   active_network_count = active_nets,
   primary_network_satisfaction = primary_sat,
   active_min_satisfaction = active_min_sat,
+  min_satisfaction = active_min_sat,
   active_max_load_pct = active_max_load_pct,
   min_headroom_pct = (active_max_load_pct ~= nil) and MCP.round(math.max(0, 100 - active_max_load_pct), 1) or nil,
   high_load_networks = (#high_load_nets > 0) and MCP.arr(high_load_nets) or nil,
